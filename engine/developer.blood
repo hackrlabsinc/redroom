@@ -131,14 +131,13 @@ pub fn Developer.render(mut d: Developer, s: Settings, o: RenderOptions) -> Rend
     let frame = d.develop(s, o)
     let mask = d.mask_to_show(s, o, frame)
     let plane = d.plane_to_show(s, o, frame)
-    let pixels = if plane is .Some(gray) { gray_pixels(gray, frame.area, area) } else {
-        let locals = d.locals.planes.grain.view_of()
-        let grain: [f32] = if d.locals.is_active { locals } else { [] }
-        let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
-        Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_8_bits(finished)
-    }
+    let locals = d.locals.planes.grain.view_of()
+    let grain: [f32] = if d.locals.is_active { locals } else { [] }
+    let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
+    // The histogram is that of the photo, whatever shows in its place.
+    let (pixels, histogram) = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_8_bits(finished)
+    if plane is .Some(gray) { pixels = gray_pixels(gray, frame.area, area) }
     let has_warnings = plane is .None && (o.warns_about_shadows || o.warns_about_highlights || o.proof is .Some(_))
-    let histogram = Histogram.of(pixels)
     if has_warnings { paint_warnings(mut pixels.view_of_mut(), area.width) }
     if mask is .Some(index) { lay_mask_over(mut pixels.view_of_mut(), d.planes[index].plane, frame.area, area) }
     Rendered { width: area.width, height: area.height, pixels: move pixels, histogram: move histogram, geometry: frame.geometry }

@@ -233,6 +233,48 @@ test "the histogram counts every pixel" {
     }
 }
 
+/// How many pixels the warnings mark as too bright and too dark.
+priv fn marked_pixels(r: Rendered) -> (u32, u32) {
+    let (bright, dark): (u32, u32) = (0, 0)
+    for i in 0..r.width * r.height {
+        let at = i * 4
+        if r.pixels[at] == 235 && r.pixels[at + 1] == 40 && r.pixels[at + 2] == 40 { bright += 1 }
+        if r.pixels[at] == 40 && r.pixels[at + 1] == 80 && r.pixels[at + 2] == 255 { dark += 1 }
+    }
+    (bright, dark)
+}
+
+test "the histogram and the warnings agree, in the space of the photo or of the proof" {
+    provide { std.tasks.PoolTasks } {
+        let o = RenderOptions { width: 48, height: 32, warns_about_highlights: true, warns_about_shadows: true }
+        // Saturated red, which this space has and sRGB doesn't: it needs more red and less than no green.
+        let d = Developer.new(Source { photo: flat(0.8, 0.05, 0.03) })
+        let wide = d.render(Settings {}, o)
+        assert wide.histogram.red[255] == 0 && wide.histogram.green[0] == 0 && marked_pixels(wide) == (0, 0)
+        let bright = d.render(Settings {}, RenderOptions { proof: .Some(Proof {}), warns_about_shadows: false, ..o })
+        assert bright.histogram.red[255] == 1536 && marked_pixels(bright) == (1536, 0)
+        let dark = d.render(Settings {}, RenderOptions { proof: .Some(Proof {}), warns_about_highlights: false, ..o })
+        assert dark.histogram.green[0] == 1536 && marked_pixels(dark) == (0, 1536)
+        // One channel is enough.
+        let over = Developer.new(Source { photo: flat(1.2, 0.5, 0.4) })
+        let r = over.render(Settings {}, o)
+        assert r.histogram.red[255] == 1536 && r.histogram.green[255] == 0 && marked_pixels(r) == (1536, 0)
+    }
+}
+
+test "the histogram leaves out what is outside the photo, and stays that of the photo under a mask" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: flat(0.5, 0.5, 0.5) })
+        let s = Settings { crop: Crop { angle: 20.0 }, masks: [Mask { name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 1.0 } }] }] }
+        for shown in [Shown.Photo, Shown.Mask(0)] {
+            let h = d.render(s, RenderOptions { width: 48, height: 32, shown, ignores_crop: true }).histogram
+            let (counted, levels): (u32, u32) = (0, 0)
+            for count in h.red { counted += count; if count > 0 { levels += 1 } }
+            assert levels == 1 && h.red[255] == 0 && counted > 1000 && counted < 1536
+        }
+    }
+}
+
 /// Renders gray with a mask that is strongest at the top, and gives the colors at the top and bottom.
 priv fn with_mask(a: LocalAdjustments, color: [f32; 3]) -> ([i64; 3], [i64; 3]) needs { std.tasks.Tasks } {
     let d = Developer.new(Source { photo: flat(color[0], color[1], color[2]), is_raw: true })
