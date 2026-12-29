@@ -1,0 +1,122 @@
+/// The right panel: where the selected photos were taken, to read and to edit.
+namespace redroom
+
+/// What people type as a number. The names of places are `catalog.MetadataField`s.
+@derive(Copy, Eq, Show)
+pub enum PlaceField { Gps, Altitude, Direction }
+
+priv const PLACE_FIELDS: [PlaceField; 3] = [.Gps, .Altitude, .Direction]
+priv const PLACE_NAMES: [catalog.MetadataField; 5] = [.Sublocation, .City, .State, .Country, .CountryCode]
+
+/// Text that someone is typing. It belongs to the photos that were selected when they started.
+pub struct PlaceDraft {
+    pub field: PlaceField
+    pub text: str
+    pub photos: Vec<u64>
+}
+
+pub enum LocationMsg {
+    Type { field: PlaceField, text: str }
+    /// Saves what someone typed. Text that isn't a value brings the old one back.
+    Save
+    /// Forgets what someone typed.
+    Drop
+}
+
+priv fn PlaceField.title(field: PlaceField) -> str {
+    match field { .Gps => "GPS", .Altitude => "Altitude (m)", .Direction => "Direction (°)" }
+}
+
+fn PlaceField.read(field: PlaceField, m: codec.Metadata) -> str {
+    if !m.has_location { return "" }
+    match field {
+        .Gps => "${decimal_text(m.latitude, 6)}, ${decimal_text(m.longitude, 6)}"
+        .Altitude => decimal_text(m.altitude, 1)
+        .Direction => if m.direction is .Some(degrees) { decimal_text(degrees, 1) } else { "" }
+    }
+}
+
+fn App.update_location(mut app: App, move msg: LocationMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Type { field, text } => {
+            let is_same = if app.map.draft is .Some(draft) { draft.field == field } else { false }
+            if !is_same { app.save_place_draft()? }
+            let photos = if app.map.draft is .Some(draft) { draft.photos.clone() } else { app.browse.selection() }
+            app.map.draft = .Some(PlaceDraft { field, text, photos: move photos })
+        }
+        .Save => app.save_place_draft()?
+        .Drop => app.map.draft = .None
+    }
+}
+
+/// Saves the draft as one step to undo. The draft goes away even if saving fails.
+fn App.save_place_draft(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(draft) = std.mem.replace(mut app.map.draft, .None) else { return }
+    let text = draft.text.trim()
+    if shared_of(app.catalog, draft.photos, { photo => draft.field.read(photo.metadata) }).text() == text { return }
+    match draft.field {
+        .Gps => {
+            if text.is_empty() { app.catalog.set_location(draft.photos, .None)? } else {
+                let .Some((latitude, longitude)) = parse_coordinates(text) else { return }
+                app.catalog.set_location(draft.photos, .Some(catalog.Location { latitude, longitude }))?
+            }
+        }
+        .Altitude => {
+            let altitude: f64 = if text.is_empty() { 0.0 } else { parse_degrees(text) ?? return }
+            // Photos without a location have no altitude either.
+            let places: Vec<(u64, catalog.Location)> = []
+            for id in draft.photos {
+                if app.catalog.photo(id) is .Some(photo) && photo.metadata.has_location {
+                    places.push((id, catalog.Location { latitude: photo.metadata.latitude, longitude: photo.metadata.longitude, altitude }))
+                }
+            }
+            app.catalog.set_locations(places)?
+        }
+        .Direction => {
+            let direction: Option<f64> = if text.is_empty() { .None } else { .Some(parse_degrees(text) ?? return) }
+            if direction is .Some(degrees) && (degrees < 0.0 || degrees > 360.0) { return }
+            app.catalog.set_direction(draft.photos, direction)?
+        }
+    }
+    app.refresh()
+}
+
+pub fn map_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let photos = app.browse.selection()
+    if photos.is_empty() { return }
+    map_section(app, mut v, t, "location", "Location", { mut _v => () }) { mut v =>
+        let group = FIELD_GROUP.frame(mut v, t)
+        let facts: [Fact; 2] = [.FileName, .Captured]
+        v.col("facts", group) { mut v =>
+            for fact in facts {
+                let value = shared_of(app.catalog, photos, { photo => fact.read(app.catalog, photo) })
+                if value != .Empty { draw_fact(mut v, t, fact.title(), value) }
+            }
+        }
+        v.col("place", group) { mut v => for field in PLACE_FIELDS { draw_place_field(app, mut v, t, photos, field) } }
+        v.col("names", group) { mut v => for field in PLACE_NAMES { draw_metadata_field(app, mut v, t, photos, field) } }
+    }
+}
+
+priv fn draw_place_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: PlaceField) {
+    // Without a location there is nothing to add these to.
+    if field != .Gps && !app.has_placed_selection() { return }
+    let saved = shared_of(app.catalog, photos, { photo => field.read(photo.metadata) })
+    let value = saved.text()
+    if app.map.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }
+    let row = FACT_ROW.frame(mut v, t)
+    let style = v.style(ui.Style {
+        color: .Some(if value.is_empty() { t.muted_foreground } else { t.foreground }), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
+        ..FIELD_TEXT.style(t)
+    })
+    v.row(field.title(), row) { mut v =>
+        bloodyui.text(mut v, t, "name", field.title(), FACT_NAME)
+        v.decorative()
+        let placeholder: str = if saved == .Mixed { "Mixed" } else { "" }
+        v.field("input", placeholder, value, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style }, { move text => Msg.Map(.Location(.Type { field, text })) })
+        v.describe_label(field.title())
+        v.on_input_masked(ui.InputMask.of(.Blur)) { move _event => .Send(.Map(.Location(.Save))) }
+        v.on_key(.Enter, ui.Mods {}, .Map(.Location(.Save)))
+        v.on_key(.Escape, ui.Mods {}, .Map(.Location(.Drop)))
+    }
+}

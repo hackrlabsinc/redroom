@@ -1,0 +1,40 @@
+/// Reads the ways to write a place that other apps and maps use.
+namespace redroom
+
+/// Reads coordinates such as `48.137, 11.575` or `48°8'14"N 11°34'30"E`.
+pub fn parse_coordinates(text: str) -> Option<(f64, f64)> {
+    let comma = std.text.find(text, ",") ?? 0
+    let parts: (str, str) = if comma > 0 { (text[0..comma].clone(), text[comma + 1..text.len()].clone()) } else {
+        // Without a comma, the side of the equator ends the first one.
+        let side = std.text.find(text, "N") ?? std.text.find(text, "S") ?? return .None
+        (text[0..side + 1].clone(), text[side + 1..text.len()].clone())
+    }
+    let latitude = parse_degrees(parts.0)?
+    let longitude = parse_degrees(parts.1)?
+    if std.f64.abs(latitude) <= 90.0 && std.f64.abs(longitude) <= 180.0 { .Some((latitude, longitude)) } else { .None }
+}
+
+/// Reads a number, or degrees with minutes and seconds. `S` and `W` at the end make it negative.
+pub fn parse_degrees(text: str) -> Option<f64> {
+    let plain = std.text.replace(text.trim(), "−", "-")
+    let is_negative = plain.ends_with("S") || plain.ends_with("W")
+    if is_negative || plain.ends_with("N") || plain.ends_with("E") { plain = plain[0..plain.len() - 1].clone() }
+    for mark in ["°", "'", "′", "\"", "″"] { plain = std.text.replace(plain, mark, " ") }
+    if plain.trim().starts_with("-") { is_negative = !is_negative }
+    let sum: f64 = 0.0
+    let unit: f64 = 1.0
+    let count: u64 = 0
+    for part in plain.trim().split(" ") {
+        if part.is_empty() { continue }
+        let number = std.num.parse_f64(part) ?? return .None
+        let size = std.f64.abs(number)
+        // Minutes and seconds are below 60 and have no sign. This also refuses NaN.
+        let is_fine = if count == 0 { size < 1_000_000.0 } else { number >= 0.0 && number < 60.0 }
+        if !is_fine || count == 3 { return .None }
+        sum += size * unit
+        unit /= 60.0
+        count += 1
+    }
+    if count == 0 { return .None }
+    .Some(if is_negative { -sum } else { sum })
+}

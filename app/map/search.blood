@@ -37,15 +37,6 @@ pub enum SearchMsg {
     Close
 }
 
-/// Reads coordinates such as `48.137, 11.575`.
-pub fn parse_coordinates(text: str) -> Option<(f64, f64)> {
-    let parts = text.trim().split(",")
-    if parts.len() != 2 { return .None }
-    let latitude = std.num.parse_f64(parts[0].trim()) ?? return .None
-    let longitude = std.num.parse_f64(parts[1].trim()) ?? return .None
-    if std.f64.abs(latitude) <= 90.0 && std.f64.abs(longitude) <= 180.0 { .Some((latitude, longitude)) } else { .None }
-}
-
 fn App.update_search(mut app: App, move msg: SearchMsg, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     match move msg {
         .Type(text) => { app.map.search.text = move text; app.map.search.note = ""; app.map.search.found = [] }

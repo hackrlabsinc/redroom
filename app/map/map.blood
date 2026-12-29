@@ -52,6 +52,8 @@ pub struct MapState {
     track_offset: f64 = 0.0
     offset_slider: bloodyui.SliderRowState = bloodyui.SliderRowState {}
     pub picker: TrackPicker = TrackPicker {}
+    /// What someone types in the right panel.
+    draft: Option<PlaceDraft> = .None
     filter: FilterKind = .All
     menu: bloodyui.MenuState = bloodyui.MenuState {}
     menu_target: MapTarget = .Place { latitude: 0.0, longitude: 0.0 }
@@ -91,6 +93,7 @@ pub enum MapMsg {
     Places(PlaceMsg)
     Search(SearchMsg)
     Track(TrackMsg)
+    Location(LocationMsg)
     ToggleSection(str)
     OpenMenu { target: MapTarget, x: f32, y: f32 }
     Menu(bloodyui.MenuEvent)
@@ -126,6 +129,7 @@ pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jo
         .RemoveAllLocation => app.remove_location(true)?
         .Places(msg) => app.update_places(move msg, mut cmds)?
         .Search(msg) => app.update_search(move msg, jobs)?
+        .Location(msg) => app.update_location(move msg)?
         .Track(msg) => app.update_track(move msg, mut cmds, jobs)?
         .ToggleSection(name) => {
             if app.map.prefs.closed_sections.find_index({ other => other == name }) is .Some(at) { let _ = try app.map.prefs.closed_sections.remove(at) } else { app.map.prefs.closed_sections.push(move name) }
@@ -199,5 +203,3 @@ pub fn App.receive_map(mut app: App, mut window: ui.Window, move done: MapDone) 
         .Fetched { tiles, failed } => app.map.tiles.receive_fetched(tiles, failed, std.sys.Clock.now())
     }
 }
-
-pub fn map_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

@@ -27,6 +27,14 @@ test "coordinates can be typed" {
     assert parse_coordinates("-33.8,151.2") == .Some((-33.8, 151.2))
     assert parse_coordinates("Paris, France") == .None
     assert parse_coordinates("91, 0") == .None
+    assert parse_coordinates("−33.5, 151.25") == .Some((-33.5, 151.25))
+    assert parse_coordinates("48°30'0\"N 11°15'36\"W") == .Some((48.5, -11.26))
+    assert parse_coordinates("33.5 S, 151.25 E") == .Some((-33.5, 151.25))
+    assert parse_coordinates("New York") == .None
+    assert parse_coordinates("nan, 1") == .None
+    assert parse_degrees("271.5°") == .Some(271.5)
+    assert parse_degrees("10 75") == .None
+    assert parse_degrees("") == .None
 }
 
 test "an answer of the search has a name, a place and corners" {
