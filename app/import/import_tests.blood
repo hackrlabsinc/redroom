@@ -39,3 +39,9 @@ test "an import says what it still needs" {
     s.files[0].is_checked = false
     assert s.obstacle() == "No photos are checked"
 }
+
+test "only the folders to scan decide whether subfolders count" {
+    assert has_wide_folder(["/home/a"], "/home/a")
+    assert has_wide_folder(["/home/a/Trip", "/"], "/home/a")
+    assert !has_wide_folder(["/home/a/Trip"], "/home/a")
+}

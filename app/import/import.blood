@@ -48,14 +48,7 @@ pub fn App.update_import(mut app: App, move msg: ImportMsg, mut cmds: ui.Cmds<Ms
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
     match move msg {
-        .Open => {
-            app.import.options = app.saved_import_options()
-            app.import.is_open = true
-            app.import.home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
-            app.import.places = find_places(app.import.home, std.sys.Env.var("USER") ?? "")
-            let last = app.catalog.preference(IMPORT_FOLDER) ?? app.import.home.clone()
-            app.go_to(if std.sys.Fs.exists(last) ?? false { last } else { app.import.home.clone() }, jobs)
-        }
+        .Open => app.open_import(jobs)
         .Go(folder) => app.go_to(move folder, jobs)
         .OpenMenu(menu) => app.import.menu = if app.import.menu == menu { .None } else { menu }
         .Grid(event) => {
@@ -89,7 +82,16 @@ priv fn App.saved_import_options(app: App) -> ImportOptions needs { std.sys.Env 
     ImportOptions { destination: std.path.join(home, "Pictures") }
 }
 
-priv fn App.go_to(mut app: App, move folder: str, jobs: Jobs) needs { std.sys.Fs } {
+fn App.open_import(mut app: App, jobs: Jobs) needs { std.sys.Env, std.sys.Fs } {
+    app.import.options = app.saved_import_options()
+    app.import.is_open = true
+    app.import.home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+    app.import.places = find_places(app.import.home, std.sys.Env.var("USER") ?? "")
+    let last = app.catalog.preference(IMPORT_FOLDER) ?? app.import.home.clone()
+    app.go_to(if std.sys.Fs.exists(last) ?? false { last } else { app.import.home.clone() }, jobs)
+}
+
+fn App.go_to(mut app: App, move folder: str, jobs: Jobs) needs { std.sys.Fs } {
     app.import.folders = folders_in(folder)
     app.import.folder = folder.clone()
     app.import.grid = bloodyui.PhotoGridState {}
@@ -115,7 +117,7 @@ priv fn App.start_scan(mut app: App, move folders: Vec<str>, jobs: Jobs) {
     app.import.sources = move folders
     app.import.is_scanning = !app.import.sources.is_empty()
     if !app.import.is_scanning { return }
-    let job = ScanJob { serial, folders: app.import.sources.clone(), includes_subfolders: app.import.options.includes_subfolders && !is_too_wide(app.import.folder, app.import.home) }
+    let job = ScanJob { serial, folders: app.import.sources.clone(), includes_subfolders: app.import.options.includes_subfolders && !has_wide_folder(app.import.sources, app.import.home) }
     let _ = jobs.side.try_send(.Scan(move job))
 }
 
