@@ -1,0 +1,89 @@
+namespace codec
+
+/// The file of an app that writes things we have no idea of.
+priv const FOREIGN: str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Other">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dt="http://other.example/ns/">
+  <rdf:Description rdf:about="" xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:mm="http://ns.adobe.com/xap/1.0/mm/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmp:Rating="2" mm:DocumentID="id &amp; more" dt:stack='say "hi"' c:ProcessVersion="15.4" c:HasSettings="True" c:Exposure2012="+0.65" c:LensBlurActive="true">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li><rdf:li xml:lang="de">Hafen</rdf:li></rdf:Alt></dc:title>
+   <dt:history><rdf:Seq><rdf:li dt:step="1"><!-- kept --><dt:deep>a &lt; b</dt:deep></rdf:li></rdf:Seq></dt:history>
+   <c:PointColors><rdf:Seq><rdf:li>1, 2, 3</rdf:li></rdf:Seq></c:PointColors>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#
+
+priv const UNKNOWN: [str; 6] = ["mm:DocumentID=\"id &amp; more\"", "dt:stack='say \"hi\"'", "c:LensBlurActive=\"true\"", "<!-- kept --><dt:deep>a &lt; b</dt:deep>", "xmlns:dt=\"http://other.example/ns/\"", "xmlns:mm="]
+
+priv fn read_again(text: str) -> Xmp fails { std.NotFound } {
+    let .Some(x) = parse_xmp_for(text, engine.Settings.initial(true), Metadata {}) else { fail std.NotFound {} }
+    move x
+}
+
+test "changing an XMP file keeps what we don't know" {
+    let x = read_again(FOREIGN)?
+    assert update_xmp(FOREIGN, x, true) == .Some(FOREIGN.clone())
+
+    x.metadata.rating = 5
+    let .Some(rated) = update_xmp(FOREIGN, x, true) else { fail std.NotFound {} }
+    for part in UNKNOWN { assert rated.contains(part) }
+    assert rated.contains("Hafen") && !rated.contains("Rating=\"2\"")
+    let again = read_again(rated)?
+    assert again.metadata.rating == 5 && again.metadata.title == "Harbour" && again.settings == x.settings
+
+    let .Some(settings) = x.settings.clone() else { fail std.NotFound {} }
+    settings.tone.exposure = 1.5
+    x.settings = .Some(settings.clone())
+    x.metadata.title = ""
+    let .Some(edited) = update_xmp(rated, x, true) else { fail std.NotFound {} }
+    for part in UNKNOWN { assert edited.contains(part) }
+    assert !edited.contains("Harbour") && !edited.contains("+0.65")
+    let last = read_again(edited)?
+    assert last.settings == .Some(settings.clone()) && last.metadata.title.is_empty() && last.metadata.rating == 5
+    assert update_xmp(edited, x, true) == .Some(edited.clone())
+}
+
+test "settings of other apps stay until there are own ones" {
+    let x = read_again(FOREIGN)?
+    let settings = std.mem.replace(mut x.settings, .None)
+    x.metadata.label = "Red"
+    let .Some(labeled) = update_xmp(FOREIGN, x, true) else { fail std.NotFound {} }
+    assert read_again(labeled)?.settings == settings
+
+    // Those that we wrote go when someone resets the photo.
+    if settings is .Some(s) {
+        let own = s.clone()
+        own.tone.contrast = 30.0
+        let .Some(ours) = update_xmp(labeled, Xmp { metadata: x.metadata.clone(), settings: .Some(move own) }, true) else { fail std.NotFound {} }
+        let .Some(reset) = update_xmp(ours, x, true) else { fail std.NotFound {} }
+        assert !reset.contains("Exposure2012") && !reset.contains("redroom:Settings") && reset.contains("c:LensBlurActive")
+    }
+}
+
+test "many changes don't make an XMP file grow" {
+    let x = read_again(FOREIGN)?
+    let text = FOREIGN.clone()
+    for n in 0..12u32 {
+        if n % 2 == 0 { x.metadata.rating = 1 + n % 5 } else { x.metadata.city = "City $n" }
+        let .Some(next) = update_xmp(text, x, true) else { fail std.NotFound {} }
+        text = move next
+    }
+    assert text.split("<rdf:Description").len() <= 4
+    let last = read_again(text)?
+    assert last.metadata.city == "City 11" && last.metadata.rating == 1
+}
+
+test "a file in the style of other apps keeps its masks and languages" {
+    let photo = Metadata { orientation: 8, width: 4024, height: 6048 }
+    let .Some(x) = parse_xmp_for(SIDECAR, engine.Settings.initial(true), photo) else { fail std.NotFound {} }
+    if x.settings is .Some(s) { let own = s.clone(); own.tone.exposure = -1.0; x.settings = .Some(move own) }
+    let .Some(text) = update_xmp(SIDECAR, x, true) else { fail std.NotFound {} }
+    assert text.contains("Mask/Unknown") && text.contains("Hafen")
+    let .Some(again) = parse_xmp_for(text, engine.Settings.initial(true), photo) else { fail std.NotFound {} }
+    assert again.settings == x.settings && again.metadata == x.metadata
+}
+
+test "a damaged XMP file is not replaced" {
+    assert update_xmp("<x:xmpmeta", Xmp {}, true) is .None && update_xmp("notes of mine", Xmp {}, true) is .None
+    assert update_xmp("", Xmp {}, true) is .Some(_)
+}

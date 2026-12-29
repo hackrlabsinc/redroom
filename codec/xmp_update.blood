@@ -1,0 +1,169 @@
+/// Changes an XMP file that is there already, which can say more than we know: other apps keep their
+/// own data in it, in properties and namespaces of their own.
+namespace codec
+
+/// `old` with what `xmp` says now. Properties that we don't know stay as they are, and so do those that
+/// still say the same, since their old form can have more in it, such as titles in other languages.
+///
+/// Returns nothing if `old` isn't readable XMP. It is better to leave such a file alone. Without
+/// `settings` in `xmp`, those of other apps stay, and only the ones that we wrote go.
+pub fn update_xmp(old: str, xmp: Xmp, is_raw: bool) -> Option<str> {
+    if old.trim().is_empty() { return .Some(write_xmp(xmp, is_raw)) }
+    let is_ours = parse_xmp_tree(old)?.has("redroom:Settings")
+    let known = read_xmp(old, engine.Settings.initial(is_raw), .Some(xmp.metadata.clone()))?
+    if xmp.settings is .None && !is_ours { known.settings = .None }
+    known.preset_name = ""
+    let edit = XmpEdit { was: xmp_root(known, is_raw), now: xmp_root(xmp, is_raw) }
+    if edit.was == edit.now { return .Some(old.clone()) }
+    let settings = edit.now.text("redroom:Settings")
+    edit.has_same_settings = settings is .Some(_) && settings == edit.was.text("redroom:Settings")
+    let rest = edit.kept_part(old)?
+    let changed = XmpNode { children: [child.clone() for child in edit.now.children if !edit.keeps(child.name)] }
+    .Some(changed.to_packet_with(rest))
+}
+
+/// What we understand of a file, and what it is to say, both in our own words.
+priv struct XmpEdit {
+    was: XmpNode
+    now: XmpNode
+    has_same_settings: bool = false
+}
+
+/// Whether the property `name` of the file stays as it is.
+priv fn XmpEdit.keeps(e: XmpEdit, name: str) -> bool {
+    let (was, now) = (e.was.index_of(name), e.now.index_of(name))
+    let .Some(new) = now else { return was is .None || is_from_camera(name) }
+    let .Some(before) = was else { return false }
+    if e.was.children[before] != e.now.children[new] { return false }
+    // Sliders belong together, but masks can have parts that we don't know.
+    if name.starts_with("crs:") || name.starts_with("redroom:") { e.has_same_settings || !e.now.children[new].children.is_empty() } else { true }
+}
+
+/// What nobody can delete from a photo here, so that nothing to say about it means that we don't know.
+priv fn is_from_camera(name: str) -> bool {
+    match name {
+        "tiff:Orientation" | "tiff:ImageWidth" | "tiff:ImageLength" | "exif:DateTimeOriginal" => false
+        "xmp:CreatorTool" => true
+        _ => (name.starts_with("tiff:") || name.starts_with("aux:") || name.starts_with("exif:")) && !name.starts_with("exif:GPS")
+    }
+}
+
+/// Properties as their file has them, and the namespaces around them.
+priv struct RawGroup {
+    spaces: Vec<(str, str)> = []
+    names: Vec<str> = []
+    attributes: str = ""
+    elements: str = ""
+}
+
+/// Whether the properties of `other` can be in the same element.
+priv fn RawGroup.fits(g: RawGroup, other: RawGroup) -> bool {
+    for (name, uri) in other.spaces { for (known, known_uri) in g.spaces { if name == known && uri != known_uri { return false } } }
+    !other.names.any { name => g.names.contains(name) }
+}
+
+priv fn RawGroup.write(g: RawGroup, mut out: str) {
+    out.push("\n  <rdf:Description rdf:about=\"\"")
+    for (name, uri) in g.spaces {
+        // `xmlns:` in front of the prefix. The default namespace has none.
+        let is_used = name == "xmlns" || g.attributes.contains("${name[6..name.len()]}:") || g.elements.contains("${name[6..name.len()]}:")
+        if !is_used || name == "xmlns:rdf" { continue }
+        push_indent(mut out, 4)
+        out.push("$name=\"")
+        push_escaped(mut out, uri, true)
+        out.push("\"")
+    }
+    out.push(g.attributes)
+    if g.elements.is_empty() { out.push("/>") } else {
+        out.push(">")
+        out.push(g.elements)
+        out.push("\n  </rdf:Description>")
+    }
+}
+
+priv fn add_space(mut spaces: Vec<(str, str)>, name: str, uri: str) {
+    spaces.retain { space => space.0 != name }
+    spaces.push((name.clone(), uri.clone()))
+}
+
+/// The properties of `text` that stay, in as few elements as possible.
+priv fn XmpEdit.kept_part(e: XmpEdit, text: str) -> Option<str> {
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 268_435_456 })
+    scanner.push(std.bytes.of_str(text))
+    scanner.finish()
+    let prefixes: Vec<(str, str)> = [(name.clone(), name.clone()) for (name, _) in NAMESPACES]
+    let groups: Vec<RawGroup> = []
+    // The namespaces of the elements around the current `rdf:Description`.
+    let around: Vec<(str, str)> = []
+    let group = RawGroup {}
+    // How deep the scanner is in a property, and where that started.
+    let depth: u64 = 0
+    let start: u64 = 0
+    let is_kept = false
+    loop {
+        let step = scanner.next() ?? return .None
+        let .Token(token) = step else { break }
+        let d = scanner.buffer()
+        if depth > 0 {
+            if token.kind is .StartTag { depth += 1 }
+            if token.kind is .EndTag { depth -= 1 }
+            if depth == 0 && is_kept { group.elements.push("\n   ${std.text.from_utf8_lossy(d[start..token.end])}") }
+            continue
+        }
+        let is_empty = token.kind is .EmptyTag
+        if !is_empty && !(token.kind is .StartTag) {
+            if token.kind is .EndTag && canonical_name(std.text.from_utf8_lossy(token.qualified(d)), prefixes) == "rdf:Description" { add_group(mut groups, std.mem.replace(mut group, RawGroup {})) }
+            continue
+        }
+        let spaces: Vec<(str, str)> = []
+        let attributes: Vec<(str, str)> = []
+        let list = token.attrs(d)
+        while list.next(d) is .Some(a) {
+            let name = std.text.from_utf8_lossy(a.qualified(d))
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                let value = a.value(d)
+                if name != "xmlns" { for (ours, uri) in NAMESPACES { if uri == value { prefixes.push((name[6..name.len()].clone(), ours.clone())) } } }
+                spaces.push((move name, move value))
+            } else {
+                let quote = if a.quote == '\'' { "'" } else { "\"" }
+                let raw = "$name=$quote${std.text.from_utf8_lossy(d[a.value_start..a.value_end])}$quote"
+                attributes.push((move name, move raw))
+            }
+        }
+        let name = canonical_name(std.text.from_utf8_lossy(token.qualified(d)), prefixes)
+        if name == "rdf:Description" {
+            group = RawGroup { spaces: around.clone() }
+            for (space, uri) in spaces { add_space(mut group.spaces, space, uri) }
+            for (own, raw) in attributes {
+                let known = canonical_name(own, prefixes)
+                if !known.contains(":") || known.starts_with("rdf:") || known.starts_with("xml:") || known.starts_with("x:") || !e.keeps(known) { continue }
+                group.names.push(own.clone())
+                group.attributes.push("\n    $raw")
+            }
+            if is_empty { add_group(mut groups, std.mem.replace(mut group, RawGroup {})) }
+        } else if is_wrapper(name) {
+            for (space, uri) in spaces { add_space(mut around, space, uri) }
+        } else {
+            is_kept = e.keeps(name)
+            if is_empty {
+                if is_kept { group.elements.push("\n   ${std.text.from_utf8_lossy(d[token.start..token.end])}") }
+            } else {
+                depth = 1
+                start = token.start
+            }
+        }
+    }
+    let out = ""
+    for one in groups { one.write(mut out) }
+    .Some(move out)
+}
+
+priv fn add_group(mut groups: Vec<RawGroup>, move group: RawGroup) {
+    if group.attributes.is_empty() && group.elements.is_empty() { return }
+    if groups.is_empty() || !groups[groups.len() - 1].fits(group) { groups.push(move group); return }
+    let last = groups.len() - 1
+    for (name, uri) in group.spaces { add_space(mut groups[last].spaces, name, uri) }
+    groups[last].names.append_move(move group.names)
+    groups[last].attributes.push(group.attributes)
+    groups[last].elements.push(group.elements)
+}

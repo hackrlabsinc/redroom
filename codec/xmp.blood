@@ -83,7 +83,10 @@ fn XmpNode.has_settings(n: XmpNode) -> bool {
     n.children.any { child => child.name.starts_with("crs:") && !has(OTHER_NAMES, child.name[4..child.name.len()]) }
 }
 
-pub fn write_xmp(xmp: Xmp, is_raw: bool) -> str {
+/// A new file. Use `update_xmp` if there is one already.
+pub fn write_xmp(xmp: Xmp, is_raw: bool) -> str { xmp_root(xmp, is_raw).to_packet() }
+
+fn xmp_root(xmp: Xmp, is_raw: bool) -> XmpNode {
     let root = XmpNode {}
     let m = xmp.metadata
     root.write_metadata(m)
@@ -110,5 +113,5 @@ pub fn write_xmp(xmp: Xmp, is_raw: bool) -> str {
         root.children.push(list_node("crs:Group", .Alt, [xmp.preset_group.clone()]))
         if !xmp.preset_parts.is_empty() { root.children.push(XmpNode { name: "redroom:Parts", value: xmp.preset_parts.clone(), kind: .LongText }) }
     }
-    root.to_packet()
+    move root
 }
