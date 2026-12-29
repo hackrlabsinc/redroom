@@ -1,0 +1,41 @@
+namespace redroom
+
+fn sample_import() -> ImportState {
+    let raw = ImportFile { path: "/card/a.cr3", pair: "/card/a.jpg" }
+    let known = ImportFile { path: "/card/b.cr3", is_duplicate: true, is_checked: false }
+    ImportState { options: ImportOptions { destination: "/photos" }, files: [move raw, move known] }
+}
+
+test "a pair is one photo, unless its files are kept apart" {
+    let s = sample_import()
+    assert s.chosen().len() == 1
+    assert s.chosen()[0].pair == "/card/a.jpg"
+    s.options.separates_pairs = true
+    let chosen = s.chosen()
+    assert chosen.len() == 2
+    assert chosen[0].pair.is_empty()
+    assert chosen[1].path == "/card/a.jpg"
+}
+
+test "duplicates follow the option, and other photos keep their checks" {
+    let s = sample_import()
+    s.files[0].is_checked = false
+    s.options.skips_duplicates = false
+    s.check_duplicates()
+    assert s.files[1].is_checked
+    assert !s.files[0].is_checked
+    s.options.skips_duplicates = true
+    s.check_duplicates()
+    assert !s.files[1].is_checked
+}
+
+test "an import says what it still needs" {
+    let s = sample_import()
+    assert s.obstacle().is_empty()
+    s.options.destination = ""
+    assert s.obstacle() == "Choose a destination"
+    s.options.mode = .Add
+    assert s.obstacle().is_empty()
+    s.files[0].is_checked = false
+    assert s.obstacle() == "No photos are checked"
+}

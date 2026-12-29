@@ -70,7 +70,7 @@ priv fn import_file(job: ImportJob, file: ImportFile, sequence: u64) -> catalog.
 
 /// Copies, moves or converts `file` to `folder`, with its JPEG and XMP file, and returns where.
 priv fn place(mode: ImportMode, file: ImportFile, folder: str, name: str) -> str needs {
-    codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+    codec.Native, std.sys.Fs, std.tasks.Tasks
 } fails { std.sys.IoError, codec.Error } {
     let path = free_path(folder, name)?
     if mode == .CopyAsDng && codec.is_raw(file.path) && codec.extension(file.path) != "dng" {

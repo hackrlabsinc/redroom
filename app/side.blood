@@ -12,7 +12,7 @@ pub enum SideDone {
     ScanFailed { serial: u64, why: str }
 }
 
-pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.side.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         match move job {
@@ -21,4 +21,12 @@ pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std
     }
 }
 
-pub fn App.receive_side(mut app: App, move done: SideDone) needs { std.sys.Clock, std.sys.Fs } {}
+pub fn App.receive_side(mut app: App, move done: SideDone) {
+    match move done {
+        .Scanned { serial, files, is_last } => app.receive_scan(serial, move files, is_last)
+        .ScanFailed { serial, why } => if serial == app.import.serial {
+            app.import.is_scanning = false
+            app.import.scan_error = move why
+        }
+    }
+}
