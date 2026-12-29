@@ -4,6 +4,7 @@ namespace redroom
 pub enum TaskJob {
     Import(ImportJob)
     Export(ExportJob)
+    Merge(MergeJob)
 }
 
 pub enum TaskEvent {
@@ -14,6 +15,7 @@ pub enum TaskEvent {
     Failed { why: str }
     Import(ImportEvent)
     Export(ExportEvent)
+    Merge(MergeEvent)
 }
 
 pub fn run_tasks(jobs: Jobs) needs {
@@ -25,6 +27,7 @@ pub fn run_tasks(jobs: Jobs) needs {
         match move job {
             .Import(import) => run_import(import, jobs)
             .Export(export) => run_export(export, jobs)
+            .Merge(merge) => run_merge(merge, jobs)
         }
     }
 }

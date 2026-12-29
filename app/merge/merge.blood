@@ -1,0 +1,179 @@
+/// The dialog for merging photos.
+namespace redroom
+
+pub struct MergeState {
+    pub is_open: bool = false
+    pub kind: MergeKind = .Hdr
+    pub options: MergeOptions = MergeOptions {}
+    pub photos: Vec<MergePhoto> = []
+    pub menu: str = ""
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub preview: PagePreview = PagePreview {}
+    pub is_working: bool = false
+    /// Why there is no preview, or why the last merge failed.
+    pub error: str = ""
+    serial: u64 = 0
+    /// What the last preview was asked for.
+    sent: Option<(MergeKind, MergeOptions)> = .None
+}
+
+pub enum MergeMsg {
+    Open(MergeKind)
+    Close
+    Kind(MergeKind)
+    Change(MergeOptions)
+    Warp(bloodyui.SliderRowEvent)
+    Menu(str)
+    Start
+}
+
+pub fn App.update_merge(mut app: App, move msg: MergeMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
+    match move msg {
+        .Open(kind) => {
+            let ids = app.browse.selection()
+            app.merge.photos = [MergePhoto { id, path: app.catalog.photo_path(id), metadata: app.catalog.export_metadata(id) } for id in ids]
+            let obstacle = merge_obstacle(kind, app.merge.photos)
+            if !obstacle.is_empty() { app.tell(.Neutral, obstacle, mut cmds); return }
+            app.merge.kind = kind
+            app.merge.error = ""
+            app.merge.sent = .None
+            app.merge.is_open = true
+        }
+        .Close => app.merge.close()
+        .Kind(kind) => app.merge.kind = kind
+        .Change(options) => { app.merge.options = options; app.merge.menu = "" }
+        .Warp(event) => if app.merge.sliders.update(move event, mut cmds) is .Some(change) { app.merge.options.panorama.boundary_warp = change.value }
+        .Menu(key) => app.merge.menu = if app.merge.menu == key { "" } else { move key }
+        .Start => {
+            let photos = std.mem.replace(mut app.merge.photos, [])
+            let _ = jobs.tasks.try_send(.Merge(MergeJob { kind: app.merge.kind, options: app.merge.options, photos: move photos }))
+            app.merge.close()
+        }
+    }
+}
+
+priv fn MergeState.close(mut s: MergeState) {
+    s.is_open = false
+    s.menu = ""
+    s.error = ""
+    s.photos = []
+}
+
+priv const MERGE_WIDTH: f32 = 1080.0
+priv const MERGE_HEIGHT: f32 = 660.0
+priv const MERGE_FORM_WIDTH: f32 = 340.0
+priv const MERGE_VIEW: f32 = 660.0
+
+/// Asks for a preview when the options changed, and releases it when the dialog closes.
+pub fn App.prepare_merge(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost } {
+    if !app.merge.is_open {
+        if !app.merge.preview.image.is_none() { window.release_image(app.merge.preview.image); app.merge.preview = PagePreview {} }
+        return
+    }
+    if app.merge.photos.is_empty() { return }
+    // A stack doesn't change the picture.
+    let wanted = (app.merge.kind, MergeOptions { makes_stack: false, ..app.merge.options })
+    if app.merge.sent is .Some(sent) && sent == wanted { return }
+    app.merge.sent = .Some(wanted)
+    app.merge.serial += 1
+    app.merge.is_working = true
+    let photos = [MergePhoto { id: photo.id, path: photo.path.clone(), metadata: photo.metadata.clone() } for photo in app.merge.photos]
+    let job = MergeJob { kind: app.merge.kind, options: app.merge.options, photos: move photos }
+    let _ = jobs.merges.try_send(MergePreviewJob { job: move job, serial: app.merge.serial, longest: (MERGE_VIEW * app.scale).to_u64() })
+}
+
+pub fn App.receive_merge_preview(mut app: App, mut window: ui.Window, move done: MergePreviewDone) needs { ui.WindowHost } {
+    if done.serial != app.merge.serial || !app.merge.is_open { return }
+    app.merge.is_working = false
+    app.merge.error = done.error.clone()
+    if done.pixels.is_empty() { return }
+    let image = window.replace_image(app.merge.preview.image, done.pixels, done.width, done.height)
+    app.merge.preview = PagePreview { image, width: done.width, height: done.height }
+}
+
+/// Adds the new photo to the catalog and shows it, or shows why there is none.
+pub fn App.receive_merge(mut app: App, move event: MergeEvent) needs { std.sys.Clock, std.sys.Fs } {
+    match move event {
+        .Failed { why } => { app.merge.error = move why; app.merge.is_open = true }
+        .Merged { file, stack } => {
+            try {
+                let ids = app.catalog.add_photos([move file])?
+                if ids.is_empty() { return }
+                if !stack.is_empty() {
+                    let _ = app.catalog.unstack(stack)?
+                    let all: Vec<u64> = [ids[0]]
+                    for id in stack { all.push(id) }
+                    let _ = app.catalog.stack(all)?
+                }
+                app.refresh()
+                if app.browse.photos.contains(ids[0]) { app.browse.select(ids[0], .Only) }
+            } catch { e => { app.merge.error = e.message(); app.merge.is_open = true } }
+        }
+    }
+}
+
+priv const MERGE_FORM: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-2")
+priv const MERGE_MESSAGE: bloodyui.Class = bloodyui.css("text-[13px] text-muted-foreground")
+
+pub fn merge_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.merge
+    // A merge that failed in the background has no photos here any more.
+    if s.photos.is_empty() { draw_merge_failure(s.error, mut v, t); return }
+    large_dialog(mut v, t, "merge", s.kind.title(), MERGE_WIDTH, MERGE_HEIGHT, .Merge(.Close), { mut v =>
+        v.stack("view", ui.Box { w: .Fixed { pt: MERGE_WIDTH - MERGE_FORM_WIDTH }, h: .Fill }) { mut v => draw_merge_preview(app, mut v, t) }
+        column_line(mut v, t, "between")
+        bloodyui.scroll_area(mut v, t, "form", MERGE_FORM) { mut v => draw_merge_form(s, mut v, t) }
+    }, { mut v =>
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Merge(.Close))
+        bloodyui.button(mut v, t, "start", "Merge", bloodyui.ButtonOptions { is_disabled: !s.error.is_empty() }, .Merge(.Start))
+    })
+}
+
+priv fn draw_merge_preview(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.merge
+    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if !s.error.is_empty() { bloodyui.text(mut v, t, "error", s.error, MERGE_MESSAGE); return }
+        if s.preview.image.is_none() { return }
+        let height = s.preview.height.to_f32() / app.scale
+        let limit = MERGE_HEIGHT - 170.0
+        let shrink = if height > limit { limit / height } else { 1.0 }
+        let faded = v.style(ui.Style { opacity: if s.is_working { 0.5 } else { 1.0 } })
+        v.image_styled("picture", ui.Size { w: s.preview.width.to_f32() / app.scale * shrink, h: height * shrink }, s.preview.image, faded)
+        v.describe_image("Preview")
+    }
+    if !s.is_working { return }
+    v.col("working", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => bloodyui.spinner(mut v, t, "spinner", "Merging", 20.0) }
+}
+
+priv fn draw_merge_form(s: MergeState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let o = s.options
+    if s.kind.is_panorama() {
+        let p = o.panorama
+        choice_row(mut v, t, "projection", "Projection", [projection_title(projection) for projection in PROJECTIONS], index_in(PROJECTIONS, p.projection), s.menu, .Merge(.Menu("projection"))) { index =>
+            merge_change(MergeOptions { panorama: engine.PanoramaOptions { projection: PROJECTIONS[index], ..p }, ..o })
+        }
+        bloodyui.slider_row(mut v, t, "warp", "Boundary warp", p.boundary_warp, number_options(0.0, 100.0, 1.0, 0), s.sliders, { move event => .Merge(.Warp(move event)) })
+        check_row(mut v, t, "fill", "Fill edges", p.fills_edges, merge_change(MergeOptions { panorama: engine.PanoramaOptions { fills_edges: !p.fills_edges, ..p }, ..o }))
+        // Filled edges leave nothing to crop.
+        if !p.fills_edges { check_row(mut v, t, "crop", "Auto crop", p.auto_crop, merge_change(MergeOptions { panorama: engine.PanoramaOptions { auto_crop: !p.auto_crop, ..p }, ..o })) }
+    }
+    if s.kind != .Panorama {
+        check_row(mut v, t, "align", "Auto align", o.hdr.aligns, merge_change(MergeOptions { hdr: engine.HdrOptions { aligns: !o.hdr.aligns, ..o.hdr }, ..o }))
+    }
+    check_row(mut v, t, "auto", "Auto settings", o.has_auto_settings, merge_change(MergeOptions { has_auto_settings: !o.has_auto_settings, ..o }))
+    if s.kind != .Panorama {
+        choice_row(mut v, t, "deghost", "Deghost", [deghost_title(deghost) for deghost in DEGHOSTS], index_in(DEGHOSTS, o.hdr.deghost), s.menu, .Merge(.Menu("deghost"))) { index =>
+            merge_change(MergeOptions { hdr: engine.HdrOptions { deghost: DEGHOSTS[index], ..o.hdr }, ..o })
+        }
+        if o.hdr.deghost != .None { check_row(mut v, t, "ghosts", "Show deghost overlay", o.shows_ghosts, merge_change(MergeOptions { shows_ghosts: !o.shows_ghosts, ..o })) }
+    }
+    check_row(mut v, t, "stack", "Create stack", o.makes_stack, merge_change(MergeOptions { makes_stack: !o.makes_stack, ..o }))
+}
+
+priv fn merge_change(options: MergeOptions) -> Msg { .Merge(.Change(options)) }
+
+priv fn draw_merge_failure(why: str, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    large_dialog(mut v, t, "merge", "The photos weren't merged", 480.0, 220.0, .Merge(.Close), { mut v =>
+        v.col("why", ui.Box { pad: ui.Insets.all(20.0) }) { mut v => bloodyui.text(mut v, t, "text", why, MERGE_MESSAGE) }
+    }, { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Merge(.Close)) })
+}

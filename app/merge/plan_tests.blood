@@ -1,0 +1,28 @@
+namespace redroom
+
+test "brackets are found where exposures repeat" {
+    assert bracket_size([0.0, -2.0, 2.0, 0.0, -2.0, 2.0]) == 3
+    assert bracket_size([0.0, -2.0, 0.1, -2.1]) == 2
+    assert bracket_size([0.0, -2.0, 2.0]) == 0
+    assert bracket_size([0.0, 0.0, 0.0, 0.0]) == 0
+    assert bracket_size([0.0, -2.0, 2.0, 0.0]) == 0
+}
+
+test "stops come from shutter, aperture and ISO" {
+    let slow = codec.Metadata { exposure_time: 0.02, aperture: 8.0, iso: 100, ..codec.Metadata {} }
+    let photos = [
+        MergePhoto { id: 1, path: "/a.dng", metadata: slow.clone() }
+        MergePhoto { id: 2, path: "/b.dng", metadata: codec.Metadata { exposure_time: 0.005, ..slow.clone() } }
+    ]
+    let stops = relative_stops(photos)
+    assert stops[0] == 0.0
+    assert std.f32.abs(stops[1] + 2.0) < 0.001
+    let unknown = [MergePhoto { id: 3, path: "/c.jpg", metadata: codec.Metadata {} }]
+    assert relative_stops(unknown).is_empty()
+}
+
+test "35 mm focal lengths become pixels" {
+    let m = codec.Metadata { focal_length_35: 36.0, ..codec.Metadata {} }
+    assert std.f32.abs(focal_pixels(m, 3600, 2400) - 3600.0) < 2.0
+    assert focal_pixels(codec.Metadata {}, 3600, 2400) == 0.0
+}

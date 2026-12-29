@@ -45,6 +45,7 @@ pub enum Msg {
     Web(WebMsg)
     Import(ImportMsg)
     Export(ExportMsg)
+    Merge(MergeMsg)
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
     Quit
@@ -71,6 +72,7 @@ pub struct App {
     pub web: WebState = WebState {}
     pub import: ImportState = ImportState {}
     pub export: ExportState = ExportState {}
+    pub merge: MergeState = MergeState {}
     pub shell: ShellState = ShellState {}
     pub activity: Option<Activity> = .None
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
