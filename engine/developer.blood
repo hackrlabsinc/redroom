@@ -85,6 +85,8 @@ pub struct Developer {
     airlight: Option<[f32; 3]> = .None
     depth: Option<Plane> = .None
     upright: Option<KnownUpright> = .None
+    /// How much larger the lens drew red and blue, if no profile says so.
+    color_scales: Option<ColorScales> = .None
     base: Base = Base {}
     look: Look = Look {}
     selections: SelectionCache

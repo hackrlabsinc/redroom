@@ -51,6 +51,7 @@ priv fn file_actions(has_photo: bool) -> Vec<Action> {
     [
         Action { label: "Import photos…", msg: .Import(.Open), keys: letter('i', CTRL_SHIFT) }
         Action { label: "Export…", msg: .Export(.Open), keys: letter('e', CTRL_SHIFT), is_disabled: !has_photo }
+        Action { label: "Export with previous", msg: .Export(.Repeat), keys: letter('e', ui.Mods { cmd: true, opt: true, shift: true }), is_disabled: !has_photo }
         Action { label: "Quit", msg: .Quit, keys: letter('q', CTRL), starts_group: true }
     ]
 }
@@ -80,6 +81,12 @@ priv fn photo_actions(app: App, has_photo: bool) -> Vec<Action> {
         Action { label: "Unflag", msg: .SetFlag(.None), keys: letter('u', PLAIN), is_disabled: !has_photo }
         Action { label: "Reject", msg: .SetFlag(.Reject), keys: letter('x', PLAIN), is_disabled: !has_photo }
     ]
+    let has_several = app.browse.selected.len() > 1
+    let merges: [(str, MergeKind); 3] = [("Merge to HDR…", .Hdr), ("Merge to panorama…", .Panorama), ("Merge to HDR panorama…", .HdrPanorama)]
+    for (label, kind) in merges {
+        let keys: Option<Keys> = match kind { .Hdr => letter('h', CTRL), .Panorama => letter('m', CTRL), .HdrPanorama => .None }
+        actions.push(Action { label: label.clone(), msg: .Merge(.Open(kind)), keys, is_disabled: !has_several, starts_group: kind == .Hdr })
+    }
     // X swaps the sides of a crop in Develop.
     if app.module == .Develop { let _ = try actions.pop() }
     for stars in 0..=5 {

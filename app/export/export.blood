@@ -17,6 +17,7 @@ pub struct ExportState {
     /// Files that the last export couldn't write, shown until someone closes the list.
     pub failures: Vec<ExportFailure> = []
     pub watermarks: Vec<Watermark> = []
+    pub editor: WatermarkEditor = WatermarkEditor {}
     pictures: str = ""
     home: str = ""
 }
@@ -44,6 +45,7 @@ pub enum ExportMsg {
     DeletePreset
     Start
     CloseFailures
+    Watermark(WatermarkMsg)
 }
 
 priv const EXPORT_SETTINGS: str = "export.settings"
@@ -92,7 +94,8 @@ pub fn App.update_export(mut app: App, move msg: ExportMsg, mut cmds: ui.Cmds<Ms
             app.store_export_presets()?
         }
         .Start => app.start_export(jobs, mut cmds)?
-        .CloseFailures => app.export.failures = []
+        .CloseFailures => { app.export.failures = []; app.close_export() }
+        .Watermark(msg) => if app.update_watermark(move msg, mut cmds)? is .Some(name) { app.export.settings.watermark = move name }
     }
 }
 
@@ -250,9 +253,13 @@ pub fn App.receive_export(mut app: App, move event: ExportEvent) needs { std.sys
             try { let _ = app.catalog.add_photos(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
             app.refresh()
         }
-        .Done { failures, .. } => for failure in move failures { app.export.failures.push(move failure) }
+        .Done { failures, .. } => {
+            for failure in move failures { app.export.failures.push(move failure) }
+            // Someone who set up the next export meanwhile sees them afterwards.
+            if !app.export.failures.is_empty() { app.export.is_open = true }
+        }
     }
 }
 
 /// Runs before each frame while the dialog is open.
-pub fn App.prepare_export(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+pub fn App.prepare_export(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } { app.prepare_watermark(jobs) }

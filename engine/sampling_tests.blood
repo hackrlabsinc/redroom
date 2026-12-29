@@ -7,7 +7,7 @@ test "a render at full size keeps every pixel" {
         let source = Source { photo: move photo }
         let g = Geometry.new(40, 30, Settings {}, .None, IDENTITY, false)
         let out = blank_photo(0, 0)
-        Sampling.new(1.0, false, Settings {}, source, g).fill(source.photo, g, 40, 30, Region { width: 40, height: 30 }, mut out)
+        Sampling.new(1.0, false, Settings {}, source, g, ColorScales {}).fill(source.photo, g, 40, 30, Region { width: 40, height: 30 }, mut out)
         for i in 0..out.pixels.len() { assert std.f32.abs(out.pixels[i] - source.photo.pixels[i]) < 0.00001 }
     }
 }

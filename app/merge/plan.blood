@@ -1,0 +1,86 @@
+/// Merging several photos into a new one: a bracket, a panorama, or a panorama of brackets.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum MergeKind { Hdr, Panorama, HdrPanorama }
+
+pub fn MergeKind.title(k: MergeKind) -> str { match k { .Hdr => "HDR merge", .Panorama => "Panorama merge", .HdrPanorama => "HDR panorama merge" } }
+
+/// What goes at the end of the new file's name.
+pub fn MergeKind.suffix(k: MergeKind) -> str { match k { .Hdr => "HDR", .Panorama => "Pano", .HdrPanorama => "HDR-Pano" } }
+
+pub fn MergeKind.is_panorama(k: MergeKind) -> bool { k != .Hdr }
+
+@derive(Copy, Eq, Show)
+pub struct MergeOptions {
+    pub hdr: engine.HdrOptions = engine.HdrOptions {}
+    /// Marks in the preview what `hdr.deghost` changed.
+    pub shows_ghosts: bool = false
+    pub panorama: engine.PanoramaOptions = engine.PanoramaOptions {}
+    pub has_auto_settings: bool = true
+    pub makes_stack: bool = false
+}
+
+pub const DEGHOSTS: [engine.Deghost; 4] = [.None, .Low, .Medium, .High]
+pub fn deghost_title(deghost: engine.Deghost) -> str { match deghost { .None => "None", .Low => "Low", .Medium => "Medium", .High => "High" } }
+
+pub const PROJECTIONS: [engine.Projection; 3] = [.Spherical, .Cylindrical, .Perspective]
+pub fn projection_title(projection: engine.Projection) -> str { match projection { .Spherical => "Spherical", .Cylindrical => "Cylindrical", .Perspective => "Perspective" } }
+
+/// A photo to merge.
+pub struct MergePhoto { pub id: u64, pub path: str, pub metadata: codec.Metadata }
+
+/// How much light a photo got, in stops. `None` if the camera didn't write all of it down.
+pub fn exposure_stops(m: codec.Metadata) -> Option<f32> {
+    if m.exposure_time <= 0.0 || m.aperture <= 0.0 || m.iso == 0 { return .None }
+    .Some(std.f32.log2(m.exposure_time.to_f32() * m.iso.to_f32() / (m.aperture * m.aperture)))
+}
+
+/// The stops of all photos relative to the first, or nothing if one is unknown.
+pub fn relative_stops(photos: [MergePhoto]) -> Vec<f32> {
+    let stops: Vec<f32> = []
+    for photo in photos { stops.push(exposure_stops(photo.metadata) ?? return []) }
+    let first = if stops.is_empty() { 0.0 } else { stops[0] }
+    [s - first for s in stops]
+}
+
+/// The diagonal of a 36 by 24 mm frame, which 35 mm focal lengths refer to.
+priv const FULL_FRAME_DIAGONAL: f32 = 43.267
+
+/// The focal length in pixels of a photo that is `width` by `height`, or 0 if it is unknown.
+pub fn focal_pixels(m: codec.Metadata, width: u64, height: u64) -> f32 {
+    let (w, h) = (width.to_f32(), height.to_f32())
+    m.focal_length_35 / FULL_FRAME_DIAGONAL * std.f32.sqrt(w * w + h * h)
+}
+
+/// Exposures this close are the same step of a bracket, in stops.
+priv const SAME_STOP: f32 = 0.3
+
+/// How many photos each bracket has when the same exposures repeat over and over, as in 3 for
+/// 0 -2 +2 0 -2 +2. 0 if they don't, or if there is only one bracket.
+pub fn bracket_size(stops: [f32]) -> u64 {
+    for size in 2..stops.len() / 2 + 1 {
+        if stops.len() % size != 0 { continue }
+        let repeats = true
+        for i in size..stops.len() { if std.f32.abs(stops[i] - stops[i % size]) > SAME_STOP { repeats = false } }
+        let varies = false
+        for i in 1..size { if std.f32.abs(stops[i] - stops[0]) > SAME_STOP { varies = true } }
+        if repeats && varies { return size }
+    }
+    0
+}
+
+/// Why these photos can't be merged, or empty.
+pub fn merge_obstacle(kind: MergeKind, photos: [MergePhoto]) -> str {
+    if photos.len() < 2 { return "Select at least 2 photos" }
+    if kind == .HdrPanorama && bracket_size(relative_stops(photos)) == 0 { return "The photos aren't brackets with the same exposures" }
+    ""
+}
+
+pub fn describe_merge(e: engine.MergeError, photos: [MergePhoto]) -> str {
+    match e {
+        .TooFew => "Select at least 2 photos"
+        .SizesDiffer => "The photos have different sizes"
+        .NoOverlap { index } => if index < photos.len() { "${std.path.file_name(photos[index].path) ?? ""} doesn't overlap the others" } else { "The photos don't overlap" }
+    }
+}

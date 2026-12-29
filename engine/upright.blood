@@ -1,0 +1,508 @@
+/// Straightens photos of buildings and horizons.
+///
+/// Edges become line segments. Lines that are upright in the world meet at one point of the photo,
+/// and so do level lines that run the same way. Those points tell how the camera was tilted, and
+/// turning it back is a homography.
+namespace engine
+
+/// A straight edge. The middle of the photo is at 0, and half of its longer side is 1.
+@derive(Copy)
+struct Segment { x0: f64, y0: f64, x1: f64, y1: f64, length: f64 }
+
+/// The longest side of the plane that edges are found in.
+const EDGE_SIZE: u64 = 1200
+
+/// `plane` reduced to about `longest`, with its square root taken and evened out so that its mean is
+/// 0.4. Edges in the dark then count as much as in bright photos.
+priv fn edge_plane(plane: Plane, longest: u64) -> Plane needs { std.tasks.Tasks } {
+    let step = std.num.max((std.num.max(plane.width, plane.height) + longest - 1) / longest, 1)
+    let width = plane.width / step
+    let height = plane.height / step
+    let values: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { row, mut out =>
+        for line in row * step..(row + 1) * step {
+            let from = plane.values[line * plane.width..(line + 1) * plane.width]
+            for x in 0..width { for k in x * step..(x + 1) * step { out[x] += from[k] } }
+        }
+        for x in 0..width { out[x] = std.f32.sqrt(std.f32.maximum(out[x], 0.0) / (step * step).to_f32()) }
+    }
+    let total = 0.0f64
+    for v in values { total += v.to_f64() }
+    let gain = (0.4 / std.f64.maximum(total / std.num.max(values.len(), 1).to_f64(), 1e-6)).to_f32()
+    for v in mut values { v *= gain }
+    gaussian_blurred(Plane { width, height, values: move values }, 0.7)
+}
+
+/// The difference between two directions, from 0 to half a turn.
+@inline
+priv fn angle_between(a: f32, b: f32) -> f32 {
+    let d = distance(a, b)
+    if d > 0.5 * TURN { TURN - d } else { d }
+}
+
+/// Finds straight edges by growing regions whose light changes in one direction, as in the line
+/// segment detector of Grompone von Gioi et al.
+priv fn find_segments(plane: Plane) -> Vec<Segment> {
+    let width = plane.width
+    let height = plane.height
+    let values: [f32] = plane.values
+    let strength: Vec<f32> = Vec.filled(width * height, 0.0)
+    let angle: Vec<f32> = Vec.filled(width * height, 0.0)
+    // Pixels in 256 groups, from the strongest edges to the weakest.
+    let groups: Vec<Vec<u32>> = [[] for _ in 0..256]
+    for y in 1..height - 2 {
+        for x in 1..width - 2 {
+            let at = y * width + x
+            let a = values[at + width + 1] - values[at]
+            let b = values[at + 1] - values[at + width]
+            let gx = 0.5 * (a + b)
+            let gy = 0.5 * (a - b)
+            let size = std.f32.sqrt(gx * gx + gy * gy)
+            if size < 0.018 { continue }
+            strength[at] = size
+            angle[at] = std.f32.atan2(gy, gx)
+            groups[255 - std.num.min((size * 700.0).to_u64(), 255)].push(at.to_u32())
+        }
+    }
+    let half_long = 0.5 * std.num.max(width, height).to_f64()
+    let shortest = 0.03 * half_long
+    let is_used: Vec<bool> = Vec.filled(width * height, false)
+    let found: Vec<Segment> = []
+    let area: Vec<u64> = []
+    for group in groups {
+        for start in group {
+            let first = start.to_u64()
+            if is_used[first] { continue }
+            is_used[first] = true
+            area.clear()
+            area.push(first)
+            let mean = angle[first]
+            let sum_x = std.f32.cos(mean)
+            let sum_y = std.f32.sin(mean)
+            let head: u64 = 0
+            while head < area.len() {
+                let at = area[head]
+                head += 1
+                for row in 0..3u64 {
+                    for column in 0..3u64 {
+                        let other = at + row * width + column - width - 1
+                        if is_used[other] || strength[other] == 0.0 || angle_between(angle[other], mean) > 0.3927 { continue }
+                        is_used[other] = true
+                        area.push(other)
+                        sum_x += std.f32.cos(angle[other])
+                        sum_y += std.f32.sin(angle[other])
+                        mean = std.f32.atan2(sum_y, sum_x)
+                    }
+                }
+            }
+            if area.len().to_f64() < shortest { continue }
+            if segment_of(area, strength, width, height, mean, shortest) is .Some(s) { found.push(s) }
+        }
+    }
+    move found
+}
+
+/// The line through the middle of a region. None if it is short or isn't thin.
+priv fn segment_of(area: [u64], strength: [f32], width: u64, height: u64, mean: f32, shortest: f64) -> Option<Segment> {
+    let total = 0.0f64
+    let cx = 0.0f64
+    let cy = 0.0f64
+    for at in area {
+        let w = strength[at].to_f64()
+        total += w
+        cx += w * (at % width).to_f64()
+        cy += w * (at / width).to_f64()
+    }
+    cx /= total
+    cy /= total
+    let xx = 0.0f64
+    let xy = 0.0f64
+    let yy = 0.0f64
+    for at in area {
+        let w = strength[at].to_f64() / total
+        let dx = (at % width).to_f64() - cx
+        let dy = (at / width).to_f64() - cy
+        xx += w * dx * dx
+        xy += w * dx * dy
+        yy += w * dy * dy
+    }
+    let direction = 0.5 * std.f64.atan2(2.0 * xy, xx - yy)
+    let (sin, cos) = std.f64.sin_cos(direction)
+    // The line has to run across the change of light.
+    let across = std.f64.cos(mean.to_f64()) * cos + std.f64.sin(mean.to_f64()) * sin
+    if across * across > 0.15 { return .None }
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    let least = std.f64.INFINITY
+    let most = -std.f64.INFINITY
+    for at in area {
+        let dx = (at % width).to_f64() - cx
+        let dy = (at / width).to_f64() - cy
+        let along = dx * cos + dy * sin
+        let aside = dy * cos - dx * sin
+        low = std.f64.minimum(low, along)
+        high = std.f64.maximum(high, along)
+        least = std.f64.minimum(least, aside)
+        most = std.f64.maximum(most, aside)
+    }
+    let length = high - low
+    let thickness = most - least + 1.0
+    if length < shortest || length < 6.0 * thickness || area.len().to_f64() < 0.5 * length * thickness { return .None }
+    let half_long = 0.5 * std.num.max(width, height).to_f64()
+    // The change between four pixels belongs to the point where they meet.
+    let ox = cx + 1.0 - 0.5 * width.to_f64()
+    let oy = cy + 1.0 - 0.5 * height.to_f64()
+    .Some(Segment {
+        x0: (ox + low * cos) / half_long, y0: (oy + low * sin) / half_long,
+        x1: (ox + high * cos) / half_long, y1: (oy + high * sin) / half_long, length: length / half_long,
+    })
+}
+
+/// The plane through the camera and a line of the photo, as its normal. `focal` is in halves of the
+/// longer side.
+priv fn line_plane(s: Segment, focal: f64) -> [f64; 3] { unit_vector(crossed([s.x0, s.y0, focal], [s.x1, s.y1, focal])) }
+
+/// How far off a line may be in the end, and while the best direction is searched, in radians.
+const LOOSE: f64 = 0.026
+const STRICT: f64 = 0.012
+
+/// How well a segment points at the place in the photo where lines along `direction` meet, from 0
+/// to 1. It is 0 from `tolerance` radians on.
+priv fn segment_agreement(s: Segment, direction: [f64; 3], focal: f64, tolerance: f64) -> f64 {
+    let mx = 0.5 * (s.x0 + s.x1)
+    let my = 0.5 * (s.y0 + s.y1)
+    let px = focal * direction[0] - mx * direction[2]
+    let py = focal * direction[1] - my * direction[2]
+    let size = std.f64.hypot(px, py) * std.f64.hypot(s.x1 - s.x0, s.y1 - s.y0)
+    if size < 1e-12 { return 0.0 }
+    let off = (px * (s.y1 - s.y0) - py * (s.x1 - s.x0)) / size / tolerance
+    std.f64.maximum(1.0 - off * off, 0.0)
+}
+
+/// A direction in which many lines run, and how many: the sum of their lengths, and its share of
+/// that of all candidates.
+@derive(Copy)
+struct SharedDirection { direction: [f64; 3], length: f64, share: f64, score: f64 = 0.0 }
+
+/// The direction that fits the planes of the segments that agree with `start` best.
+priv fn refined_direction(segments: [Segment], start: [f64; 3], focal: f64) -> [f64; 3] {
+    let direction = start
+    for _ in 0..8u64 {
+        let normal = [0.0f64; 9]
+        for s in segments {
+            let weight = s.length * segment_agreement(s, direction, focal, LOOSE)
+            if weight <= 0.0 { continue }
+            let n = line_plane(s, focal)
+            for row in 0..3u64 { for column in 0..3u64 { normal[row * 3 + column] += weight * n[row] * n[column] } }
+        }
+        for i in 0..3u64 { normal[i * 4] += 1e-7 }
+        let next = direction
+        for _ in 0..4u64 {
+            let copy = normal
+            if !solve_equations(mut copy, mut next, 3) { return direction }
+            next = unit_vector(next)
+        }
+        direction = if dotted(next, direction) < 0.0 { [-next[0], -next[1], -next[2]] } else { next }
+    }
+    direction
+}
+
+priv fn shared_direction(segments: [Segment], direction: [f64; 3], focal: f64) -> SharedDirection {
+    let length = 0.0f64
+    let total = 1e-9f64
+    for s in segments {
+        total += s.length
+        if segment_agreement(s, direction, focal, LOOSE) > 0.0 { length += s.length }
+    }
+    SharedDirection { direction, length, share: length / total }
+}
+
+/// The focal length to assume, in halves of the longer side: about 28 mm on a full-frame camera.
+const USUAL_FOCAL: f64 = 1.55
+/// The most that a camera is taken to be turned about its axis, and tilted up or down, in radians.
+const MOST_ROLL: f64 = 0.27
+const MOST_PITCH: f64 = 0.85
+
+/// The way down in the photo, from the lines that are upright in the world. None without enough of
+/// them.
+priv fn find_down(segments: [Segment], focal: f64) -> Option<SharedDirection> {
+    let upright = [s for s in segments if distance_f64(s.y1, s.y0) > 1.7 * distance_f64(s.x1, s.x0)]
+    if upright.len() < 4 { return .None }
+    upright.sort_by { a, b => descending(a.length.to_f32(), b.length.to_f32()) }
+    let leaders = std.num.min(upright.len(), 60)
+    let best: [f64; 3] = [0.0, 1.0, 0.0]
+    let best_score = 0.0f64
+    for i in 0..leaders {
+        for k in i + 1..leaders {
+            let d = unit_vector(crossed(line_plane(upright[i], focal), line_plane(upright[k], focal)))
+            if d[1] < 0.0 { d = [-d[0], -d[1], -d[2]] }
+            let roll = std.f64.atan2(d[0], d[1])
+            let pitch = std.f64.atan2(d[2], std.f64.hypot(d[0], d[1]))
+            if roll * roll > MOST_ROLL * MOST_ROLL || pitch * pitch > MOST_PITCH * MOST_PITCH { continue }
+            let score = 0.0f64
+            for s in upright { score += s.length * segment_agreement(s, d, focal, LOOSE) }
+            // Most cameras are held almost level.
+            score *= 1.0 - 0.6 * roll * roll - 0.2 * pitch * pitch
+            if score > best_score {
+                best_score = score
+                best = d
+            }
+        }
+    }
+    let found = shared_direction(upright, refined_direction(upright, best, focal), focal)
+    if found.length < 0.7 || found.share < 0.35 { return .None }
+    .Some(found)
+}
+
+@inline
+priv fn distance_f64(a: f64, b: f64) -> f64 { std.f64.maximum(a - b, b - a) }
+
+/// The angles to try for a wall: this many steps to both sides, of this many radians.
+const SIDE_STEPS: u64 = 80
+const SIDE_STEP: f64 = 0.01
+
+/// The most frontal level direction that many lines share, at a right angle to `down`. None without
+/// enough lines.
+priv fn find_side(segments: [Segment], down: [f64; 3], focal: f64) -> Option<SharedDirection> {
+    let level = [s for s in segments if segment_agreement(s, down, focal, LOOSE) == 0.0 && distance_f64(s.x1, s.x0) > 0.6 * distance_f64(s.y1, s.y0)]
+    if level.len() < 4 { return .None }
+    let right = unit_vector(crossed(down, [0.0, 0.0, 1.0]))
+    let ahead = unit_vector(crossed(right, down))
+    // Long lines tell more, as clutter such as waves makes many short ones. One on the horizon fits
+    // every direction, so it tells nothing.
+    let weights: Vec<f64> = []
+    for s in level {
+        let slant = crossed(line_plane(s, focal), down)
+        weights.push(s.length * std.f64.minimum(s.length, 0.5) * std.f64.minimum(10.0 * std.f64.sqrt(dotted(slant, slant)), 1.0))
+    }
+    let directions: Vec<[f64; 3]> = []
+    let scores: Vec<f64> = []
+    let best: u64 = 0
+    for i in 0..2 * SIDE_STEPS + 1 {
+        let angle = (i.to_f64() - SIDE_STEPS.to_f64()) * SIDE_STEP
+        let (sin, cos) = std.f64.sin_cos(angle)
+        let d = [cos * right[0] + sin * ahead[0], cos * right[1] + sin * ahead[1], cos * right[2] + sin * ahead[2]]
+        let score = 0.0f64
+        for k in 0..level.len() { score += weights[k] * segment_agreement(level[k], d, focal, STRICT) }
+        directions.push(d)
+        scores.push(score * (1.0 - 0.7 * angle * angle))
+        if scores[i] > scores[best] { best = i }
+    }
+    // A second wall that is as clear, or clutter, leaves it open which way to turn.
+    for i in 0..scores.len() {
+        let apart = if i > best { i - best } else { best - i }
+        if apart > SIDE_STEPS / 4 && scores[i] > 0.75 * scores[best] { return .None }
+    }
+    let found = shared_direction(level, refined_direction(level, directions[best], focal), focal)
+    if found.length < 0.7 || found.share < 0.25 { return .None }
+    .Some(SharedDirection { score: scores[best], ..found })
+}
+
+/// How far level lines lean when there are no upright ones, such as a horizon at sea, in radians.
+priv fn find_lean(segments: [Segment]) -> f64 {
+    let level = [s for s in segments if distance_f64(s.x1, s.x0) > 4.0 * distance_f64(s.y1, s.y0)]
+    let total = 1e-9f64
+    for s in level { total += s.length }
+    let best = 0.0f64
+    let best_length = 0.0f64
+    for one in level {
+        let angle = std.f64.atan((one.y1 - one.y0) / (one.x1 - one.x0))
+        let sum = 0.0f64
+        let length = 0.0f64
+        for s in level {
+            let other = std.f64.atan((s.y1 - s.y0) / (s.x1 - s.x0))
+            if distance_f64(angle, other) > 0.012 { continue }
+            sum += s.length * other
+            length += s.length
+        }
+        if length > best_length {
+            best_length = length
+            best = sum / length
+        }
+    }
+    if best_length < 0.8 || best_length < 0.4 * total { 0.0 } else { best }
+}
+
+/// The focal length for which two directions are at a right angle, if they tell. Both come from
+/// lines that were traced with `focal`.
+priv fn focal_of(down: [f64; 3], side: [f64; 3], focal: f64) -> Option<f64> {
+    // Lines that hardly converge say nothing about the lens.
+    if down[2] * down[2] < 0.01 || side[2] * side[2] < 0.01 { return .None }
+    let squared = -focal * focal * (down[0] * side[0] + down[1] * side[1]) / (down[2] * side[2])
+    if squared < 0.8 * 0.8 || squared > 6.0 * 6.0 { return .None }
+    .Some(std.f64.sqrt(squared))
+}
+
+/// The direction whose lines meet at the same place of the photo when the lens has another focal
+/// length than assumed.
+priv fn seen_through(d: [f64; 3], assumed: f64, focal: f64) -> [f64; 3] {
+    unit_vector([d[0] * assumed / focal, d[1] * assumed / focal, d[2]])
+}
+
+/// The homography of a camera that is turned by `turn`, and then `flat_change`. The middle stays in place, at its size. The
+/// identity if a corner would end up beside or behind the camera.
+priv fn turned_photo(turn: Homography, focal: f64, flat_change: Homography, aspect: f64) -> Homography {
+    let flat = Homography.scaling(focal, focal).after(turn.after(Homography.scaling(1.0 / focal, 1.0 / focal)))
+    let whole = flat_change.after(flat)
+    let m = whole.m
+    let depth = m[8]
+    let far_x = std.f64.minimum(aspect, 1.0)
+    let far_y = std.f64.minimum(1.0 / aspect, 1.0)
+    let nearest = depth - far_x * distance_f64(m[6], 0.0) - far_y * distance_f64(m[7], 0.0)
+    if nearest < 0.12 { return Homography.identity() }
+    let (cx, cy) = whole.apply(0.0, 0.0)
+    let xx = (m[0] - cx * m[6]) / depth
+    let xy = (m[1] - cx * m[7]) / depth
+    let yx = (m[3] - cy * m[6]) / depth
+    let yy = (m[4] - cy * m[7]) / depth
+    let scale = 1.0 / std.f64.sqrt(std.f64.maximum(xx * yy - xy * yx, 1e-9))
+    let result = Homography.scaling(scale, scale).after(Homography.translation(-cx, -cy).after(whole))
+    for i in 0..9u64 { result.m[i] /= result.m[8] }
+    move result
+}
+
+/// Like `angle` when it is small, and never more than `limit`.
+priv fn softly_limited(angle: f64, limit: f64) -> f64 { limit * std.f64.tanh(angle / limit) }
+
+/// Finds the homography that straightens a photo, from its upright and level lines. It leads from
+/// the source to the straightened photo. In both, the middle of the photo is at 0, 1.0 is half of
+/// the longer side, x goes to the right and y down.
+///
+/// `luminance` is linear, and may be reduced. The result is the identity if there are too few lines
+/// to be sure. `guides` only count for `.Guided`: they become exactly horizontal or vertical,
+/// whichever they are closer to.
+pub fn upright_matrix(luminance: Plane, mode: Upright, guides: [Guide]) -> [f32; 9] needs { std.tasks.Tasks } {
+    let identity = Homography.identity()
+    let aspect = luminance.width.to_f64() / luminance.height.to_f64()
+    let result = match mode {
+        .Off => identity.clone()
+        .Guided => guided_photo(guides, aspect)
+        .Auto | .Level | .Vertical | .Full => {
+            if luminance.width < 64 || luminance.height < 64 { identity.clone() } else { straightened_photo(luminance, mode, aspect) }
+        }
+    }
+    let out = [0.0f32; 9]
+    for i in 0..9u64 { out[i] = result.m[i].to_f32() }
+    out
+}
+
+priv fn straightened_photo(luminance: Plane, mode: Upright, aspect: f64) -> Homography needs { std.tasks.Tasks } {
+    let segments = find_segments(edge_plane(luminance, EDGE_SIZE))
+    let focal = USUAL_FOCAL
+    let .Some(first) = find_down(segments, focal) else {
+        let lean = find_lean(segments)
+        return turned_photo(rotation_about([0.0, 0.0, -lean]), focal, Homography.identity(), aspect)
+    }
+    let down = first.direction
+    let side: Option<SharedDirection> = .None
+    if mode == .Auto || mode == .Full {
+        side = find_side(segments, down, focal)
+        // With another lens, level lines meet elsewhere. Believe in one if they do so clearly better.
+        for other in [1.2f64, 2.0, 2.6, 3.4] {
+            let candidate = seen_through(first.direction, USUAL_FOCAL, other)
+            let .Some(found) = find_side(segments, candidate, other) else { continue }
+            if side is .Some(s) { if found.score < 1.15 * s.score { continue } }
+            side = .Some(found)
+            down = candidate
+            focal = other
+        }
+    }
+    if side is .Some(s) {
+        if focal_of(down, s.direction, focal) is .Some(better) {
+            down = seen_through(down, focal, better)
+            side = .Some(SharedDirection { direction: seen_through(s.direction, focal, better), ..s })
+            focal = better
+        }
+    }
+    let roll = std.f64.atan2(down[0], down[1])
+    let pitch = -std.f64.atan2(down[2], std.f64.hypot(down[0], down[1]))
+    let level = rotation_about([0.0, 0.0, roll])
+    if mode == .Level { return turned_photo(level, focal, Homography.identity(), aspect) }
+    let yaw = 0.0f64
+    let slope = 0.0f64
+    let upright = rotation_about([pitch, 0.0, 0.0]).after(level)
+    if side is .Some(s) {
+        let d = turned(upright, s.direction)
+        yaw = std.f64.atan(d[2] / (if d[0] * d[0] < 1e-12 { 1e-6 } else { d[0] }))
+        // With another lens than assumed, the two directions aren't quite at a right angle.
+        slope = d[1] / std.f64.hypot(d[0], d[2]) * (if d[0] < 0.0 { -1.0 } else { 1.0 })
+    }
+    if mode == .Auto {
+        pitch = softly_limited(pitch, 0.2)
+        slope = 0.0
+        // A wall that is almost frontal was meant to be. Others keep their perspective.
+        let size = distance_f64(yaw, 0.0)
+        yaw *= std.f64.minimum(std.f64.maximum((0.35 - size) / 0.2, 0.0), 1.0)
+    }
+    turned_photo(rotation_about([0.0, yaw, 0.0]).after(rotation_about([pitch, 0.0, 0.0]).after(level)), focal, Homography { m: [1.0, 0.0, 0.0, -slope, 1.0, 0.0, 0.0, 0.0, 1.0] }, aspect)
+}
+
+/// The unknowns of a guided correction: a turn, the logarithm of the focal length over the usual
+/// one, and a shear.
+priv fn guide_errors(lines: [(Segment, bool)], unknowns: [f64; 5]) -> Vec<f64> {
+    let focal = USUAL_FOCAL * std.f64.exp(unknowns[3])
+    let turn = rotation_about([unknowns[0], unknowns[1], unknowns[2]])
+    let errors: Vec<f64> = []
+    for (line, is_upright) in lines {
+        let n = turned(turn, line_plane(line, focal))
+        // The direction of the line after the turn, and then after the shear.
+        let dx = -n[1]
+        let dy = n[0]
+        dx += unknowns[4] * dy
+        let size = std.f64.maximum(std.f64.hypot(dx, dy), 1e-12)
+        errors.push((if is_upright { dx } else { dy }) / size)
+    }
+    move errors
+}
+
+/// The smallest turn that makes the guides horizontal or vertical. The focal length changes only if
+/// a turn isn't enough, and shear is the last resort.
+priv fn guided_photo(guides: [Guide], aspect: f64) -> Homography {
+    let half_x = std.f64.minimum(aspect, 1.0)
+    let half_y = std.f64.minimum(1.0 / aspect, 1.0)
+    let lines: Vec<(Segment, bool)> = []
+    for g in guides {
+        let s = Segment {
+            x0: (2.0 * g.x0.to_f64() - 1.0) * half_x, y0: (2.0 * g.y0.to_f64() - 1.0) * half_y,
+            x1: (2.0 * g.x1.to_f64() - 1.0) * half_x, y1: (2.0 * g.y1.to_f64() - 1.0) * half_y, length: 1.0,
+        }
+        let dx = distance_f64(s.x0, s.x1)
+        let dy = distance_f64(s.y0, s.y1)
+        if std.f64.hypot(dx, dy) < 0.01 { continue }
+        lines.push((s, dy > dx))
+    }
+    if lines.is_empty() { return Homography.identity() }
+    // How much each unknown is held back. A single line can only level the photo.
+    let tilt_price: f64 = if lines.len() == 1 { 1e9 } else { 1.0 }
+    let prices = [tilt_price, tilt_price, 1.0, 40.0, 4000.0]
+    let unknowns = [0.0f64; 5]
+    let strength = 1e4f64
+    for round in 0..60u64 {
+        let errors = guide_errors(lines, unknowns)
+        let slopes: Vec<Vec<f64>> = []
+        for i in 0..5u64 {
+            let moved = unknowns
+            moved[i] += 1e-7
+            let next = guide_errors(lines, moved)
+            slopes.push([(next[k] - errors[k]) / 1e-7 for k in 0..errors.len()])
+        }
+        let normal = [0.0f64; 25]
+        let right = [0.0f64; 5]
+        for i in 0..5u64 {
+            for k in 0..5u64 { for e in 0..errors.len() { normal[i * 5 + k] += strength * slopes[i][e] * slopes[k][e] } }
+            for e in 0..errors.len() { right[i] -= strength * slopes[i][e] * errors[e] }
+            normal[i * 5 + i] += prices[i]
+            right[i] -= prices[i] * unknowns[i]
+        }
+        if !solve_equations(mut normal, mut right, 5) { break }
+        let size = 0.0f64
+        for step in right { size += step * step }
+        let share = std.f64.minimum(0.3 / std.f64.maximum(std.f64.sqrt(size), 1e-12), 1.0)
+        for i in 0..5u64 { unknowns[i] += share * right[i] }
+        unknowns[3] = std.f64.minimum(std.f64.maximum(unknowns[3], -1.0), 1.5)
+        // Hold the lines ever tighter, until the prices don't matter for them.
+        if round > 10 { strength = std.f64.minimum(strength * 2.0, 1e11) }
+    }
+    let focal = USUAL_FOCAL * std.f64.exp(unknowns[3])
+    turned_photo(rotation_about([unknowns[0], unknowns[1], unknowns[2]]), focal, Homography { m: [1.0, unknowns[4], 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }, aspect)
+}

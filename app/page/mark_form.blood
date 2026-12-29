@@ -1,0 +1,166 @@
+/// The settings of a watermark or an identity plate.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum MarkNumber { Opacity, Size, InsetX, InsetY, ShadowOpacity, ShadowOffset, ShadowRadius, ShadowAngle }
+
+pub fn Watermark.number(w: Watermark, number: MarkNumber) -> f32 {
+    match number {
+        .Opacity => w.opacity
+        .Size => w.size
+        .InsetX => w.inset_x
+        .InsetY => w.inset_y
+        .ShadowOpacity => w.shadow.opacity
+        .ShadowOffset => w.shadow.offset
+        .ShadowRadius => w.shadow.radius
+        .ShadowAngle => w.shadow.angle
+    }
+}
+
+pub fn Watermark.set_number(mut w: Watermark, number: MarkNumber, value: f32) {
+    match number {
+        .Opacity => w.opacity = value
+        .Size => w.size = value
+        .InsetX => w.inset_x = value
+        .InsetY => w.inset_y = value
+        .ShadowOpacity => w.shadow.opacity = value
+        .ShadowOffset => w.shadow.offset = value
+        .ShadowRadius => w.shadow.radius = value
+        .ShadowAngle => w.shadow.angle = value
+    }
+}
+
+/// How a form shows a mark. The app keeps all of it.
+pub struct MarkForm {
+    /// The key of the open menu.
+    pub menu: str
+    pub sliders: view bloodyui.SliderRowState
+    /// The installed fonts.
+    pub families: view Vec<str>
+}
+
+pub enum MarkEvent {
+    Change(Watermark)
+    Slide { number: MarkNumber, event: bloodyui.SliderRowEvent }
+    Menu(str)
+}
+
+priv const TURNS: [str; 4] = ["None", "90° clockwise", "180°", "90° counterclockwise"]
+
+/// Everything but the text itself, which goes where there is room for several lines.
+pub fn draw_mark_form(mut v: ui.View<Msg>, t: bloodyui.Theme, w: Watermark, form: MarkForm, send: (move MarkEvent) -> Msg) {
+    choice_row(mut v, t, "kind", "Style", ["Text", "Picture"], if w.kind == .Text { 0 } else { 1 }, form.menu, send(.Menu("kind"))) { index =>
+        send(.Change(Watermark { kind: if index == 0 { .Text } else { .Picture }, ..w.clone() }))
+    }
+    if w.kind == .Text {
+        font_rows(mut v, t, "font", w.face, form.families.view_of()) { move face => send(.Change(Watermark { face: move face, ..w.clone() })) }
+        align_row(mut v, t, "align", w.align, form.menu, send(.Menu("align"))) { align => send(.Change(Watermark { align, ..w.clone() })) }
+        ink_row(mut v, t, "ink", "Color", w.ink) { ink => send(.Change(Watermark { ink, ..w.clone() })) }
+    } else {
+        text_row(mut v, t, "picture", "File", w.picture, "/photos/logo.png") { move typed => send(.Change(Watermark { picture: move typed, ..w.clone() })) }
+    }
+    mark_slider(mut v, t, w, form, "opacity", "Opacity", .Opacity, number_options(0.0, 100.0, 1.0, 0), send)
+    choice_row(mut v, t, "sizing", "Size", [sizing.title() for sizing in WATERMARK_SIZINGS], index_in(WATERMARK_SIZINGS, w.sizing), form.menu, send(.Menu("sizing"))) { index =>
+        send(.Change(Watermark { sizing: WATERMARK_SIZINGS[index], ..w.clone() }))
+    }
+    if w.sizing == .Proportional { mark_slider(mut v, t, w, form, "size", "Width", .Size, number_options(1.0, 100.0, 1.0, 0), send) }
+    form_row(mut v, t, "anchor", "Position") { mut v => anchor_picker(mut v, t, "grid", w.anchor) { anchor => send(.Change(Watermark { anchor, ..w.clone() })) } }
+    mark_slider(mut v, t, w, form, "inset-x", "Horizontal inset", .InsetX, number_options(0.0, 50.0, 0.5, 1), send)
+    mark_slider(mut v, t, w, form, "inset-y", "Vertical inset", .InsetY, number_options(0.0, 50.0, 0.5, 1), send)
+    choice_row(mut v, t, "turns", "Rotate", TURNS, w.turns.to_u64(), form.menu, send(.Menu("turns"))) { index => send(.Change(Watermark { turns: index.to_u32(), ..w.clone() })) }
+    if w.kind != .Text { return }
+    check_row(mut v, t, "shadow", "Shadow", w.shadow.is_on, send(.Change(Watermark { shadow: Shadow { is_on: !w.shadow.is_on, ..w.shadow }, ..w.clone() })))
+    if !w.shadow.is_on { return }
+    mark_slider(mut v, t, w, form, "shadow-opacity", "Opacity", .ShadowOpacity, number_options(0.0, 100.0, 1.0, 0), send)
+    mark_slider(mut v, t, w, form, "shadow-offset", "Offset", .ShadowOffset, number_options(0.0, 50.0, 1.0, 0), send)
+    mark_slider(mut v, t, w, form, "shadow-radius", "Radius", .ShadowRadius, number_options(0.0, 50.0, 1.0, 0), send)
+    mark_slider(mut v, t, w, form, "shadow-angle", "Angle", .ShadowAngle, bloodyui.SliderRowOptions { origin: 0.0, ..number_options(-180.0, 180.0, 1.0, 0) }, send)
+}
+
+priv fn mark_slider(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, w: Watermark, form: MarkForm, key: str, label: str, number: MarkNumber, options: bloodyui.SliderRowOptions
+    send: (move MarkEvent) -> Msg,
+) {
+    bloodyui.slider_row(mut v, t, key, label, w.number(number), options, form.sliders, { move event => send(.Slide { number, event: move event }) })
+}
+
+pub fn align_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, align: lettering.Align, menu: str, move toggle: Msg, pick: (lettering.Align) -> Msg) {
+    let choices: [lettering.Align; 3] = [.Left, .Center, .Right]
+    choice_row(mut v, t, key, "Alignment", ["Left", "Center", "Right"], index_in(choices, align), menu, move toggle) { index => pick(choices[index]) }
+}
+
+priv const MAX_FONT_MATCHES: u64 = 5
+priv const MATCHES: bloodyui.Class = bloodyui.css("w-full rounded-md border p-1")
+priv const MATCH: bloodyui.Class = bloodyui.css("w-full h-7 px-2 items-center rounded-md hover:bg-accent")
+priv const MATCH_LABEL: bloodyui.Class = bloodyui.css("text-[13px]")
+
+/// The family, with fonts that match while it isn't the name of one, and the styles.
+pub fn font_rows(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, face: lettering.Face, families: [str], send: (move lettering.Face) -> Msg) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        text_row(mut v, t, "family", "Font", face.family, "sans-serif") { move typed => send(lettering.Face { family: move typed, ..face.clone() }) }
+        let matches = font_matches(face.family, families)
+        if !matches.is_empty() {
+            form_row(mut v, t, "matches", "") { mut v =>
+                let list = MATCHES.frame(mut v, t)
+                let row = MATCH.frame(mut v, t)
+                v.col("list", list) { mut v =>
+                    for i in 0..matches.len() {
+                        v.row_ix(i, row) { mut v =>
+                            v.on_click(send(lettering.Face { family: matches[i].clone(), ..face.clone() }))
+                            v.describe_label(matches[i])
+                            bloodyui.text(mut v, t, "label", matches[i], MATCH_LABEL)
+                            v.decorative()
+                        }
+                    }
+                }
+            }
+        }
+        form_row(mut v, t, "style", "") { mut v =>
+            v.row("styles", ui.Box { gap: 16.0 }) { mut v =>
+                check_row(mut v, t, "bold", "Bold", face.is_bold, send(lettering.Face { is_bold: !face.is_bold, ..face.clone() }))
+                check_row(mut v, t, "italic", "Italic", face.is_italic, send(lettering.Face { is_italic: !face.is_italic, ..face.clone() }))
+            }
+        }
+    }
+}
+
+/// The first families with `typed` in their name, or none if it is the name of one already.
+fn font_matches(typed: str, families: [str]) -> Vec<str> {
+    let wanted = std.text.lower(typed.trim())
+    let matches: Vec<str> = []
+    if wanted.is_empty() || wanted == "sans-serif" || wanted == "serif" || wanted == "monospace" { return matches }
+    for family in families {
+        let name = std.text.lower(family)
+        if name == wanted { return [] }
+        if matches.len() < MAX_FONT_MATCHES && name.contains(wanted) { matches.push(family.clone()) }
+    }
+    matches
+}
+
+priv const ANCHOR_CELL: f32 = 22.0
+
+/// Nine places to pick from.
+pub fn anchor_picker(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, anchor: Anchor, pick: (Anchor) -> Msg) {
+    let frame = v.style(ui.Style { border_w: 1.0, border: .Some(t.input), radius: 6.0, bg: .Some(t.background) })
+    v.col(key, ui.Box { style: frame, w: .Hug, h: .Hug }) { mut v =>
+        for row in 0..3u32 {
+            v.row_ix(row.to_u64(), ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                for column in 0..3u32 {
+                    let place = Anchor { column, row }
+                    let is_picked = place == anchor
+                    v.stack_ix(column.to_u64(), ui.Box { w: .Fixed { pt: ANCHOR_CELL }, h: .Fixed { pt: ANCHOR_CELL }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(pick(place))
+                        v.describe_label(place.title())
+                        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        let size: f32 = if is_picked { 8.0 } else { 4.0 }
+                        let dot = v.style(ui.Style { bg: .Some(if is_picked { t.foreground } else { t.muted_foreground.with_alpha(0.6) }), radius: size * 0.5 })
+                        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: size }, h: .Fixed { pt: size } })
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}

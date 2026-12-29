@@ -1,0 +1,223 @@
+/// The task that draws pages for the screen, with the same code that exports them.
+namespace redroom
+
+/// Which page a picture is of. A newer job for a page replaces an older one.
+@derive(Copy, Eq, Hash, Show)
+pub struct PageKey { pub view: PageView, pub index: u64 = 0 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PageView { Watermark, Print, Book, Slide, Web }
+
+pub struct PageJob {
+    pub key: PageKey
+    pub serial: u64
+    pub page: Page
+    /// Pixels per point.
+    pub scale: f32
+    pub sources: Map<u64, PhotoSource>
+    /// The folder of the small pictures, which make the first draft.
+    pub cache: str
+}
+
+pub struct PageDone {
+    pub key: PageKey
+    pub serial: u64
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+priv struct KeptPhoto { revision: u64, longest: u64, used: u64, picture: image.Image }
+
+/// Developed photos and logos, so that moving something on a page doesn't develop them again.
+priv struct PageCache {
+    photos: Map<u64, KeptPhoto> = Map.new()
+    logos: Map<str, image.Image> = Map.new()
+    turn: u64 = 0
+}
+
+/// About 400 MB.
+priv const MAX_KEPT_PIXELS: u64 = 100_000_000
+priv const SMALLEST_RENDER: u64 = 1024
+
+pub fn run_pages(jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+    let _ = jobs.done.try_send(.Families(lettering.families()))
+    let cache = PageCache {}
+    let waiting: Vec<PageJob> = []
+    loop {
+        if waiting.is_empty() { waiting.push(try { jobs.pages.recv()? } catch { std.sync.ChannelClosed { .. } => return }) }
+        take_newer(jobs, mut waiting)
+        let job = try { waiting.remove(0)? } catch { std.NotFound { .. } => continue }
+        cache.turn += 1
+        let is_sharp = cache.is_sharp(job)
+        send_page(job, mut cache, jobs)
+        if is_sharp { continue }
+        for item in job.page.items {
+            if item is .Photo(photo) { cache.develop(photo, job) }
+            take_newer(jobs, mut waiting)
+            if waiting.any({ newer => newer.key == job.key }) { break }
+        }
+        if !waiting.any({ newer => newer.key == job.key }) { send_page(job, mut cache, jobs) }
+        cache.make_room()
+    }
+}
+
+/// Moves all jobs that arrived to `waiting`, where each page has only its newest one.
+priv fn take_newer(jobs: Jobs, mut waiting: Vec<PageJob>) {
+    while jobs.pages.try_recv() is .Ok(job) {
+        let key = job.key
+        waiting.retain { old => old.key != key }
+        waiting.push(move job)
+    }
+}
+
+/// The longest side to develop `photo` at. Sizes are powers of two, so that zooming a little
+/// doesn't start over.
+priv fn needed_side(photo: PagePhoto, scale: f32) -> u64 {
+    let (width, height) = photo.pixel_size(scale)
+    let side = SMALLEST_RENDER
+    while side < std.num.max(width, height) && side < 8192 { side *= 2 }
+    side
+}
+
+/// Whether the cache has all photos of a page in the size it needs.
+priv fn PageCache.is_sharp(c: PageCache, job: PageJob) -> bool {
+    for item in job.page.items {
+        let .Photo(photo) = item else { continue }
+        let .Some(source) = job.sources.get_view(photo.photo) else { continue }
+        let .Some(kept) = c.photos.get_view(photo.photo) else { return false }
+        if kept.revision != source.revision || kept.longest < small_enough(photo, job.scale) { return false }
+    }
+    true
+}
+
+/// The thumbnail is sharp enough for small photos, such as those of a contact sheet.
+priv fn small_enough(photo: PagePhoto, scale: f32) -> u64 {
+    let (width, height) = photo.pixel_size(scale)
+    if std.num.max(width, height) <= THUMB_SIDE { THUMB_SIDE } else { needed_side(photo, scale) }
+}
+
+/// Develops a photo in the size that the page needs, unless it is there already.
+priv fn PageCache.develop(mut c: PageCache, photo: PagePhoto, job: PageJob) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(source) = job.sources.get_view(photo.photo) else { return }
+    let side = small_enough(photo, job.scale)
+    if c.photos.get_view(photo.photo) is .Some(kept) && kept.revision == source.revision && kept.longest >= side { return }
+    let picture = try { develop_thumb(source.path, source.settings, side)? } catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+    c.photos.insert(photo.photo, KeptPhoto { revision: source.revision, longest: side, used: c.turn, picture: move picture })
+}
+
+/// Draws a page with the photos that are there, and thumbnails for the others.
+priv fn send_page(job: PageJob, mut cache: PageCache, jobs: Jobs) needs { lettering.Native, std.sys.Fs } {
+    let pictures: Vec<image.Image> = []
+    for item in job.page.items {
+        pictures.push(match item {
+            .Photo(photo) => cache.sized(photo, job)
+            .Mark { mark, .. } => cache.logo(mark)
+            _ => no_picture()
+        })
+    }
+    let Canvas { width, height, pixels, .. } = job.page.draw(job.scale, pictures)
+    let _ = jobs.done.try_send(.Page(PageDone { key: job.key, serial: job.serial, width, height, pixels: move pixels }))
+}
+
+pub fn no_picture() -> image.Image { image.Image { w: 0, h: 0, pixels: [] } }
+
+/// The photo in the exact size that it has on the page.
+priv fn PageCache.sized(mut c: PageCache, photo: PagePhoto, job: PageJob) -> image.Image needs { std.sys.Fs } {
+    let .Some(source) = job.sources.get_view(photo.photo) else { return no_picture() }
+    if c.photos.get_view(photo.photo) is .None {
+        let path = thumb_path(job.cache, photo.photo, source.revision, THUMB_SIDE)
+        let .Some(picture) = read_picture(path) else { return no_picture() }
+        c.photos.insert(photo.photo, KeptPhoto { revision: source.revision, longest: THUMB_SIDE, used: c.turn, picture: move picture })
+    }
+    let turn = c.turn
+    let _ = c.photos.modify(photo.photo) { mut kept => kept.used = turn }
+    let .Some(kept) = c.photos.get_view(photo.photo) else { return no_picture() }
+    let (width, height) = photo.pixel_size(job.scale)
+    if kept.picture.w == 0 { return no_picture() }
+    try { image.resample(kept.picture, width.to_u32(), height.to_u32(), .Hamming)? } catch { _ => no_picture() }
+}
+
+priv fn PageCache.logo(mut c: PageCache, mark: Watermark) -> image.Image needs { std.sys.Fs } {
+    if mark.kind != .Picture { return no_picture() }
+    if c.logos.get_view(mark.picture) is .None { c.logos.insert(mark.picture.clone(), mark.load_picture() ?? no_picture()) }
+    let .Some(logo) = c.logos.get_view(mark.picture) else { return no_picture() }
+    logo.to_owned()
+}
+
+/// Forgets the photos that no page used for the longest time.
+priv fn PageCache.make_room(mut c: PageCache) {
+    loop {
+        let total: u64 = 0
+        let oldest: Option<u64> = .None
+        let oldest_turn = c.turn
+        for i in 0..c.photos.len() {
+            let kept = c.photos.values_view()[i]
+            total += kept.picture.w.to_u64() * kept.picture.h.to_u64()
+            if kept.used < oldest_turn { oldest_turn = kept.used; oldest = .Some(c.photos.keys_view()[i]) }
+        }
+        let .Some(photo) = oldest else { return }
+        if total <= MAX_KEPT_PIXELS { return }
+        let _ = c.photos.remove(photo)
+    }
+}
+
+/// A page on the screen.
+@derive(Copy)
+pub struct PagePreview { pub image: ui.ImageId = ui.ImageId.none(), pub width: u64 = 0, pub height: u64 = 0 }
+
+priv struct SentPage { page: Page, scale: f32, revisions: Vec<u64>, serial: u64, turn: u64, preview: PagePreview, shown: u64 }
+
+/// The pages that the window has uploaded.
+pub struct PagePreviews {
+    /// The installed fonts, by name.
+    pub families: Vec<str> = []
+    sent: Map<PageKey, SentPage> = Map.new()
+    serial: u64 = 0
+    turn: u64 = 0
+}
+
+pub fn PagePreviews.get(p: PagePreviews, key: PageKey) -> PagePreview {
+    if p.sent.get_view(key) is .Some(sent) { sent.preview } else { PagePreview {} }
+}
+
+/// Asks for a picture of `page`, unless the last one for `key` is the same. Call this in every
+/// frame that shows the page: the pictures of others are released.
+pub fn App.show_page(mut app: App, jobs: Jobs, key: PageKey, move page: Page, scale: f32) needs { std.sys.Fs } {
+    let revisions: Vec<u64> = [if app.catalog.photo(id) is .Some(photo) { photo.revision } else { 0 } for id in page.photos()]
+    let turn = app.pages.turn
+    let preview = PagePreview {}
+    let shown: u64 = 0
+    if app.pages.sent.get_view(key) is .Some(sent) {
+        preview = sent.preview
+        shown = sent.shown
+        if sent.scale == scale && sent.revisions == revisions && sent.page == page {
+            let _ = app.pages.sent.modify(key) { mut sent => sent.turn = turn }
+            return
+        }
+    }
+    app.pages.serial += 1
+    let serial = app.pages.serial
+    let sources = app.sources_of(page.photos())
+    let job = PageJob { key, serial, page: page.clone(), scale, sources: move sources, cache: app.thumbs.cache.clone() }
+    let _ = jobs.pages.try_send(move job)
+    app.pages.sent.insert(key, SentPage { page: move page, scale, revisions: move revisions, serial, turn, preview, shown })
+}
+
+pub fn PagePreviews.receive(mut p: PagePreviews, mut window: ui.Window, move done: PageDone) needs { ui.WindowHost } {
+    let .Some(sent) = p.sent.get_view(done.key) else { return }
+    if done.serial < sent.shown { return }
+    let image = window.replace_image(sent.preview.image, done.pixels, done.width, done.height)
+    let _ = p.sent.modify(done.key) { mut sent =>
+        sent.preview = PagePreview { image, width: done.width, height: done.height }
+        sent.shown = done.serial
+    }
+}
+
+/// Releases the pages that this frame doesn't show.
+pub fn PagePreviews.sweep(mut p: PagePreviews, mut window: ui.Window) needs { ui.WindowHost } {
+    let gone: Vec<PageKey> = []
+    for i in 0..p.sent.len() { if p.sent.values_view()[i].turn != p.turn { gone.push(p.sent.keys_view()[i]) } }
+    for key in gone { if p.sent.remove(key) is .Some(sent) && !sent.preview.image.is_none() { window.release_image(sent.preview.image) } }
+    p.turn += 1
+}

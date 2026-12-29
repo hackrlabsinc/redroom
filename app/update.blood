@@ -72,6 +72,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Web(msg) => app.update_web(move msg, mut cmds, jobs)?
         .Import(msg) => app.update_import(move msg, mut cmds, jobs)?
         .Export(msg) => app.update_export(move msg, mut cmds, jobs)?
+        .Merge(msg) => app.update_merge(move msg, mut cmds, jobs)
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
         .Shell(msg) => app.update_shell(move msg, mut cmds)
         .Command(event) => {

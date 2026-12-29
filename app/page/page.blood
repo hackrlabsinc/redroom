@@ -1,0 +1,171 @@
+/// A sheet of paper, a page of a book or a slide: what is on it, and where.
+namespace redroom
+
+/// Lengths are in points, 72 to an inch, from the top left corner.
+pub const POINTS_PER_INCH: f32 = 72.0
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Frame { pub x: f32 = 0.0, pub y: f32 = 0.0, pub width: f32 = 0.0, pub height: f32 = 0.0 }
+
+pub fn Frame.right(f: Frame) -> f32 { f.x + f.width }
+pub fn Frame.bottom(f: Frame) -> f32 { f.y + f.height }
+pub fn Frame.has(f: Frame, x: f32, y: f32) -> bool { x >= f.x && y >= f.y && x < f.right() && y < f.bottom() }
+
+/// `f` without `edge` on each side. A frame that is too small for that becomes empty.
+pub fn Frame.inset(f: Frame, edge: f32) -> Frame { f.inset_by(edge, edge, edge, edge) }
+
+pub fn Frame.inset_by(f: Frame, left: f32, top: f32, right: f32, bottom: f32) -> Frame {
+    Frame { x: f.x + left, y: f.y + top, width: std.num.max(f.width - left - right, 0.0), height: std.num.max(f.height - top - bottom, 0.0) }
+}
+
+pub fn Frame.moved(f: Frame, x: f32, y: f32) -> Frame { Frame { x: f.x + x, y: f.y + y, ..f } }
+
+/// What both frames cover.
+pub fn Frame.overlap(a: Frame, b: Frame) -> Frame {
+    let (x, y) = (std.num.max(a.x, b.x), std.num.max(a.y, b.y))
+    Frame { x, y, width: std.num.max(std.num.min(a.right(), b.right()) - x, 0.0), height: std.num.max(std.num.min(a.bottom(), b.bottom()) - y, 0.0) }
+}
+
+/// The largest frame with a shape of `aspect`, width by height, in the middle of `f`.
+pub fn Frame.fitting(f: Frame, aspect: f32) -> Frame {
+    if aspect <= 0.0 || f.width <= 0.0 || f.height <= 0.0 { return f }
+    let width = std.num.min(f.width, f.height * aspect)
+    let height = width / aspect
+    Frame { x: f.x + (f.width - width) * 0.5, y: f.y + (f.height - height) * 0.5, width, height }
+}
+
+@derive(Eq, Show)
+pub struct Page {
+    pub width: f32
+    pub height: f32
+    pub background: Ink = WHITE
+    /// The first ones are at the back.
+    pub items: Vec<PageItem> = []
+}
+
+pub fn Page.frame(p: Page) -> Frame { Frame { width: p.width, height: p.height } }
+
+@derive(Eq, Show)
+pub enum PageItem {
+    Fill(PageFill)
+    Photo(PagePhoto)
+    Text(PageText)
+    /// A watermark or an identity plate, placed in `frame` as on a photo.
+    Mark { mark: Watermark, frame: Frame }
+}
+
+/// One color, or two that blend into each other.
+@derive(Copy, Eq, Show)
+pub struct PageFill {
+    pub frame: Frame
+    pub ink: Ink
+    pub to: Option<Ink> = .None
+    /// The direction of the blend, in degrees counterclockwise from the right.
+    pub angle: f32 = 0.0
+    /// From 0 to 1.
+    pub opacity: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct PagePhoto {
+    /// The photo in the catalog.
+    pub photo: u64
+    /// Its width by its height, before `turns`.
+    pub aspect: f32
+    pub frame: Frame
+    /// Covers the frame and cuts off the rest, instead of showing all of the photo.
+    pub covers: bool = false
+    /// 1 fits or covers the frame.
+    pub zoom: f32 = 1.0
+    /// Which part shows when the photo is larger than its frame, from -1 to 1.
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    /// Quarter turns clockwise.
+    pub turns: u32 = 0
+    pub opacity: f32 = 1.0
+    /// Inside the edge of the photo.
+    pub stroke: f32 = 0.0
+    pub stroke_ink: Ink = BLACK
+    /// `offset` and `radius` are in points.
+    pub shadow: Shadow = Shadow {}
+}
+
+/// Where the whole photo goes, which may be larger than its frame.
+pub fn PagePhoto.placed(p: PagePhoto) -> Frame {
+    let aspect = if p.aspect <= 0.0 { 1.0 } else if p.turns % 2 == 1 { 1.0 / p.aspect } else { p.aspect }
+    let f = p.frame
+    let fits_width = f.width / aspect <= f.height
+    let base = if fits_width != p.covers { f.width } else { f.height * aspect }
+    let width = base * p.zoom
+    let height = width / aspect
+    Frame { x: placed_along(f.x, f.width, width, p.pan_x), y: placed_along(f.y, f.height, height, p.pan_y), width, height }
+}
+
+priv fn placed_along(start: f32, room: f32, size: f32, pan: f32) -> f32 {
+    let middle = start + (room - size) * 0.5
+    if size > room { middle - (size - room) * 0.5 * std.num.clamp(pan, -1.0, 1.0) } else { middle }
+}
+
+/// The part of the page that the photo covers.
+pub fn PagePhoto.visible(p: PagePhoto) -> Frame { p.placed().overlap(p.frame) }
+
+@derive(Eq, Show)
+pub struct PageText {
+    pub frame: Frame
+    pub text: str
+    pub face: lettering.Face = lettering.Face {}
+    /// In points.
+    pub size: f32 = 12.0
+    pub ink: Ink = BLACK
+    pub align: lettering.Align = .Left
+    pub vertical: VerticalAlign = .Top
+    pub leading: f32 = 1.25
+    pub tracking: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub shadow: Shadow = Shadow {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VerticalAlign { Top, Middle, Bottom }
+
+/// What a background task needs to know to show a photo.
+@derive(Eq, Show)
+pub struct PhotoSource {
+    pub path: str
+    pub settings: engine.Settings
+    /// Changes with the settings.
+    pub revision: u64
+}
+
+/// The photos of `page`, each once.
+pub fn Page.photos(page: Page) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let photos: Vec<u64> = []
+    for item in page.items { if item is .Photo(p) && seen.insert(p.photo) { photos.push(p.photo) } }
+    photos
+}
+
+/// The shape of a photo with its crop and turns, width by height.
+pub fn cropped_aspect(width: u64, height: u64, crop: engine.Crop) -> f32 {
+    if width == 0 || height == 0 { return 1.5 }
+    let (w, h) = if crop.turns % 2 == 1 { (height.to_f32(), width.to_f32()) } else { (width.to_f32(), height.to_f32()) }
+    let (across, down) = (w * (crop.right - crop.left), h * (crop.bottom - crop.top))
+    if across <= 0.0 || down <= 0.0 { 1.5 } else { across / down }
+}
+
+/// The shape of the photo with this id.
+pub fn App.aspect_of(app: App, id: u64) -> f32 needs { std.sys.Fs } {
+    let .Some(photo) = app.catalog.photo(id) else { return 1.5 }
+    let crop = if photo.is_cropped { app.settings_of(id).crop } else { engine.Crop {} }
+    cropped_aspect(photo.metadata.width, photo.metadata.height, crop)
+}
+
+/// The sources of `photos`, for a background task.
+pub fn App.sources_of(app: App, photos: [u64]) -> Map<u64, PhotoSource> needs { std.sys.Fs } {
+    let sources: Map<u64, PhotoSource> = Map.new()
+    for id in photos {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        sources.insert(id, PhotoSource { path: app.catalog.photo_path(id), settings: app.settings_of(id), revision: photo.revision })
+    }
+    sources
+}

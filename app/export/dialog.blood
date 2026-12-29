@@ -21,6 +21,8 @@ priv const TOKEN_ROWS: [[(str, str); 4]; 3] = [
 
 /// Draws over the whole window while it is open.
 pub fn export_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.export.editor.is_open { watermark_dialog(app, app.export.editor, mut v, t); return }
+    if !app.export.failures.is_empty() { draw_failures(app.export.failures, mut v, t); return }
     let count = app.targets().len()
     let title = if count == 1 { "Export 1 photo" } else { "Export $count photos" }
     let obstacle = app.export.obstacle()
@@ -311,6 +313,16 @@ priv fn draw_watermark_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportS
     choice_row(mut v, t, "watermark", "Watermark", names, selected, e.menu, .Export(.Menu("watermark"))) { index =>
         change(ExportSettings { watermark: if index == 0 { "" } else { names[index].clone() }, ..s.clone() })
     }
+    form_row(mut v, t, "manage", "") { mut v =>
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+            bloodyui.button(mut v, t, "new", "New watermark", small, .Export(.Watermark(.New)))
+            if selected > 0 {
+                bloodyui.button(mut v, t, "edit", "Edit", small, .Export(.Watermark(.Edit(s.watermark.clone()))))
+                bloodyui.icon_button(mut v, t, "delete", "Delete watermark", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Export(.Watermark(.Delete(s.watermark.clone()))))
+            }
+        }
+    }
 }
 
 priv fn draw_after(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
@@ -321,4 +333,22 @@ priv fn draw_after(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
     if s.after == .OpenFiles {
         text_row(mut v, t, "command", "Command", s.command, "gimp") { move typed => change(ExportSettings { command: move typed, ..s.clone() }) }
     }
+}
+
+priv const FAILURES: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-3")
+
+/// The files that the last export couldn't write.
+priv fn draw_failures(failures: [ExportFailure], mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let count = failures.len()
+    let title = if count == 1 { "1 file wasn't exported" } else { "$count files weren't exported" }
+    large_dialog(mut v, t, "failures", title, 560.0, 420.0, .Export(.CloseFailures), { mut v =>
+        bloodyui.scroll_area(mut v, t, "list", FAILURES) { mut v =>
+            for i in 0..count {
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    bloodyui.text(mut v, t, "name", std.path.file_name(failures[i].path) ?? failures[i].path, SUMMARY_NAME)
+                    form_note(mut v, t, "why", failures[i].why)
+                }
+            }
+        }
+    }, { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Export(.CloseFailures)) })
 }

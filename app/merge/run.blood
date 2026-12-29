@@ -1,0 +1,178 @@
+/// The tasks that merge photos: a small preview for the dialog, and the new file.
+namespace redroom
+
+pub struct MergeJob {
+    pub kind: MergeKind
+    pub options: MergeOptions
+    pub photos: Vec<MergePhoto>
+}
+
+pub struct MergePreviewJob { pub job: MergeJob, pub serial: u64, pub longest: u64 }
+
+pub struct MergePreviewDone { pub serial: u64, pub width: u64 = 0, pub height: u64 = 0, pub pixels: Vec<u8> = [], pub error: str = "" }
+
+pub enum MergeEvent {
+    /// The new photo, and the photos to stack with it.
+    Merged { file: catalog.NewFile, stack: Vec<u64> }
+    Failed { why: str }
+}
+
+/// Photos of the preview are opened this large.
+priv const MERGE_PREVIEW_SIDE: u64 = 1200
+
+/// Merges small versions of the photos. They stay open until others are asked for.
+pub fn run_merge_previews(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let sources: Vec<engine.Source> = []
+    let paths: Vec<str> = []
+    loop {
+        let job = try { jobs.merges.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        while jobs.merges.try_recv() is .Ok(newer) { job = move newer }
+        let wanted: Vec<str> = [photo.path.clone() for photo in job.job.photos]
+        let done = MergePreviewDone { serial: job.serial }
+        try {
+            if wanted != paths {
+                paths = []
+                sources = []
+                for path in wanted { sources.push(codec.open(path, MERGE_PREVIEW_SIDE)?) }
+                paths = move wanted
+            }
+            let picture = preview_merge(job, sources)?
+            let engine.Rendered { width, height, pixels, .. } = move picture
+            done = MergePreviewDone { serial: job.serial, width, height, pixels: move pixels }
+        } catch {
+            engine.MergeError.TooFew => done.error = describe_merge(.TooFew, job.job.photos)
+            engine.MergeError.SizesDiffer => done.error = describe_merge(.SizesDiffer, job.job.photos)
+            engine.MergeError.NoOverlap { index } => done.error = describe_merge(.NoOverlap { index }, job.job.photos)
+            codec.Error.Unreadable { path, why } => done.error = describe(.Unreadable { path, why })
+            codec.Error.Unsupported { path } => done.error = describe(.Unsupported { path })
+            codec.Error.Damaged { path } => done.error = describe(.Damaged { path })
+        }
+        let _ = jobs.done.try_send(.MergePreview(move done))
+    }
+}
+
+priv fn preview_merge(job: MergePreviewJob, sources: [engine.Source]) -> engine.Rendered needs { std.tasks.Tasks } fails { engine.MergeError } {
+    let o = job.job.options
+    let shown = develop_merge(merge_sources(job.job, sources, o.hdr)?, o, job.longest)
+    if !o.shows_ghosts || o.hdr.deghost == .None { return shown }
+    let ghostly = develop_merge(merge_sources(job.job, sources, engine.HdrOptions { deghost: .None, ..o.hdr })?, o, job.longest)
+    mark_differences(mut shown, ghostly)
+    shown
+}
+
+priv fn develop_merge(move source: engine.Source, o: MergeOptions, longest: u64) -> engine.Rendered needs { std.tasks.Tasks } {
+    let developer = engine.Developer.new(move source)
+    let settings = engine.Settings.initial(true)
+    if o.has_auto_settings { settings = developer.auto_tone(settings) }
+    let (width, height) = fit_size(developer.size(settings), longest, longest)
+    developer.render(settings, engine.RenderOptions { width, height })
+}
+
+/// How far apart two levels are before a pixel counts as changed.
+priv const GHOST_DIFFERENCE: f32 = 10.0
+
+/// Puts red over the pixels where `b` differs.
+fn mark_differences(mut a: engine.Rendered, b: engine.Rendered) {
+    if a.pixels.len() != b.pixels.len() { return }
+    for i in 0..a.width * a.height {
+        let differs = false
+        for c in 0..3u64 { if std.f32.abs(a.pixels[i * 4 + c].to_f32() - b.pixels[i * 4 + c].to_f32()) > GHOST_DIFFERENCE { differs = true } }
+        if differs { blend(mut a.pixels, i * 4, 255, 0, 0, 0.6) }
+    }
+}
+
+/// Merges open photos, which are as many as the job has.
+fn merge_sources(job: MergeJob, sources: [engine.Source], hdr: engine.HdrOptions) -> engine.Source needs { std.tasks.Tasks } fails { engine.MergeError } {
+    let stops = relative_stops(job.photos)
+    if job.kind == .Hdr { return engine.merge_hdr(sources, stops, hdr)? }
+    if job.kind == .Panorama {
+        let focal = [focal_pixels(job.photos[i].metadata, sources[i].photo.width, sources[i].photo.height) for i in 0..sources.len()]
+        return engine.merge_panorama(sources, focal, job.options.panorama)?
+    }
+    let size = bracket_size(stops)
+    if size == 0 { fail engine.MergeError.TooFew }
+    let merged: Vec<engine.Source> = []
+    let focal: Vec<f32> = []
+    for first in 0..sources.len() / size {
+        let from = first * size
+        merged.push(engine.merge_hdr(sources[from..from + size], stops[from..from + size], hdr)?)
+        focal.push(focal_pixels(job.photos[from].metadata, sources[from].photo.width, sources[from].photo.height))
+    }
+    engine.merge_panorama(merged, focal, job.options.panorama)?
+}
+
+/// How much of the time opening the photos takes, and then merging them.
+priv const OPEN_SHARE: f32 = 0.4
+priv const MERGE_SHARE: f32 = 0.85
+
+/// Writes the merged photo next to the first one.
+pub fn run_merge(job: MergeJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let count = job.photos.len()
+    let _ = jobs.done.try_send(.Task(.Started { title: "Merging $count photos" }))
+    let event: MergeEvent = try { write_merge(job, jobs)? } catch {
+        engine.MergeError.TooFew => MergeEvent.Failed { why: describe_merge(.TooFew, job.photos) }
+        engine.MergeError.SizesDiffer => MergeEvent.Failed { why: describe_merge(.SizesDiffer, job.photos) }
+        engine.MergeError.NoOverlap { index } => MergeEvent.Failed { why: describe_merge(.NoOverlap { index }, job.photos) }
+        codec.Error.Unreadable { path, why } => MergeEvent.Failed { why: describe(.Unreadable { path, why }) }
+        codec.Error.Unsupported { path } => MergeEvent.Failed { why: if path.is_empty() { "Redroom can't write the DNG file" } else { describe(.Unsupported { path }) } }
+        codec.Error.Damaged { path } => MergeEvent.Failed { why: describe(.Damaged { path }) }
+        std.sys.IoError { path, kind } => MergeEvent.Failed { why: "Can't write $path: ${kind.message()}" }
+        MergeCancelled => {
+            let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+            return
+        }
+    }
+    let _ = jobs.done.try_send(.Task(.Merge(move event)))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+priv struct MergeCancelled {}
+
+priv fn step_merge(jobs: Jobs, share: f32, note: str) fails { MergeCancelled } {
+    if jobs.is_cancelled.load(.Acquire) { fail MergeCancelled {} }
+    let _ = jobs.done.try_send(.Task(.Progress { share, note: note.clone() }))
+}
+
+priv fn write_merge(job: MergeJob, jobs: Jobs) -> MergeEvent needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails {
+    engine.MergeError, codec.Error, std.sys.IoError, MergeCancelled
+} {
+    let sources: Vec<engine.Source> = []
+    for photo in job.photos {
+        step_merge(jobs, OPEN_SHARE * sources.len().to_f32() / job.photos.len().to_f32(), std.path.file_name(photo.path) ?? "")?
+        sources.push(codec.open(photo.path, 0)?)
+    }
+    step_merge(jobs, OPEN_SHARE, "")?
+    let merged = merge_sources(job, sources, job.options.hdr)?
+    sources = []
+    step_merge(jobs, MERGE_SHARE, "")?
+    let (width, height) = (merged.photo.width, merged.photo.height)
+    let metadata = codec.Metadata { width, height, orientation: 1, ..job.photos[0].metadata.clone() }
+    let bytes = codec.encode_dng(merged, metadata)?
+    let settings = engine.Settings.initial(true)
+    if job.options.has_auto_settings {
+        let developer = engine.Developer.new(move merged)
+        settings = developer.auto_tone(settings)
+    }
+    let path = merged_path(job)
+    step_merge(jobs, MERGE_SHARE, "")?
+    std.sys.Fs.write_atomic(path, bytes)?
+    let stat = std.sys.Fs.stat(path)?
+    let file = catalog.NewFile { path: move path, size_bytes: stat.len, modified_ns: stat.modified.ns, metadata: move metadata, settings: .Some(move settings) }
+    let stack: Vec<u64> = if job.options.makes_stack { [photo.id for photo in job.photos] } else { [] }
+    .Merged { file: move file, stack: move stack }
+}
+
+/// Next to the first photo, such as `DSC_0042-HDR.dng`, with a number if that is taken.
+priv fn merged_path(job: MergeJob) -> str needs { std.sys.Fs } {
+    let first = job.photos[0].path
+    let extension = codec.extension(first)
+    let stem = if extension.is_empty() { first.clone() } else { first[0..first.len() - extension.len() - 1].clone() }
+    let base = "$stem-${job.kind.suffix()}"
+    let path = "$base.dng"
+    let number: u64 = 2
+    while std.sys.Fs.exists(path) ?? false {
+        path = "$base-$number.dng"
+        number += 1
+    }
+    path
+}

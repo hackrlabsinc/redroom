@@ -15,8 +15,7 @@ pub struct Sampling {
     across: Vec<f32>
     down: Vec<f32>
     is_draft: bool
-    red_scale: f32
-    blue_scale: f32
+    colors: ColorScales
     /// Gains by the square of the radius, or empty. The last one is for the corners.
     vignetting: Vec<f32>
     farthest: f32
@@ -41,7 +40,7 @@ priv fn interpolating_cubic(x: f32) -> f32 {
 }
 
 /// `ratio` is how many pixels of the level one pixel of the result covers, up to 2.
-pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: Geometry) -> Sampling {
+pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: Geometry, colors: ColorScales) -> Sampling {
     let across: Vec<f32> = []
     let down: Vec<f32> = []
     let shrinks = ratio > 1.02
@@ -59,13 +58,11 @@ pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: 
             for _ in 0..3u64 { across.push(weights[tap] / total) }
         }
     }
-    let fixes_color = s.panels.lens && s.lens.removes_chromatic_aberration
     let model = source.lens ?? LensModel {}
     let half_x = g.source_width / g.longer_side()
     let half_y = g.source_height / g.longer_side()
     Sampling {
-        across: move across, down: move down, is_draft
-        red_scale: if fixes_color { model.red_scale } else { 1.0 }, blue_scale: if fixes_color { model.blue_scale } else { 1.0 }
+        across: move across, down: move down, is_draft, colors
         vignetting: if s.panels.lens { vignetting_gains(s.lens, model, g) } else { [] }
         farthest: half_x * half_x + half_y * half_y
         recovers_highlights: source.is_raw
@@ -177,7 +174,7 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
     resize_photo(mut out, area.width, area.height)
     let m = g.to_photo
     let is_distorted = g.is_distorted()
-    let shifts_color = s.red_scale != 1.0 || s.blue_scale != 1.0
+    let shifts_color = !s.colors.is_even()
     let half = g.longer_side() * 0.5
     let to_level_x = half / g.source_width * level_scale(g.source_width, level.width)
     let to_level_y = half / g.source_height * level_scale(g.source_height, level.height)
@@ -198,8 +195,8 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
             }
             let c = s.read(level, middle_x + x * to_level_x, middle_y + y * to_level_y)
             if shifts_color {
-                c[0] = s.read(level, middle_x + x * s.red_scale * to_level_x, middle_y + y * s.red_scale * to_level_y)[0]
-                c[2] = s.read(level, middle_x + x * s.blue_scale * to_level_x, middle_y + y * s.blue_scale * to_level_y)[2]
+                c[0] = s.read(level, middle_x + x * s.colors.red * to_level_x, middle_y + y * s.colors.red * to_level_y)[0]
+                c[2] = s.read(level, middle_x + x * s.colors.blue * to_level_x, middle_y + y * s.colors.blue * to_level_y)[2]
             }
             if s.recovers_highlights { c = recover_highlight(c) }
             let gain: f32 = 1.0

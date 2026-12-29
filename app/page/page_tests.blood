@@ -1,0 +1,50 @@
+namespace redroom
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "a photo fits its frame, or covers it and can be moved" {
+    let fits = PagePhoto { photo: 1, aspect: 2.0, frame: Frame { width: 100.0, height: 100.0 } }
+    assert fits.placed() == Frame { x: 0.0, y: 25.0, width: 100.0, height: 50.0 }
+    let covers = PagePhoto { covers: true, ..fits }
+    assert covers.placed() == Frame { x: -50.0, y: 0.0, width: 200.0, height: 100.0 }
+    assert PagePhoto { pan_x: 1.0, ..covers }.placed().x == -100.0
+    assert PagePhoto { pan_x: -1.0, ..covers }.placed().x == 0.0
+    assert PagePhoto { turns: 1, ..fits }.placed() == Frame { x: 25.0, y: 0.0, width: 50.0, height: 100.0 }
+    assert covers.visible() == covers.frame
+}
+
+test "the crop and its turns give the shape" {
+    assert near(cropped_aspect(6000, 4000, engine.Crop {}), 1.5)
+    assert near(cropped_aspect(6000, 4000, engine.Crop { turns: 1 }), 0.6667)
+    assert near(cropped_aspect(6000, 4000, engine.Crop { right: 0.5 }), 0.75)
+}
+
+fn pixel(c: Canvas, x: u64, y: u64) -> [u8; 3] {
+    let at = (y * c.width + x) * 4
+    [c.pixels[at], c.pixels[at + 1], c.pixels[at + 2]]
+}
+
+test "items cover each other in order, and a turned photo keeps its corners" {
+    provide { lettering.Native } {
+        // Left red, right green.
+        let picture = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
+        let none = image.Image { w: 0, h: 0, pixels: [] }
+        let frame = Frame { x: 1.0, y: 1.0, width: 1.0, height: 2.0 }
+        let page = Page { width: 4.0, height: 4.0, items: [
+            .Fill(PageFill { frame: Frame { width: 4.0, height: 2.0 }, ink: BLACK })
+            .Photo(PagePhoto { photo: 1, aspect: 2.0, frame, turns: 1 })
+        ] }
+        let canvas = page.draw(1.0, [none, picture])
+        assert pixel(canvas, 0, 0) == [0, 0, 0]
+        assert pixel(canvas, 0, 3) == [255, 255, 255]
+        // A clockwise turn puts the left end at the top.
+        assert pixel(canvas, 1, 1) == [255, 0, 0]
+        assert pixel(canvas, 1, 2) == [0, 255, 0]
+    }
+}
+
+test "a shadow is dark in the middle and gone outside its radius" {
+    assert soft_edge(50.0, 0.0, 100.0, 10.0) == 1.0
+    assert near(soft_edge(0.0, 0.0, 100.0, 10.0), 0.5)
+    assert soft_edge(-10.0, 0.0, 100.0, 10.0) == 0.0
+}
