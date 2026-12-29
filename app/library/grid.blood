@@ -124,7 +124,7 @@ priv fn draw_picture(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: ca
 }
 
 /// The flag, which shows on hover to be set where there is none.
-priv fn draw_flag(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
+fn draw_flag(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
     if photo.flag == .None && !is_hovered { return }
     let button = CELL_BUTTON.frame(mut v, t)
     let next: catalog.Flag = if photo.flag == .None { .Pick } else { .None }
@@ -135,7 +135,7 @@ priv fn draw_flag(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, 
     }
 }
 
-priv fn draw_stars(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
+fn draw_stars(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
     let rating = photo.metadata.rating
     let button = CELL_BUTTON.frame(mut v, t)
     for star in 1..=5 {

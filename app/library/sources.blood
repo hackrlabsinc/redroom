@@ -262,7 +262,7 @@ pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         let width = app.shell.left.size - 32.0
         let height = width * 0.68
         let frame = NAVIGATOR.frame(mut v, t)
-        v.row("photo", ui.Box { h: .Fixed { pt: height }, ..frame }) { mut v => if app.browse.active != 0 { draw_picture_of(app, mut v, app.browse.active, width, height) } }
+        v.row("photo", ui.Box { h: .Fixed { pt: height }, ..frame }) { mut v => if app.browse.active != 0 { draw_navigator(app, mut v, t, app.browse.active, width, height) } }
     }
     library_section(app, mut v, t, "catalog", "Catalog") { mut v =>
         let list = SOURCE_LIST.frame(mut v, t)
@@ -310,10 +310,35 @@ priv fn source_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, title: str,
     }
 }
 
-priv fn draw_picture_of(app: App, mut v: ui.View<Msg>, photo: u64, width: f32, height: f32) {
+/// The active photo. In the loupe, a frame shows the part in view, and a press or a drag moves it.
+priv fn draw_navigator(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: u64, width: f32, height: f32) {
     let .Some(thumb) = app.thumbs.get(photo) else { return }
     if thumb.image.is_none() { return }
     let (w, h) = fit_shape(thumb.width.to_f32() / std.num.max(thumb.height, 1).to_f32(), width, height)
-    v.image("image", ui.Size { w, h }, thumb.image)
-    v.decorative()
+    let is_loupe = app.library.view == .Loupe && app.library.loupe.viewer.zoom != .Fit
+    v.stack("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.image("image", ui.Size { w, h }, thumb.image)
+        v.decorative()
+        let options = app.loupe_options(false)
+        let part = app.library.loupe.viewer.visible_part()
+        if !is_loupe || options.picture.w <= 0.0 || part.w <= 0.0 { return }
+        let scale = w / options.picture.w
+        let (left, top) = (std.num.max(part.x * scale, 0.0), std.num.max(part.y * scale, 0.0))
+        let (right, bottom) = (std.num.min((part.x + part.w) * scale, w), std.num.min((part.y + part.h) * scale, h))
+        let line = ui.canvas.StrokeStyle { ink: t.foreground, width: 1.5 }
+        v.canvas("part", ui.Size { w, h }) { mut c, _ => 
+            let corners = [ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(right, top), ui.canvas.Pt.new(right, bottom), ui.canvas.Pt.new(left, bottom)]
+            for i in 0..4 { c.line(corners[i], corners[(i + 1) % 4], line) }
+        }
+        v.on_input_masked(ui.InputMask.pointer()) { move event =>
+            let at: Msg = .Library(.Loupe(.Navigate { x: event.x / w, y: event.y / h }))
+            match event.kind {
+                .Down { button: .Left, .. } => .Send(at)
+                .Move => if app.library.is_navigator_held { .Send(at) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.Library(.Loupe(.LeaveNavigator)))
+                _ => .Pass
+            }
+        }
+        v.describe_label("Part in view")
+    }
 }

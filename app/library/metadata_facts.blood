@@ -11,7 +11,7 @@ pub fn MetadataSet.title(set: MetadataSet) -> str {
 }
 
 /// What the camera and the file say, which nobody can edit here.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Fact {
     FileName, Folder, CopyName, Captured, Dimensions, Cropped, Exposure, ExposureBias, Program, Metering, Iso, FocalLength
     Flash, Camera, SerialNumber, Lens, Software, Gps, Altitude

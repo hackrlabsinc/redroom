@@ -11,33 +11,70 @@ pub fn cell_slider() -> bloodyui.SliderRowOptions {
     bloodyui.SliderRowOptions { min: CELL_SIZES.0, max: CELL_SIZES.1, origin: CELL_SIZES.0, default_value: 180.0, step: 4.0, label_width: 34.0 }
 }
 
+priv const TOOL_GROUP: bloodyui.Class = bloodyui.css("w-fit items-center")
+priv const LIBRARY_VIEWS: [LibraryView; 4] = [.Grid, .Loupe, .Compare, .Survey]
+
+priv fn view_segments() -> Vec<bloodyui.Segment> {
+    [
+        bloodyui.Segment { label: "Grid", icon: .Some(.LayoutGrid), is_icon_only: true }
+        bloodyui.Segment { label: "Loupe", icon: .Some(.RectangleHorizontal), is_icon_only: true }
+        bloodyui.Segment { label: "Compare", icon: .Some(.Columns2), is_icon_only: true }
+        bloodyui.Segment { label: "Survey", icon: .Some(.LayoutDashboard), is_icon_only: true }
+    ]
+}
+
+/// The place of a zoom among the buttons, or past them for any other.
+priv fn zoom_place(zoom: bloodyui.ViewerZoom) -> u64 {
+    for i in 0..LOUPE_ZOOMS.len() { if LOUPE_ZOOMS[i] == zoom { return i } }
+    LOUPE_ZOOMS.len()
+}
+
 pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let line = TOOL_LINE.frame(mut v, t)
     let active = app.catalog.photo(app.browse.active)
     let rating: u32 = if active is .Some(photo) { photo.metadata.rating } else { 0 }
     let flag: catalog.Flag = if active is .Some(photo) { photo.flag } else { .None }
-    tool_button(mut v, t, "filter", "Filter bar", .ListFilter, app.library.prefs.shows_filter, .Library(.ToggleFilterBar))
+    let group = TOOL_GROUP.frame(mut v, t)
+    let view = app.library.view
+    bloodyui.segmented(mut v, t, "view", "View", view_segments(), place_of(LIBRARY_VIEWS, view), bloodyui.SegmentedOptions {}) { index => .Library(.SetView(LIBRARY_VIEWS[index])) }
+    if view == .Grid { tool_button(mut v, t, "filter", "Filter bar", .ListFilter, app.library.prefs.shows_filter, .Library(.ToggleFilterBar)) }
     v.rect("line1", line)
-    for star in 1..=5 {
-        let value = star.to_u32()
-        tool_button(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
+    v.row("stars", group) { mut v =>
+        for star in 1..=5 {
+            let value = star.to_u32()
+            tool_button(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
+        }
     }
     v.rect("line2", line)
-    tool_button(mut v, t, "pick", "Flag", .Flag, flag == .Pick, .SetFlag(if flag == .Pick { .None } else { .Pick }))
-    tool_button(mut v, t, "reject", "Reject", .FlagOff, flag == .Reject, .SetFlag(if flag == .Reject { .None } else { .Reject }))
+    v.row("flags", group) { mut v =>
+        tool_button(mut v, t, "pick", "Flag", .Flag, flag == .Pick, .SetFlag(if flag == .Pick { .None } else { .Pick }))
+        tool_button(mut v, t, "reject", "Reject", .FlagOff, flag == .Reject, .SetFlag(if flag == .Reject { .None } else { .Reject }))
+    }
     v.rect("line3", line)
-    for label in catalog.LABELS {
-        if label == .None { continue }
-        let button = TOOL_BUTTON.frame(mut v, t)
-        v.row("label-${label.title()}", button) { mut v =>
-            v.on_click(.SetLabel(label))
-            v.describe_label("${label.title()} label")
-            let dot = TOOL_DOT.frame_with(mut v, ui.Style { bg: .Some(label_color(label)), ..TOOL_DOT.style(t) })
-            v.rect("dot", dot)
-            v.decorative()
+    v.row("labels", group) { mut v =>
+        for label in catalog.LABELS {
+            if label == .None { continue }
+            let button = TOOL_BUTTON.frame(mut v, t)
+            v.row("label-${label.title()}", button) { mut v =>
+                v.on_click(.SetLabel(label))
+                v.describe_label("${label.title()} label")
+                let dot = TOOL_DOT.frame_with(mut v, ui.Style { bg: .Some(label_color(label)), ..TOOL_DOT.style(t) })
+                v.rect("dot", dot)
+                v.decorative()
+            }
         }
     }
     v.rect("line4", line)
+    if view == .Loupe || view == .Compare {
+        let zooms: Vec<bloodyui.Segment> = [bloodyui.Segment { label: "Fit" }, bloodyui.Segment { label: "Fill" }, bloodyui.Segment { label: "100%" }, bloodyui.Segment { label: "200%" }]
+        bloodyui.segmented(mut v, t, "zoom", "Zoom", zooms, zoom_place(app.library.loupe.viewer.zoom), bloodyui.SegmentedOptions {}) { index => .Library(.Loupe(.Zoom(LOUPE_ZOOMS[index]))) }
+        if view == .Compare {
+            tool_button(mut v, t, "link", "Link zoom", .Link, app.library.prefs.links_zoom, .Library(.Loupe(.ToggleLink)))
+            tool_button(mut v, t, "swap", "Swap select and candidate", .ArrowLeftRight, true, .Library(.SwapCandidate))
+        }
+        v.space()
+        return
+    }
     let ghost = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
     bloodyui.menu_button(mut v, t, "sort", app.browse.sort.by.title(), ghost, { button => .Library(.OpenSort(button)) })
     tool_button(mut v, t, "direction", if app.browse.sort.is_descending { "Sort ascending" } else { "Sort descending" }, if app.browse.sort.is_descending { .ArrowDownWideNarrow } else { .ArrowUpNarrowWide }, true, .Library(.ReverseSort))
