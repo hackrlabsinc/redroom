@@ -1,0 +1,41 @@
+namespace redroom
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "two photos can trade names, and XMP files come along" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-files")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (a, b) = (dir.join("a.cr3")?, dir.join("b.cr3")?)
+        put(a, "first")?
+        put(b, "second")?
+        put(dir.join("a.xmp")?, "settings")?
+        let moves: Vec<FileMove> = [FileMove { photo: 1, from: a.clone(), to: b.clone() }, FileMove { photo: 2, from: b.clone(), to: a.clone() }]
+        move_files(moves)?
+        assert std.sys.Fs.read_text(b)? == "first"
+        assert std.sys.Fs.read_text(a)? == "second"
+        assert std.sys.Fs.read_text(dir.join("b.xmp")?)? == "settings"
+        assert !std.sys.Fs.exists(dir.join("a.xmp")?)?
+    }
+}
+
+test "a failed move puts every file back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-files")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (a, b, taken) = (dir.join("a.cr3")?, dir.join("b.cr3")?, dir.join("taken.cr3")?)
+        put(a, "first")?
+        put(b, "second")?
+        put(taken, "other")?
+        let moves: Vec<FileMove> = [FileMove { photo: 1, from: a.clone(), to: dir.join("new.cr3")? }, FileMove { photo: 2, from: b.clone(), to: taken.clone() }]
+        let has_failed = try { move_files(moves)?; false } catch { std.sys.IoError { .. } => true }
+        assert has_failed
+        assert std.sys.Fs.read_text(a)? == "first"
+        assert std.sys.Fs.read_text(b)? == "second"
+        assert std.sys.Fs.read_text(taken)? == "other"
+        assert !std.sys.Fs.exists(dir.join("new.cr3")?)?
+    }
+}
