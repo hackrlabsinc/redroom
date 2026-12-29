@@ -35,7 +35,7 @@ pub enum ExportEvent {
 struct ExportTarget { photo: u64, batch: u64, path: str }
 
 /// What the workers collect.
-priv struct ExportTally {
+struct ExportTally {
     done: u64 = 0
     written: Vec<ExportTarget> = []
     failures: Vec<ExportFailure> = []
@@ -50,7 +50,18 @@ pub fn run_export(job: ExportJob, jobs: Jobs) needs {
     codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     let _ = jobs.done.try_send(.Task(.Started { title: job.title.clone() }))
-    let targets = plan_export(job)
+    let ExportTally { written, failures, .. } = write_exports(job, plan_export(job), jobs)
+    let new_files = describe_exports(job, written)
+    if !new_files.is_empty() { let _ = jobs.done.try_send(.Task(.Export(.Exported { files: move new_files }))) }
+    let written_count = written.len()
+    if !jobs.is_cancelled.load(.Acquire) && !jobs.is_scripted { finish_batches(job, written, mut failures) }
+    let _ = jobs.done.try_send(.Task(.Export(.Done { count: written_count, failures: move failures })))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// Writes the files of `targets`, and reports how far it is. It stops early once
+/// `jobs.is_cancelled`.
+fn write_exports(job: ExportJob, targets: [ExportTarget], jobs: Jobs) -> ExportTally needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
     let pictures: Vec<Option<image.Image>> = []
     for batch in job.batches { pictures.push(if batch.watermark is .Some(w) { w.load_picture() } else { .None }) }
     let count = job.photos.len()
@@ -69,13 +80,7 @@ pub fn run_export(job: ExportJob, jobs: Jobs) needs {
             let _ = jobs.done.try_send(.Task(.Progress { share: done.to_f32() / count.to_f32(), note }))
         }
     }
-    let ExportTally { written, failures, .. } = std.sync.Mutex.into_inner(move tally)
-    let new_files = describe_exports(job, written)
-    if !new_files.is_empty() { let _ = jobs.done.try_send(.Task(.Export(.Exported { files: move new_files }))) }
-    let written_count = written.len()
-    if !jobs.is_cancelled.load(.Acquire) && !jobs.is_scripted { finish_batches(job, written, mut failures) }
-    let _ = jobs.done.try_send(.Task(.Export(.Done { count: written_count, failures: move failures })))
-    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+    std.sync.Mutex.into_inner(move tally)
 }
 
 /// Chooses all paths before anything is written, so that no two files get the same one.
