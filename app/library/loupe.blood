@@ -35,7 +35,7 @@ pub const LOUPE_ZOOMS: [bloodyui.ViewerZoom; 4] = [.Fit, .Fill, .Ratio(1.0), .Ra
 priv const LOUPE_PAD: f32 = 12.0
 
 /// The size of a photo in its own pixels. Until its picture is there, the thumbnail tells its shape.
-priv fn App.loupe_size(app: App, photo: u64, shown: Preview) -> ui.Size {
+fn App.loupe_size(app: App, photo: u64, shown: Preview) -> ui.Size {
     if shown.photo == photo && shown.full_width > 0 { return ui.Size { w: shown.full_width.to_f32(), h: shown.full_height.to_f32() } }
     let longest = if app.catalog.photo(photo) is .Some(found) { std.num.max(found.metadata.width, found.metadata.height) } else { 0 }
     let side: f32 = if longest == 0 { 1500.0 } else { longest.to_f32() }
@@ -163,7 +163,7 @@ priv const LOUPE_STEP: f32 = 128.0
 
 /// The pictures that there are of a photo: the thumbnail until the large one is there, then the
 /// sharp part on top.
-priv fn App.loupe_images(app: App, photo: u64, picture: ui.Size, fit: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
+fn App.loupe_images(app: App, photo: u64, picture: ui.Size, fit: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
     if fit.photo == photo && fit.width > 0 { return viewer_images(fit, detail, is_zoomed) }
     let .Some(thumb) = app.thumbs.get(photo) else { return [] }
     if thumb.image.is_none() { return [] }

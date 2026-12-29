@@ -58,7 +58,14 @@ pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, pat
     p.serial += 1
     let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, longest, slot, serial: p.serial }
     if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
-    if slot == .Fit { p.is_working = true }
+    if slot == .Fit {
+        p.is_working = true
+        if photo != p.fit.photo {
+            // The tones of the photo before say nothing about this one.
+            p.histogram = engine.Histogram {}
+            p.bins = bloodyui.HistogramBins {}
+        }
+    }
     p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
 }
 
@@ -67,6 +74,8 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     let old = p.get(slot)
     if serial < old.serial { return false }
     let .Some(sent) = p.sent.get_view(slot) else { return false }
+    // A photo that was passed by.
+    if slot == .Fit && photo != sent.photo { return false }
     let is_last = serial == sent.serial
     let has_area = slot == .Detail || slot == .BeforeDetail || slot == .Closeup
     // Only the last job says which part of the photo its picture is.

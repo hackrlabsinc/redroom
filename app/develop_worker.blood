@@ -18,14 +18,16 @@ priv struct Opened {
 /// Renders until the channel closes.
 pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     let open: Vec<Opened> = []
+    let waiting: Vec<DevelopJob> = []
     loop {
-        let first = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let waiting: Vec<DevelopJob> = [move first]
-        while jobs.develop.try_recv() is .Ok(next) { add_job(mut waiting, move next) }
-        for job in move waiting {
-            // A job that arrived meanwhile may replace this one, but only one that also renders.
-            run_job(mut open, move job, jobs)
+        if waiting.is_empty() {
+            let first = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            waiting.push(move first)
         }
+        // Look again before each job, so that renders of a photo that was passed by drop out.
+        while jobs.develop.try_recv() is .Ok(next) { add_job(mut waiting, move next) }
+        let job = waiting.remove(0) ?? { continue }
+        run_job(mut open, move job, jobs)
     }
 }
 

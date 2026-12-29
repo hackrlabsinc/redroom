@@ -50,3 +50,29 @@ test "no two commands of the module share a shortcut" {
         app.catalog.close()
     }
 }
+
+test "a tool waits until the large picture is of the open photo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-shown")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: dir.join("previews")? } }
+        app.develop.work.photo = 2
+        app.previews.fit = Preview { photo: 1, width: 1200, height: 800, full_width: 6000, full_height: 4000 }
+        assert !app.shows_open_photo()
+        app.previews.fit.photo = 2
+        assert app.shows_open_photo()
+    }
+}
+
+test "a render replaces the older one for the same view, of any photo" {
+    let waiting: Vec<DevelopJob> = []
+    add_job(mut waiting, render_job(1, .Fit, 1))
+    add_job(mut waiting, render_job(1, .Closeup, 2))
+    add_job(mut waiting, render_job(2, .Fit, 3))
+    assert waiting.len() == 2
+    assert waiting[1] is .Render(job) && job.photo == 2
+}
+
+priv fn render_job(photo: u64, slot: Slot, serial: u64) -> DevelopJob {
+    .Render(RenderJob { photo, path: "", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot, serial })
+}

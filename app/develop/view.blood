@@ -84,10 +84,13 @@ pub enum ViewMsg {
     SetReference
 }
 
+/// Whether the large picture is of the open photo. Until then, its thumbnail shows, and tools do
+/// nothing, since they would work with the geometry of the photo before.
+pub fn App.shows_open_photo(app: App) -> bool { app.previews.fit.photo == app.develop.work.photo && app.previews.fit.width > 0 }
+
 pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
-    let fit = app.previews.fit
     bloodyui.ViewerOptions {
-        picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }
+        picture: app.loupe_size(app.develop.work.photo, app.previews.fit)
         device_scale: app.develop.view.device_scale, pad: if app.develop.tool == .Crop { 36.0 } else { 16.0 }
         has_tool: app.develop.takes_pointer(), has_wheel_tool: app.develop.tool == .Heal || app.develop.tool == .Mask
     }
@@ -110,7 +113,7 @@ pub fn App.update_view(mut app: App, msg: ViewMsg, mut cmds: ui.Cmds<Msg>, jobs:
                 let (x, y) = (pointer.x / options.picture.w, pointer.y / options.picture.h)
                 let is_over = pointer.kind != .Leave && x >= 0.0 && y >= 0.0 && x <= 1.0 && y <= 1.0
                 app.develop.view.pointer = if is_over { .Some((x, y)) } else { .None }
-                app.use_tool(pointer, x, y, mut cmds, jobs)?
+                if app.shows_open_photo() { app.use_tool(pointer, x, y, mut cmds, jobs)? } else { app.develop.tools.drag = .None }
             }
         }
         .Reference(event) => { let own = app.reference_options(); app.develop.view.reference.update(event, own) }
@@ -271,13 +274,15 @@ fn navigator_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         let room = ui.Size { w: app.shell.left.size - 32.0, h: (app.shell.left.size - 32.0) * 0.68 }
         let frame = NAVIGATOR_FRAME.frame(mut v, t)
         v.col("photo", ui.Box { h: .Fixed { pt: room.h }, ..frame }) { mut v =>
-            if shown.width == 0 || room.w <= 0.0 { return }
-            let scale = std.num.min(room.w / shown.width.to_f32(), room.h / shown.height.to_f32())
-            let size = ui.Size { w: shown.width.to_f32() * scale, h: shown.height.to_f32() * scale }
+            let picture = if has_trial { ui.Size { w: shown.width.to_f32(), h: shown.height.to_f32() } } else { app.loupe_size(app.develop.work.photo, p.fit) }
+            let images = if has_trial { viewer_images(shown, Preview {}, false) } else { app.loupe_images(app.develop.work.photo, picture, p.fit, Preview {}, false) }
+            if images.is_empty() || room.w <= 0.0 { return }
+            let scale = std.num.min(room.w / picture.w, room.h / picture.h)
+            let size = ui.Size { w: picture.w * scale, h: picture.h * scale }
             v.stack("picture", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
-                v.image("image", size, shown.image)
+                v.image("image", size, images[0].image)
                 v.describe_image("The whole photo")
-                if app.develop.view.viewer.zoom != .Fit && p.fit.full_width > 0 { navigator_part(app, mut v, size) }
+                if app.develop.view.viewer.zoom != .Fit && app.shows_open_photo() { navigator_part(app, mut v, size) }
                 let is_held = app.develop.view.is_navigating
                 v.rect("area", ui.Box { h: .Fill })
                 v.on_input_masked(ui.InputMask.pointer()) { move event =>
@@ -394,12 +399,12 @@ priv fn view_tag(mut v: ui.View<Msg>, t: bloodyui.Theme, label: str) {
 priv fn photo_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, is_before: bool) {
     let p = app.previews
     let is_zoomed = app.develop.view.viewer.zoom != .Fit
-    // The photo that was open before stays until the next one is there.
     let before = viewer_images(p.before, p.before_detail, is_zoomed)
-    let images = if is_before { viewer_images(p.before, p.before_detail, is_zoomed) } else { viewer_images(p.fit, p.detail, is_zoomed) }
     let options = app.viewer_options()
+    let images = app.loupe_images(app.develop.work.photo, options.picture, if is_before { p.before } else { p.fit }, if is_before { p.before_detail } else { p.detail }, is_zoomed)
     bloodyui.image_viewer(mut v, t, key, images, options, app.develop.view.viewer, { mut v, move space =>
         if is_before { view_tag(mut v, t, "Before"); return }
+        if !app.shows_open_photo() { return }
         if app.develop.view.compare is .SplitSide | .SplitTop { split_view(app, mut v, t, before, space) }
         if app.develop.view.compare is .SideBySide | .TopBottom { view_tag(mut v, t, "After") }
         if app.develop.view.has_grid { grid_lines(mut v, space) }
