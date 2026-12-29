@@ -1,0 +1,148 @@
+namespace engine
+
+/// How close two photos are in decibels, as seen by the eye: from the roots of their light.
+priv fn root_psnr(a: Photo, b: Photo, margin: u64) -> f64 {
+    let sum = 0.0f64
+    let count: u64 = 0
+    for y in margin..a.height - margin {
+        for i in (y * a.width + margin) * 3..((y + 1) * a.width - margin) * 3 {
+            let d = (signed_root(a.pixels[i]) - signed_root(b.pixels[i])).to_f64()
+            sum += d * d
+            count += 1
+        }
+    }
+    -10.0 * std.f64.log10(sum / count.to_f64())
+}
+
+/// The mean of each square of two by two pixels.
+priv fn quartered_photo(photo: Photo) -> Photo {
+    let width = photo.width / 2
+    let height = photo.height / 2
+    let pixels: Vec<f32> = []
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3u64 {
+                let at = (2 * y * photo.width + 2 * x) * 3 + c
+                let below = at + photo.width * 3
+                pixels.push(0.25 * (photo.pixels[at] + photo.pixels[at + 3] + photo.pixels[below] + photo.pixels[below + 3]))
+            }
+        }
+    }
+    Photo { width, height, pixels: move pixels }
+}
+
+/// The usual cubic enlargement (Catmull-Rom), to compare with.
+priv fn bicubic_photo(photo: Photo) -> Photo {
+    let near = [-0.0703125f32, 0.8671875, 0.2265625, -0.0234375]
+    let width = photo.width.to_i64()
+    let height = photo.height.to_i64()
+    let pixels: Vec<f32> = []
+    for y in 0..2 * height {
+        for x in 0..2 * width {
+            let step_x: i64 = if x % 2 == 0 { -1 } else { 1 }
+            let step_y: i64 = if y % 2 == 0 { -1 } else { 1 }
+            for c in 0..3i64 {
+                let sum = 0.0f32
+                for i in 0..4i64 {
+                    let row = std.num.clamp(y / 2 + (i - 1) * step_y, 0, height - 1)
+                    for k in 0..4i64 {
+                        let column = std.num.clamp(x / 2 + (k - 1) * step_x, 0, width - 1)
+                        sum += near[i.to_u64()] * near[k.to_u64()] * photo.pixels[((row * width + column) * 3 + c).to_u64()]
+                    }
+                }
+                pixels.push(sum)
+            }
+        }
+    }
+    Photo { width: photo.width * 2, height: photo.height * 2, pixels: move pixels }
+}
+
+test "the noise of a sensor is measured from a photo" {
+    provide { std.tasks.PoolTasks } {
+        let photo = scene_photo(640, 480, Homography.identity(), 1.0)
+        add_noise(mut photo, 0.002, 0.004, 5)
+        for channel in 0..3u64 {
+            let model = measure_noise(photo, channel)
+            for light in [0.1f32, 0.25, 0.5] {
+                let ratio = std.f32.sqrt((model.slope * light + model.base) / (0.002 * light + 0.000016))
+                dbg(ratio)
+                assert ratio > 0.85
+                assert ratio < 1.2
+            }
+        }
+    }
+}
+
+test "enhance removes noise and keeps details" {
+    provide { std.tasks.PoolTasks } {
+        let clean = scene_photo(480, 360, Homography.identity(), 1.0)
+        for shot in [0.0005f32, 0.003] {
+            let noisy = scene_photo(480, 360, Homography.identity(), 1.0)
+            add_noise(mut noisy, shot, 0.003, 8)
+            let before = root_psnr(noisy, clean, 4)
+            let source = Source { photo: move noisy, is_raw: true }
+            let result = enhance(source, 50.0, false)
+            let after = root_psnr(result.photo, clean, 4)
+            // The best that the quick filter of the sliders gets to.
+            let quick = 0.0f64
+            for amount in [20.0f32, 40.0, 60.0, 80.0, 100.0] {
+                let photo = Photo { width: 480, height: 360, pixels: source.photo.pixels.clone() }
+                reduce_noise(mut photo, NoiseReduction { luminance: amount, color: amount }, 1.0)
+                quick = std.f64.maximum(quick, root_psnr(photo, clean, 4))
+            }
+            dbg((before, after, quick))
+            assert after > before + 6.0
+            assert after > quick + 1.0
+            assert result.is_raw
+        }
+    }
+}
+
+test "enhance leaves a photo without noise nearly as it is" {
+    provide { std.tasks.PoolTasks } {
+        let source = Source { photo: scene_photo(320, 240, Homography.identity(), 1.0) }
+        let likeness = root_psnr(enhance(source, 50.0, false).photo, source.photo, 0)
+        dbg(likeness)
+        assert likeness > 45.0
+        assert enhance(source, 0.0, false).photo.pixels == source.photo.pixels
+    }
+}
+
+test "clipped and black areas keep their light" {
+    provide { std.tasks.PoolTasks } {
+        let photo = Photo { width: 200, height: 120, pixels: [if i % 600 < 300 { 0.0f32 } else { 1.0 } for i in 0..200 * 120 * 3u64] }
+        let result = enhance(Source { photo: move photo }, 100.0, false).photo
+        for i in 0..result.pixels.len() {
+            let wanted: f32 = if i % 600 < 300 { 0.0 } else { 1.0 }
+            assert std.f32.abs(result.pixels[i] - wanted) < 0.004
+        }
+    }
+}
+
+test "a doubled photo is closer to the scene than a cubic enlargement" {
+    provide { std.tasks.PoolTasks } {
+        for angle in [0.0f64, 0.35] {
+            let (sin, cos) = std.f64.sin_cos(angle)
+            let truth = scene_photo(480, 360, Homography { m: [cos, -sin, 0.0, sin, cos, 0.0, 0.0, 0.0, 1.0] }, 1.0)
+            let small = quartered_photo(truth)
+            let cubic = root_psnr(bicubic_photo(small), truth, 8)
+            let result = enhance(Source { photo: move small }, 0.0, true).photo
+            let ours = root_psnr(result, truth, 8)
+            dbg((angle, ours, cubic))
+            assert result.width == 480
+            assert result.height == 360
+            assert ours > cubic + 0.3
+        }
+    }
+}
+
+test "very small photos can be enhanced" {
+    provide { std.tasks.PoolTasks } {
+        for side in [1u64, 2, 9, 33] {
+            let photo = Photo { width: side, height: side + 1, pixels: Vec.filled(side * (side + 1) * 3, 0.25) }
+            let result = enhance(Source { photo: move photo }, 70.0, true).photo
+            assert result.width == 2 * side
+            for v in result.pixels { assert std.f32.abs(v - 0.25) < 0.001 }
+        }
+    }
+}

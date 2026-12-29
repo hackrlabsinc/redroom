@@ -7,7 +7,7 @@ pub enum Tool { None, Crop, Heal, RedEye, Mask }
 
 /// The menu that is open. Only one can be.
 @derive(Copy, Eq, Show)
-pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh }
+pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom }
 
 pub struct DevelopState {
     pub work: Working = Working {}
@@ -20,6 +20,8 @@ pub struct DevelopState {
     /// The part of the settings that the mixer and the grading panel show.
     pub mixer_tab: u64 = 0
     pub grading_tab: u64 = 0
+    pub view: ViewState = ViewState {}
+    pub histogram: HistogramState = HistogramState {}
     pub past: Past = Past {}
     pub trial: Option<Origin> = .None
     pub applied: Option<AppliedPreset> = .None
@@ -81,6 +83,8 @@ pub enum DevelopMsg {
     OpenDialog(DevelopDialog)
     ConfirmDialog
     Form(FormMsg)
+    View(ViewMsg)
+    Histogram(HistogramMsg)
 }
 
 /// Settings that are on or off.
@@ -146,21 +150,13 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
         .OpenDialog(dialog) => app.open_develop_dialog(dialog, mut cmds)?
         .ConfirmDialog => app.confirm_develop_dialog(mut cmds)?
         .Form(msg) => app.update_form(move msg)
+        .View(msg) => app.update_view(msg)
+        .Histogram(msg) => app.update_histogram(msg, mut cmds)?
     }
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     try { app.load_develop()?; app.load_past()? } catch { e => app.previews.error = e.message() }
-    let work = app.develop.work
-    if work.photo == 0 { return }
-    let path = app.catalog.photo_path(work.photo)
-    let longest = if app.catalog.photo(work.photo) is .Some(photo) { std.num.max(photo.metadata.width, photo.metadata.height) } else { 0 }
-    let options = engine.RenderOptions { width: 1200, height: 900, is_draft: work.is_live }
-    app.previews.request(jobs, .Fit, work.photo, path, work.now, options, longest)
+    if app.develop.work.photo != 0 { app.request_views(mut window, jobs) }
 }
-
-/// The bar below the center.
-pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

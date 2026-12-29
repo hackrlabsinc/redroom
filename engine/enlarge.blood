@@ -1,0 +1,176 @@
+/// Doubles the size of a photo and keeps its edges sharp.
+///
+/// New pixels are mixed from those along the edge that they are on rather than across it, which
+/// avoids stairs. Then the result is corrected until it has the light of the original again when it
+/// is reduced, which brings back sharpness.
+namespace engine
+
+/// How the light changes around a pixel: the direction across edges, and how clearly there is one.
+@derive(Copy)
+struct EdgeDirection { x: f32, y: f32, clarity: f32 }
+
+@inline
+priv fn gray_at(values: [f32], at: u64) -> f32 { 0.2627 * values[at * 3] + 0.678 * values[at * 3 + 1] + 0.0593 * values[at * 3 + 2] }
+
+/// The mean around each pixel of its slopes multiplied: x by x, x by y, or y by y.
+priv fn slope_products(roots: Photo, index: u64) -> Plane needs { std.tasks.Tasks } {
+    let width = roots.width
+    let height = roots.height
+    let values: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { y, mut out =>
+        let up = std.num.max(y, 1) - 1
+        let down = std.num.min(y + 1, height - 1)
+        for x in 0..width {
+            let left = std.num.max(x, 1) - 1
+            let right = std.num.min(x + 1, width - 1)
+            let gx = gray_at(roots.pixels, y * width + right) - gray_at(roots.pixels, y * width + left)
+            let gy = gray_at(roots.pixels, down * width + x) - gray_at(roots.pixels, up * width + x)
+            out[x] = if index == 0 { gx * gx } else if index == 1 { gx * gy } else { gy * gy }
+        }
+    }
+    gaussian_blurred(Plane { width, height, values: move values }, 1.0)
+}
+
+/// Finds the direction of the edge at each pixel, from the slopes around it.
+priv fn edge_directions(roots: Photo) -> Vec<EdgeDirection> needs { std.tasks.Tasks } {
+    let width = roots.width
+    let height = roots.height
+    let xx = slope_products(roots, 0)
+    let xy = slope_products(roots, 1)
+    let yy = slope_products(roots, 2)
+    let directions: Vec<EdgeDirection> = Vec.filled(width * height, EdgeDirection { x: 1.0, y: 0.0, clarity: 0.0 })
+    std.tasks.par_for_chunks_mut(mut directions.view_of_mut(), width) { row, mut out =>
+        for x in 0..width {
+            let at = row * width + x
+            let a = xx.values[at]
+            let b = xy.values[at]
+            let c = yy.values[at]
+            let spread = std.f32.sqrt((a - c) * (a - c) + 4.0 * b * b)
+            let strongest = 0.5 * (a + c + spread)
+            // The vector that the matrix of products only stretches.
+            let vx = if a > c { strongest - c } else { b }
+            let vy = if a > c { b } else { strongest - a }
+            let size = std.f32.sqrt(vx * vx + vy * vy)
+            if size < 1e-9 { continue }
+            // Slopes as weak as noise have no direction.
+            let clarity = spread / (a + c + 2e-5)
+            out[x] = EdgeDirection { x: vx / size, y: vy / size, clarity: clarity * clarity }
+        }
+    }
+    move directions
+}
+
+/// Weights by the squared distance, from 0 to 9 in steps of a 64th: Lanczos's window with 3 lobes.
+priv fn lanczos_table() -> Vec<f32> {
+    let table: Vec<f32> = []
+    for i in 0..9 * 64 + 2u64 {
+        let d = std.f64.sqrt(i.to_f64() / 64.0)
+        let weight = if d < 1e-6 { 1.0 } else if d >= 3.0 { 0.0 } else {
+            let a = 3.14159265359 * d
+            3.0 * std.f64.sin(a) * std.f64.sin(a / 3.0) / (a * a)
+        }
+        table.push(weight.to_f32())
+    }
+    move table
+}
+
+priv fn doubled_photo(photo: Photo) -> Photo needs { std.tasks.Tasks } {
+    let width = photo.width
+    let height = photo.height
+    let roots: Vec<f32> = photo.pixels.clone()
+    std.tasks.par_for_chunks_mut(mut roots.view_of_mut(), width * 3) { _, mut out => for x in 0..width * 3 { out[x] = signed_root(out[x]) } }
+    let rooted_photo = Photo { width, height, pixels: move roots }
+    let directions = edge_directions(rooted_photo)
+    let table = lanczos_table()
+    let pixels: Vec<f32> = Vec.filled(width * height * 12, 0.0)
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 6) { y, mut out =>
+        for x in 0..width * 2 {
+            let color = doubled_pixel(rooted_photo, directions, table, x, y)
+            for c in 0..3u64 { out[x * 3 + c] = if color[c] < 0.0 { -color[c] * color[c] } else { color[c] * color[c] } }
+        }
+    }
+    let large = Photo { width: width * 2, height: height * 2, pixels: move pixels }
+    for _ in 0..3u64 { match_original(mut large, photo) }
+    move large
+}
+
+/// One pixel of the doubled photo, as the root of its light.
+@inline
+priv fn doubled_pixel(roots: Photo, directions: [EdgeDirection], table: [f32], x: u64, y: u64) -> [f32; 3] {
+    let width = roots.width.to_i64()
+    let height = roots.height.to_i64()
+    let near_x = (x / 2).to_i64()
+    let near_y = (y / 2).to_i64()
+    let e = directions[(near_y * width + near_x).to_u64()]
+    // The new pixel is a quarter of a pixel away from the middle of the old one.
+    let shift_x: f32 = if x % 2 == 0 { -0.25 } else { 0.25 }
+    let shift_y: f32 = if y % 2 == 0 { -0.25 } else { 0.25 }
+    let along = 1.0 - 0.55 * e.clarity
+    let sum = [0.0f32; 3]
+    let total = 0.0f32
+    let low = [std.f32.INFINITY; 3]
+    let high = [-std.f32.INFINITY; 3]
+    for dy in -3..4i64 {
+        let row = std.num.clamp(near_y + dy, 0, height - 1)
+        for dx in -3..4i64 {
+            let ox = dx.to_f32() - shift_x
+            let oy = dy.to_f32() - shift_y
+            let across = ox * e.x + oy * e.y
+            let beside = (oy * e.x - ox * e.y) * along
+            let squared = across * across + beside * beside
+            if squared >= 9.0 { continue }
+            let place = squared * 64.0
+            let i = place.to_u64()
+            let part = place - i.to_f32()
+            let weight = table[i] * (1.0 - part) + table[i + 1] * part
+            let at = ((row * width + std.num.clamp(near_x + dx, 0, width - 1)) * 3).to_u64()
+            total += weight
+            let is_next = dx * dx <= 1 && dy * dy <= 1
+            for c in 0..3u64 {
+                let v = roots.pixels[at + c]
+                sum[c] += weight * v
+                if is_next {
+                    low[c] = std.f32.minimum(low[c], v)
+                    high[c] = std.f32.maximum(high[c], v)
+                }
+            }
+        }
+    }
+    for c in 0..3u64 {
+        // Rings around edges would go beyond what is there. A little beyond is a fine line.
+        let slack = 0.1 * (high[c] - low[c])
+        sum[c] = std.f32.minimum(std.f32.maximum(sum[c] / total, low[c] - slack), high[c] + slack)
+    }
+    sum
+}
+
+/// Moves each pixel towards having the light of the original where four of them cover one of its.
+priv fn match_original(mut large: Photo, original: Photo) needs { std.tasks.Tasks } {
+    let width = original.width
+    let height = original.height
+    let missing: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut missing.view_of_mut(), width * 3) { y, mut out =>
+        let upper = large.pixels[2 * y * width * 6..(2 * y + 1) * width * 6]
+        let lower = large.pixels[(2 * y + 1) * width * 6..(2 * y + 2) * width * 6]
+        let wanted = original.pixels[y * width * 3..(y + 1) * width * 3]
+        for x in 0..width {
+            for c in 0..3u64 {
+                let sum = upper[x * 6 + c] + upper[x * 6 + 3 + c] + lower[x * 6 + c] + lower[x * 6 + 3 + c]
+                out[x * 3 + c] = wanted[x * 3 + c] - 0.25 * sum
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut large.pixels.view_of_mut(), width * 6) { y, mut out =>
+        let near = y / 2
+        let far = if y % 2 == 0 { std.num.max(near, 1) - 1 } else { std.num.min(near + 1, height - 1) }
+        let one = missing[near * width * 3..(near + 1) * width * 3]
+        let two = missing[far * width * 3..(far + 1) * width * 3]
+        for x in 0..width * 2 {
+            let middle = x / 2
+            let side = if x % 2 == 0 { std.num.max(middle, 1) - 1 } else { std.num.min(middle + 1, width - 1) }
+            for c in 0..3u64 {
+                out[x * 3 + c] += 0.5625 * one[middle * 3 + c] + 0.1875 * (one[side * 3 + c] + two[middle * 3 + c]) + 0.0625 * two[side * 3 + c]
+            }
+        }
+    }
+}

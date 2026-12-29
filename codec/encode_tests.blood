@@ -1,0 +1,92 @@
+namespace codec
+
+/// The sample picture in 8 bits, or in 16.
+priv fn sample_to_encode(is_deep: bool) -> Picture {
+    let picture = sample_picture(40, 24)
+    let words: Vec<u16> = []
+    if is_deep { for i in 0..40 * 24u64 { for c in 0..3u64 { words.push(picture.pixels[i * 4 + c].to_u16() * 257) } } }
+    Picture { width: 40, height: 24, pixels: move picture.pixels, pixels_16: move words }
+}
+
+priv fn metadata_of(d: [u8]) -> Metadata needs { Native } {
+    let m = Metadata {}
+    if kind_of(d) == .Tiff { read_iptc(read_exif(d, mut m).iptc, mut m) } else { apply_parts(parts_of(d, kind_of(d)), mut m) }
+    m
+}
+
+priv const TESTED_FORMATS: [FileFormat; 3] = [.Jpeg, .Png, .Tiff]
+
+test "encoded files read back with the same light and metadata" {
+    provide { std.tasks.PoolTasks, Native } {
+        for format in TESTED_FORMATS {
+            for is_deep in [false, true] {
+                let options = EncodeOptions { format, quality: 98, is_16_bit: is_deep, metadata: Metadata { city: "Oslo", ..sample_metadata() } }
+                let file = encode(sample_to_encode(is_deep), options)?
+                let .Some(photo) = decoded(file) else { fail image.Error.Malformed }
+                assert photo.width == 40 && photo.height == 24
+                assert_is_sample(photo, if format == .Jpeg { 0.03 } else { 0.004 })
+                let m = metadata_of(file)
+                assert format == .Png || m.city == "Oslo"
+                assert m.model == "D810" && m.captured == 1431546595 && m.has_location && m.caption == "Überall"
+            }
+        }
+    }
+}
+
+test "every color space comes back as itself" {
+    provide { std.tasks.PoolTasks, Native } {
+        let spaces: [engine.ColorSpace; 5] = [.Srgb, .DisplayP3, .AdobeRgb, .ProPhoto, .Rec2020]
+        for format in TESTED_FORMATS {
+            for space in spaces {
+                let pixels: Vec<u8> = []
+                for _ in 0..64u64 { pixels.push_bytes([200, 100, 50, 255]) }
+                let file = encode(Picture { width: 8, height: 8, pixels: move pixels }, EncodeOptions { format, space, quality: 100 })?
+                let .Some(photo) = decoded(file) else { fail image.Error.Malformed }
+                let expected = space_to_photo(space).apply([space_decode(space, 200.0 / 255.0), space_decode(space, 100.0 / 255.0), space_decode(space, 50.0 / 255.0)])
+                for c in 0..3u64 { assert std.f64.abs(photo.pixels[c].to_f64() - expected[c]) < 0.01 }
+            }
+        }
+    }
+}
+
+test "metadata choices leave out what they say" {
+    provide { std.tasks.PoolTasks, Native } {
+        for format in TESTED_FORMATS {
+            let options = EncodeOptions { format, metadata: Metadata { city: "Oslo", ..sample_metadata() }, removes_location: true }
+            let m = metadata_of(encode(sample_to_encode(false), options)?)
+            assert !m.has_location && m.city == "" && m.model == "D810"
+            options.choice = .AllButCamera
+            m = metadata_of(encode(sample_to_encode(false), options)?)
+            assert m.model == "" && m.iso == 0 && m.caption == "Überall"
+            options.choice = .Copyright
+            m = metadata_of(encode(sample_to_encode(false), options)?)
+            assert m.copyright == "© Jo" && m.creator == "" && m.captured == 0
+            options.choice = .None
+            assert metadata_of(encode(sample_to_encode(false), options)?) == Metadata { width: m.width, height: m.height, ..Metadata {} }
+        }
+    }
+}
+
+test "JPEGs stay under their limit" {
+    provide { std.tasks.PoolTasks, Native } {
+        let pixels: Vec<u8> = []
+        let seed: u32 = 1
+        for _ in 0..200 * 200u64 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            pixels.push_bytes([(seed >> 24).to_u8(), (seed >> 16 & 255).to_u8(), 90, 255])
+        }
+        let picture = Picture { width: 200, height: 200, pixels: move pixels }
+        let whole = encode(picture, EncodeOptions { quality: 100 })?
+        for limit in [40_000u64, 20_000, 12_000] {
+            let file = encode(picture, EncodeOptions { quality: 100, max_bytes: limit })?
+            assert file.len() <= limit && file.len() > limit * 3 / 4 && whole.len() > limit
+        }
+    }
+}
+
+test "pictures without enough pixels are refused" {
+    provide { std.tasks.PoolTasks, Native } {
+        assert encode_picture(Picture { width: 9, height: 9, pixels: [1, 2, 3] }, EncodeOptions {}) is .None
+        assert encode_picture(Picture { width: 0, height: 9 }, EncodeOptions {}) is .None
+    }
+}

@@ -1,0 +1,444 @@
+/// The photo in the middle: zoom, comparisons, warnings and the lines over it.
+namespace redroom
+
+/// How the photo shows next to how it was.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Compare {
+    Off
+    /// Only the photo as it was.
+    Before
+    SideBySide
+    TopBottom
+    /// One picture, whose left or top part is as it was.
+    SplitSide
+    SplitTop
+    /// Another photo on the left.
+    Reference
+}
+
+pub const COMPARES: [Compare; 7] = [.Off, .Before, .SideBySide, .SplitSide, .TopBottom, .SplitTop, .Reference]
+
+pub fn Compare.title(compare: Compare) -> str {
+    match compare {
+        .Off => "After"
+        .Before => "Before"
+        .SideBySide => "Side by side"
+        .TopBottom => "Top and bottom"
+        .SplitSide => "Split, left and right"
+        .SplitTop => "Split, top and bottom"
+        .Reference => "Reference photo"
+    }
+}
+
+/// Pixels of the screen for each pixel of the photo, for the menu.
+pub const ZOOMS: [f32; 9] = [0.25, 0.3333, 0.5, 0.6667, 1.0, 2.0, 3.0, 4.0, 8.0]
+
+pub struct ViewState {
+    pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    /// Of the reference photo, which has a size of its own.
+    pub reference: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub reference_photo: u64 = 0
+    pub compare: Compare = .Off
+    /// Where a split comparison changes, from 0 to 1 across the photo.
+    pub split: f32 = 0.5
+    is_split_held: bool = false
+    /// Marks what is black or white without detail.
+    pub warns_about_shadows: bool = false
+    pub warns_about_highlights: bool = false
+    pub proof: Option<engine.Proof> = .None
+    pub has_grid: bool = false
+    /// The pointer over the photo, from 0 to 1 across it.
+    pub pointer: Option<(f32, f32)> = .None
+    device_scale: f32 = 1.0
+    /// The most pixels that the whole photo takes on the screen.
+    fit_width: u64 = 1600
+    fit_height: u64 = 1200
+}
+
+pub enum ViewMsg {
+    Viewer(bloodyui.ViewerEvent)
+    Reference(bloodyui.ViewerEvent)
+    Zoom(bloodyui.ViewerZoom)
+    /// Between all of the photo and its pixels.
+    ToggleZoom
+    ZoomBy(f32)
+    Compare(Compare)
+    /// Shows the comparison, or goes back to only the photo if it shows already.
+    ToggleCompare(Compare)
+    HoldSplit(bool)
+    Split(f32)
+    ToggleWarnings
+    ToggleShadowWarning
+    ToggleHighlightWarning
+    ToggleGrid
+    ToggleProof
+    ProofSpace(engine.ColorSpace)
+    ToggleGamutWarning
+    TogglePaper
+    /// Uses the open photo as the reference.
+    SetReference
+}
+
+pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
+    let fit = app.previews.fit
+    bloodyui.ViewerOptions {
+        picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }
+        device_scale: app.develop.view.device_scale, pad: 16.0
+    }
+}
+
+priv fn App.reference_options(app: App) -> bloodyui.ViewerOptions {
+    let shown = app.previews.before
+    bloodyui.ViewerOptions {
+        label: "Reference photo", picture: ui.Size { w: shown.full_width.to_f32(), h: shown.full_height.to_f32() }
+        device_scale: app.develop.view.device_scale, pad: 16.0
+    }
+}
+
+pub fn App.update_view(mut app: App, msg: ViewMsg) {
+    let options = app.viewer_options()
+    match msg {
+        .Viewer(event) => {
+            app.develop.view.viewer.update(event, options)
+            if event is .Pointer(pointer) {
+                let (x, y) = (pointer.x / options.picture.w, pointer.y / options.picture.h)
+                let is_over = pointer.kind != .Leave && x >= 0.0 && y >= 0.0 && x <= 1.0 && y <= 1.0
+                app.develop.view.pointer = if is_over { .Some((x, y)) } else { .None }
+            }
+        }
+        .Reference(event) => { let own = app.reference_options(); app.develop.view.reference.update(event, own) }
+        .Zoom(zoom) => app.develop.view.viewer.set_zoom(zoom)
+        .ToggleZoom => {
+            let is_fit = app.develop.view.viewer.zoom == .Fit
+            if is_fit && app.develop.view.pointer is .Some(at) { app.develop.view.viewer.show(at.0 * options.picture.w, at.1 * options.picture.h) }
+            app.develop.view.viewer.set_zoom(if is_fit { .Ratio(1.0) } else { .Fit })
+        }
+        .ZoomBy(factor) => app.develop.view.viewer.zoom_by(factor, options)
+        .Compare(compare) => { app.develop.menu = .None; app.set_compare(compare) }
+        .ToggleCompare(compare) => app.set_compare(if app.develop.view.compare == compare { .Off } else { compare })
+        .HoldSplit(is_held) => app.develop.view.is_split_held = is_held
+        .Split(share) => app.develop.view.split = std.num.clamp(share, 0.0, 1.0)
+        .ToggleWarnings => {
+            let is_on = app.develop.view.warns_about_shadows && app.develop.view.warns_about_highlights
+            app.develop.view.warns_about_shadows = !is_on
+            app.develop.view.warns_about_highlights = !is_on
+        }
+        .ToggleShadowWarning => app.develop.view.warns_about_shadows = !app.develop.view.warns_about_shadows
+        .ToggleHighlightWarning => app.develop.view.warns_about_highlights = !app.develop.view.warns_about_highlights
+        .ToggleGrid => app.develop.view.has_grid = !app.develop.view.has_grid
+        .ToggleProof => app.develop.view.proof = if app.develop.view.proof is .Some(_) { .None } else { .Some(engine.Proof {}) }
+        .ProofSpace(space) => {
+            app.develop.menu = .None
+            if app.develop.view.proof is .Some(proof) { app.develop.view.proof = .Some(engine.Proof { space, ..proof }) }
+        }
+        .ToggleGamutWarning => if app.develop.view.proof is .Some(proof) {
+            app.develop.view.proof = .Some(engine.Proof { warns_about_gamut: !proof.warns_about_gamut, ..proof })
+        }
+        .TogglePaper => if app.develop.view.proof is .Some(proof) {
+            app.develop.view.proof = .Some(engine.Proof { simulates_paper: !proof.simulates_paper, ..proof })
+        }
+        .SetReference => { app.develop.view.reference_photo = app.develop.work.photo; app.set_compare(.Reference) }
+    }
+}
+
+priv fn App.set_compare(mut app: App, compare: Compare) {
+    app.develop.view.compare = compare
+    if compare == .Reference && app.develop.view.reference_photo == 0 { app.develop.view.reference_photo = app.develop.previous }
+}
+
+/// The settings that the comparison shows. Its shape stays that of the photo, so that both line up.
+fn before_settings(now: engine.Settings, is_raw: bool) -> engine.Settings {
+    let before = engine.Settings.initial(is_raw)
+    before.crop = now.crop
+    before.lens = now.lens.clone()
+    before.transform = now.transform.clone()
+    before.panels.lens = now.panels.lens
+    before.panels.transform = now.panels.transform
+    before
+}
+
+/// Asks for all pictures that the center needs.
+pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Fs } {
+    let scale = bloodyui.pixels_per_point(window)
+    app.develop.view.device_scale = scale
+    let work = app.develop.work
+    let photo = work.photo
+    if app.develop.view.viewer.zoom == .Fit {
+        let rect = app.develop.view.viewer.screen_rect()
+        if rect.w >= 1.0 && rect.h >= 1.0 {
+            app.develop.view.fit_width = std.f32.ceil(rect.w * scale).to_u64()
+            app.develop.view.fit_height = std.f32.ceil(rect.h * scale).to_u64()
+        }
+    }
+    let path = app.catalog.photo_path(photo)
+    let longest = app.longest_side(photo)
+    let whole = engine.RenderOptions {
+        width: app.develop.view.fit_width, height: app.develop.view.fit_height, is_draft: work.is_live
+        warns_about_shadows: app.develop.view.warns_about_shadows, warns_about_highlights: app.develop.view.warns_about_highlights, proof: app.develop.view.proof
+    }
+    let has_after = app.develop.view.compare != .Before
+    let settings = work.now
+    let tile = tile_options(app.previews.fit, photo, app.develop.view.viewer.visible_part(), app.develop.view.viewer.ratio(), whole)
+    // The part in view goes first. While someone drags, nothing outside of it is worth the time.
+    if tile is .Some(options) && has_after { app.previews.request(jobs, .Detail, photo, path, settings, options, longest) }
+    if tile is .None || !work.is_live || !has_after { app.previews.request(jobs, .Fit, photo, path, settings, whole, longest) }
+    match app.develop.view.compare {
+        .Off => ()
+        .Reference => {
+            let other = app.develop.view.reference_photo
+            if app.catalog.photo(other) is .None { return }
+            let saved = app.settings_of(other)
+            app.previews.request(jobs, .Before, other, app.catalog.photo_path(other), saved, engine.RenderOptions { is_draft: false, ..whole }, app.longest_side(other))
+        }
+        _ => {
+            let before = before_settings(work.now, work.facts.is_raw)
+            let plain = engine.RenderOptions { is_draft: false, ..whole }
+            app.previews.request(jobs, .Before, photo, path, before, plain, longest)
+            if tile is .Some(options) { app.previews.request(jobs, .BeforeDetail, photo, path, before, engine.RenderOptions { is_draft: false, ..options }, longest) }
+        }
+    }
+}
+
+priv fn App.longest_side(app: App, id: u64) -> u64 {
+    if app.catalog.photo(id) is .Some(photo) { std.num.max(photo.metadata.width, photo.metadata.height) } else { 0 }
+}
+
+/// Tiles start and end at multiples of this, so that a small move doesn't need another one.
+priv const TILE_STEP: u64 = 256
+
+/// What to render for the part in view, or `None` while the picture of the whole photo is sharp
+/// enough. `ratio` is how many pixels of the screen one of the photo takes.
+fn tile_options(fit: Preview, photo: u64, part: ui.Rect, ratio: f32, whole: engine.RenderOptions) -> Option<engine.RenderOptions> {
+    if fit.photo != photo || fit.full_width == 0 || part.w < 1.0 || part.h < 1.0 { return .None }
+    let share = std.num.min(ratio, 1.0)
+    let width = std.f32.round(fit.full_width.to_f32() * share).to_u64()
+    let height = std.f32.round(fit.full_height.to_f32() * share).to_u64()
+    if width <= whole.width + 2 && height <= whole.height + 2 { return .None }
+    let (x, across) = tile_span(part.x * share, part.w * share, width)
+    let (y, down) = tile_span(part.y * share, part.h * share, height)
+    .Some(engine.RenderOptions { width, height, area: engine.Region { x, y, width: across, height: down }, ..whole })
+}
+
+/// The start and length of a tile that covers `length` from `start`, within `all`.
+priv fn tile_span(start: f32, length: f32, all: u64) -> (u64, u64) {
+    let first = std.num.max(start, 0.0).to_u64() / TILE_STEP * TILE_STEP
+    let last = (std.f32.ceil(start + length).to_u64() + TILE_STEP - 1) / TILE_STEP * TILE_STEP
+    (first, std.num.min(last, all) - std.num.min(first, all))
+}
+
+/// The pictures to draw, with the sharp part on top.
+priv fn viewer_images(whole: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
+    let images: Vec<bloodyui.ViewerImage> = []
+    if whole.width == 0 { return images }
+    let (w, h) = (whole.full_width.to_f32(), whole.full_height.to_f32())
+    images.push(bloodyui.ViewerImage { image: whole.image, area: ui.Rect { x: 0.0, y: 0.0, w, h } })
+    let is_same = detail.photo == whole.photo && detail.full_width == whole.full_width && detail.full_height == whole.full_height
+    if is_zoomed && is_same && detail.width > 0 {
+        let unit = w / detail.width.to_f32()
+        let a = detail.area
+        let area = ui.Rect { x: a.x.to_f32() * unit, y: a.y.to_f32() * unit, w: a.width.to_f32() * unit, h: a.height.to_f32() * unit }
+        images.push(bloodyui.ViewerImage { image: detail.image, area })
+    }
+    images
+}
+
+priv const VIEW_PAIR: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const VIEW_NOTE: bloodyui.Class = bloodyui.css("w-full h-full items-center justify-center")
+priv const VIEW_NOTE_TEXT: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
+priv const VIEW_TAG: bloodyui.Class = bloodyui.css("w-fit h-6 px-2 items-center rounded-md text-xs bg-background/80 text-foreground")
+priv const VIEW_TAG_PLACE: bloodyui.Class = bloodyui.css("w-full h-full p-3 items-start justify-end")
+
+pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    view_keys(app, mut v)
+    if app.develop.work.photo == 0 { return view_note(mut v, t, "No photo selected") }
+    if !app.previews.error.is_empty() { return view_note(mut v, t, app.previews.error) }
+    let views = VIEW_PAIR.frame(mut v, t)
+    match app.develop.view.compare {
+        .Off | .SplitSide | .SplitTop => photo_view(app, mut v, t, "photo", false)
+        .Before => photo_view(app, mut v, t, "photo", true)
+        .SideBySide => v.row("views", views) { mut v =>
+            photo_view(app, mut v, t, "before", true)
+            photo_view(app, mut v, t, "photo", false)
+        }
+        .TopBottom => v.col("views", views) { mut v =>
+            photo_view(app, mut v, t, "before", true)
+            photo_view(app, mut v, t, "photo", false)
+        }
+        .Reference => v.row("views", views) { mut v =>
+            reference_view(app, mut v, t)
+            photo_view(app, mut v, t, "photo", false)
+        }
+    }
+}
+
+priv fn view_note(mut v: ui.View<Msg>, t: bloodyui.Theme, message: str) {
+    let frame = VIEW_NOTE.frame(mut v, t)
+    v.col("note", frame) { mut v => bloodyui.text(mut v, t, "message", message, VIEW_NOTE_TEXT) }
+}
+
+/// The name of a view in its lower corner.
+priv fn view_tag(mut v: ui.View<Msg>, t: bloodyui.Theme, label: str) {
+    let place = VIEW_TAG_PLACE.frame(mut v, t)
+    let frame = VIEW_TAG.frame(mut v, t)
+    v.col("tag", place) { mut v => v.row("tag", frame) { mut v => bloodyui.text(mut v, t, "label", label, VIEW_TAG) } }
+}
+
+priv fn photo_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, is_before: bool) {
+    let p = app.previews
+    let is_zoomed = app.develop.view.viewer.zoom != .Fit
+    // The photo that was open before stays until the next one is there.
+    let before = viewer_images(p.before, p.before_detail, is_zoomed)
+    let images = if is_before { viewer_images(p.before, p.before_detail, is_zoomed) } else { viewer_images(p.fit, p.detail, is_zoomed) }
+    let options = app.viewer_options()
+    bloodyui.image_viewer(mut v, t, key, images, options, app.develop.view.viewer, { mut v, move space =>
+        if is_before { view_tag(mut v, t, "Before"); return }
+        if app.develop.view.compare is .SplitSide | .SplitTop { split_view(app, mut v, t, before, space) }
+        if app.develop.view.compare is .SideBySide | .TopBottom { view_tag(mut v, t, "After") }
+        if app.develop.view.has_grid { grid_lines(mut v, space) }
+    }, { event => .Develop(.View(.Viewer(event))) })
+}
+
+priv fn reference_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.develop.view.reference_photo == 0 { return view_note(mut v, t, "Pick a photo and choose Set as reference") }
+    let images = viewer_images(app.previews.before, Preview {}, false)
+    bloodyui.image_viewer(mut v, t, "reference", images, app.reference_options(), app.develop.view.reference, { mut v, move _space => view_tag(mut v, t, "Reference") }, { event =>
+        .Develop(.View(.Reference(event)))
+    })
+}
+
+/// Draws an image at `rect` of the stack it is in, which it may stick out of.
+fn placed_image(mut v: ui.View<Msg>, index: u64, rect: ui.Rect, image: ui.ImageId) {
+    let (right, bottom) = (std.num.max(rect.x + rect.w, 0.0), std.num.max(rect.y + rect.h, 0.0))
+    v.col_ix(index, ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: bottom }, align: .End, justify: .End }) { mut v => v.image("image", ui.Size { w: rect.w, h: rect.h }, image) }
+}
+
+/// How wide the line between both parts is to grab.
+priv const SPLIT_GRIP: f32 = 12.0
+
+/// The part of the photo as it was, over the photo, with a line to drag.
+priv fn split_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, before: [bloodyui.ViewerImage], space: bloodyui.ViewerSpace) {
+    let is_side = app.develop.view.compare == .SplitSide
+    let share = app.develop.view.split
+    let at = if is_side { space.rect.x + space.rect.w * share } else { space.rect.y + space.rect.h * share }
+    let clip = v.style(ui.Style { clip_children: true })
+    let length = std.num.max(at, 0.0)
+    let part = if is_side { ui.Box { style: clip, w: .Fixed { pt: length }, h: .Fill } } else { ui.Box { style: clip, w: .Fill, h: .Fixed { pt: length } } }
+    v.stack("before", part) { mut v =>
+        for i in 0..before.len() {
+            let corner = space.to_view(before[i].area.x, before[i].area.y)
+            placed_image(mut v, i, ui.Rect { x: corner.x, y: corner.y, w: before[i].area.w * space.scale, h: before[i].area.h * space.scale }, before[i].image)
+        }
+    }
+    let line = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.9), width: 1.5 }
+    v.canvas("line", space.size) { mut c, _ =>
+        if is_side { c.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, space.size.h), line) } else { c.line(ui.canvas.Pt.new(0.0, at), ui.canvas.Pt.new(space.size.w, at), line) }
+    }
+    let photo = app.develop.view.viewer.screen_rect()
+    let start = std.num.max(at - SPLIT_GRIP * 0.5, 0.0)
+    let place = if is_side { ui.Box { w: .Fixed { pt: start + SPLIT_GRIP }, h: .Fill, align: .End } } else { ui.Box { w: .Fill, h: .Fixed { pt: start + SPLIT_GRIP }, justify: .End } }
+    let grip = if is_side { ui.Box { w: .Fixed { pt: SPLIT_GRIP }, h: .Fill } } else { ui.Box { w: .Fill, h: .Fixed { pt: SPLIT_GRIP } } }
+    v.col("place", place) { mut v =>
+        v.rect("grip", grip)
+        v.on_input_masked(ui.InputMask.pointer()) { move event =>
+            match event.kind {
+                .Down { button: .Left, .. } => .Send(.Develop(.View(.HoldSplit(true))))
+                .Up { .. } | .Cancel => .Send(.Develop(.View(.HoldSplit(false))))
+                .Move => if app.develop.view.is_split_held {
+                    let share = if is_side { (event.rect.x + event.x - photo.x) / photo.w } else { (event.rect.y + event.y - photo.y) / photo.h }
+                    .Send(.Develop(.View(.Split(share))))
+                } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_label("Move the split")
+    }
+}
+
+/// Lines over the photo to line things up with.
+priv fn grid_lines(mut v: ui.View<Msg>, space: bloodyui.ViewerSpace) {
+    let r = space.rect
+    let step = std.num.max(r.w, r.h) / 12.0
+    if step < 4.0 { return }
+    let line = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.35), width: 1.0 }
+    v.canvas("grid", space.size) { mut c, _ =>
+        c.set_clip(r)
+        for i in 0..13 {
+            let off = i.to_f32() * step
+            if off <= r.w { c.line(ui.canvas.Pt.new(r.x + off, r.y), ui.canvas.Pt.new(r.x + off, r.y + r.h), line) }
+            if off <= r.h { c.line(ui.canvas.Pt.new(r.x, r.y + off), ui.canvas.Pt.new(r.x + r.w, r.y + off), line) }
+        }
+    }
+}
+
+priv const VIEW_BAR_GROUP: bloodyui.Class = bloodyui.css("w-fit gap-1 items-center")
+priv const VIEW_BAR_SPACE: bloodyui.Class = bloodyui.css("w-full")
+priv const VIEW_BAR_MENU: bloodyui.Class = bloodyui.css("w-[190px]")
+priv const VIEW_BAR_SMALL_MENU: bloodyui.Class = bloodyui.css("w-[110px]")
+
+/// The bar below the photo.
+pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.develop.work.photo == 0 { return }
+    let group = VIEW_BAR_GROUP.frame(mut v, t)
+    let compare = VIEW_BAR_MENU.frame(mut v, t)
+    let small = VIEW_BAR_SMALL_MENU.frame(mut v, t)
+    let space = VIEW_BAR_SPACE.frame(mut v, t)
+    v.row("compare", compare) { mut v =>
+        let titles = [one.title() for one in COMPARES]
+        bloodyui.select(mut v, t, "select", "Compare", titles, place_of(COMPARES, app.develop.view.compare), app.develop.menu == .Compare, .Develop(.OpenMenu(.Compare)), { index => .Develop(.View(.Compare(COMPARES[index]))) })
+    }
+    if app.develop.view.compare == .Reference { bloodyui.button(mut v, t, "reference", "Set as reference", SMALL_GHOST, .Develop(.View(.SetReference))) }
+    v.row("proof", group) { mut v =>
+        bloodyui.checkbox(mut v, t, "proof", "Soft proofing", bloodyui.CheckState.of(app.develop.view.proof is .Some(_)), bloodyui.CheckboxOptions {}, .Develop(.View(.ToggleProof)))
+        if app.develop.view.proof is .Some(proof) {
+            v.row("space", small) { mut v =>
+                let titles = [space_title(one) for one in PROOF_SPACES]
+                bloodyui.select(mut v, t, "select", "Profile", titles, place_of(PROOF_SPACES, proof.space), app.develop.menu == .ProofSpace, .Develop(.OpenMenu(.ProofSpace)), { index => .Develop(.View(.ProofSpace(PROOF_SPACES[index]))) })
+            }
+            bloodyui.checkbox(mut v, t, "gamut", "Gamut warning", bloodyui.CheckState.of(proof.warns_about_gamut), bloodyui.CheckboxOptions {}, .Develop(.View(.ToggleGamutWarning)))
+            bloodyui.checkbox(mut v, t, "paper", "Simulate paper", bloodyui.CheckState.of(proof.simulates_paper), bloodyui.CheckboxOptions {}, .Develop(.View(.TogglePaper)))
+        }
+    }
+    v.row("space", space) { mut _v => () }
+    v.row("zoom", group) { mut v =>
+        let on = bloodyui.ButtonOptions { variant: .Secondary, size: .Small }
+        bloodyui.button(mut v, t, "fit", "Fit", if app.develop.view.viewer.zoom == .Fit { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fit))))
+        bloodyui.button(mut v, t, "fill", "Fill", if app.develop.view.viewer.zoom == .Fill { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fill))))
+        v.row("ratio", small) { mut v =>
+            let titles = ["${(ratio * 100.0 + 0.5).to_u64()}%" for ratio in ZOOMS]
+            bloodyui.select(mut v, t, "select", "Zoom", titles, nearest_zoom(app.develop.view.viewer.ratio()), app.develop.menu == .Zoom, .Develop(.OpenMenu(.Zoom)), { index => .Develop(.View(.Zoom(.Ratio(ZOOMS[index])))) })
+        }
+    }
+}
+
+/// The place of the zoom in the menu that is closest to `ratio`.
+fn nearest_zoom(ratio: f32) -> u64 {
+    let best: u64 = 0
+    for i in 0..ZOOMS.len() { if std.f32.abs(ZOOMS[i] - ratio) < std.f32.abs(ZOOMS[best] - ratio) { best = i } }
+    best
+}
+
+priv const PROOF_SPACES: [engine.ColorSpace; 5] = [.Srgb, .DisplayP3, .AdobeRgb, .ProPhoto, .Rec2020]
+
+priv fn space_title(space: engine.ColorSpace) -> str {
+    match space { .Srgb => "sRGB", .DisplayP3 => "Display P3", .AdobeRgb => "Adobe RGB", .ProPhoto => "ProPhoto RGB", .Rec2020 => "Rec. 2020" }
+}
+
+/// Binds the shortcuts for looking at the photo. A letter with Shift arrives as a capital.
+priv fn view_keys(app: App, mut v: ui.View<Msg>) {
+    if app.develop.dialog != .None { return }
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+    view_key(mut v, 'j', plain, .ToggleWarnings)
+    view_key(mut v, '\\', plain, .ToggleCompare(.Before))
+    view_key(mut v, 'y', plain, .ToggleCompare(.SideBySide))
+    view_key(mut v, 'Y', shift, .ToggleCompare(.SplitSide))
+    view_key(mut v, 'y', ui.Mods { opt: true }, .ToggleCompare(.TopBottom))
+    view_key(mut v, 'R', shift, .ToggleCompare(.Reference))
+    view_key(mut v, 's', plain, .ToggleProof)
+    view_key(mut v, 'z', plain, .ToggleZoom)
+    view_key(mut v, '=', ctrl, .ZoomBy(1.5))
+    view_key(mut v, '-', ctrl, .ZoomBy(1.0 / 1.5))
+}
+
+priv fn view_key(mut v: ui.View<Msg>, ch: u32, mods: ui.Mods, move msg: ViewMsg) { v.key(.Char { ch }, mods, .Develop(.View(move msg))) }

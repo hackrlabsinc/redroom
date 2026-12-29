@@ -11,7 +11,7 @@ priv fn sample_metadata() -> Metadata {
 
 test "Exif round trip" {
     let m = Metadata {}
-    let block = write_exif(sample_metadata(), 300.0)
+    let block = write_exif(sample_metadata(), 300.0, .Srgb)
     let _ = read_exif(block, mut m)
     assert std.f64.abs(m.latitude + 33.8568) < 1e-6 && std.f64.abs(m.longitude - 151.2153) < 1e-6
     m.latitude = -33.8568
@@ -27,7 +27,7 @@ test "IPTC round trip" {
 }
 
 test "Exif that is cut anywhere never traps" {
-    let block = write_exif(sample_metadata(), 300.0)
+    let block = write_exif(sample_metadata(), 300.0, .Srgb)
     for end in 0..block.len() {
         let m = Metadata {}
         let _ = read_exif(block.view_of()[0..end], mut m)
@@ -54,7 +54,7 @@ test "sidecars are named like those of other apps" {
 }
 
 test "containers that are cut never trap" {
-    let block = write_exif(sample_metadata(), 72.0)
+    let block = write_exif(sample_metadata(), 72.0, .Srgb)
     let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1]
     jpeg.push_u16_be((block.len() + 8).to_u16())
     jpeg.push_bytes(b"Exif\0\0")

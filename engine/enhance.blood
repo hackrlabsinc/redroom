@@ -1,0 +1,631 @@
+/// Slow, careful noise removal, and photos of twice the size.
+///
+/// Noise removal gathers squares that look alike and filters them together, as in BM3D (Dabov et
+/// al.): what they share is the photo, and what differs is noise. The noise is measured in the photo
+/// itself, for each brightness and each size of detail. Everything is computed from the photo, and
+/// nothing is made up by a trained model.
+namespace engine
+
+/// Three numbers per pixel in planes of their own: brightness and two differences between colors.
+/// The noise in each is equally strong at any brightness.
+struct EvenPlanes { width: u64, height: u64, planes: [Vec<f32>; 3] }
+
+/// The variance of noise at a light `x` is `slope * x + base`.
+@derive(Copy)
+struct NoiseModel { slope: f32, base: f32 }
+
+/// A value whose noise has a variance of about 1 (Anscombe's transform for a sensor).
+@inline
+fn NoiseModel.evened(n: NoiseModel, x: f32) -> f32 {
+    2.0 / n.slope * std.f32.sqrt(std.f32.maximum(n.slope * x + 0.375 * n.slope * n.slope + n.base, 0.0))
+}
+
+@inline
+fn NoiseModel.restored(n: NoiseModel, y: f32) -> f32 {
+    let v = std.f32.maximum(y, 0.0)
+    0.25 * n.slope * v * v - 0.375 * n.slope - n.base / n.slope
+}
+
+/// The side of the squares that noise is measured in.
+const NOISE_TILE: u64 = 16
+
+/// The light of a square, and the variance of its finest details in units of the noise.
+@derive(Copy)
+struct NoiseSample { light: f32, variance: f32 }
+
+/// Measures how noise depends on the light of a channel, from the smoothest squares of each
+/// brightness.
+priv fn measure_noise(photo: Photo, channel: u64) -> NoiseModel needs { std.tasks.Tasks } {
+    let rows = [y for y in 0..photo.height / NOISE_TILE]
+    let columns = photo.width / NOISE_TILE
+    let found = std.tasks.par_map(rows) { row =>
+        let some: Vec<NoiseSample> = []
+        for column in 0..columns { if noise_sample(photo, channel, column * NOISE_TILE, row * NOISE_TILE) is .Some(s) { some.push(s) } }
+        move some
+    }
+    let samples: Vec<NoiseSample> = []
+    for some in found { for s in some { samples.push(s) } }
+    let nothing = NoiseModel { slope: 1e-6, base: 1e-10 }
+    if samples.len() < 64 { return nothing }
+    samples.sort_by { a, b => descending(b.light, a.light) }
+    let groups = std.num.min(samples.len() / 32, 24)
+    let size = samples.len() / groups
+    // Fits the line with errors relative to the variance, as they grow with it.
+    let xx = 0.0f64
+    let x1 = 0.0f64
+    let ones = 0.0f64
+    let xy = 0.0f64
+    let y1 = 0.0f64
+    for g in 0..groups {
+        let lights: Vec<f32> = []
+        let variances: Vec<f32> = []
+        for s in samples[g * size..(g + 1) * size] { lights.push(s.light); variances.push(s.variance) }
+        variances.sort_by { a, b => descending(b, a) }
+        let light = median_of(mut lights).to_f64()
+        let variance = std.f64.maximum(variances[size / 8].to_f64(), 1e-12)
+        let weight = 1.0 / (variance * variance)
+        xx += weight * light * light
+        x1 += weight * light
+        ones += weight
+        xy += weight * light * variance
+        y1 += weight * variance
+    }
+    let determinant = xx * ones - x1 * x1
+    let slope = if determinant > 1e-6 * xx * ones { (xy * ones - x1 * y1) / determinant } else { 0.0 }
+    let base = (y1 - slope * x1) / ones
+    if slope <= 0.0 {
+        slope = 0.02 * y1 / x1
+        base = y1 / ones
+    } else if base < 0.0 {
+        slope = xy / xx
+        base = 0.0
+    }
+    // Without any slope the transform has no curve to undo.
+    NoiseModel { slope: std.f64.maximum(slope, 1e-7).to_f32(), base: std.f64.maximum(base, 1e-10).to_f32() }
+}
+
+/// None for a square with clipped pixels, whose noise is cut off.
+priv fn noise_sample(photo: Photo, channel: u64, left: u64, top: u64) -> Option<NoiseSample> {
+    let stride = photo.width * 3
+    let light = 0.0f32
+    let variance = 0.0f32
+    for y in top..top + NOISE_TILE {
+        for x in left..left + NOISE_TILE {
+            let v = photo.pixels[y * stride + x * 3 + channel]
+            if v > 0.95 || v < -0.05 { return .None }
+            light += v
+        }
+    }
+    // Slopes and straight edges cancel out in this mask (Immerkaer), and noise stays.
+    for y in top + 1..top + NOISE_TILE - 1 {
+        for x in left + 1..left + NOISE_TILE - 1 {
+            let at = y * stride + x * 3 + channel
+            let p: [f32] = photo.pixels
+            let d = p[at - stride - 3] - 2.0 * p[at - stride] + p[at - stride + 3]
+                - 2.0 * p[at - 3] + 4.0 * p[at] - 2.0 * p[at + 3]
+                + p[at + stride - 3] - 2.0 * p[at + stride] + p[at + stride + 3]
+            variance += d * d
+        }
+    }
+    let inner = ((NOISE_TILE - 2) * (NOISE_TILE - 2)).to_f32()
+    if variance <= 0.0 { return .None }
+    .Some(NoiseSample { light: std.f32.maximum(light / (NOISE_TILE * NOISE_TILE).to_f32(), 0.0), variance: variance / (36.0 * inner) })
+}
+
+const ROOT_2: f32 = 1.4142135
+const ROOT_3: f32 = 1.7320508
+const ROOT_6: f32 = 2.4494898
+
+priv fn to_even_planes(photo: Photo, models: [NoiseModel; 3]) -> EvenPlanes needs { std.tasks.Tasks } {
+    EvenPlanes { width: photo.width, height: photo.height, planes: [even_plane(photo, models, 0), even_plane(photo, models, 1), even_plane(photo, models, 2)] }
+}
+
+priv fn even_plane(photo: Photo, models: [NoiseModel; 3], index: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let values: Vec<f32> = Vec.filled(photo.width * photo.height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), photo.width) { row, mut out =>
+        let line = photo.pixels[row * photo.width * 3..(row + 1) * photo.width * 3]
+        for x in 0..photo.width {
+            let r = models[0].evened(line[x * 3])
+            let g = models[1].evened(line[x * 3 + 1])
+            let b = models[2].evened(line[x * 3 + 2])
+            out[x] = if index == 0 { (r + g + b) / ROOT_3 } else if index == 1 { (r - b) / ROOT_2 } else { (r - 2.0 * g + b) / ROOT_6 }
+        }
+    }
+    move values
+}
+
+priv fn from_even_planes(e: EvenPlanes, models: [NoiseModel; 3]) -> Photo needs { std.tasks.Tasks } {
+    let pixels: Vec<f32> = Vec.filled(e.width * e.height * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), e.width * 3) { row, mut out =>
+        let light = e.planes[0][row * e.width..(row + 1) * e.width]
+        let first = e.planes[1][row * e.width..(row + 1) * e.width]
+        let second = e.planes[2][row * e.width..(row + 1) * e.width]
+        for x in 0..e.width {
+            let y = light[x] / ROOT_3
+            let u = first[x] / ROOT_2
+            let v = second[x] / ROOT_6
+            out[x * 3] = models[0].restored(y + u + v)
+            out[x * 3 + 1] = models[1].restored(y - 2.0 * v)
+            out[x * 3 + 2] = models[2].restored(y - u + v)
+        }
+    }
+    Photo { width: e.width, height: e.height, pixels: move pixels }
+}
+
+/// The side of the squares that are filtered together, and the number of pixels in one.
+const SQUARE: u64 = 8
+const SQUARE_SIZE: u64 = 64
+/// The most squares in a group.
+const GROUP_SIZE: u64 = 16
+/// How far to look for squares that are alike, and the distance between those that look.
+const SEARCH_REACH: u64 = 12
+const SQUARE_STEP: u64 = 4
+/// The side of the parts of a photo that are filtered at a time.
+const FILTER_TILE: u64 = 192
+
+/// The matrix of the cosine transform, one frequency per row.
+priv fn cosine_matrix() -> [f32; 64] {
+    let m = [0.0f32; 64]
+    for k in 0..8u64 {
+        let scale: f64 = if k == 0 { 0.35355339059 } else { 0.5 }
+        for i in 0..8u64 { m[k * 8 + i] = (scale * std.f64.cos(3.14159265359 * (i.to_f64() + 0.5) * k.to_f64() / 8.0)).to_f32() }
+    }
+    m
+}
+
+priv fn flipped_matrix(m: [f32; 64]) -> [f32; 64] {
+    let out = [0.0f32; 64]
+    for row in 0..8u64 { for column in 0..8u64 { out[row * 8 + column] = m[column * 8 + row] } }
+    out
+}
+
+/// `left * square * right`, for squares of 8 by 8.
+@inline
+priv fn transform_square(left: [f32], right: [f32], square: [f32], from: u64, stride: u64, mut out: [f32], to: u64) {
+    let rows = [std.simd.f32x8.splat(0.0); 8]
+    for k in 0..8u64 {
+        let line = std.simd.f32x8.load_slice(square, from + k * stride)
+        for i in 0..8u64 { rows[i] = std.simd.f32x8.fma(std.simd.f32x8.splat(left[i * 8 + k]), line, rows[i]) }
+    }
+    let basis = [std.simd.f32x8.splat(0.0); 8]
+    for k in 0..8u64 { basis[k] = std.simd.f32x8.load_slice(right, k * 8) }
+    for i in 0..8u64 {
+        let numbers = std.simd.f32x8.to_array(rows[i])
+        let sum = std.simd.f32x8.splat(0.0)
+        for k in 0..8u64 { sum = std.simd.f32x8.fma(std.simd.f32x8.splat(numbers[k]), basis[k], sum) }
+        std.simd.f32x8.store_slice(sum, mut out, to + i * 8)
+    }
+}
+
+/// Sums and differences between the squares of a group. Doing it twice changes nothing.
+@inline
+priv fn mix_group(mut group: [f32], count: u64) {
+    let half = std.simd.f32x8.splat(1.0 / ROOT_2)
+    let reach: u64 = 1
+    while reach < count {
+        let start: u64 = 0
+        while start < count {
+            for i in start..start + reach {
+                for k in 0..8u64 {
+                    let one = i * SQUARE_SIZE + k * 8
+                    let two = (i + reach) * SQUARE_SIZE + k * 8
+                    let a = std.simd.f32x8.load_slice(group, one)
+                    let b = std.simd.f32x8.load_slice(group, two)
+                    std.simd.f32x8.store_slice((a + b) * half, mut group, one)
+                    std.simd.f32x8.store_slice((a - b) * half, mut group, two)
+                }
+            }
+            start += 2 * reach
+        }
+        reach *= 2
+    }
+}
+
+/// The variance of the noise in each of the 64 frequencies of a plane, from the squares whose
+/// surroundings are the most even. `is_cut` tells which squares have clipped pixels.
+priv fn noise_spectrum(planes: EvenPlanes, index: u64, is_cut: [bool]) -> [f32; 64] needs { std.tasks.Tasks } {
+    let plane: [f32] = planes.planes[index]
+    let width = planes.width
+    let columns = width / SQUARE
+    let rows = planes.height / SQUARE
+    let means: Vec<f32> = Vec.filled(columns * rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut means.view_of_mut(), columns) { row, mut out =>
+        for y in row * SQUARE..(row + 1) * SQUARE {
+            let line = plane[y * width..y * width + columns * SQUARE]
+            for x in 0..columns * SQUARE { out[x / SQUARE] += line[x] / SQUARE_SIZE.to_f32() }
+        }
+    }
+    let spreads: Vec<(f32, u64)> = []
+    for y in 1..std.num.max(rows, 2) - 1 {
+        for x in 1..std.num.max(columns, 2) - 1 {
+            let sum = 0.0f32
+            let squares = 0.0f32
+            let here = y * columns + x
+            if is_cut[here] || is_cut[here + 1] || is_cut[here + columns] || is_cut[here + columns + 1] { continue }
+            for at in [(y - 1) * columns + x - 1, (y - 1) * columns + x, (y - 1) * columns + x + 1, y * columns + x - 1, y * columns + x + 1, (y + 1) * columns + x - 1, (y + 1) * columns + x, (y + 1) * columns + x + 1] {
+                let v = means[at] - means[y * columns + x]
+                sum += v
+                squares += v * v
+            }
+            // The square itself isn't judged, as that would favor those with little noise.
+            spreads.push((squares - sum * sum / 8.0, y * columns + x))
+        }
+    }
+    let spectrum = [1e-6f32; 64]
+    if spreads.len() < 40 { return spectrum }
+    spreads.sort_by { a, b => descending(b.0, a.0) }
+    let count = std.num.min(std.num.max(spreads.len() / 30, 40), 4000)
+    let forward = cosine_matrix()
+    let backward = flipped_matrix(forward)
+    let powers: Vec<f32> = Vec.filled(count * SQUARE_SIZE, 0.0)
+    let numbers = [0.0f32; 64]
+    let mixed = [0.0f32; 64]
+    for i in 0..count {
+        let at = spreads[i].1
+        let corner = at / columns * SQUARE * width + at % columns * SQUARE
+        // Slopes cancel out between four neighbors, while noise stays as strong.
+        for k in 0..SQUARE_SIZE {
+            let one = corner + k / SQUARE * width + k % SQUARE
+            let below = one + SQUARE * width
+            mixed[k] = 0.5 * (plane[one] - plane[one + SQUARE] - plane[below] + plane[below + SQUARE])
+        }
+        transform_square(forward, backward, mixed, 0, SQUARE, mut numbers, 0)
+        for k in 0..SQUARE_SIZE { powers[i * SQUARE_SIZE + k] = numbers[k] * numbers[k] }
+    }
+    for k in 1..SQUARE_SIZE {
+        let some = [powers[i * SQUARE_SIZE + k] for i in 0..count]
+        // The median of a squared normal number is 0.455 of its mean, and texture hardly moves it.
+        spectrum[k] = std.f32.maximum(median_of(mut some) / 0.455, 1e-6)
+    }
+    limit_spectrum(mut spectrum, index)
+    spectrum
+}
+
+/// How much stronger coarse noise is than that of middle size in raw photos, for each plane.
+const MIXED_RISE: [f32; 3] = [3.5, 25.0, 45.0]
+
+/// Where a photo has no even areas, its own soft shapes look like coarse noise. So coarse noise is
+/// kept within what cameras have, compared to finer noise.
+priv fn limit_spectrum(mut spectrum: [f32; 64], plane: u64) {
+    let finest = 0.25 * (spectrum[63] + spectrum[62] + spectrum[55] + spectrum[54])
+    let middle = 0.25 * (spectrum[36] + spectrum[35] + spectrum[28] + spectrum[44])
+    // Pixels mixed from their neighbors, as in raw photos, have little of the finest noise, and
+    // brightness less so than colors. Otherwise noise is equally strong at all sizes.
+    let is_mixed = middle > 2.5 * finest
+    let rise = MIXED_RISE[plane]
+    for k in 0..SQUARE_SIZE {
+        let coarseness = std.f32.maximum(1.0 - (k / 8 + k % 8).to_f32() / 8.0, 0.0)
+        let limit = if is_mixed { 1.5 * middle * std.f32.pow(rise, std.f32.minimum(1.4 * coarseness, 1.0)) } else { 1.5 * finest }
+        spectrum[k] = std.f32.minimum(spectrum[k], limit)
+    }
+    spectrum[0] = std.f32.maximum(spectrum[1], spectrum[8])
+}
+
+/// The noise that is left when every four pixels become one. Its finest details were half as fine
+/// before.
+priv fn halved_spectrum(fine: [f32; 64]) -> [f32; 64] {
+    let coarse = [0.0f32; 64]
+    for k in 0..SQUARE_SIZE {
+        let row = k / 8
+        let column = k % 8
+        let sum = 0.0f32
+        for r in [row / 2, (row + 1) / 2] { for c in [column / 2, (column + 1) / 2] { sum += 0.25 * fine[r * 8 + c] } }
+        let y = std.f32.cos(0.0982 * row.to_f32())
+        let x = std.f32.cos(0.0982 * column.to_f32())
+        // Cameras have a bit more coarse noise than chance would leave.
+        coarse[k] = 0.25 * 1.3 * sum * y * y * x * x
+    }
+    coarse
+}
+
+/// Which squares have pixels at the limits of the sensor, where noise is cut off.
+priv fn cut_squares(photo: Photo) -> Vec<bool> needs { std.tasks.Tasks } {
+    let columns = photo.width / SQUARE
+    let is_cut: Vec<bool> = Vec.filled(columns * (photo.height / SQUARE), false)
+    std.tasks.par_for_chunks_mut(mut is_cut.view_of_mut(), columns) { row, mut out =>
+        for column in 0..columns {
+            let dark: u64 = 0
+            for y in row * SQUARE..(row + 1) * SQUARE {
+                let at = (y * photo.width + column * SQUARE) * 3
+                for v in photo.pixels[at..at + SQUARE * 3] {
+                    if v > 0.95 { out[column] = true }
+                    if v <= 0.0 { dark += 1 }
+                }
+            }
+            if dark > 20 { out[column] = true }
+        }
+    }
+    move is_cut
+}
+
+/// What filtering needs to know, for all parts of a photo.
+struct SquareFilter {
+    /// The noise of each frequency of each plane.
+    noise: [[f32; 64]; 3]
+    forward: [f32; 64]
+    backward: [f32; 64]
+    /// Fades squares out towards their edges, where the least is known.
+    window: [f32; 64]
+    /// How different squares of a group may be.
+    limit: f32
+}
+
+/// Filters all three planes. `guide` is an earlier result, which tells how strong each frequency of
+/// the photo is (Wiener's filter). Without one, frequencies as weak as noise are dropped.
+priv fn filter_squares(noisy: EvenPlanes, guide: Option<EvenPlanes>, noise: [[f32; 64]; 3]) -> EvenPlanes needs { std.tasks.Tasks } {
+    let forward = cosine_matrix()
+    let window = [0.0f32; 64]
+    for i in 0..SQUARE_SIZE {
+        let y = ((i / 8).to_f32() - 3.5) / 4.6
+        let x = ((i % 8).to_f32() - 3.5) / 4.6
+        window[i] = (1.0 - y * y) * (1.0 - x * x)
+    }
+    let mean = 0.0f32
+    for v in noise[0] { mean += v / SQUARE_SIZE.to_f32() }
+    let limit = SQUARE_SIZE.to_f32() * mean * (if guide is .Some(_) { 1.0 } else { 5.0 })
+    let filter = SquareFilter { noise, forward, backward: flipped_matrix(forward), window, limit }
+    let width = noisy.width
+    let height = noisy.height
+    let tiles: Vec<Region> = []
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            tiles.push(Region { x, y, width: std.num.min(FILTER_TILE, width - x), height: std.num.min(FILTER_TILE, height - y) })
+            x += FILTER_TILE
+        }
+        y += FILTER_TILE
+    }
+    let parts = std.tasks.par_map_dynamic(tiles, 1) { t => if guide is .Some(g) { filter_tile(noisy, g, true, filter, t) } else { filter_tile(noisy, noisy, false, filter, t) } }
+    let columns = (width + FILTER_TILE - 1) / FILTER_TILE
+    EvenPlanes {
+        width
+        height
+        planes: [
+            gathered_plane(parts, columns, width, height, 0)
+            gathered_plane(parts, columns, width, height, 1)
+            gathered_plane(parts, columns, width, height, 2)
+        ]
+    }
+}
+
+priv fn gathered_plane(parts: [Vec<f32>], columns: u64, width: u64, height: u64, channel: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let values: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { y, mut out =>
+        for column in 0..columns {
+            let left = column * FILTER_TILE
+            let wide = std.num.min(FILTER_TILE, width - left)
+            let part: [f32] = parts[y / FILTER_TILE * columns + column]
+            let size = part.len() / 3
+            let from = channel * size + y % FILTER_TILE * wide
+            let line = part[from..from + wide]
+            for x in 0..wide { out[left + x] = line[x] }
+        }
+    }
+    move values
+}
+
+/// The squares that look the most like the one at a place, starting with itself.
+struct SquareGroup { count: u64, places: [u64; 16], costs: [f32; 16] }
+
+priv fn find_alike(plane: [f32], width: u64, height: u64, x: u64, y: u64, limit: f32, mut group: SquareGroup) {
+    let mine = [std.simd.f32x8.splat(0.0); 8]
+    for k in 0..8u64 { mine[k] = std.simd.f32x8.load_slice(plane, (y + k) * width + x) }
+    group.count = 1
+    group.places[0] = y * width + x
+    group.costs[0] = -1.0
+    let left = std.num.max(x, SEARCH_REACH) - SEARCH_REACH
+    let right = std.num.min(x + SEARCH_REACH, width - SQUARE)
+    for row in std.num.max(y, SEARCH_REACH) - SEARCH_REACH..std.num.min(y + SEARCH_REACH, height - SQUARE) + 1 {
+        for column in left..right + 1 {
+            let place = row * width + column
+            if row == y && column == x { continue }
+            let worst = if group.count == GROUP_SIZE { group.costs[GROUP_SIZE - 1] } else { limit }
+            let sum = std.simd.f32x8.splat(0.0)
+            for k in 0..4u64 {
+                let d = std.simd.f32x8.load_slice(plane, place + k * width) - mine[k]
+                sum = std.simd.f32x8.fma(d, d, sum)
+            }
+            if std.simd.f32x8.reduce_add(sum) >= worst { continue }
+            for k in 4..8u64 {
+                let d = std.simd.f32x8.load_slice(plane, place + k * width) - mine[k]
+                sum = std.simd.f32x8.fma(d, d, sum)
+            }
+            let cost = std.simd.f32x8.reduce_add(sum)
+            if cost >= worst { continue }
+            let at = std.num.min(group.count, GROUP_SIZE - 1)
+            while at > 0 && group.costs[at - 1] > cost {
+                group.costs[at] = group.costs[at - 1]
+                group.places[at] = group.places[at - 1]
+                at -= 1
+            }
+            group.costs[at] = cost
+            group.places[at] = place
+            group.count = std.num.min(group.count + 1, GROUP_SIZE)
+        }
+    }
+    // Mixing works for 1, 2, 4, 8 and 16 squares.
+    let size: u64 = 1
+    while size * 2 <= group.count { size *= 2 }
+    group.count = size
+}
+
+/// Filters one part. The result has its three planes one after the other.
+priv fn filter_tile(noisy: EvenPlanes, guide: EvenPlanes, is_guided: bool, f: SquareFilter, tile: Region) -> Vec<f32> {
+    let width = noisy.width
+    let height = noisy.height
+    let size = tile.width * tile.height
+    let sums: Vec<f32> = Vec.filled(size * 3, 0.0)
+    let weights: Vec<f32> = Vec.filled(size * 3, 0.0)
+    let group = SquareGroup { count: 0, places: [0; 16], costs: [0.0; 16] }
+    let values = [0.0f32; 1024]
+    let known = [0.0f32; 1024]
+    let square = [0.0f32; 64]
+    // Squares from outside of the part also reach into it.
+    let margin = SEARCH_REACH + SQUARE
+    let last_x = width - SQUARE
+    let last_y = height - SQUARE
+    let y = (std.num.max(tile.y, margin) - margin) / SQUARE_STEP * SQUARE_STEP
+    while y < tile.y + tile.height + SEARCH_REACH + SQUARE_STEP {
+        let row = std.num.min(y, last_y)
+        let x = (std.num.max(tile.x, margin) - margin) / SQUARE_STEP * SQUARE_STEP
+        while x < tile.x + tile.width + SEARCH_REACH + SQUARE_STEP {
+            let column = std.num.min(x, last_x)
+            find_alike(guide.planes[0], width, height, column, row, f.limit, mut group)
+            let count = group.count
+            for channel in 0..3u64 {
+                let noise: [f32] = f.noise[channel]
+                for i in 0..count { transform_square(f.forward, f.backward, noisy.planes[channel], group.places[i], width, mut values, i * SQUARE_SIZE) }
+                mix_group(mut values, count)
+                let kept = 0.0f32
+                if is_guided {
+                    for i in 0..count { transform_square(f.forward, f.backward, guide.planes[channel], group.places[i], width, mut known, i * SQUARE_SIZE) }
+                    mix_group(mut known, count)
+                    for i in 0..count {
+                        for k in 0..SQUARE_SIZE {
+                            let at = i * SQUARE_SIZE + k
+                            let power = known[at] * known[at]
+                            let share = power / (power + noise[k])
+                            values[at] *= share
+                            kept += share * share * noise[k]
+                        }
+                    }
+                } else {
+                    for i in 0..count {
+                        for k in 0..SQUARE_SIZE {
+                            let at = i * SQUARE_SIZE + k
+                            let is_strong = values[at] * values[at] > 7.3 * noise[k] || at == 0
+                            values[at] = if is_strong { values[at] } else { 0.0 }
+                            kept += if is_strong { noise[k] } else { 0.0 }
+                        }
+                    }
+                }
+                mix_group(mut values, count)
+                let weight = 1.0 / std.f32.maximum(kept, 1e-9)
+                for i in 0..count {
+                    let left = group.places[i] % width
+                    let top = group.places[i] / width
+                    if left + SQUARE <= tile.x || top + SQUARE <= tile.y || left >= tile.x + tile.width || top >= tile.y + tile.height { continue }
+                    transform_square(f.backward, f.forward, values, i * SQUARE_SIZE, SQUARE, mut square, 0)
+                    add_square(mut sums, mut weights, channel * size, tile, left, top, square, f.window, weight)
+                }
+            }
+            if x >= last_x { break }
+            x += SQUARE_STEP
+        }
+        if y >= last_y { break }
+        y += SQUARE_STEP
+    }
+    for i in 0..size * 3 { sums[i] /= std.f32.maximum(weights[i], 1e-30) }
+    move sums
+}
+
+/// Adds the part of a filtered square that is in `tile`.
+@inline
+priv fn add_square(mut sums: [f32], mut weights: [f32], start: u64, tile: Region, left: u64, top: u64, square: [f32], window: [f32], weight: f32) {
+    for row in 0..SQUARE {
+        let y = top + row
+        if y < tile.y || y >= tile.y + tile.height { continue }
+        let line = start + (y - tile.y) * tile.width
+        for column in 0..SQUARE {
+            let x = left + column
+            if x < tile.x || x >= tile.x + tile.width { continue }
+            let at = line + x - tile.x
+            let w = weight * window[row * SQUARE + column]
+            sums[at] += w * square[row * SQUARE + column]
+            weights[at] += w
+        }
+    }
+}
+
+/// Every pixel is the mean of four, which halves the noise.
+priv fn halved_planes(e: EvenPlanes) -> EvenPlanes needs { std.tasks.Tasks } {
+    let width = e.width / 2
+    let height = e.height / 2
+    EvenPlanes {
+        width
+        height
+        planes: [
+            shrunk_plane(e.planes[0], e.width, width, height)
+            shrunk_plane(e.planes[1], e.width, width, height)
+            shrunk_plane(e.planes[2], e.width, width, height)
+        ]
+    }
+}
+
+priv fn shrunk_plane(from: [f32], stride: u64, width: u64, height: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let values: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { y, mut out =>
+        let upper = from[2 * y * stride..(2 * y + 1) * stride]
+        let lower = from[(2 * y + 1) * stride..(2 * y + 2) * stride]
+        for x in 0..width { out[x] = 0.25 * (upper[2 * x] + upper[2 * x + 1] + lower[2 * x] + lower[2 * x + 1]) }
+    }
+    move values
+}
+
+/// Removes noise with details of up to 8 pixels, and then coarser blotches from halved photos.
+priv fn denoised_planes(noisy: EvenPlanes, noise: [[f32; 64]; 3], halvings: u64) -> EvenPlanes needs { std.tasks.Tasks } {
+    let first = filter_squares(noisy, .None, noise)
+    let result = filter_squares(noisy, .Some(move first), noise)
+    if halvings == 0 || std.num.min(noisy.width, noisy.height) < 64 { return move result }
+    let left = [halved_spectrum(noise[0]), halved_spectrum(noise[1]), halved_spectrum(noise[2])]
+    let coarse = denoised_planes(halved_planes(noisy), left, halvings - 1)
+    let own = halved_planes(result)
+    for c in 0..3u64 { add_coarse_change(mut result.planes[c], result.width, coarse.planes[c], own.planes[c], coarse.width, coarse.height) }
+    move result
+}
+
+/// Adds what `coarse` changed in `own`, drawn smoothly at twice the size.
+priv fn add_coarse_change(mut plane: Vec<f32>, width: u64, coarse: [f32], own: [f32], small_width: u64, small_height: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut plane.view_of_mut(), width) { y, mut out =>
+        let near = std.num.min(y / 2, small_height - 1)
+        let far = if y % 2 == 0 { std.num.max(near, 1) - 1 } else { std.num.min(near + 1, small_height - 1) }
+        let mixed: Vec<f32> = Vec.with_capacity(small_width)
+        for x in 0..small_width {
+            let a = coarse[near * small_width + x] - own[near * small_width + x]
+            let b = coarse[far * small_width + x] - own[far * small_width + x]
+            mixed.push(0.75 * a + 0.25 * b)
+        }
+        for x in 0..width {
+            let middle = std.num.min(x / 2, small_width - 1)
+            let side = if x % 2 == 0 { std.num.max(middle, 1) - 1 } else { std.num.min(middle + 1, small_width - 1) }
+            out[x] += 0.75 * mixed[middle] + 0.25 * mixed[side]
+        }
+    }
+}
+
+priv fn denoised_photo(photo: Photo, amount: f32) -> Photo needs { std.tasks.Tasks } {
+    let models = [measure_noise(photo, 0), measure_noise(photo, 1), measure_noise(photo, 2)]
+    let planes = to_even_planes(photo, models)
+    let is_cut = cut_squares(photo)
+    // At 50 the photo loses the noise that was measured, and at 100 even twice as strong noise.
+    let strength = std.f32.clamp(amount / 50.0, 0.0, 2.0)
+    let noise: [[f32; 64]; 3] = [[0.0; 64]; 3]
+    for c in 0..3u64 {
+        noise[c] = noise_spectrum(planes, c, is_cut)
+        for k in 0..SQUARE_SIZE { noise[c][k] *= strength * strength }
+    }
+    let result = denoised_planes(planes, noise, 2)
+    let clean = from_even_planes(result, models)
+    // Clipped light has no noise, and what is beyond the measured range has to stay as it is.
+    std.tasks.par_for_chunks_mut(mut clean.pixels.view_of_mut(), photo.width * 3) { y, mut out =>
+        let line = photo.pixels[y * photo.width * 3..(y + 1) * photo.width * 3]
+        for x in 0..photo.width * 3 { if !std.f32.is_finite(out[x]) { out[x] = line[x] } }
+    }
+    move clean
+}
+
+/// Removes noise, from 0 for none to 100, and doubles each side ("super resolution") if asked.
+/// 50 removes the noise that is there, and more also smooths faint texture.
+pub fn enhance(source: Source, denoise: f32, doubles_size: bool) -> Source needs { std.tasks.Tasks } {
+    let is_large_enough = source.photo.width >= 32 && source.photo.height >= 32
+    let clean: Option<Photo> = if denoise > 0.0 && is_large_enough { .Some(denoised_photo(source.photo, denoise)) } else { .None }
+    let photo = if doubles_size {
+        if clean is .Some(c) { doubled_photo(c) } else { doubled_photo(source.photo) }
+    } else if move clean is .Some(c) {
+        c
+    } else {
+        Photo { width: source.photo.width, height: source.photo.height, pixels: source.photo.pixels.clone() }
+    }
+    Source { photo: move photo, is_raw: source.is_raw, as_shot: source.as_shot, lens: source.lens }
+}

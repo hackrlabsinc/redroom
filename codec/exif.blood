@@ -497,7 +497,7 @@ priv fn angle_parts(degrees: f64) -> [f64; 3] {
 }
 
 /// Appends the Exif and GPS directories of `m` to `out`, and returns the fields of the main one.
-priv fn exif_fields(m: Metadata, resolution: f32, mut out: Vec<u8>) -> Vec<TiffField> {
+priv fn exif_fields(m: Metadata, resolution: f32, space: engine.ColorSpace, mut out: Vec<u8>) -> Vec<TiffField> {
     let main: Vec<TiffField> = [
         short_field(0x112, [1]), ratio_field(0x11a, [resolution.to_f64()]), ratio_field(0x11b, [resolution.to_f64()]), short_field(0x128, [2]),
         text_field(0x131, "Redroom"),
@@ -509,7 +509,13 @@ priv fn exif_fields(m: Metadata, resolution: f32, mut out: Vec<u8>) -> Vec<TiffF
     if !m.copyright.is_empty() { main.push(text_field(0x8298, m.copyright)) }
     if m.rating > 0 { main.push(short_field(0x4746, [m.rating])) }
 
-    let details: Vec<TiffField> = [bytes_field(0x9000, 7, b"0232")]
+    let details: Vec<TiffField> = [bytes_field(0x9000, 7, b"0232"), bytes_field(0x9101, 7, [1, 2, 3, 0]), bytes_field(0xa000, 7, b"0100")]
+    // Files in other color spaces say so in their profile, and here only that it isn't sRGB.
+    details.push(short_field(0xa001, [if space == .Srgb { 1 } else { 65535 }]))
+    if m.width > 0 {
+        details.push(long_field(0xa002, [m.width.to_u32()]))
+        details.push(long_field(0xa003, [m.height.to_u32()]))
+    }
     if m.captured != 0 {
         let time = format_time(m.captured, ":", " ")
         main.push(text_field(0x132, time))
@@ -563,9 +569,11 @@ priv fn index_of(names: [str], name: str) -> Option<u32> {
 }
 
 /// The Exif block of `m`, as a small TIFF file.
-priv fn write_exif(m: Metadata, resolution: f32) -> Vec<u8> {
+priv fn write_exif(m: Metadata, resolution: f32, space: engine.ColorSpace) -> Vec<u8> {
     let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
-    let main = exif_fields(m, resolution, mut out)
+    let main = exif_fields(m, resolution, space, mut out)
+    // JPEG wants these: the order of its channels, and where the smaller ones are.
+    main.push(short_field(0x213, [1]))
     let first = push_directory(mut out, move main)
     out.put_u32_le(4, first)
     move out
