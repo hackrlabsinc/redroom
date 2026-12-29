@@ -1,0 +1,59 @@
+namespace engine
+
+/// Fine stripes on two flat halves.
+priv fn striped(strength: f32) -> Photo {
+    gray_photo(160, 120) { x, y => (if x < 80 { 0.12f32 } else { 0.4f32 }) * (1.0 + (if (y / 4) % 2 == 0 { strength } else { -strength })) }
+}
+
+priv fn stripe_contrast(p: Photo, x: u64) -> f32 { p.pixels[(58 * 160 + x) * 3] - p.pixels[(62 * 160 + x) * 3] }
+
+test "texture strengthens and weakens stripes" {
+    provide { std.tasks.PoolTasks } {
+        let before = striped(0.05)
+        let stronger = striped(0.05)
+        local_contrast(mut stronger, 100.0, 0.0, 0.0, .None, 1.0)
+        let weaker = striped(0.05)
+        local_contrast(mut weaker, -100.0, 0.0, 0.0, .None, 1.0)
+        assert std.f32.abs(stripe_contrast(stronger, 30)) > std.f32.abs(stripe_contrast(before, 30)) * 1.4
+        assert std.f32.abs(stripe_contrast(weaker, 30)) < std.f32.abs(stripe_contrast(before, 30)) * 0.6
+    }
+}
+
+test "clarity leaves flat parts alone and makes no halo" {
+    provide { std.tasks.PoolTasks } {
+        let flat = gray_photo(160, 120) { _, _ => 0.2 }
+        local_contrast(mut flat, 0.0, 100.0, 0.0, .None, 1.0)
+        assert std.f32.abs(flat.pixels[(60 * 160 + 80) * 3] - 0.2) < 0.0001
+        let edge = striped(0.0)
+        local_contrast(mut edge, 0.0, 100.0, 0.0, .None, 0.25)
+        assert std.f32.abs(edge.pixels[(60 * 160 + 83) * 3] / 0.4 - 1.0) < 0.1
+        assert std.f32.abs(edge.pixels[(60 * 160 + 76) * 3] / 0.12 - 1.0) < 0.16
+    }
+}
+
+test "dehaze takes away an even veil, and its opposite adds one" {
+    provide { std.tasks.PoolTasks } {
+        // A dark and a bright checkerboard behind 40% haze, under a sky that is all haze.
+        let hazy = gray_photo(160, 120) { x, y =>
+            if y < 30 { 0.8 } else { 0.8 * 0.4 + 0.6 * (if (x / 6 + y / 6) % 2 == 0 { 0.02f32 } else { 0.5f32 }) }
+        }
+        let before = hazy.pixels[(75 * 160 + 75) * 3]
+        let cleared = Photo { width: 160, height: 120, pixels: hazy.pixels.clone() }
+        local_contrast(mut cleared, 0.0, 0.0, 100.0, .None, 0.25)
+        assert cleared.pixels[(75 * 160 + 75) * 3] < before * 0.4
+        local_contrast(mut hazy, 0.0, 0.0, -100.0, .None, 0.25)
+        assert hazy.pixels[(75 * 160 + 75) * 3] > before * 1.1
+    }
+}
+
+test "local amounts apply to their pixels only" {
+    provide { std.tasks.PoolTasks } {
+        let before = striped(0.05)
+        let photo = striped(0.05)
+        let texture = plane_of(160, 120) { x, _ => if x < 80 { 0.0 } else { 80.0 } }
+        let local = LocalPlanes { width: 160, height: 120, texture: texture.values.clone() }
+        local_contrast(mut photo, 0.0, 0.0, 0.0, .Some(local), 1.0)
+        assert std.f32.abs(stripe_contrast(photo, 30) - stripe_contrast(before, 30)) < 0.0001
+        assert std.f32.abs(stripe_contrast(photo, 120)) > std.f32.abs(stripe_contrast(before, 120)) * 1.3
+    }
+}
