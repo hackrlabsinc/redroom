@@ -1,0 +1,207 @@
+/// People and their parts, with the multiclass selfie model of MediaPipe. It takes animals for people
+/// too, so the model for scenes and the faces decide whether anyone is there.
+namespace vision
+
+/// The longer side of what is kept about the people in a photo.
+priv const PEOPLE_SIDE: u64 = 640
+priv const PARTS_SIDE: u64 = 256
+/// What the model tells apart: background, hair, body skin, face skin, clothes and other things.
+priv const PART_KINDS: u64 = 6
+priv const PERSON_KIND: u64 = 12
+/// How sure `scene` has to be, on average, of someone whose face doesn't show.
+priv const LEAST_FACELESS: f32 = 0.9
+/// How much `scene` counts next to the other model, which has cleaner edges but misses some legs.
+priv const SCENE_WEIGHT: f32 = 0.4
+
+/// The people in a photo.
+priv struct People {
+    /// `Developer.selection_version` of the photo.
+    version: u64
+    /// The size of the photo.
+    width: u64
+    height: u64
+    faces: Vec<Face>
+    /// How likely `scene` sees someone, at `SCENE_SIDE`. Zero away from those who count.
+    scene: engine.Plane
+    /// How likely each pixel is of each kind. Empty without faces.
+    parts: engine.Photo
+    kinds: Vec<f32>
+}
+
+priv fn find_people(shown: engine.Photo, version: u64) -> Option<People> needs { Native, std.tasks.Tasks } {
+    let faces = find_faces(shown)?
+    let scene = scene_plane(shown, PERSON_KIND)?
+    keep_people(mut scene, faces, shown.width, shown.height)
+    let (width, height) = fitted_size(engine.Region { x: 0, y: 0, width: shown.width, height: shown.height }, PEOPLE_SIDE)
+    let people = People { version, width: shown.width, height: shown.height, faces: move faces, scene: move scene, parts: engine.Photo { width, height, pixels: [] }, kinds: [] }
+    if people.faces.is_empty() { return .Some(move people) }
+    people.kinds = Vec.filled(width * height * PART_KINDS, 0.0)
+    for i in 0..width * height { people.kinds[i * PART_KINDS] = 1.0 }
+    people.add_kinds(shown, engine.Region { x: 0, y: 0, width: shown.width, height: shown.height }, false)?
+    for i in 0..people.faces.len() {
+        let (x, y, side) = (people.faces[i].x, people.faces[i].y, people.faces[i].side)
+        // The body, and then the head at more detail.
+        people.add_kinds(shown, area_inside(x - 3.0 * side, y - 1.5 * side, x + 3.0 * side, y + 7.0 * side, shown), false)?
+        people.add_kinds(shown, area_inside(x - 1.2 * side, y - 1.2 * side, x + 1.2 * side, y + 1.2 * side, shown), true)?
+    }
+    .Some(move people)
+}
+
+priv fn area_inside(left: f32, top: f32, right: f32, bottom: f32, shown: engine.Photo) -> engine.Region {
+    let x = std.num.min(std.f32.max(left, 0.0).to_u64(), shown.width - 1)
+    let y = std.num.min(std.f32.max(top, 0.0).to_u64(), shown.height - 1)
+    let end_x = std.num.clamp(std.f32.max(right, 0.0).to_u64(), x + 1, shown.width)
+    let end_y = std.num.clamp(std.f32.max(bottom, 0.0).to_u64(), y + 1, shown.height)
+    engine.Region { x, y, width: end_x - x, height: end_y - y }
+}
+
+/// Clears what isn't a person: parts without a face, unless `scene` is very sure of them.
+priv fn keep_people(mut scene: engine.Plane, faces: [Face], width: u64, height: u64) {
+    let side = scene.width
+    let labels: Vec<u32> = Vec.filled(side * side, 0)
+    let sizes = engine.label_parts([value > 0.5 for value in scene.values], side, true, mut labels)
+    let sums: Vec<f32> = Vec.filled(sizes.len(), 0.0)
+    for i in 0..labels.len() { sums[labels[i].to_u64()] += scene.values[i] }
+    let is_person = [i > 0 && sizes[i] >= 20 && sums[i] > sizes[i].to_f32() * LEAST_FACELESS for i in 0..sizes.len()]
+    for face in faces {
+        let x = std.num.min(std.f32.max(face.x / width.to_f32() * side.to_f32(), 0.0).to_u64(), side - 1)
+        let y = std.num.min(std.f32.max(face.y / height.to_f32() * side.to_f32(), 0.0).to_u64(), side - 1)
+        is_person[labels[y * side + x].to_u64()] = true
+    }
+    // Everything outside of the parts has the label 0.
+    is_person[0] = false
+    let near = widened([if is_person[labels[i].to_u64()] { 1.0f32 } else { 0.0 } for i in 0..labels.len()], side, 3)
+    for i in 0..near.len() { scene.values[i] *= near[i] }
+}
+
+/// The largest value within `reach` of each pixel, along rows and columns.
+priv fn widened(values: [f32], width: u64, reach: u64) -> Vec<f32> {
+    let height = values.len() / width
+    let across = Vec.from_fn(values.len()) { i =>
+        let (x, row) = (i % width, i / width * width)
+        let most: f32 = 0.0
+        for k in x - std.num.min(reach, x)..std.num.min(x + reach + 1, width) { most = std.f32.max(most, values[row + k]) }
+        most
+    }
+    Vec.from_fn(values.len()) { i =>
+        let (x, y) = (i % width, i / width)
+        let most: f32 = 0.0
+        for k in y - std.num.min(reach, y)..std.num.min(y + reach + 1, height) { most = std.f32.max(most, across[k * width + x]) }
+        most
+    }
+}
+
+/// Finds the parts in an area of the photo. They replace what is known where they see more of a
+/// person, or everywhere with `is_better`.
+priv fn People.add_kinds(mut p: People, shown: engine.Photo, area: engine.Region, is_better: bool) -> Option<()> needs { Native, std.tasks.Tasks } {
+    let inputs = Inputs {}
+    add_input(mut inputs, resized(part_of_photo(shown, area), PARTS_SIDE, PARTS_SIDE).pixels, [1, PARTS_SIDE, PARTS_SIDE, 3])
+    let results = run_model("person", inputs, [(0, PARTS_SIDE * PARTS_SIDE * PART_KINDS)])?
+    let shares = std.mem.take(mut results[0])
+    std.tasks.par_for_chunks_mut<f32>(mut shares.view_of_mut(), PART_KINDS) { _, mut scores => to_shares(mut scores) }
+    let (width, height) = (p.parts.width, p.parts.height)
+    let (scale_x, scale_y) = (shown.width.to_f32() / width.to_f32(), shown.height.to_f32() / height.to_f32())
+    let from = shares.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut p.kinds.view_of_mut(), width * PART_KINDS) { y, mut out =>
+        let v = ((y.to_f32() + 0.5) * scale_y - area.y.to_f32()) / area.height.to_f32()
+        if v < 0.0 || v >= 1.0 { return }
+        for x in 0..width {
+            let u = ((x.to_f32() + 0.5) * scale_x - area.x.to_f32()) / area.width.to_f32()
+            if u < 0.0 || u >= 1.0 { continue }
+            let found = shares_between(from, u, v)
+            if !is_better && found[0] >= out[x * PART_KINDS] { continue }
+            for k in 0..PART_KINDS { out[x * PART_KINDS + k] = found[k] }
+        }
+    }
+    .Some(())
+}
+
+/// From scores to shares, which add up to 1.
+priv fn to_shares(mut scores: [f32]) {
+    let highest = scores[0]
+    for score in scores { highest = std.f32.max(highest, score) }
+    let total: f32 = 0.0
+    for i in 0..scores.len() {
+        scores[i] = std.f32.exp(std.f32.max(scores[i] - highest, -40.0))
+        total += scores[i]
+    }
+    for i in 0..scores.len() { scores[i] /= total }
+}
+
+/// The shares at a point from 0 to 1 across what the model saw.
+priv fn shares_between(shares: [f32], u: f32, v: f32) -> [f32; 6] {
+    let last = (PARTS_SIDE - 1).to_f32()
+    let x = std.f32.clamp(u * PARTS_SIDE.to_f32() - 0.5, 0.0, last)
+    let y = std.f32.clamp(v * PARTS_SIDE.to_f32() - 0.5, 0.0, last)
+    let (left, top) = (x.to_u64(), y.to_u64())
+    let (right, below) = (std.num.min(left + 1, PARTS_SIDE - 1), std.num.min(top + 1, PARTS_SIDE - 1))
+    let (across, down) = (x - left.to_f32(), y - top.to_f32())
+    let result: [f32; 6] = [0.0; 6]
+    for (column, row, weight) in [
+        (left, top, (1.0 - across) * (1.0 - down)), (right, top, across * (1.0 - down)), (left, below, (1.0 - across) * down), (right, below, across * down),
+    ] {
+        let at = (row * PARTS_SIDE + column) * PART_KINDS
+        for k in 0..PART_KINDS { result[k] += shares[at + k] * weight }
+    }
+    result
+}
+
+/// From 0 at `low` to 1 at `high`, smoothly.
+priv fn eased(low: f32, high: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - low) / (high - low), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A selection of one part of everyone.
+priv fn plane_of_people(p: People, part: engine.PersonPart) -> engine.Plane {
+    match part {
+        .Everything => p.everyone()
+        .FaceSkin => {
+            let skin = p.plane_of_kind(3)
+            let others = p.outlined(.Eyes, skin.width, skin.height)
+            let eyebrows = p.outlined(.Eyebrows, skin.width, skin.height)
+            // With the teeth.
+            for face in p.faces { fill_outlines(mut others, face, [LIPS[0]], p.width, p.height) }
+            for i in 0..skin.values.len() { skin.values[i] *= 1.0 - std.f32.max(others.values[i], eyebrows.values[i]) }
+            skin
+        }
+        .BodySkin => p.plane_of_kind(2)
+        .Hair => p.plane_of_kind(1)
+        .Clothes => p.plane_of_kind(4)
+        // These are small, so they need all of the detail.
+        .Eyes | .Eyebrows | .Lips => p.outlined(part, p.width, p.height)
+    }
+}
+
+/// Everyone, from both models together. Without faces, only `scene` knows.
+priv fn People.everyone(p: People) -> engine.Plane {
+    let (width, height) = (p.parts.width, p.parts.height)
+    engine.Plane { width, height, values: Vec.from_fn(width * height) { i =>
+        let scene = engine.value_between(p.scene, ((i % width).to_f32() + 0.5) / width.to_f32(), ((i / width).to_f32() + 0.5) / height.to_f32())
+        if p.kinds.is_empty() { eased(0.4, 0.7, scene) } else { eased(0.42, 0.65, scene * SCENE_WEIGHT + (1.0 - p.kinds[i * PART_KINDS]) * (1.0 - SCENE_WEIGHT)) }
+    } }
+}
+
+/// One of the kinds of the model, near those who count.
+priv fn People.plane_of_kind(p: People, kind: u64) -> engine.Plane {
+    let (width, height) = (p.parts.width, p.parts.height)
+    if p.kinds.is_empty() { return engine.Plane { width, height, values: Vec.filled(width * height, 0.0) } }
+    let near = engine.Plane { width: p.scene.width, height: p.scene.height, values: widened(p.scene.values, p.scene.width, 2) }
+    engine.Plane { width, height, values: Vec.from_fn(width * height) { i =>
+        let scene = engine.value_between(near, ((i % width).to_f32() + 0.5) / width.to_f32(), ((i / width).to_f32() + 0.5) / height.to_f32())
+        eased(0.3, 0.7, p.kinds[i * PART_KINDS + kind]) * eased(0.1, 0.4, scene)
+    } }
+}
+
+/// The eyes, eyebrows or lips of every face.
+priv fn People.outlined(p: People, part: engine.PersonPart, width: u64, height: u64) -> engine.Plane {
+    let plane = engine.Plane { width, height, values: Vec.filled(width * height, 0.0) }
+    for face in p.faces {
+        match part {
+            .Eyes => for outline in EYES { fill_outlines(mut plane, face, [outline], p.width, p.height) }
+            .Eyebrows => for outline in EYEBROWS { fill_outlines(mut plane, face, [outline], p.width, p.height) }
+            _ => fill_outlines(mut plane, face, [LIPS[0], LIPS[1]], p.width, p.height)
+        }
+    }
+    plane
+}

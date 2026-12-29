@@ -3,9 +3,6 @@
 namespace vision
 
 priv const SKY_SIDE: u64 = 320
-priv const SCENE_SIDE: u64 = 512
-/// How many kinds of things `scene` tells apart, and which one is the sky.
-priv const SCENE_KINDS: u64 = 150
 priv const SKY_KIND: u64 = 2
 /// How much `scene` has to agree with a part, on average, before some and all of it counts.
 priv const LEAST_AGREEMENT: f32 = 0.2
@@ -19,27 +16,9 @@ priv fn find_sky(shown: engine.Photo) -> Option<engine.Plane> needs { Native, st
     let results = run_model("sky", inputs, [(0, SKY_SIDE * SKY_SIDE)])?
     let sky = std.mem.take(mut results[0])
     if !(sky.any { value => value > 0.5 }) { return .Some(engine.Plane { width: SKY_SIDE, height: SKY_SIDE, values: Vec.filled(SKY_SIDE * SKY_SIDE, 0.0) }) }
-    let scene = sky_of_scene(shown)?
+    let plane = scene_plane(shown, SKY_KIND)?
+    let scene = Vec.from_fn(SKY_SIDE * SKY_SIDE) { i => engine.value_between(plane, ((i % SKY_SIDE).to_f32() + 0.5) / SKY_SIDE.to_f32(), ((i / SKY_SIDE).to_f32() + 0.5) / SKY_SIDE.to_f32()) }
     .Some(engine.Plane { width: SKY_SIDE, height: SKY_SIDE, values: agreed_parts(sky, scene) })
-}
-
-/// How likely `scene` finds sky in each pixel, at `SKY_SIDE`.
-priv fn sky_of_scene(shown: engine.Photo) -> Option<Vec<f32>> needs { Native, std.tasks.Tasks } {
-    let inputs = Inputs {}
-    add_input(mut inputs, usual_planes(resized(shown, SCENE_SIDE, SCENE_SIDE)), [1, 3, SCENE_SIDE, SCENE_SIDE])
-    let count = SCENE_SIDE * SCENE_SIDE
-    let results = run_model("scene", inputs, [(0, SCENE_KINDS * count)])?
-    let scores = results[0]
-    .Some(Vec.from_fn(SKY_SIDE * SKY_SIDE) { i =>
-        let x = (i % SKY_SIDE * 2 + 1) * SCENE_SIDE / (SKY_SIDE * 2)
-        let y = (i / SKY_SIDE * 2 + 1) * SCENE_SIDE / (SKY_SIDE * 2)
-        let at = y * SCENE_SIDE + x
-        let own = scores[SKY_KIND * count + at]
-        // The share of the sky among all kinds.
-        let total: f32 = 0.0
-        for kind in 0..SCENE_KINDS { total += std.f32.exp(std.f32.min(scores[kind * count + at] - own, 40.0)) }
-        1.0 / total
-    })
 }
 
 /// `sky` without the parts that `scene` doesn't see as sky.

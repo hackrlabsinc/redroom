@@ -373,7 +373,7 @@ priv fn rooted(photo: Photo) -> Photo needs { std.tasks.Tasks } {
 }
 
 /// The value between the four pixels around a point, from 0 to 1 across the plane.
-priv fn value_between(plane: Plane, x: f32, y: f32) -> f32 {
+pub fn value_between(plane: Plane, x: f32, y: f32) -> f32 {
     let px = std.f32.clamp(x * plane.width.to_f32() - 0.5, 0.0, (plane.width - 1).to_f32())
     let py = std.f32.clamp(y * plane.height.to_f32() - 0.5, 0.0, (plane.height - 1).to_f32())
     let left = px.to_u64()

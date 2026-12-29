@@ -18,6 +18,7 @@ pub struct SelectionCache {
     priv sky: Option<Plane>
     priv subject: Option<Plane>
     priv depth: Option<Plane>
+    priv people: Vec<(PersonPart, Plane)>
     priv objects: Vec<ObjectSelection>
     priv drawings: Vec<BrushDrawing>
     /// Counts uses, to know what is oldest.
@@ -34,6 +35,7 @@ pub fn SelectionCache.new() -> SelectionCache {
         sky: .None
         subject: .None
         depth: .None
+        people: []
         objects: []
         drawings: []
         uses: 0
@@ -187,6 +189,10 @@ priv fn shape_plane(
             let index = cache.find_object([x0, y0, x1, y1])
             place_selection(cache.objects[index].plane, grid, area, pixel, look, true)
         }
+        .People(part) => {
+            for found in cache.people { if found.0 == part { return place_selection(found.1, grid, area, pixel, look, true) } }
+            blank_plane(area.width, area.height)
+        }
     }
 }
 
@@ -333,6 +339,7 @@ fn SelectionCache.knows(c: SelectionCache, selection: Selection) -> bool {
         .Sky => c.sky is .Some(_)
         .Subject => c.subject is .Some(_)
         .Depth => c.depth is .Some(_)
+        .People(part) => c.people.any { found => found.0 == part }
         .Object { x0, y0, x1, y1 } => c.objects.any { object => object.sides == [x0, y0, x1, y1] }
     }
 }
@@ -342,6 +349,10 @@ fn SelectionCache.keep(mut c: SelectionCache, selection: Selection, plane: Plane
     match selection {
         .Sky => c.sky = .Some(follow_edges(plane, c.source))
         .Subject => c.subject = .Some(follow_edges(plane, c.source))
+        .People(part) => {
+            c.people.retain { found => found.0 != part }
+            c.people.push((part, follow_edges(plane, c.source)))
+        }
         .Depth => c.depth = .Some(enlarge_to(plane, c.source.width, c.source.height))
         .Object { x0, y0, x1, y1 } => { let _ = c.keep_object([x0, y0, x1, y1], follow_edges(plane, c.source)) }
     }
@@ -394,7 +405,7 @@ priv fn SelectionCache.draw(mut c: SelectionCache, strokes: [Stroke], g: Geometr
 pub fn Mask.needs_source(mask: Mask) -> bool {
     for part in mask.parts {
         match part.shape {
-            .Subject | .Sky | .Background | .Object { .. } => return true
+            .Subject | .Sky | .Background | .Object { .. } | .People(_) => return true
             .Brush { strokes } => if strokes.any({ stroke => stroke.auto_mask }) { return true }
             .Linear { .. } | .Radial { .. } | .ColorRange { .. } | .LuminanceRange { .. } => ()
         }

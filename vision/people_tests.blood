@@ -1,0 +1,63 @@
+namespace vision
+
+/// A mesh whose first four points are the corners of a rectangle, and the next four of one inside.
+priv fn boxed_face() -> Face {
+    let points: Vec<f32> = [20.0, 10.0, 60.0, 10.0, 60.0, 50.0, 20.0, 50.0, 30.0, 20.0, 50.0, 20.0, 50.0, 40.0, 30.0, 40.0]
+    Face { x: 40.0, y: 30.0, side: 40.0, score: 1.0, turn: 0.0, points: move points }
+}
+
+priv fn sum_of(plane: engine.Plane) -> f32 { plane.values.fold(0.0f32) { a, b => a + b } }
+
+test "an outline is filled, and one inside of it stays empty" {
+    let plane = engine.Plane { width: 100, height: 80, values: Vec.filled(8000, 0.0) }
+    fill_outlines(mut plane, boxed_face(), [[0, 1, 2, 3], [4, 5, 6, 7]], 100, 80)
+    assert std.f32.abs(sum_of(plane) - 1200.0) < 0.5
+    assert plane.values[15 * 100 + 25] == 1.0
+    assert plane.values[30 * 100 + 40] == 0.0
+    // A smaller plane covers the same part of the photo.
+    let small = engine.Plane { width: 50, height: 40, values: Vec.filled(2000, 0.0) }
+    fill_outlines(mut small, boxed_face(), [[0, 1, 2, 3]], 100, 80)
+    assert std.f32.abs(sum_of(small) - 400.0) < 0.5
+}
+
+test "an outline beyond the edge of the photo is cut off" {
+    let face = boxed_face()
+    for i in 0..face.points.len() { face.points[i] -= 40.0 }
+    let plane = engine.Plane { width: 100, height: 80, values: Vec.filled(8000, 0.0) }
+    fill_outlines(mut plane, face, [[0, 1, 2, 3]], 100, 80)
+    assert std.f32.abs(sum_of(plane) - 200.0) < 0.5
+}
+
+/// Two squares of 10 by 10, the second of which is less sure.
+priv fn two_squares() -> Vec<f32> {
+    Vec.from_fn(100 * 100) { i =>
+        let (x, y) = (i % 100, i / 100)
+        if y < 10 || y >= 20 { 0.0f32 } else if x >= 10 && x < 20 { 0.95 } else if x >= 60 && x < 70 { 0.7 } else { 0.0 }
+    }
+}
+
+test "only clear people and those with a face count" {
+    let scene = engine.Plane { width: 100, height: 100, values: two_squares() }
+    keep_people(mut scene, [], 200, 200)
+    assert scene.values[15 * 100 + 15] == 0.95
+    assert scene.values[15 * 100 + 65] == 0.0
+    let other = engine.Plane { width: 100, height: 100, values: two_squares() }
+    keep_people(mut other, [Face { x: 130.0, y: 30.0, side: 10.0, score: 1.0, turn: 0.0 }], 200, 200)
+    assert other.values[15 * 100 + 65] == 0.7
+}
+
+test "a landscape has no people in it" {
+    provide { std.tasks.PoolTasks, Native } {
+        if !has_models_for(.People(.Everything)) { return }
+        let d = landscape()
+        let finder = Finder.new()
+        for part in [engine.PersonPart.Everything, engine.PersonPart.FaceSkin, engine.PersonPart.Eyes] {
+            let s = engine.Settings { masks: [engine.Mask { name: "", parts: [engine.MaskPart { shape: .People(part) }] }] }
+            let o = engine.RenderOptions { width: 48, height: 32, shown: .Mask(0) }
+            finder.supply(mut d, s, o)
+            assert d.wanted_selections(s, o).is_empty()
+            let shown = d.render(s, o)
+            for i in 0..48 * 32u64 { assert shown.pixels[i * 4] == 0 }
+        }
+    }
+}

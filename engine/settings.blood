@@ -337,7 +337,12 @@ pub enum MaskShape {
     Background
     /// The object inside a rectangle.
     Object { x0: f32, y0: f32, x1: f32, y1: f32 }
+    /// This part of everyone in the photo. Only a trained model finds it.
+    People(PersonPart)
 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PersonPart { Everything, FaceSkin, BodySkin, Hair, Eyebrows, Eyes, Lips, Clothes }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct ColorSample { pub hue: f32, pub saturation: f32, pub luminance: f32 }

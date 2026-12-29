@@ -1,5 +1,6 @@
 /// Lets another package find the sky, the subject, objects and depth, such as with trained models.
-/// What nobody supplies, the engine finds by itself in `select.blood` and `depth.blood`.
+/// What nobody supplies, the engine finds by itself in `select.blood` and `depth.blood`, except for
+/// people.
 namespace engine
 
 /// Something to find in a photo.
@@ -9,6 +10,7 @@ pub enum Selection {
     Subject
     /// The object in a rectangle, with sides from 0 to 1 across the photo.
     Object { x0: f32, y0: f32, x1: f32, y1: f32 }
+    People(PersonPart)
     /// How far away each pixel is, from 0, near, to 1, far.
     Depth
 }
@@ -72,6 +74,7 @@ fn MaskShape.selection(shape: MaskShape) -> Option<Selection> {
         .Sky => .Some(.Sky)
         .Subject | .Background => .Some(.Subject)
         .Object { x0, y0, x1, y1 } => .Some(.Object { x0, y0, x1, y1 })
+        .People(part) => .Some(.People(part))
         .Brush { .. } | .Linear { .. } | .Radial { .. } | .ColorRange { .. } | .LuminanceRange { .. } => .None
     }
 }
