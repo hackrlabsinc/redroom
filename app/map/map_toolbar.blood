@@ -1,0 +1,85 @@
+/// The bar below the map, its commands and its menus.
+namespace redroom
+
+/// Which photos the filmstrip shows. `LocationFilter` is the same for one view of the map.
+@derive(Copy, Eq, Show)
+pub enum FilterKind { All, InView, Tagged, Untagged }
+
+priv const FILTER_KINDS: [FilterKind; 4] = [.All, .InView, .Tagged, .Untagged]
+
+priv fn FilterKind.title(kind: FilterKind) -> str {
+    match kind { .All => "All photos", .InView => "Visible on map", .Tagged => "Tagged", .Untagged => "Untagged" }
+}
+
+/// What a right click on the map was on.
+@derive(Copy)
+pub enum MapTarget { Place { latitude: f64, longitude: f64 }, Pin(u64) }
+
+/// Lists the photos that the filter lets through, or all of them in other modules.
+pub fn App.apply_location_filter(mut app: App) needs { std.sys.Clock } {
+    let frame = app.map.frame.get()
+    let next: LocationFilter = if app.module != .Map { .All } else {
+        match app.map.filter {
+            .All => .All
+            .InView => if frame.w > 0.0 { app.map.prefs.place.in_view(frame.w, frame.h) } else { .All }
+            .Tagged => .Tagged
+            .Untagged => .Untagged
+        }
+    }
+    if next == app.browse.location { return }
+    app.browse.location = next
+    app.refresh()
+}
+
+priv const MAP_BAR_TEXT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+
+pub fn map_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let zoom = app.map.prefs.place.zoom
+    bloodyui.toolbar_button(mut v, t, "out", "Zoom out", .Minus, bloodyui.ToolbarButtonOptions { is_disabled: zoom <= MIN_ZOOM, shortcut: "-", tip: .Above }, .Map(.ZoomOut))
+    bloodyui.toolbar_button(mut v, t, "in", "Zoom in", .Plus, bloodyui.ToolbarButtonOptions { is_disabled: zoom >= MAX_ZOOM, shortcut: "=", tip: .Above }, .Map(.ZoomIn))
+    let has_place = app.has_placed_selection()
+    bloodyui.toolbar_button(mut v, t, "selected", "Show selected photos", .LocateFixed, bloodyui.ToolbarButtonOptions { is_disabled: !has_place, tip: .Above }, .Map(.ShowSelected))
+    let is_locked = app.map.prefs.is_locked
+    bloodyui.toolbar_button(mut v, t, "lock", "Lock pins", if is_locked { .Lock } else { .LockOpen }, bloodyui.ToolbarButtonOptions { is_pressed: is_locked, tip: .Above }, .Map(.ToggleLock))
+    v.space()
+    let segments: Vec<bloodyui.Segment> = [bloodyui.Segment { label: kind.title() } for kind in FILTER_KINDS]
+    let active: u64 = 0
+    for i in 0..FILTER_KINDS.len() { if FILTER_KINDS[i] == app.map.filter { active = i } }
+    bloodyui.segmented(mut v, t, "filter", "Location filter", segments, active, bloodyui.SegmentedOptions {}, { index => .Map(.SetFilter(FILTER_KINDS[index])) })
+    v.space()
+    let tagged = app.map.placed.len()
+    bloodyui.text(mut v, t, "count", if tagged == 1 { "1 photo on the map" } else { "$tagged photos on the map" }, MAP_BAR_TEXT)
+}
+
+pub fn map_actions(app: App) -> Vec<Action> {
+    let has_place = app.has_placed_selection()
+    [
+        Action { label: "Zoom in", msg: .Map(.ZoomIn), keys: letter('=', PLAIN), is_disabled: app.map.prefs.place.zoom >= MAX_ZOOM }
+        Action { label: "Zoom out", msg: .Map(.ZoomOut), keys: letter('-', PLAIN), is_disabled: app.map.prefs.place.zoom <= MIN_ZOOM }
+        Action { label: "Show selected photos", msg: .Map(.ShowSelected), is_disabled: !has_place }
+        Action { label: "Lock pins", msg: .Map(.ToggleLock), is_checked: app.map.prefs.is_locked, starts_group: true }
+        Action { label: "Remove GPS coordinates", msg: .Map(.RemoveLocation), keys: .Some(Keys { key: .Backspace }), is_disabled: !has_place }
+        Action { label: "Remove all location metadata", msg: .Map(.RemoveAllLocation), keys: .Some(Keys { key: .Backspace, mods: CTRL }), is_disabled: app.browse.active == 0 }
+    ]
+}
+
+pub fn App.map_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    match app.map.menu_target {
+        .Place { latitude, longitude } => [
+            menu_choice("Add selected photos here", .Map(.PlaceSelected { latitude, longitude }), app.browse.active == 0)
+        ]
+        .Pin(_) => [
+            menu_choice("Show in Library", .Open(.Library), false)
+            menu_choice("Edit in Develop", .Open(.Develop), false)
+            menu_break()
+            menu_choice("Remove GPS coordinates", .Map(.RemoveLocation), false)
+            menu_choice("Remove all location metadata", .Map(.RemoveAllLocation), false)
+        ]
+    }
+}
+
+/// What floats over the whole window while the map is open.
+pub fn map_overlays(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    draw_drag(app, mut v, t)
+    if app.map.menu.is_open() { bloodyui.menu(mut v, t, "map-menu", app.map_menu_items(), app.map.menu) { event => .Map(.Menu(event)) } }
+}

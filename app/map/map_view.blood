@@ -10,9 +10,7 @@ priv const CREDIT: bloodyui.Class = bloodyui.css("w-fit h-5 px-1.5 items-center 
 priv const CREDIT_LINK: bloodyui.Class = bloodyui.css("text-[10px] text-muted-foreground hover:text-foreground")
 
 pub fn map_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    v.key(.Char { ch: '=' }, ui.Mods {}, .Map(.ZoomIn))
     v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Map(.ZoomIn))
-    v.key(.Char { ch: '-' }, ui.Mods {}, .Map(.ZoomOut))
     let sides: [(ui.KeyIn, f64, f64); 4] = [(.Left, -0.25, 0.0), (.Right, 0.25, 0.0), (.Up, 0.0, -0.25), (.Down, 0.0, 0.25)]
     for (key, across, down) in sides { v.key(key, ui.Mods { cmd: true }, .Map(.Pan { across, down })) }
     let ground = v.style(ui.Style { bg: .Some(t.muted), clip_children: true })
@@ -25,17 +23,22 @@ pub fn map_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         draw_tiles(app.map, mut v, frame)
         v.stack("surface", ui.Box { h: .Fill }) { mut v => v.describe_image("Map") }
         let is_held = app.map.grip is .Some(_)
-        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event => map_reply(event, is_held) }
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event => map_reply(event, is_held, app.map.prefs.place) }
+        draw_pins(app, mut v, t, frame)
         draw_credit(app, mut v, t)
     }
 }
 
-priv fn map_reply(event: ui.InputEvent, is_held: bool) -> ui.Reply<Msg> {
+priv fn map_reply(event: ui.InputEvent, is_held: bool, place: MapPlace) -> ui.Reply<Msg> {
     let (x, y) = (event.x, event.y)
     match event.kind {
         .Down { button: .Left, clicks } => {
             if clicks == 2 { return .Send(.Map(.ZoomAt { x, y, steps: if event.mods.opt { -1.0 } else { 1.0 } })) }
             .Send(.Map(.Grab { x, y }))
+        }
+        .Down { button: .Right, .. } => {
+            let (latitude, longitude) = place.to_place(x.to_f64(), y.to_f64(), event.rect.w.to_f64(), event.rect.h.to_f64())
+            .Send(.Map(.OpenMenu { target: .Place { latitude, longitude }, x: event.rect.x + x, y: event.rect.y + y }))
         }
         .Move => if is_held { .Send(.Map(.DragTo { x, y })) } else { .Pass }
         .Up { .. } | .Cancel => if is_held { .Send(.Map(.LetGo)) } else { .Pass }
@@ -174,11 +177,4 @@ priv fn credit_link(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str
     v.row(key, ui.Box { w: .Hug }) { mut v => bloodyui.text(mut v, t, "text", label, CREDIT_LINK) }
     v.on_click(.Map(.Browse(page.clone())))
     v.describe_label(label)
-}
-
-/// The bar below the center.
-pub fn map_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    let zoom = app.map.prefs.place.zoom
-    bloodyui.toolbar_button(mut v, t, "out", "Zoom out", .Minus, bloodyui.ToolbarButtonOptions { is_disabled: zoom <= MIN_ZOOM }, .Map(.ZoomOut))
-    bloodyui.toolbar_button(mut v, t, "in", "Zoom in", .Plus, bloodyui.ToolbarButtonOptions { is_disabled: zoom >= MAX_ZOOM }, .Map(.ZoomIn))
 }

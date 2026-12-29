@@ -1,0 +1,197 @@
+/// Draws the pins, and the photos of one of them.
+namespace redroom
+
+priv const PIN_HEIGHT: f32 = 22.0
+priv const DOT_SIDE: f32 = 14.0
+/// What a finger or an unsteady hand can still hit.
+priv const PIN_REACH: f32 = 26.0
+
+priv const PIN_TEXT: bloodyui.Class = bloodyui.css("text-[11px] font-medium")
+priv const POPUP: bloodyui.Class = bloodyui.css("rounded-lg border bg-popover shadow-lg p-2 gap-2")
+priv const POPUP_LINE: bloodyui.Class = bloodyui.css("w-full h-5 gap-1 items-center justify-between")
+priv const POPUP_NAME: bloodyui.Class = bloodyui.css("text-xs text-popover-foreground")
+priv const POPUP_CELL: bloodyui.Class = bloodyui.css("rounded-sm")
+
+priv const POPUP_ACROSS: u64 = 3
+priv const POPUP_CELLS: u64 = 9
+priv const POPUP_CELL_SIDE: f32 = 80.0
+priv const POPUP_PHOTO_SIDE: f32 = 208.0
+
+/// The pin whose photos show: the open one, or else that under the pointer.
+fn App.popup_pin(app: App) -> Option<view Pin> {
+    let id = app.map.open_pin ?? app.map.hovered ?? return .None
+    app.pin(id)
+}
+
+/// The photos of a pin that the popup has room for.
+fn App.popup_photos(app: App, pin: Pin) -> Vec<u64> {
+    let from = if app.map.open_pin == .Some(pin.id()) { std.num.min(app.map.open_from, pin.photos.len() - 1) } else { 0 }
+    [pin.photos[i] for i in from..std.num.min(from + POPUP_CELLS, pin.photos.len())]
+}
+
+/// Where a point of the world is in the view, in its closest copy.
+fn MapPlace.point_in(m: MapPlace, at: WorldPoint, frame: MapFrame) -> (f64, f64) {
+    let middle = to_world(m.latitude, m.longitude)
+    let dx = at.x - middle.x
+    (frame.w * 0.5 + (dx - std.f64.round(dx)) * m.world_size(), frame.h * 0.5 + (at.y - middle.y) * m.world_size())
+}
+
+fn draw_pins(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, frame: MapFrame) {
+    v.stack("pins", ui.Box { h: .Fill }) { mut v =>
+        // Selected pins go on top.
+        for is_on_top in [false, true] {
+            for pin in app.map.pins {
+                let selected = [photo for photo in pin.photos if app.browse.selected.contains(photo)].len()
+                if (selected > 0) != is_on_top { continue }
+                let (x, y) = app.map.prefs.place.point_in(pin.at, frame)
+                if x < -40.0 || y < -40.0 || x > frame.w + 40.0 || y > frame.h + 40.0 { continue }
+                draw_pin(app, mut v, t, pin, x.to_f32(), y.to_f32(), is_on_top)
+            }
+        }
+    }
+    let .Some(pin) = app.popup_pin() else { return }
+    if app.map.drag is .Some(drag) && drag.is_moving { return }
+    let (x, y) = app.map.prefs.place.point_in(pin.at, frame)
+    if x < 0.0 || y < 0.0 || x > frame.w || y > frame.h { return }
+    draw_popup(app, mut v, t, pin, x.to_f32(), y.to_f32(), frame)
+}
+
+/// The width of a pin with this many photos.
+priv fn pin_width(count: u64) -> f32 { if count < 10 { PIN_HEIGHT } else if count < 100 { 28.0 } else if count < 1000 { 36.0 } else { 44.0 } }
+
+priv fn pin_label(app: App, pin: Pin) -> str {
+    if pin.photos.len() > 1 { return "${pin.photos.len()} photos" }
+    if app.catalog.photo(pin.id()) is .Some(photo) { photo.file_name.clone() } else { "Photo" }
+}
+
+priv fn draw_pin(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, pin: Pin, x: f32, y: f32, is_selected: bool) {
+    let count = pin.photos.len()
+    let id = pin.id()
+    let is_away = if app.map.drag is .Some(drag) { drag.is_moving && drag.pin == .Some(id) } else { false }
+    let w = std.num.max(pin_width(count), PIN_REACH)
+    place_at(mut v, id, x - w * 0.5, y - PIN_REACH * 0.5, w, PIN_REACH) { mut v, size =>
+        v.row("pin", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: if is_away { 0.35 } else { 1.0 } }) }) { mut v =>
+            draw_pin_shape(mut v, t, count, is_selected)
+        }
+        v.on_click(.Map(.Pins(.Click(id))))
+        v.describe_label(pin_label(app, pin))
+        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        let is_held = if app.map.drag is .Some(drag) { drag.pin == .Some(id) } else { false }
+        let is_hovered = app.map.hovered == .Some(id)
+        v.on_input_masked(ui.InputMask.pointer()) { move event => pin_reply(event, id, is_held, is_hovered) }
+    }
+}
+
+fn draw_pin_shape(mut v: ui.View<Msg>, t: bloodyui.Theme, count: u64, is_selected: bool) {
+    let (fill, ink) = if is_selected { (t.primary, t.primary_foreground) } else { (t.popover, t.popover_foreground) }
+    let edge = if is_selected { t.primary_foreground } else { t.foreground.with_alpha(0.7) }
+    let side = if count == 1 { DOT_SIDE } else { PIN_HEIGHT }
+    let look = v.style(ui.Style {
+        bg: .Some(fill), radius: side * 0.5, border_w: 1.5, border: .Some(edge), shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.35
+    })
+    let w = if count == 1 { DOT_SIDE } else { pin_width(count) }
+    v.row("shape", ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v =>
+        if count > 1 {
+            let text = PIN_TEXT.style(t)
+            let style = v.style(ui.Style { color: .Some(ink), ..text })
+            v.text("count", "$count", style)
+            v.decorative()
+        }
+    }
+}
+
+priv fn pin_reply(event: ui.InputEvent, pin: u64, is_held: bool, is_hovered: bool) -> ui.Reply<Msg> {
+    let (x, y) = (event.rect.x + event.x, event.rect.y + event.y)
+    match event.kind {
+        .Down { button: .Left, .. } => .Send(.Map(.Pins(.Down { pin, x, y })))
+        .Down { button: .Right, .. } => .Send(.Map(.OpenMenu { target: .Pin(pin), x, y }))
+        .Move => if is_held { .Send(.Map(.Pins(.MoveTo { x, y }))) } else if is_hovered { .Take } else { .Send(.Map(.Pins(.Hover(pin)))) }
+        .Up { .. } => if is_held { .Send(.Map(.Pins(.Up { pin, adds: event.mods.cmd || event.mods.ctrl }))) } else { .Pass }
+        .Cancel => if is_held { .Send(.Map(.Pins(.CancelDrag))) } else { .Pass }
+        .Leave => .Send(.Map(.Pins(.Leave(pin))))
+        _ => .Pass
+    }
+}
+
+/// The photos of a pin, above it or below it, wherever there is room.
+priv fn draw_popup(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, pin: Pin, x: f32, y: f32, frame: MapFrame) {
+    let photos = app.popup_photos(pin)
+    let is_open = app.map.open_pin == .Some(pin.id())
+    let count = pin.photos.len()
+    let rows = (std.num.min(count, POPUP_CELLS) + POPUP_ACROSS - 1) / POPUP_ACROSS
+    let columns = std.num.min(count, POPUP_ACROSS)
+    let inner_w = if count == 1 { POPUP_PHOTO_SIDE } else { columns.to_f32() * POPUP_CELL_SIDE + (columns - 1).to_f32() * 4.0 }
+    let inner_h = if count == 1 { POPUP_PHOTO_SIDE * 0.75 } else { rows.to_f32() * POPUP_CELL_SIDE + (rows - 1).to_f32() * 4.0 }
+    let (w, h) = (inner_w + 18.0, inner_h + 46.0)
+    let (room_w, room_h) = (frame.w.to_f32(), frame.h.to_f32())
+    let left = std.num.clamp(x - w * 0.5, 8.0, std.num.max(room_w - w - 8.0, 8.0))
+    let above = y - h - 18.0
+    let top = if above >= 8.0 { above } else { std.num.min(y + 18.0, std.num.max(room_h - h - 8.0, 8.0)) }
+    v.stack("popup", ui.Box { h: .Fill }) { mut v =>
+        place_at(mut v, 0, left, top, w, h) { mut v, size =>
+            let card = POPUP.frame_with(mut v, ui.Style { blocks_input: is_open, ..POPUP.style(t) })
+            v.col("card", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, ..card }) { mut v =>
+                if count == 1 { popup_photo(app, mut v, t, photos[0], POPUP_PHOTO_SIDE, inner_h, false) } else {
+                    v.col("photos", ui.Box { h: .Fixed { pt: inner_h }, gap: 4.0 }) { mut v =>
+                        for row in 0..rows {
+                            v.row_ix(row, ui.Box { h: .Fixed { pt: POPUP_CELL_SIDE }, gap: 4.0 }) { mut v =>
+                                for i in row * POPUP_ACROSS..std.num.min((row + 1) * POPUP_ACROSS, photos.len()) {
+                                    popup_photo(app, mut v, t, photos[i], POPUP_CELL_SIDE, POPUP_CELL_SIDE, photos[i] == app.browse.active && is_open)
+                                }
+                            }
+                        }
+                    }
+                }
+                popup_line(app, mut v, t, pin, photos.len(), is_open)
+            }
+        }
+    }
+}
+
+priv fn popup_photo(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: u64, w: f32, h: f32, is_active: bool) {
+    let look = v.style(ui.Style { bg: .Some(t.muted), radius: 4.0, border_w: if is_active { 2.0 } else { 0.0 }, border: .Some(t.primary) })
+    v.stack_ix(photo, ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let .Some(thumb) = app.thumbs.get(photo) else { return }
+            if thumb.image.is_none() { return }
+            let (width, height) = fit_size((thumb.width, thumb.height), (w - 6.0).to_u64(), (h - 6.0).to_u64())
+            v.image("image", ui.Size { w: width.to_f32(), h: height.to_f32() }, thumb.image)
+        }
+    }
+    v.on_click(.Map(.Pins(.Pick(photo))))
+    if app.catalog.photo(photo) is .Some(found) { v.describe_label(found.file_name) }
+}
+
+/// The name of the photo, or which ones of the pin show.
+priv fn popup_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, pin: Pin, shown: u64, is_open: bool) {
+    let line = POPUP_LINE.frame(mut v, t)
+    let count = pin.photos.len()
+    let from = if is_open { std.num.min(app.map.open_from, count - 1) } else { 0 }
+    v.row("line", line) { mut v =>
+        let text: str = if count == 1 { pin_label(app, pin) } else if shown == count { "$count photos" } else { "${from + 1}–${from + shown} of $count" }
+        bloodyui.text(mut v, t, "text", text, POPUP_NAME)
+        if is_open && count > POPUP_CELLS {
+            v.row("pages", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                let back = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: from == 0 }
+                let on = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: from + shown >= count }
+                bloodyui.icon_button(mut v, t, "back", "Previous photos", .ChevronLeft, back, .Map(.Pins(.ShowFrom(if from > POPUP_CELLS { from - POPUP_CELLS } else { 0 }))))
+                bloodyui.icon_button(mut v, t, "on", "Next photos", .ChevronRight, on, .Map(.Pins(.ShowFrom(from + POPUP_CELLS))))
+            }
+        }
+    }
+}
+
+/// A pin under the pointer while photos are dragged. Its middle is where they go.
+fn draw_drag(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let .Some(drag) = app.map.drag else { return }
+    if !drag.is_moving { return }
+    let count = drag.photos.len()
+    let w = pin_width(count)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("drag", ui.Box { style: layer, h: .Fill }) { mut v =>
+        place_at(mut v, 0, drag.x - w * 0.5, drag.y - PIN_HEIGHT * 0.5, w, PIN_HEIGHT) { mut v, size =>
+            v.row("pin", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v => draw_pin_shape(mut v, t, count, true) }
+        }
+    }
+    v.decorative()
+}

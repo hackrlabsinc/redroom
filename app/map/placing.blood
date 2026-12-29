@@ -1,0 +1,149 @@
+/// Selecting and moving photos on the map.
+namespace redroom
+
+/// Photos on their way to another place. Points are in the window.
+pub struct MapDrag {
+    pub photos: Vec<u64>
+    /// The pin they come from, or `None` from the filmstrip.
+    pub pin: Option<u64>
+    pub from_x: f32
+    pub from_y: f32
+    pub x: f32
+    pub y: f32
+    /// Whether the pointer went further than a click does.
+    pub is_moving: bool = false
+}
+
+@derive(Copy)
+pub enum PinMsg {
+    /// The pointer went down on a pin, at a point in the window.
+    Down { pin: u64, x: f32, y: f32 }
+    MoveTo { x: f32, y: f32 }
+    /// `adds` keeps the other selected photos.
+    Up { pin: u64, adds: bool }
+    CancelDrag
+    Click(u64)
+    Hover(u64)
+    Leave(u64)
+    /// Shows other photos of the open pin, from this one on.
+    ShowFrom(u64)
+    /// Makes a photo of the open pin the active one.
+    Pick(u64)
+}
+
+/// How far the pointer moves before a click becomes a drag.
+priv const CLICK_SLOP: f32 = 4.0
+
+fn App.pin(app: App, id: u64) -> Option<view Pin> {
+    for pin in app.map.pins { if pin.id() == id { return .Some(pin) } }
+    .None
+}
+
+fn App.update_pins(mut app: App, msg: PinMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match msg {
+        .Down { pin, x, y } => {
+            let photos = if app.pin(pin) is .Some(found) { found.photos.clone() } else { return }
+            app.map.drag = .Some(MapDrag { photos: move photos, pin: .Some(pin), from_x: x, from_y: y, x, y })
+        }
+        .MoveTo { x, y } => if !app.map.prefs.is_locked { app.move_photo_drag(x, y) }
+        .Up { pin, adds } => {
+            let .Some(drag) = std.mem.replace(mut app.map.drag, .None) else { return }
+            if drag.is_moving { app.drop_drag(drag)? } else { app.select_pin(pin, !adds); app.map.open_pin = .Some(pin); app.map.open_from = 0 }
+        }
+        .CancelDrag => app.map.drag = .None
+        .Click(pin) => { app.select_pin(pin, true); app.map.open_pin = .Some(pin); app.map.open_from = 0 }
+        .Hover(pin) => app.map.hovered = .Some(pin)
+        .Leave(pin) => if app.map.hovered == .Some(pin) { app.map.hovered = .None }
+        .ShowFrom(index) => app.map.open_from = index
+        .Pick(photo) => app.browse.select(photo, .Activate)
+    }
+}
+
+priv fn App.move_photo_drag(mut app: App, x: f32, y: f32) {
+    if std.mem.replace(mut app.map.drag, .None) is .Some(drag) {
+        let is_far = std.f32.abs(x - drag.from_x) + std.f32.abs(y - drag.from_y) > CLICK_SLOP
+        app.map.drag = .Some(MapDrag { x, y, is_moving: drag.is_moving || is_far, photos: drag.photos.clone(), pin: drag.pin, from_x: drag.from_x, from_y: drag.from_y })
+    }
+    app.map.hovered = .None
+}
+
+/// Selects the photos of a pin. `replaces` lets go of the others.
+fn App.select_pin(mut app: App, id: u64, replaces: bool) {
+    let photos = if app.pin(id) is .Some(pin) { pin.photos.clone() } else { return }
+    if replaces { app.browse.selected = Set.new() }
+    for photo in photos { let _ = app.browse.selected.insert(photo) }
+    if !photos.contains(app.browse.active) { app.browse.active = photos[0] }
+    app.browse.anchor = app.browse.active
+}
+
+/// Follows photos that someone drags out of the filmstrip.
+fn App.drag_from_strip(mut app: App, event: bloodyui.PhotoGridEvent) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match event {
+        .DragStart { x, y } => app.map.drag = .Some(MapDrag { photos: app.browse.selection(), pin: .None, from_x: x, from_y: y, x, y, is_moving: true })
+        .DragMove { x, y } => app.move_photo_drag(x, y)
+        .DragDrop { x, y } => {
+            app.move_photo_drag(x, y)
+            if std.mem.replace(mut app.map.drag, .None) is .Some(drag) { app.drop_drag(drag)? }
+        }
+        .DragCancel => app.map.drag = .None
+        _ => ()
+    }
+}
+
+/// The latitude and longitude under a point of the window, if it is on the map.
+priv fn App.place_under(app: App, x: f32, y: f32) -> Option<(f64, f64)> {
+    let frame = app.map.frame.get()
+    let (inner_x, inner_y) = (x.to_f64() - frame.x, y.to_f64() - frame.y)
+    if inner_x < 0.0 || inner_y < 0.0 || inner_x > frame.w || inner_y > frame.h { return .None }
+    .Some(app.map.prefs.place.to_place(inner_x, inner_y, frame.w, frame.h))
+}
+
+priv fn App.drop_drag(mut app: App, drag: MapDrag) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if app.place_under(drag.x, drag.y) is .Some((latitude, longitude)) { app.place_photos(drag.photos, latitude, longitude)? }
+}
+
+/// Gives photos a location. The altitude there isn't known.
+fn App.place_photos(mut app: App, photos: [u64], latitude: f64, longitude: f64) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if photos.len() == 0 { return }
+    app.catalog.set_location(photos, .Some(catalog.Location { latitude, longitude }))?
+    app.refresh()
+}
+
+/// Takes the location away from the selected photos.
+fn App.remove_location(mut app: App, removes_names: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let photos = app.browse.selection()
+    if photos.is_empty() { return }
+    if removes_names {
+        let fields: [catalog.MetadataField; 5] = [.Sublocation, .City, .State, .Country, .CountryCode]
+        let changes: Vec<catalog.MetadataChange> = [catalog.MetadataChange { field, value: "" } for field in fields]
+        app.catalog.set_metadata_fields(photos, changes)?
+    }
+    app.catalog.set_location(photos, .None)?
+    app.map.open_pin = .None
+    app.refresh()
+}
+
+/// Whether a selected photo is on the map.
+fn App.has_placed_selection(app: App) -> bool {
+    for one in app.map.placed { if app.browse.selected.contains(one.photo) { return true } }
+    false
+}
+
+/// Moves the map so that all of `photos` are in view.
+fn App.show_photos(mut app: App, photos: [u64], mut cmds: ui.Cmds<Msg>) {
+    let frame = app.map.frame.get()
+    let points: Vec<WorldPoint> = [one.at for one in placed_photos(app.catalog, photos)]
+    if place_around(points, frame.w, frame.h) is .Some(place) { app.move_map(place, mut cmds) }
+}
+
+/// Finds the pins again if the photos or the zoom changed, and asks for the pictures of the popup.
+fn App.prepare_pins(mut app: App) {
+    let placed = placed_photos(app.catalog, app.browse.photos)
+    let zoom = app.map.prefs.place.zoom
+    if placed != app.map.placed || zoom != app.map.pins_zoom {
+        app.map.pins = group_pins(placed, app.map.prefs.place.world_size())
+        app.map.placed = move placed
+        app.map.pins_zoom = zoom
+    }
+    if app.popup_pin() is .Some(pin) { app.thumbs.want(app.popup_photos(pin)) }
+}

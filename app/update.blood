@@ -10,7 +10,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: Jobs) -> u
 
 fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
     match move msg {
-        .Open(module) => { app.module = module; app.save_shell()? }
+        .Open(module) => { app.module = module; app.apply_location_filter(); app.save_shell()? }
         .Select { photo, how } => app.browse.select(photo, how)
         .Step { offset, extends } => app.browse.step(offset, extends)
         .SelectAll => app.browse.select_all()
@@ -75,6 +75,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Merge(msg) => app.update_merge(move msg, mut cmds, jobs)
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
         .Shell(msg) => {
+            if app.module == .Map && msg is .Strip(event) { app.drag_from_strip(event)? }
             // A drag changes the size many times.
             let is_moving = msg is .Left(.Drag(_)) | .Right(.Drag(_)) | .Film(.Drag(_)) | .Strip(_)
             app.update_shell(move msg, mut cmds)

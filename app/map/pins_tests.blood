@@ -1,0 +1,50 @@
+namespace redroom
+
+priv fn placed_at(photo: u64, latitude: f64, longitude: f64) -> Placed { Placed { photo, at: to_world(latitude, longitude) } }
+
+test "photos close together share a pin until the map is large enough" {
+    let placed: [Placed; 3] = [placed_at(1, 48.0, 11.0), placed_at(2, 48.001, 11.001), placed_at(3, -33.0, 151.0)]
+    let far = group_pins(placed, TILE_SIZE * 16.0)
+    assert far.len() == 2
+    assert far[0].photos == [1, 2]
+    assert far[1].photos == [3]
+    let near = group_pins(placed, TILE_SIZE * std.f64.pow(2.0, 18.0))
+    assert near.len() == 3
+}
+
+test "photos at the same place always share a pin" {
+    let placed: [Placed; 2] = [placed_at(1, 48.0, 11.0), placed_at(2, 48.0, 11.0)]
+    let pins = group_pins(placed, TILE_SIZE * std.f64.pow(2.0, 19.0))
+    assert pins.len() == 1
+    assert pins[0].id() == 1
+}
+
+test "every photo is in exactly one pin" {
+    let placed: Vec<Placed> = [placed_at(i + 1, (i % 97).to_f64() - 40.0, (i % 311).to_f64() - 150.0) for i in 0..2000]
+    let count: u64 = 0
+    for pin in group_pins(placed, TILE_SIZE * 8.0) { count += pin.photos.len() }
+    assert count == 2000
+}
+
+test "the map around some points shows all of them" {
+    let points: [WorldPoint; 3] = [to_world(48.0, 11.0), to_world(52.5, 13.4), to_world(41.9, 12.5)]
+    let place = place_around(points, 900.0, 700.0) ?? MapPlace {}
+    let frame = MapFrame { w: 900.0, h: 700.0 }
+    for p in points {
+        let (x, y) = place.point_in(p, frame)
+        assert x > 20.0 && x < 880.0 && y > 20.0 && y < 680.0
+    }
+    assert place.zoom > 5.0
+    assert place_around([], 900.0, 700.0) is .None
+    let alone = place_around([to_world(48.0, 11.0)], 900.0, 700.0) ?? MapPlace {}
+    assert alone.zoom == 15.0
+}
+
+test "the edges of the view follow the map" {
+    let .InView { south, west, north, east } = MapPlace { latitude: 0.0, longitude: 179.0, zoom: 6.0 }.in_view(900.0, 700.0) else { assert false; return }
+    assert south < 0.0 && north > 0.0
+    // It goes across the date line.
+    assert west > east
+    let .InView { west: all_west, east: all_east, .. } = MapPlace { zoom: 2.0 }.in_view(1200.0, 700.0) else { assert false; return }
+    assert all_west == -180.0 && all_east == 180.0
+}

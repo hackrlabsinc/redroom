@@ -35,9 +35,9 @@ pub fn App.open_photo_menu(mut app: App, index: Option<u64>, x: f32, y: f32) {
     app.library.popup.open_at(x, y)
 }
 
-fn menu_break() -> bloodyui.MenuItem<Msg> { bloodyui.MenuItem { is_separator: true } }
+pub fn menu_break() -> bloodyui.MenuItem<Msg> { bloodyui.MenuItem { is_separator: true } }
 
-fn menu_choice(label: str, move msg: Msg, is_disabled: bool) -> bloodyui.MenuItem<Msg> {
+pub fn menu_choice(label: str, move msg: Msg, is_disabled: bool) -> bloodyui.MenuItem<Msg> {
     bloodyui.MenuItem { label: label.clone(), msg: .Some(move msg), is_disabled }
 }
 

@@ -8,7 +8,7 @@ priv const SPACE: bloodyui.Class = bloodyui.css("w-full h-full")
 priv const MODULE: bloodyui.Class = bloodyui.css("w-fit h-7 px-2.5 items-center rounded-md text-[13px] text-muted-foreground hover:text-foreground")
 priv const MODULE_OPEN: bloodyui.Class = MODULE.with("text-foreground font-medium")
 priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
-priv const PANELS: bloodyui.Class = bloodyui.css("w-full pb-6")
+priv const PANELS: bloodyui.Class = bloodyui.css("w-full h-full pb-6")
 priv const WINDOW_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px]")
 priv const HEADER_AREA: bloodyui.Class = bloodyui.css("w-full h-10")
 priv const CENTER: bloodyui.Class = bloodyui.css("w-full h-full")
@@ -23,7 +23,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
-        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open
+        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open || app.develop.dialog != .None
         if !has_dialog {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
@@ -36,9 +36,11 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             draw_body(app, mut v, t)
         }
         if app.module == .Library { library_menu(app, mut v, t) }
+        if app.module == .Map { map_overlays(app, mut v, t) }
         if app.import.is_open { import_dialog(app, mut v, t) }
         if app.export.is_open { export_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }
+        if app.module == .Develop { develop_dialog(app, mut v, t) }
         if app.command.is_open {
             bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) })
         }
@@ -131,6 +133,7 @@ priv fn draw_side(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_left: boo
                 (.Web, false) => web_right(app, mut v, t)
             }
         }
+        if app.module == .Develop { develop_footer(app, mut v, t, is_left) }
     }
 }
 

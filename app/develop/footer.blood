@@ -1,0 +1,31 @@
+/// The buttons that stay below the side panels.
+namespace redroom
+
+priv const DEVELOP_FOOTER: bloodyui.Class = bloodyui.css("w-full h-12 px-3 gap-2 items-center")
+priv const DEVELOP_FOOTER_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px] bg-border")
+
+pub fn develop_footer(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_left: bool) {
+    if app.develop.work.photo == 0 { return }
+    let line = DEVELOP_FOOTER_LINE.frame(mut v, t)
+    let row = DEVELOP_FOOTER.frame(mut v, t)
+    let plain = bloodyui.ButtonOptions { variant: .Secondary, size: .Small }
+    v.rect("footer line", line)
+    v.row("footer", row) { mut v =>
+        if is_left {
+            bloodyui.button(mut v, t, "copy", "Copy…", plain, .Develop(.OpenDialog(.Copy)))
+            bloodyui.button(mut v, t, "paste", "Paste", bloodyui.ButtonOptions { is_disabled: app.copied is .None, ..plain }, .PasteSettings)
+            return
+        }
+        // With several photos selected, settings go to the others. Otherwise they come from the last one.
+        if app.browse.selection().len() > 1 {
+            let is_auto = app.develop.prefs.is_auto_sync
+            if !is_auto { bloodyui.button(mut v, t, "sync", "Sync…", plain, .Develop(.OpenDialog(.Sync))) }
+            bloodyui.checkbox(mut v, t, "auto sync", "Auto sync", bloodyui.CheckState.of(is_auto), bloodyui.CheckboxOptions {}, .Develop(.ToggleAutoSync))
+        } else {
+            let has_previous = app.develop.previous != 0 && app.develop.previous != app.develop.work.photo
+            bloodyui.button(mut v, t, "previous", "Previous", bloodyui.ButtonOptions { is_disabled: !has_previous, ..plain }, .Develop(.UsePrevious))
+        }
+        v.space()
+        bloodyui.button(mut v, t, "reset", "Reset", plain, .ResetSettings)
+    }
+}

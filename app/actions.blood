@@ -48,6 +48,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     let actions = library_view_actions(app)
     if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
     menus.push(ActionMenu { title: "Library", actions: move actions })
+    if app.module == .Map { menus.push(ActionMenu { title: "Map", actions: map_actions(app) }) }
     menus
 }
 

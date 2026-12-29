@@ -1,0 +1,115 @@
+/// The photos on the map. Those that would overlap share a pin.
+namespace redroom
+
+/// Where a photo was taken, on the world from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Placed { pub photo: u64, pub at: WorldPoint }
+
+/// A pin with one or more photos, at the middle of them.
+@derive(Eq, Show)
+pub struct Pin { pub photos: Vec<u64>, pub at: WorldPoint }
+
+/// Photos closer than this many points share a pin.
+priv const PIN_DISTANCE: f64 = 40.0
+
+/// A pin is known by its first photo.
+pub fn Pin.id(p: Pin) -> u64 { p.photos[0] }
+
+/// The photos with a location, in their order.
+pub fn placed_photos(c: catalog.Catalog, photos: [u64]) -> Vec<Placed> {
+    let placed: Vec<Placed> = []
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        if photo.metadata.has_location { placed.push(Placed { photo: id, at: to_world(photo.metadata.latitude, photo.metadata.longitude) }) }
+    }
+    placed
+}
+
+/// Groups photos for a world of `size` points. Each goes to the closest pin that is near enough, so
+/// that moving the map never changes the groups.
+pub fn group_pins(placed: [Placed], size: f64) -> Vec<Pin> {
+    let pins: Vec<Pin> = []
+    let reach = PIN_DISTANCE / size
+    // Pins by the square they are in, so that each photo only looks at those around it.
+    let squares: Map<(i64, i64), Vec<u64>> = Map.new()
+    // A pin stays where its first photo is while others join.
+    let anchors: Vec<WorldPoint> = []
+    for one in placed {
+        let (column, row) = (std.f64.floor(one.at.x / reach).to_i64(), std.f64.floor(one.at.y / reach).to_i64())
+        let nearest: Option<u64> = .None
+        let least = reach * reach
+        for dx in [-1i64, 0, 1] {
+            for dy in [-1i64, 0, 1] {
+                let .Some(near) = squares.get_view((column + dx, row + dy)) else { continue }
+                for index in near {
+                    let (x, y) = (anchors[index].x - one.at.x, anchors[index].y - one.at.y)
+                    let away = x * x + y * y
+                    if away < least { least = away; nearest = .Some(index) }
+                }
+            }
+        }
+        if nearest is .Some(index) {
+            let count = pins[index].photos.len().to_f64()
+            let at = pins[index].at
+            pins[index].at = WorldPoint { x: (at.x * count + one.at.x) / (count + 1.0), y: (at.y * count + one.at.y) / (count + 1.0) }
+            pins[index].photos.push(one.photo)
+        } else {
+            let index = pins.len()
+            pins.push(Pin { photos: [one.photo], at: one.at })
+            anchors.push(one.at)
+            let _ = squares.update_or_insert((column, row), { => [index] }, { mut near => near.push(index) })
+        }
+    }
+    pins
+}
+
+/// The zoom and middle that show all of `points` in a view, with space around them.
+pub fn place_around(points: [WorldPoint], width: f64, height: f64) -> Option<MapPlace> {
+    if points.len() == 0 { return .None }
+    let (left, top, right, bottom) = (points[0].x, points[0].y, points[0].x, points[0].y)
+    for p in points {
+        left = std.num.min(left, p.x)
+        right = std.num.max(right, p.x)
+        top = std.num.min(top, p.y)
+        bottom = std.num.max(bottom, p.y)
+    }
+    let (latitude, longitude) = to_degrees(WorldPoint { x: (left + right) * 0.5, y: (top + bottom) * 0.5 })
+    let margin: f64 = 120.0
+    let across = std.num.max(width - margin, 50.0) / std.num.max(right - left, 1.0e-9)
+    let down = std.num.max(height - margin, 50.0) / std.num.max(bottom - top, 1.0e-9)
+    // One place alone would zoom in all the way.
+    let zoom = std.num.min(std.f64.log2(std.num.min(across, down) / TILE_SIZE), 15.0)
+    .Some(MapPlace { latitude, longitude, zoom: clamp_zoom(zoom) })
+}
+
+/// Which photos the filmstrip shows while the map is open.
+@derive(Copy, Eq, Show)
+pub enum LocationFilter {
+    All
+    /// Photos between these edges of the map, in degrees. `west` can be larger than `east`.
+    InView { south: f64, west: f64, north: f64, east: f64 }
+    Tagged
+    Untagged
+}
+
+pub fn LocationFilter.passes(filter: LocationFilter, c: catalog.Catalog, id: u64) -> bool {
+    let .Some(photo) = c.photo(id) else { return false }
+    let m = photo.metadata
+    match filter {
+        .All => true
+        .Tagged => m.has_location
+        .Untagged => !m.has_location
+        .InView { south, west, north, east } => {
+            let is_across = if west <= east { m.longitude >= west && m.longitude <= east } else { m.longitude >= west || m.longitude <= east }
+            m.has_location && m.latitude >= south && m.latitude <= north && is_across
+        }
+    }
+}
+
+/// What a view of this size lets through.
+pub fn MapPlace.in_view(m: MapPlace, width: f64, height: f64) -> LocationFilter {
+    let (north, west) = m.to_place(0.0, 0.0, width, height)
+    let (south, east) = m.to_place(width, height, width, height)
+    if width >= m.world_size() { return .InView { south, west: -180.0, north, east: 180.0 } }
+    .InView { south, west, north, east }
+}
