@@ -5,6 +5,7 @@ pub enum TaskJob {
     Import(ImportJob)
     Export(ExportJob)
     Merge(MergeJob)
+    Pages(PageOutput)
 }
 
 pub enum TaskEvent {
@@ -27,6 +28,7 @@ pub fn run_tasks(jobs: Jobs) needs {
         match move job {
             .Import(import) => run_import(import, jobs)
             .Export(export) => run_export(export, jobs)
+            .Pages(output) => run_page_output(output, jobs)
             .Merge(merge) => run_merge(merge, jobs)
         }
     }

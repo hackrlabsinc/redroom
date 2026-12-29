@@ -53,7 +53,7 @@ fn run(options: Options) -> u8 needs {
     if !window.is_open() { return 2 }
     defer window.close()
     let scene = ui.Scene.new<Msg>(options.width, options.height)
-    let jobs = Jobs.new()
+    let jobs = Jobs.new(!options.script.is_empty())
     scope {
         let develop = fork { run_develop(jobs) }
         let tasks = fork { run_tasks(jobs) }

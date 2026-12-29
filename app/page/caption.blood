@@ -1,0 +1,88 @@
+/// Text about a photo, from templates such as `{title}, {date}`.
+namespace redroom
+
+/// Titles and tokens, for the buttons under a template.
+pub const CAPTION_TOKENS: [(str, str); 16] = [
+    ("Title", "{title}"), ("Caption", "{caption}"), ("File name", "{name}"), ("Date", "{date}")
+    ("Creator", "{creator}"), ("Copyright", "{copyright}"), ("Exposure", "{exposure}"), ("ISO", "{iso}")
+    ("Camera", "{camera}"), ("Lens", "{lens}"), ("Focal length", "{focal}"), ("Rating", "{rating}")
+    ("City", "{city}"), ("Country", "{country}"), ("Number", "{number}"), ("Total", "{total}")
+]
+
+/// `template` for a photo, which is `number` of `total`. Tokens that don't exist stay, so that a
+/// typo shows.
+pub fn expand_caption(template: str, photo: catalog.Photo, number: u64, total: u64) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let open = std.text.find_byte_in(template, at, template.len(), '{')
+        out.push(template[at..open])
+        if open == template.len() { break }
+        let close = std.text.find_byte_in(template, open, template.len(), '}')
+        if close == template.len() { out.push(template[open..close]); break }
+        out.push(caption_token(template[open + 1..close], photo, number, total) ?? template[open..close + 1].clone())
+        at = close + 1
+    }
+    out
+}
+
+priv fn caption_token(token: str, photo: catalog.Photo, number: u64, total: u64) -> Option<str> {
+    let m = photo.metadata
+    match token {
+        "title" => .Some(m.title.clone())
+        "caption" => .Some(m.caption.clone())
+        "name" => .Some(photo.file_name.clone())
+        "date" => .Some(caption_date(photo))
+        "creator" => .Some(m.creator.clone())
+        "copyright" => .Some(m.copyright.clone())
+        "exposure" => .Some(exposure_text(m))
+        "iso" => .Some(if m.iso == 0 { "" } else { "ISO ${m.iso}" })
+        "camera" => .Some(catalog.camera_name(m))
+        "lens" => .Some(m.lens.clone())
+        "focal" => .Some(if m.focal_length > 0.0 { catalog.focal_length_text(m.focal_length) } else { "" })
+        "rating" => .Some(rating_stars(m.rating))
+        "city" => .Some(m.city.clone())
+        "country" => .Some(m.country.clone())
+        "number" => .Some("$number")
+        "total" => .Some("$total")
+        _ => .None
+    }
+}
+
+/// `★★★` for 3.
+pub fn rating_stars(rating: u32) -> str {
+    let stars: str = ""
+    for _ in 0..rating { stars.push("★") }
+    stars
+}
+
+/// Such as `2026-12-31`.
+priv fn caption_date(photo: catalog.Photo) -> str {
+    // The name goes without an extension when the template has `{ext}`.
+    let name = catalog.expand_name("{date:YYYY-MM-DD}.{ext}", photo, 0, "")
+    if name.len() >= 10 { name[0..10].clone() } else { "" }
+}
+
+priv const CAPTION_CHIP: bloodyui.Class = bloodyui.css("w-fit h-6 px-2 items-center rounded-md border hover:bg-accent")
+priv const CAPTION_CHIP_LABEL: bloodyui.Class = bloodyui.css("text-[11px] text-foreground/90")
+
+/// A template with buttons that add tokens to it.
+pub fn caption_rows(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, template: str, send: (move str) -> Msg) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        text_row(mut v, t, "template", label, template, "{title}", send)
+        let chip = CAPTION_CHIP.frame(mut v, t)
+        for row in 0..CAPTION_TOKENS.len() / 4 {
+            v.row_ix(row, ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..4u64 {
+                    let (title, token) = CAPTION_TOKENS[row * 4 + i]
+                    v.row_ix(i, chip) { mut v =>
+                        v.on_click(send(if template.is_empty() { token.clone() } else { "$template $token" }))
+                        v.describe_label("Add ${std.text.lower(title)}")
+                        bloodyui.text(mut v, t, "label", title, CAPTION_CHIP_LABEL)
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}

@@ -73,7 +73,7 @@ pub fn run_export(job: ExportJob, jobs: Jobs) needs {
     let new_files = describe_exports(job, written)
     if !new_files.is_empty() { let _ = jobs.done.try_send(.Task(.Export(.Exported { files: move new_files }))) }
     let written_count = written.len()
-    if !jobs.is_cancelled.load(.Acquire) { finish_batches(job, written, mut failures) }
+    if !jobs.is_cancelled.load(.Acquire) && !jobs.is_scripted { finish_batches(job, written, mut failures) }
     let _ = jobs.done.try_send(.Task(.Export(.Done { count: written_count, failures: move failures })))
     let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
 }

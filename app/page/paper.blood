@@ -1,0 +1,38 @@
+/// Sizes of paper.
+namespace redroom
+
+/// A size in points, upright.
+pub struct Paper { pub name: str, pub width: f32, pub height: f32 }
+
+pub const PAPERS: [Paper; 15] = [
+    Paper { name: "A3", width: 841.89, height: 1190.55 }
+    Paper { name: "A4", width: 595.28, height: 841.89 }
+    Paper { name: "A5", width: 419.53, height: 595.28 }
+    Paper { name: "A6", width: 297.64, height: 419.53 }
+    Paper { name: "Letter", width: 612.0, height: 792.0 }
+    Paper { name: "Legal", width: 612.0, height: 1008.0 }
+    Paper { name: "Tabloid", width: 792.0, height: 1224.0 }
+    Paper { name: "4 × 6 in", width: 288.0, height: 432.0 }
+    Paper { name: "5 × 7 in", width: 360.0, height: 504.0 }
+    Paper { name: "8 × 10 in", width: 576.0, height: 720.0 }
+    Paper { name: "11 × 14 in", width: 792.0, height: 1008.0 }
+    Paper { name: "13 × 19 in", width: 936.0, height: 1368.0 }
+    Paper { name: "10 × 15 cm", width: 283.46, height: 425.2 }
+    Paper { name: "13 × 18 cm", width: 368.5, height: 510.24 }
+    Paper { name: "20 × 30 cm", width: 566.93, height: 850.39 }
+]
+
+/// The width and height of the paper with this name, or of A4.
+pub fn paper_size(name: str, is_landscape: bool) -> (f32, f32) {
+    let at: u64 = 1
+    for i in 0..PAPERS.len() { if PAPERS[i].name == name { at = i } }
+    let paper = PAPERS[at]
+    if is_landscape { (paper.height, paper.width) } else { (paper.width, paper.height) }
+}
+
+/// What CUPS calls the paper.
+pub fn paper_media(name: str, width: f32, height: f32) -> str {
+    if name.starts_with("A") || name == "Letter" || name == "Legal" || name == "Tabloid" { return name.clone() }
+    let (short, long) = if width < height { (width, height) } else { (height, width) }
+    "Custom.${std.text.fmt_f32_fixed(short, 2)}x${std.text.fmt_f32_fixed(long, 2)}"
+}

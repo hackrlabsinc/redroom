@@ -1,0 +1,36 @@
+/// What the modules that show pages have in common.
+namespace redroom
+
+priv const PAGE_COUNT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+
+/// `Page 1 of 3` between two arrows.
+pub fn page_turner(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, page: u64, count: u64, move back: Msg, move on: Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        let plain = bloodyui.ButtonOptions { size: .Small, variant: .Ghost }
+        bloodyui.icon_button(mut v, t, "back", "Previous page", .ChevronLeft, bloodyui.ButtonOptions { is_disabled: page == 0, ..plain }, move back)
+        bloodyui.text(mut v, t, "text", "Page ${page + 1} of $count", PAGE_COUNT)
+        bloodyui.icon_button(mut v, t, "on", "Next page", .ChevronRight, bloodyui.ButtonOptions { is_disabled: page + 1 >= count, ..plain }, move on)
+    }
+}
+
+/// Which photos to use, for a toolbar.
+pub fn photo_use_buttons(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, uses: PhotoUse, pick: (PhotoUse) -> Msg) {
+    let segments = [bloodyui.Segment { label: choice.title() } for choice in PHOTO_USES]
+    bloodyui.segmented(mut v, t, key, "Photos to use", segments, index_in(PHOTO_USES, uses), bloodyui.SegmentedOptions {}) { index => pick(PHOTO_USES[index]) }
+}
+
+/// The edges of a frame on a page that a viewer shows in points.
+pub fn outline_frame(mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, frame: Frame, stroke: ui.canvas.StrokeStyle) {
+    let corners = [space.to_view(frame.x, frame.y), space.to_view(frame.right(), frame.y), space.to_view(frame.right(), frame.bottom()), space.to_view(frame.x, frame.bottom())]
+    for i in 0..4u64 { c.line(corners[i], corners[(i + 1) % 4], stroke) }
+}
+
+/// The most pixels along the longest side of a page on the screen.
+priv const LARGEST_PREVIEW: f32 = 4096.0
+
+/// Pixels per point for a page of `size` in a viewer that shows it at `ratio`.
+pub fn preview_scale(ratio: f32, size: (f32, f32)) -> f32 {
+    let most = LARGEST_PREVIEW / std.num.max(size.0, size.1)
+    // The viewer doesn't know its size in the first frame.
+    if ratio <= 0.0 { std.num.min(1.0, most) } else { std.num.min(ratio, most) }
+}

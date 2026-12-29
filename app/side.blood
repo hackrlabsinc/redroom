@@ -24,7 +24,7 @@ pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.sys.Process, s
         match move job {
             .Scan(scan) => run_scan(scan, jobs)
             .Trash(files) => run_trash(files, jobs)
-            .Reveal(path) => reveal(path)
+            .Reveal(path) => if !jobs.is_scripted { reveal(path) }
         }
     }
 }

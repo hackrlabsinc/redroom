@@ -1,0 +1,108 @@
+/// Lists of saved settings: templates, and saved prints, books and slideshows with their photos.
+namespace redroom
+
+@derive(std.Json)
+pub struct Saved<T> {
+    pub name: str
+    pub settings: T
+    /// Empty for a template.
+    pub photos: Vec<u64> = []
+}
+
+/// Which row of a list is picked, and the name of a new one while someone types it.
+pub struct SavedList {
+    pub picked: str = ""
+    pub new_name: Option<str> = .None
+}
+
+pub enum SavedMsg {
+    Pick(str)
+    NewName(Option<str>)
+    /// Keeps the current settings under the new name.
+    Add
+    /// Replaces the picked one with the current settings.
+    Replace
+    Delete
+}
+
+/// What the module has to do after a message.
+@derive(Copy, Eq, Show)
+pub enum SavedChange { None, Load, Store }
+
+/// Applies `msg` to the person's own entries. `now` is what `Add` and `Replace` keep. `.Load` asks
+/// to use the picked one, and `.Store` to save `own`.
+pub fn update_saved<T: std.Clone>(mut list: SavedList, mut own: Vec<Saved<T>>, move msg: SavedMsg, now: T, photos: [u64]) -> SavedChange {
+    match move msg {
+        .Pick(name) => { list.picked = move name; .Load }
+        .NewName(name) => { list.new_name = move name; .None }
+        .Add => {
+            let name = (list.new_name ?? "").trim()
+            if name.is_empty() || own.any({ saved => saved.name == name }) { return .None }
+            own.push(Saved { name: name.clone(), settings: now.clone(), photos: photos.to_vec() })
+            list.picked = move name
+            list.new_name = .None
+            .Store
+        }
+        .Replace => {
+            for saved in mut own { if saved.name == list.picked { saved.settings = now.clone(); saved.photos = photos.to_vec() } }
+            .Store
+        }
+        .Delete => {
+            let gone = list.picked.clone()
+            own.retain { saved => saved.name != gone }
+            list.picked = ""
+            .Store
+        }
+    }
+}
+
+priv const SAVED_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-2 items-center rounded-md hover:bg-sidebar-accent")
+priv const SAVED_LABEL: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const SAVED_EMPTY: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
+
+/// The rows of `built_in` and then `own`, with buttons to add, replace and delete. `noun` is what
+/// an entry is called, such as `template`.
+pub fn saved_list(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, noun: str, built_in: [str], own: [str], list: SavedList, send: (move SavedMsg) -> Msg,
+) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..built_in.len() + own.len() {
+            let name = if i < built_in.len() { built_in[i] } else { own[i - built_in.len()] }
+            let is_picked = name == list.picked
+            let base = SAVED_ROW.style(t)
+            let row = SAVED_ROW.frame_with(mut v, ui.Style { bg: if is_picked { .Some(t.sidebar_accent) } else { base.bg }, ..base })
+            v.row_ix(i, row) { mut v =>
+                v.on_click(send(.Pick(name.clone())))
+                v.describe_label(name)
+                v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                bloodyui.text(mut v, t, "label", name, SAVED_LABEL)
+                v.decorative()
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
+        if list.new_name is .Some(name) {
+            let is_taken = name_is_in(built_in, name.trim()) || name_is_in(own, name.trim())
+            bare_input(mut v, t, "name", "Name of the $noun", name, "Name", { move typed => send(.NewName(.Some(move typed))) })
+            v.key(.Enter, ui.Mods {}, send(.Add))
+            if is_taken { form_error(mut v, t, "taken", "This name is taken") }
+            v.row("buttons", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                bloodyui.button(mut v, t, "add", "Save", bloodyui.ButtonOptions { size: .Small, is_disabled: is_taken || name.trim().is_empty() }, send(.Add))
+                bloodyui.button(mut v, t, "stop", "Cancel", bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, send(.NewName(.None)))
+            }
+            return
+        }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+            bloodyui.button(mut v, t, "new", "New $noun", small, send(.NewName(.Some(""))))
+            if name_is_in(own, list.picked) {
+                bloodyui.button(mut v, t, "replace", "Update", small, send(.Replace))
+                bloodyui.icon_button(mut v, t, "delete", "Delete $noun", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, send(.Delete))
+            }
+        }
+    }
+}
+
+priv fn name_is_in(names: [str], name: str) -> bool {
+    for other in names { if other == name { return true } }
+    false
+}

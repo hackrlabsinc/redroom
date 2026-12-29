@@ -1,0 +1,63 @@
+/// PDF files whose pages are pictures.
+namespace redroom
+
+/// Writes a PDF page by page, so that only the encoded ones are in memory.
+pub struct PictureBook {
+    bytes: Vec<u8> = []
+    /// Where each object starts. Object 1 is the catalog, and 2 the list of pages.
+    starts: Vec<u64> = [0, 0]
+    pages: Vec<u64> = []
+}
+
+pub fn PictureBook.new() -> PictureBook {
+    let book = PictureBook {}
+    // The second line tells other programs that the file isn't text.
+    book.write("%PDF-1.4\n%éé\n")
+    book
+}
+
+priv fn PictureBook.write(mut b: PictureBook, text: str) { b.bytes.push_str(text) }
+
+/// Starts a new object, and returns its number.
+priv fn PictureBook.start(mut b: PictureBook) -> u64 {
+    b.starts.push(b.bytes.len())
+    let number = b.starts.len()
+    b.write("$number 0 obj\n")
+    number
+}
+
+/// Adds a page of `width` by `height` points that a JPEG fills.
+pub fn PictureBook.add(mut b: PictureBook, width: f32, height: f32, jpeg: [u8], pixel_width: u64, pixel_height: u64) {
+    let (w, h) = (std.text.fmt_f32_fixed(width, 2), std.text.fmt_f32_fixed(height, 2))
+    let picture = b.start()
+    b.write("<< /Type /XObject /Subtype /Image /Width $pixel_width /Height $pixel_height /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.len()} >>\nstream\n")
+    b.bytes.push_bytes(jpeg)
+    b.write("\nendstream\nendobj\n")
+    let drawing = "q $w 0 0 $h 0 0 cm /P Do Q"
+    let content = b.start()
+    b.write("<< /Length ${drawing.len()} >>\nstream\n$drawing\nendstream\nendobj\n")
+    let page = b.start()
+    b.write("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Resources << /XObject << /P $picture 0 R >> >> /Contents $content 0 R >>\nendobj\n")
+    b.pages.push(page)
+}
+
+pub fn PictureBook.finish(move b: PictureBook) -> Vec<u8> {
+    let kids: str = ""
+    for page in b.pages { kids.push("$page 0 R ") }
+    b.starts[0] = b.bytes.len()
+    b.write("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    b.starts[1] = b.bytes.len()
+    let page_count = b.pages.len()
+    b.write("2 0 obj\n<< /Type /Pages /Count $page_count /Kids [ $kids] >>\nendobj\n")
+    let table = b.bytes.len()
+    let count = b.starts.len() + 1
+    b.write("xref\n0 $count\n0000000000 65535 f \n")
+    for i in 0..count - 1 {
+        let at = "${b.starts[i]}"
+        while at.len() < 10 { at = "0$at" }
+        b.write("$at 00000 n \n")
+    }
+    b.write("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$table\n%%EOF\n")
+    let PictureBook { bytes, .. } = move b
+    bytes
+}

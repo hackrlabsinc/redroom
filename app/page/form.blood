@@ -57,6 +57,12 @@ priv fn choice_list(mut v: ui.View<Msg>, t: bloodyui.Theme, options: [str], sele
     }
 }
 
+/// One of a few options with short names, as wide as the panel. Only screen readers get `label`.
+pub fn segment_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, options: [str], selected: u64, pick: (u64) -> Msg) {
+    let segments = [bloodyui.Segment { label: option.clone() } for option in options]
+    bloodyui.segmented(mut v, t, key, label, segments, selected, bloodyui.SegmentedOptions { is_full: true }, pick)
+}
+
 /// A line of text.
 pub fn text_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, placeholder: str, send: (move str) -> Msg) {
     form_row(mut v, t, key, label) { mut v => bare_input(mut v, t, "input", label, value, placeholder, send) }
@@ -159,4 +165,15 @@ pub fn column_line(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str) {
     let frame = COLUMN_LINE.frame(mut v, t)
     v.rect(key, frame)
     v.decorative()
+}
+
+/// One of the watermarks, or none. `pick` gets its name.
+pub fn watermark_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, watermarks: [Watermark], picked: str, menu: str, move toggle: Msg, pick: (move str) -> Msg) {
+    let names: Vec<str> = ["None"]
+    let selected: u64 = 0
+    for watermark in watermarks {
+        if watermark.name == picked { selected = names.len() }
+        names.push(watermark.name.clone())
+    }
+    choice_row(mut v, t, "watermark", "Watermark", names, selected, menu, move toggle) { index => pick(if index == 0 { "" } else { names[index].clone() }) }
 }
