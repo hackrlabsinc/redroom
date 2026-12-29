@@ -492,7 +492,7 @@ priv fn App.export_slideshow(mut app: App, jobs: Jobs, mut cmds: ui.Cmds<Msg>) n
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
     let picked = app.slideshow.show_list.picked
     let base = std.path.join(expand_home(s.folder, home), if picked.is_empty() { "Slideshow" } else { picked.replace("/", "-") })
-    let _ = jobs.tasks.try_send(if app.slideshow.export_format() == .Video { TaskJob.Video(app.slide_video(s, photos, base)) } else { TaskJob.Pages(app.slide_output(s, photos, base)) })
+    let _ = jobs.tasks.try_send(if app.slideshow.export_format() == .Video { TaskJob.Video(app.slide_video(s, photos, base)?) } else { TaskJob.Pages(app.slide_output(s, photos, base)?) })
 }
 
 /// The chosen format, or PDF for a video without `ffmpeg`.
@@ -501,19 +501,19 @@ pub fn SlideshowState.export_format(s: SlideshowState) -> SlideFormat { if s.set
 /// The shape of exported slides, which can't change with the window.
 priv fn SlideshowSettings.export_aspect(s: SlideshowSettings) -> f32 { s.shape.aspect(16.0 / 9.0) }
 
-priv fn App.slide_output(app: App, s: SlideshowSettings, photos: [u64], base: str) -> PageOutput needs { std.sys.Fs } {
+priv fn App.slide_output(app: App, s: SlideshowSettings, photos: [u64], base: str) -> PageOutput needs { std.sys.Fs } fails { catalog.Error } {
     let show = Playback { slides: s.slides(photos) }
     let used = photos.to_vec()
     if s.backdrop != 0 { used.push(s.backdrop) }
     PageOutput {
         title: if s.format == .Jpeg { "Writing JPEGs" } else { "Writing PDF" }
         pages: [app.slide_page(s, show.place_of(i), s.export_aspect(), false) for i in 0..show.slides.len()]
-        sources: app.sources_of(used), target: if s.format == .Jpeg { .Jpegs(base.clone()) } else { .Pdf(base.clone()) }
+        sources: app.sources_of(used)?, target: if s.format == .Jpeg { .Jpegs(base.clone()) } else { .Pdf(base.clone()) }
         resolution: s.export_height.to_f32() / SLIDE_HEIGHT * POINTS_PER_INCH, sharpening: .Screen, quality: s.quality, opens: true
     }
 }
 
-priv fn App.slide_video(app: App, s: SlideshowSettings, photos: [u64], base: str) -> VideoJob needs { std.sys.Fs } {
+priv fn App.slide_video(app: App, s: SlideshowSettings, photos: [u64], base: str) -> VideoJob needs { std.sys.Fs } fails { catalog.Error } {
     let ordered = if s.is_random { shuffled_photos(photos, 0, std.perf.now_ns()) } else { photos.to_vec() }
     let show = Playback { slides: s.slides(ordered) }
     let aspect = s.export_aspect()
@@ -529,5 +529,5 @@ priv fn App.slide_video(app: App, s: SlideshowSettings, photos: [u64], base: str
     if s.backdrop != 0 { used.push(s.backdrop) }
     // Encoders take even sizes only.
     let width = std.f32.round(s.export_height.to_f32() * aspect * 0.5).to_u64() * 2
-    VideoJob { slides: move slides, sources: app.sources_of(used), settings: s.clone(), width, height: s.export_height, path: base.clone(), ffmpeg: app.slideshow.ffmpeg.clone() }
+    VideoJob { slides: move slides, sources: app.sources_of(used)?, settings: s.clone(), width, height: s.export_height, path: base.clone(), ffmpeg: app.slideshow.ffmpeg.clone() }
 }

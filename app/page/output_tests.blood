@@ -36,3 +36,22 @@ test "saved settings can be added once, replaced and deleted" {
     assert update_saved(mut list, mut own, .Delete, 7, []) == .Store
     assert own.is_empty()
 }
+
+test "pages fail to save when settings can't be read, and only the preview goes on without them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-pages")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("p.catalog")?)?
+        let ids = c.add_photos([catalog.NewFile { path: "/p/a.jpg", size_bytes: 1 }])?
+        c.set_settings(ids[0], engine.Settings { tone: engine.Tone { exposure: 1.5 } }, "Exposure")?
+        let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+        let sources = app.sources_of(ids)?
+        assert sources.get_cloned(ids[0]) is .Some(source) && source.settings.tone.exposure == 1.5
+        // Nothing can be read from a closed catalog, though the list of its photos is still there.
+        app.catalog.close()
+        assert (try app.sources_of(ids)) is .Err(_)
+        let print = PrintSettings { output: .Pdf, ..PrintSettings {} }
+        assert (try app.print_output(print, ids)) is .Err(_)
+        assert app.preview_sources(ids).get_cloned(ids[0]) is .Some(_)
+    }
+}
