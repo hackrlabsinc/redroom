@@ -1,0 +1,101 @@
+/// Presets as files, which other apps read too.
+namespace redroom
+
+/// A preset from a file, before it is in the catalog.
+pub struct FoundPreset {
+    pub group: str
+    pub name: str
+    pub settings: engine.Settings
+    pub parts: catalog.SettingsParts
+}
+
+const IMPORTED_PRESETS: str = "Imported"
+
+fn is_preset_file(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".xmp") || lower.ends_with(".lrtemplate")
+}
+
+/// Settings that differ from new ones in every part.
+fn unusual_settings() -> engine.Settings {
+    let s = engine.Settings {
+        profile: .Vintage3, is_monochrome: true
+        curve: engine.Curve { rgb: [engine.CurvePoint { x: 3.0, y: 11.0 }, engine.CurvePoint { x: 251.0, y: 243.0 }] }
+        point_colors: [engine.PointColor { hue: 77.0, saturation: 0.33, luminance: 0.44 }]
+        lens: engine.LensCorrections { uses_profile: true, removes_chromatic_aberration: true }
+        lens_blur: engine.LensBlur { is_on: true }
+    }
+    // The amounts are no round numbers, so that no file has the same ones by chance.
+    for slider in photo_sliders() {
+        let spec = slider.spec(PhotoFacts {})
+        slider.write(mut s, spec.min + (spec.max - spec.min) * 0.6137, PhotoFacts {})
+    }
+    s
+}
+
+/// The preset in `text`, or `None` if it has no settings. A file says nothing about what it leaves
+/// out, so this looks at what it does to two different photos.
+pub fn read_preset(file: str, text: str) -> Option<FoundPreset> {
+    let plain = engine.Settings {}
+    let odd = unusual_settings()
+    let found = parse_preset(file, text, plain)?
+    let changed = parse_preset(file, text, odd)?
+    let settings = found.settings?
+    let parts = catalog.SettingsParts.none()
+    let saved = try { Option.Some(std.json.decode<catalog.SettingsParts>(found.preset_parts)?) } catch { std.json.Bad { .. } => Option<catalog.SettingsParts>.None }
+    if saved is .Some(own) { parts = own } else {
+        let (first, second) = (changed_parts(plain, settings), changed_parts(odd, changed.settings ?? odd.clone()))
+        for group in part_groups() { for part in group.parts { part.put(mut parts, part.is_in(first) || part.is_in(second)) } }
+    }
+    if parts == catalog.SettingsParts.none() { return .None }
+    let name = if found.preset_name.trim().is_empty() { file[0..file.len() - (if std.text.lower(file).ends_with(".xmp") { 4 } else { 11 })].clone() } else { found.preset_name.trim() }
+    let group = if found.preset_group.trim().is_empty() { IMPORTED_PRESETS } else { found.preset_group.trim() }
+    .Some(FoundPreset { group, name, settings, parts })
+}
+
+priv fn parse_preset(file: str, text: str, base: engine.Settings) -> Option<codec.Xmp> {
+    if std.text.lower(file).ends_with(".lrtemplate") { codec.parse_lrtemplate(text, base) } else { codec.parse_xmp(text, base) }
+}
+
+/// A file with the preset. What it doesn't change is as in a new photo.
+pub fn write_preset(preset: catalog.Preset) -> str {
+    codec.write_xmp(codec.Xmp {
+        settings: .Some(preset.parts.apply(preset.settings, engine.Settings {}))
+        preset_name: preset.name.clone(), preset_group: preset.group.clone(), preset_parts: std.json.encode(preset.parts)
+    }, true)
+}
+
+/// Adds the presets of these files to the catalog.
+fn App.import_presets(mut app: App, paths: [str], mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (added, failed): (u64, u64) = (0, 0)
+    for path in paths {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let .Some(found) = read_preset(file_name_of(path), text) else { failed += 1; continue }
+        let _ = app.catalog.add_preset(found.group, found.name, found.settings, found.parts)?
+        if !app.develop.prefs.preset_groups.contains(found.group) { app.develop.prefs.preset_groups.push(found.group.clone()) }
+        added += 1
+    }
+    app.save_develop_prefs()?
+    if added > 0 { app.tell(.Neutral, if added == 1 { "Imported 1 preset" } else { "Imported $added presets" }, mut cmds) }
+    if failed > 0 { app.tell(.Destructive, if failed == 1 { "1 file has no settings" } else { "$failed files have no settings" }, mut cmds) }
+}
+
+/// Writes the preset to a file in `folder`, without replacing another.
+fn App.export_preset(mut app: App, id: u64, folder: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(preset) = app.catalog.preset(id) else { return }
+    let (name, text) = (plain_file_name(preset.name), write_preset(preset))
+    let path = std.path.join(folder, "$name.xmp")
+    let number: u64 = 2
+    while std.sys.Fs.exists(path) ?? false { path = std.path.join(folder, "$name-$number.xmp"); number += 1 }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        app.tell(.Neutral, "Exported ${file_name_of(path)}", mut cmds)
+    } catch { std.sys.IoError { kind, .. } => app.tell(.Destructive, "The preset can't be exported: ${kind.message()}", mut cmds) }
+}
+
+/// `name` without what some systems don't allow in the name of a file.
+fn plain_file_name(name: str) -> str {
+    let out = name.trim().clone()
+    for bad in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { out = out.replace(bad, "-") }
+    if out.is_empty() || out.starts_with(".") { "Preset $out" } else { out }
+}

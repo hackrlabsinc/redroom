@@ -14,6 +14,10 @@ pub enum FolderPurpose {
     ImportDestination
     ImportBackup
     WatchedFolder
+    /// Presets to add to the Develop module.
+    PresetFiles
+    /// Where to write a preset.
+    PresetFolder { preset: u64 }
 }
 
 pub struct FolderPicker {
@@ -38,13 +42,15 @@ priv fn FolderPurpose.title(purpose: FolderPurpose) -> str {
         .ImportDestination => "Import to"
         .ImportBackup => "Second copy in"
         .WatchedFolder => "Watched folder"
+        .PresetFiles => "Import presets"
+        .PresetFolder { .. } => "Export preset to"
     }
 }
 
-priv fn FolderPurpose.wants_file(purpose: FolderPurpose) -> bool { purpose is .FindPhoto { .. } }
+priv fn FolderPurpose.wants_file(purpose: FolderPurpose) -> bool { purpose is .FindPhoto { .. } | .PresetFiles }
 
 priv fn FolderPicker.options(p: FolderPicker) -> bloodyui.FileBrowserOptions {
-    bloodyui.FileBrowserOptions { mode: if p.purpose.wants_file() { .Open } else { .Folder }, places: p.places.clone() }
+    bloodyui.FileBrowserOptions { mode: if p.purpose.wants_file() { .Open } else { .Folder }, is_multiple: p.purpose == .PresetFiles, places: p.places.clone() }
 }
 
 pub fn App.update_picker(mut app: App, move msg: PickerMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
@@ -77,7 +83,8 @@ pub fn App.update_picker(mut app: App, move msg: PickerMsg, mut cmds: ui.Cmds<Ms
                 .Some(.Pick(paths)) => {
                     let purpose = app.library.picker.purpose
                     app.library.picker = FolderPicker {}
-                    if !paths.is_empty() { app.use_picked(purpose, paths[0], mut cmds, jobs)? }
+                    if purpose == .PresetFiles { app.import_presets(paths, mut cmds)? }
+                    else if !paths.is_empty() { app.use_picked(purpose, paths[0], mut cmds, jobs)? }
                 }
                 .Some(.Cancel) => app.library.picker = FolderPicker {}
             }
@@ -93,7 +100,7 @@ priv fn App.picker_start(app: App, purpose: FolderPurpose) -> str {
         .ImportDestination => app.import.options.destination.clone()
         .ImportBackup => app.import.options.backup.clone()
         .WatchedFolder => app.import.auto.folder.clone()
-        .None | .AddFolder => ""
+        .None | .AddFolder | .PresetFiles | .PresetFolder { .. } => ""
     }
 }
 
@@ -116,6 +123,7 @@ priv fn FolderPicker.go(mut p: FolderPicker, path: str) needs { std.sys.Fs } {
     for entry in entries {
         if entry.hidden || entry.name.starts_with(".") { continue }
         if entry.kind == .Dir { shown.push(bloodyui.FileEntry { name: entry.name.clone(), is_folder: true }) }
+        else if p.purpose == .PresetFiles { if is_preset_file(entry.name) { shown.push(bloodyui.FileEntry { name: entry.name.clone(), icon: .Some(.SlidersHorizontal) }) } }
         else if p.purpose.wants_file() && codec.is_photo(entry.name) { shown.push(bloodyui.FileEntry { name: entry.name.clone(), icon: .Some(.Image) }) }
     }
     p.browser.show(path, move shown, options)
@@ -125,7 +133,8 @@ priv fn App.use_picked(mut app: App, purpose: FolderPurpose, path: str, mut cmds
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
     match purpose {
-        .None => ()
+        .None | .PresetFiles => ()
+        .PresetFolder { preset } => app.export_preset(preset, path, mut cmds)
         .AddFolder => {
             let id = app.catalog.add_folder(path)?
             app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders })

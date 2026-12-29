@@ -10,17 +10,18 @@ pub enum Part {
     Vignette, Grain, Calibration, LensBlur, Spots, Masks
 }
 
-pub struct PartGroup { pub title: str, pub parts: Vec<Part> }
+/// `column` is the one of three in dialogs, which are about as long.
+pub struct PartGroup { pub title: str, pub parts: Vec<Part>, pub column: u64 }
 
 pub fn part_groups() -> Vec<PartGroup> {
     [
-        PartGroup { title: "Basic", parts: [.Profile, .White, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks] }
-        PartGroup { title: "Presence", parts: [.Texture, .Clarity, .Dehaze, .Vibrance, .Saturation] }
-        PartGroup { title: "Color", parts: [.Curve, .Mixer, .PointColor, .Grading, .Calibration] }
-        PartGroup { title: "Detail", parts: [.Sharpening, .Noise] }
-        PartGroup { title: "Lens", parts: [.LensProfile, .ChromaticAberration, .LensManual, .Transform, .LensBlur] }
-        PartGroup { title: "Effects", parts: [.Vignette, .Grain] }
-        PartGroup { title: "Tools", parts: [.Crop, .Spots, .Masks] }
+        PartGroup { column: 0, title: "Basic", parts: [.Profile, .White, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks] }
+        PartGroup { column: 0, title: "Presence", parts: [.Texture, .Clarity, .Dehaze, .Vibrance, .Saturation] }
+        PartGroup { column: 1, title: "Color", parts: [.Curve, .Mixer, .PointColor, .Grading, .Calibration] }
+        PartGroup { column: 1, title: "Detail", parts: [.Sharpening, .Noise] }
+        PartGroup { column: 2, title: "Lens", parts: [.LensProfile, .ChromaticAberration, .LensManual, .Transform, .LensBlur] }
+        PartGroup { column: 1, title: "Effects", parts: [.Vignette, .Grain] }
+        PartGroup { column: 2, title: "Tools", parts: [.Crop, .Spots, .Masks] }
     ]
 }
 

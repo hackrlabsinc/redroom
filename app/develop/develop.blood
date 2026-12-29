@@ -88,6 +88,8 @@ pub enum DevelopMsg {
     TogglePresetGroup(str)
     ToggleFavorite(u64)
     DeletePreset(u64)
+    /// Asks for a folder to write it to.
+    ExportPreset(u64)
     DeleteSnapshot(u64)
     ClearHistory
     /// `None` closes the open one.
@@ -162,6 +164,7 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
             let is_favorite = app.catalog.presets.any { preset => preset.id == id && preset.is_favorite }
             app.catalog.set_favorite(id, !is_favorite)?
         }
+        .ExportPreset(preset) => { app.develop.dialog = .None; app.update_picker(.Open(.PresetFolder { preset }), mut cmds, jobs)? }
         .DeletePreset(id) => { app.develop.dialog = .None; app.catalog.delete_preset(id)? }
         .DeleteSnapshot(id) => { app.catalog.delete_snapshot(id)?; app.develop.past = Past {} }
         .ClearHistory => { app.save_develop()?; app.catalog.clear_history(app.develop.work.photo)?; app.develop.past = Past {} }

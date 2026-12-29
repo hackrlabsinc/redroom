@@ -1,0 +1,31 @@
+namespace redroom
+
+const PRESET_HEAD: str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" "
+const PRESET_TAIL: str = "/></rdf:RDF></x:xmpmeta>"
+
+test "a preset of another app changes only what its file has" {
+    let .Some(found) = read_preset("Soft light.xmp", "${PRESET_HEAD}crs:PresetType=\"Normal\" crs:Exposure2012=\"+0.50\" crs:Contrast2012=\"0\" crs:GrainAmount=\"20\"$PRESET_TAIL") else { fail std.NotFound {} }
+    assert found.name == "Soft light" && found.group == IMPORTED_PRESETS && found.settings.tone.exposure == 0.5
+    let parts = catalog.SettingsParts.none()
+    // A slider at 0 is a part too: the preset puts it back there.
+    for part in [Part.Exposure, Part.Contrast, Part.Grain] { part.put(mut parts, true) }
+    assert found.parts == parts
+}
+
+test "older presets work, and files without settings aren't presets" {
+    let .Some(old) = read_preset("a.lrtemplate", "s = { title = \"Faded\", value = { settings = { Exposure2012 = -0.35 } } }") else { fail std.NotFound {} }
+    assert old.name == "Faded" && old.settings.tone.exposure == -0.35 && Part.Exposure.is_in(old.parts) && !Part.Contrast.is_in(old.parts)
+    assert read_preset("a.xmp", "hello") is .None && read_preset("a.xmp", "$PRESET_HEAD$PRESET_TAIL") is .None
+}
+
+test "a preset survives its own file" {
+    for preset in catalog.built_in_presets() {
+        let .Some(found) = read_preset("x.xmp", write_preset(preset)) else { fail std.NotFound {} }
+        assert found.name == preset.name && found.group == preset.group && found.parts == preset.parts
+        assert found.parts.apply(found.settings, engine.Settings {}) == preset.parts.apply(preset.settings, engine.Settings {})
+    }
+}
+
+test "names of presets make names of files" {
+    assert plain_file_name(" Warm / soft ") == "Warm - soft" && plain_file_name(".x") == "Preset .x"
+}

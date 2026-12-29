@@ -98,11 +98,12 @@ pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 /// A section with a button in its title.
 priv fn list_section(
-    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, panel: Panel, icon: bloodyui.Icon, label: str, move msg: Msg, body: (mut ui.View<Msg>) -> (),
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, panel: Panel, icon: bloodyui.Icon, label: str, move msg: Msg, more: (mut ui.View<Msg>) -> (), body: (mut ui.View<Msg>) -> (),
 ) {
     let is_open = app.develop.prefs.open.contains(panel)
     let title = panel.title()
     section_with(mut v, t, title, title, is_open, .Develop(.TogglePanel(panel)), SectionActions {}, { mut v =>
+        more(mut v)
         bloodyui.icon_button(mut v, t, "action", label, icon, SMALL_GHOST, msg.clone())
     }, body)
 }
@@ -132,7 +133,9 @@ priv fn origin_row(
 }
 
 priv fn presets_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    list_section(app, mut v, t, .Presets, .Plus, "Create preset", .Develop(.OpenDialog(.CreatePreset))) { mut v =>
+    list_section(app, mut v, t, .Presets, .Plus, "Create preset", .Develop(.OpenDialog(.CreatePreset)), { mut v =>
+        bloodyui.icon_button(mut v, t, "import", "Import presets", .FolderOpen, SMALL_GHOST, .Library(.Picker(.Open(.PresetFiles))))
+    }) { mut v =>
         if app.develop.applied is .Some(applied) {
             let options = bloodyui.SliderRowOptions { max: 200.0, default_value: 100.0 }
             bloodyui.slider_row(mut v, t, "amount", "Amount", applied.amount, options, app.develop.sliders, { move event => .Develop(.PresetAmount(move event)) })
@@ -180,7 +183,7 @@ priv fn preset_group(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, group: st
 }
 
 priv fn snapshots_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    list_section(app, mut v, t, .Snapshots, .Plus, "Create snapshot", .Develop(.OpenDialog(.CreateSnapshot))) { mut v =>
+    list_section(app, mut v, t, .Snapshots, .Plus, "Create snapshot", .Develop(.OpenDialog(.CreateSnapshot)), { mut _v => () }) { mut v =>
         let list = LIST.frame(mut v, t)
         v.col("list", list) { mut v =>
             for snapshot in app.develop.past.snapshots {
@@ -195,7 +198,7 @@ priv fn snapshots_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 priv fn history_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    list_section(app, mut v, t, .History, .Trash, "Clear history", .Develop(.ClearHistory)) { mut v =>
+    list_section(app, mut v, t, .History, .Trash, "Clear history", .Develop(.ClearHistory), { mut _v => () }) { mut v =>
         let list = LIST.frame(mut v, t)
         let steps = app.develop.past.steps
         // The newest step with the settings on the screen is the one that shows.
