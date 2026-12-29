@@ -35,8 +35,8 @@ pub fn BookSettings.sheet(b: BookSettings, view: BookView, page: u64) -> BookShe
     let across = b.spread_width(FRONT_COVER) + gap
     let down = height + gap
     let rows = (spreads.len() + columns - 1) / columns
-    let sheet = BookSheet { places: [], width: across * columns.to_f32() - gap, height: down * rows.to_f32() - gap }
-    for i in 0..spreads.len() { b.place_spread(mut sheet, spreads[i], across * (i % columns).to_f32(), down * (i / columns).to_f32()) }
+    let sheet = BookSheet { places: [], width: across * columns.to_f32(), height: down * rows.to_f32() }
+    for i in 0..spreads.len() { b.place_spread(mut sheet, spreads[i], across * (i % columns).to_f32() + gap * 0.5, down * (i / columns).to_f32() + gap * 0.5) }
     sheet
 }
 
