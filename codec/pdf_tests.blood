@@ -1,0 +1,43 @@
+namespace codec
+
+/// A page with one of everything.
+priv fn sample_page() -> PdfPage fails { image.Error } {
+    let jpeg = image.jpeg_encode(sample_picture(60, 40), 90)?
+    PdfPage {
+        width: 400.0, height: 300.0
+        items: [
+            .Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0, fill: .Some((0.95, 0.93, 0.9)), stroke: .None, line_width: 0.0 },
+            .Image { jpeg: jpeg.clone(), pixel_width: 60, pixel_height: 40, x: 20.0, y: 20.0, width: 180.0, height: 120.0, clip: .None },
+            .Image { jpeg: move jpeg, pixel_width: 60, pixel_height: 40, x: 220.0, y: 0.0, width: 240.0, height: 160.0, clip: .Some((220.0, 20.0, 160.0, 120.0)) },
+            .Rect { x: 20.0, y: 20.0, width: 180.0, height: 120.0, fill: .None, stroke: .Some((0.8, 0.0, 0.0)), line_width: 2.0 },
+            .Text { text: "Left: Ærø (café) \\ “quoted” – 5 €", x: 20.0, y: 180.0, size: 14.0, gray: 0.0, font: .Sans, align: .Left },
+            .Text { text: "Bold in the middle", x: 200.0, y: 205.0, size: 14.0, gray: 0.2, font: .SansBold, align: .Center },
+            .Text { text: "Serif at the right", x: 380.0, y: 230.0, size: 14.0, gray: 0.0, font: .Serif, align: .Right },
+            .Text { text: "Italic at the right", x: 380.0, y: 250.0, size: 14.0, gray: 0.5, font: .SerifItalic, align: .Right },
+            .Text { text: "Mono 日本", x: 20.0, y: 270.0, size: 14.0, gray: 0.0, font: .Mono, align: .Left },
+        ]
+    }
+}
+
+test "text is as wide as its letters" {
+    assert pdf_text_width("Hi", .Sans, 10.0) == 9.44 && pdf_text_width("Hi", .Mono, 10.0) == 12.0
+    assert pdf_text_width("", .Serif, 10.0) == 0.0 && windows_1252("a€é日😀“") == [97, 0x80, 0xe9, '?', '?', 0x93]
+}
+
+test "a PDF points at its own objects" {
+    let file = write_pdf([sample_page()?, PdfPage { width: 100.0, height: 100.0 }], "Ærø 😀")
+    let text = std.text.from_utf8_lossy(file.view_of()[file.len() - 1200..file.len()])
+    assert text.contains("/Count 2") && text.contains("%%EOF")
+    // Each line of the table leads to the object with its number.
+    let table = (find_bytes(file, b"\nxref\n") ?? 0) + 1
+    let at = table + (find_bytes(file.view_of()[table..file.len()], b"f \n") ?? 0) + 3
+    let number: u64 = 1
+    while file[at] == '0' {
+        let start = std.text.parse_u64(std.text.from_utf8_lossy(file.view_of()[at..at + 10]))?
+        let head = std.bytes.of_str("$number 0 obj")
+        assert std.bytes.eq(file.view_of()[start..start + head.len()], head)
+        at += 20
+        number += 1
+    }
+    assert number > 12
+}

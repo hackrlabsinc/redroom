@@ -1,0 +1,232 @@
+/// Writes PDF files for books and prints: photos, lines of text and rectangles on pages.
+namespace codec
+
+/// The fonts that every PDF reader has, so files don't carry them.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PdfFont { Sans, SansBold, Serif, SerifItalic, Mono }
+
+/// What `x` of a text is: its start, middle or end.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PdfAlign { Left, Center, Right }
+
+/// Positions and sizes are in points, 72 to an inch, and count from the top left of the page.
+@derive(Eq, Show)
+pub enum PdfItem {
+    /// `clip` is the left, top, width and height of the part to show.
+    Image { jpeg: Vec<u8>, pixel_width: u64, pixel_height: u64, x: f32, y: f32, width: f32, height: f32, clip: Option<(f32, f32, f32, f32)> }
+    /// `y` is the line that letters stand on, and `gray` goes from 0 for black to 1 for white.
+    /// Letters outside of Windows-1252 become question marks.
+    Text { text: str, x: f32, y: f32, size: f32, gray: f32, font: PdfFont, align: PdfAlign }
+    /// Colors are red, green and blue from 0 to 1. The line is drawn half inside and half outside.
+    Rect { x: f32, y: f32, width: f32, height: f32, fill: Option<(f32, f32, f32)>, stroke: Option<(f32, f32, f32)>, line_width: f32 }
+}
+
+pub struct PdfPage {
+    /// In points.
+    pub width: f32
+    pub height: f32
+    pub items: Vec<PdfItem> = []
+}
+
+priv const PDF_FONTS: [(PdfFont, str); 5] = [
+    (.Sans, "Helvetica"), (.SansBold, "Helvetica-Bold"), (.Serif, "Times-Roman"), (.SerifItalic, "Times-Italic"), (.Mono, "Courier"),
+]
+
+/// How wide `text` is in points.
+pub fn pdf_text_width(text: str, font: PdfFont, size: f32) -> f32 {
+    let total: u32 = 0
+    for byte in windows_1252(text) { total += letter_width(byte, font) }
+    total.to_f32() * size / 1000.0
+}
+
+priv fn letter_width(byte: u8, font: PdfFont) -> u32 {
+    if byte < 32 { return 0 }
+    let i = (byte - 32).to_u64()
+    match font {
+        .Sans => SANS_WIDTHS[i].to_u32(),
+        .SansBold => BOLD_WIDTHS[i].to_u32(),
+        .Serif => SERIF_WIDTHS[i].to_u32(),
+        .SerifItalic => ITALIC_WIDTHS[i].to_u32(),
+        .Mono => 600,
+    }
+}
+
+priv fn windows_1252(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for code: u32 in text.chars() {
+        if code < 32 {
+            out.push(' ')
+        } else if code < 0x7f || (code >= 0xa0 && code <= 0xff) {
+            out.push(code.to_u8())
+        } else {
+            // Quotes, dashes and the like are where Latin-1 has nothing.
+            let letter = std.text.from_scalar(code)
+            let found: u8 = '?'
+            for byte in 0x80..0xa0u32 { if code > 0xff && std.text.from_windows_1252([byte.to_u8()]) == letter { found = byte.to_u8() } }
+            out.push(found)
+        }
+    }
+    move out
+}
+
+/// Objects in the order of their numbers, which start at 1.
+struct PdfFile { out: Vec<u8>, starts: Vec<u64> = [] }
+
+/// Adds an object and returns its number. `body` may refer to numbers that come later.
+fn PdfFile.add(mut f: PdfFile, body: str) -> u64 {
+    f.starts.push(f.out.len())
+    f.out.push_bytes(std.bytes.of_str("${f.starts.len()} 0 obj\n$body\nendobj\n"))
+    f.starts.len()
+}
+
+/// Adds an object with bytes, which `entries` describes.
+fn PdfFile.add_stream(mut f: PdfFile, entries: str, bytes: [u8]) -> u64 {
+    f.starts.push(f.out.len())
+    f.out.push_bytes(std.bytes.of_str("${f.starts.len()} 0 obj\n<< $entries /Length ${bytes.len()} >>\nstream\n"))
+    f.out.push_bytes(bytes)
+    f.out.push_bytes(b"\nendstream\nendobj\n")
+    f.starts.len()
+}
+
+priv fn pdf_number(x: f32) -> str {
+    let out = ""
+    std.text.push_f64_trimmed(mut out, if std.f32.is_finite(x) { x.to_f64() } else { 0.0 }, 4)
+    if out == "-0" { "0" } else { move out }
+}
+
+/// Text in the notation that holds any bytes.
+priv fn pdf_hex(d: [u8]) -> str {
+    let out = "<"
+    let digits = "0123456789ABCDEF"
+    for byte in d {
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out.push(">")
+    move out
+}
+
+/// A title, which can have any letters.
+priv fn pdf_title(text: str) -> str {
+    // The mark says that UTF-16 follows.
+    let bytes: Vec<u8> = [0xfe, 0xff]
+    for code: u32 in text.chars() {
+        if code >= 0x10000 {
+            bytes.push_u16_be((0xd800 + (code - 0x10000 >> 10)).to_u16())
+            bytes.push_u16_be((0xdc00 + (code - 0x10000 & 0x3ff)).to_u16())
+        } else { bytes.push_u16_be(code.to_u16()) }
+    }
+    pdf_hex(bytes)
+}
+
+/// How many channels a JPEG has, and whether its inks are turned around.
+priv fn jpeg_channels(d: [u8]) -> (u64, bool) {
+    let at: u64 = 2
+    let has_ink_marker = false
+    while at + 4 <= d.len() && d[at] == 0xff {
+        let marker = d[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        let length = std.bytes.load_u16_be(d, at + 2).to_u64()
+        if marker == 0xee && at + 9 <= d.len() && std.bytes.eq(d[at + 4..at + 9], b"Adobe") { has_ink_marker = true }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            return (if at + 10 <= d.len() { d[at + 9].to_u64() } else { 3 }, has_ink_marker)
+        }
+        at += 2 + length
+    }
+    (3, has_ink_marker)
+}
+
+/// Adds a JPEG with its profile, and returns its number.
+fn PdfFile.add_photo(mut f: PdfFile, jpeg: [u8], width: u64, height: u64) -> u64 {
+    let (channels, has_ink_marker) = jpeg_channels(jpeg)
+    let plain = if channels == 1 { "/DeviceGray" } else if channels == 4 { "/DeviceCMYK" } else { "/DeviceRGB" }
+    let space = plain.clone()
+    let icc = jpeg_parts(jpeg).icc
+    let kind: [u8] = if channels == 1 { b"GRAY" } else if channels == 4 { b"CMYK" } else { b"RGB " }
+    if icc.len() > 128 && std.bytes.eq(icc.view_of()[16..20], kind) {
+        let profile = f.add_stream("/N $channels /Alternate $plain /Filter /FlateDecode", std.compress.deflate.deflate_zlib(icc))
+        space = "[/ICCBased $profile 0 R]"
+    }
+    let decode = if channels == 4 && has_ink_marker { " /Decode [1 0 1 0 1 0 1 0]" } else { "" }
+    f.add_stream("/Type /XObject /Subtype /Image /Width $width /Height $height /ColorSpace $space /BitsPerComponent 8 /Filter /DCTDecode$decode", jpeg)
+}
+
+priv fn pdf_rect(x: f32, y: f32, width: f32, height: f32, page_height: f32) -> str {
+    "${pdf_number(x)} ${pdf_number(page_height - y - height)} ${pdf_number(width)} ${pdf_number(height)} re"
+}
+
+priv fn pdf_color(c: (f32, f32, f32)) -> str { "${pdf_number(c.0)} ${pdf_number(c.1)} ${pdf_number(c.2)}" }
+
+/// The commands that draw `item`. PDF counts `y` from the bottom.
+priv fn draw_item(mut f: PdfFile, item: PdfItem, page_height: f32, mut photos: Vec<u64>) -> str {
+    match item {
+        .Image { jpeg, pixel_width, pixel_height, x, y, width, height, clip } => {
+            if pixel_width == 0 || pixel_height == 0 || jpeg.len() < 4 { return "" }
+            photos.push(f.add_photo(jpeg, pixel_width, pixel_height))
+            let part = if clip is .Some(c) { "${pdf_rect(c.0, c.1, c.2, c.3, page_height)} W n\n" } else { "" }
+            "q\n$part${pdf_number(width)} 0 0 ${pdf_number(height)} ${pdf_number(x)} ${pdf_number(page_height - y - height)} cm\n/P${photos.len() - 1} Do\nQ\n"
+        },
+        .Text { text, x, y, size, gray, font, align } => {
+            let wide = pdf_text_width(text, font, size)
+            let start = match align { .Left => x, .Center => x - wide * 0.5, .Right => x - wide }
+            let index: u64 = 0
+            for i in 0..PDF_FONTS.len() { if PDF_FONTS[i].0 == font { index = i } }
+            "BT\n/F$index ${pdf_number(size)} Tf\n${pdf_number(gray)} g\n${pdf_number(start)} ${pdf_number(page_height - y)} Td\n${pdf_hex(windows_1252(text))} Tj\nET\n"
+        },
+        .Rect { x, y, width, height, fill, stroke, line_width } => {
+            let shape = pdf_rect(x, y, width, height, page_height)
+            let out = "q\n"
+            if fill is .Some(color) { out.push("${pdf_color(color)} rg\n") }
+            if stroke is .Some(color) { out.push("${pdf_color(color)} RG\n${pdf_number(line_width)} w\n") }
+            let paint = if fill is .Some(_) { if stroke is .Some(_) { "B" } else { "f" } } else if stroke is .Some(_) { "S" } else { "n" }
+            out.push("$shape $paint\nQ\n")
+            move out
+        },
+    }
+}
+
+/// A PDF file with `pages`. JPEGs go in as they are, with their color profiles.
+pub fn write_pdf(pages: [PdfPage], title: str) -> Vec<u8> {
+    // The bytes after the first line tell programs that the file isn't text.
+    let f = PdfFile { out: b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec() }
+    let fonts = ""
+    for i in 0..PDF_FONTS.len() {
+        let number = f.add("<< /Type /Font /Subtype /Type1 /BaseFont /${PDF_FONTS[i].1} /Encoding /WinAnsiEncoding >>")
+        fonts.push(" /F$i $number 0 R")
+    }
+    let numbers: Vec<u64> = []
+    // The list of pages comes after all of them. Each page has to say its number before that, so it is reserved.
+    f.starts.push(0)
+    let list = f.starts.len()
+    for page in pages {
+        let photos: Vec<u64> = []
+        let drawing = ""
+        for item in page.items { drawing.push(draw_item(mut f, item, page.height, mut photos)) }
+        let content = f.add_stream("/Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.of_str(drawing)))
+        let names = ""
+        for i in 0..photos.len() { names.push(" /P$i ${photos[i]} 0 R") }
+        numbers.push(f.add(
+            "<< /Type /Page /Parent $list 0 R /MediaBox [0 0 ${pdf_number(page.width)} ${pdf_number(page.height)}] /Contents $content 0 R /Resources << /Font <<$fonts >> /XObject <<$names >> >> >>",
+        ))
+    }
+    let kids = ""
+    for number in numbers { kids.push("$number 0 R ") }
+    f.starts[list - 1] = f.out.len()
+    f.out.push_bytes(std.bytes.of_str("$list 0 obj\n<< /Type /Pages /Count ${numbers.len()} /Kids [${kids.trim()}] >>\nendobj\n"))
+    let info = f.add("<< /Title ${pdf_title(title)} /Producer ${pdf_title("Redroom")} >>")
+    let catalog = f.add("<< /Type /Catalog /Pages $list 0 R /ViewerPreferences << /DisplayDocTitle true >> >>")
+
+    let table = f.out.len()
+    f.out.push_bytes(std.bytes.of_str("xref\n0 ${f.starts.len() + 1}\n0000000000 65535 f \n"))
+    for start in f.starts {
+        let digits = "${start + 10_000_000_000}"
+        f.out.push_bytes(std.bytes.of_str("${digits[1..11]} 00000 n \n"))
+    }
+    f.out.push_bytes(std.bytes.of_str("trailer\n<< /Size ${f.starts.len() + 1} /Root $catalog 0 R /Info $info 0 R >>\nstartxref\n$table\n%%EOF\n"))
+    move f.out
+}

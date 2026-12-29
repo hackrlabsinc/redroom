@@ -30,7 +30,8 @@ test "Exif that is cut anywhere never traps" {
     let block = write_exif(sample_metadata(), 300.0, .Srgb)
     for end in 0..block.len() {
         let m = Metadata {}
-        let _ = read_exif(block.view_of()[0..end], mut m)
+        let parts = read_exif(block.view_of()[0..end], mut m)
+        assert parts.is_cut || end < 8 || end + 4 >= block.len()
         // Broken numbers must not trap either.
         let broken = block.clone()
         broken[end] = 0xff
