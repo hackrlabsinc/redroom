@@ -156,7 +156,10 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
             app.edit("Bokeh", bokeh_title(bokeh), .Now, mut cmds) { mut s => s.lens_blur.bokeh = bokeh }?
         }
         .AutoTone => { app.develop.auto_only = .None; app.ask(.AutoTone, jobs) }
-        .ToggleSetting(toggle) => app.edit(toggle.title(), "", .Now, mut cmds) { mut s => toggle.flip(mut s) }?
+        .ToggleSetting(toggle) => {
+            app.edit(toggle.title(), "", .Now, mut cmds) { mut s => toggle.flip(mut s) }?
+            if toggle == .LensBlur && app.develop.work.now.lens_blur.has_new_focus() { app.ask(.SubjectFocus, jobs) }
+        }
         .Curve(msg) => app.update_curve(msg, mut cmds)?
         .Colors(msg) => app.update_colors(msg, mut cmds)?
         .ClearGuides => app.edit("Clear guides", "", .Now, mut cmds) { mut s => s.transform.guides.clear() }?

@@ -43,6 +43,8 @@ pub enum Question {
     ColorAt { x: f32, y: f32, purpose: ColorPurpose }
     /// The source for the spot with this index.
     SpotSource(u64)
+    /// The focus of the lens blur that keeps the subject sharp.
+    SubjectFocus
 }
 
 @derive(Copy, Eq)
@@ -64,6 +66,8 @@ pub enum Answer {
     White(engine.White)
     Color { sample: engine.ColorSample, purpose: ColorPurpose }
     Spot { index: u64, spot: engine.Spot }
+    /// The nearest and farthest depth, or nothing without a subject.
+    Focus(Option<(f32, f32)>)
 }
 
 pub struct ThumbJob {
