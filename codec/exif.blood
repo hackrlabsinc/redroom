@@ -384,6 +384,10 @@ fn ExifParts.read_location(mut parts: ExifParts, d: [u8], t: TiffBytes, at: u64,
             },
             5 => is_below = d[e.at] == 1,
             6 => m.altitude = t.number(d, e, 0),
+            17 => {
+                let degrees_from_north = t.number(d, e, 0)
+                if e.count >= 1 && degrees_from_north >= 0.0 && degrees_from_north <= 360.0 { m.direction = .Some(degrees_from_north) }
+            },
             _ => {},
         }
     }
@@ -396,6 +400,7 @@ fn ExifParts.read_location(mut parts: ExifParts, d: [u8], t: TiffBytes, at: u64,
         m.latitude = 0.0
         m.longitude = 0.0
         m.altitude = 0.0
+        m.direction = .None
     }
 }
 
@@ -568,6 +573,10 @@ priv fn exif_fields(m: Metadata, resolution: f32, space: engine.ColorSpace, mut 
             text_field(3, if m.longitude < 0.0 { "W" } else { "E" }), ratio_field(4, angle_parts(m.longitude)),
             bytes_field(5, 1, [if m.altitude < 0.0 { 1 } else { 0 }]), ratio_field(6, [std.f64.round(std.f64.abs(m.altitude) * 100.0) / 100.0]),
         ]
+        if m.direction is .Some(degrees) {
+            location.push(text_field(16, "T"))
+            location.push(ratio_field(17, [std.f64.round(degrees * 100.0) / 100.0]))
+        }
         main.push(long_field(0x8825, [push_directory(mut out, move location)]))
     }
     move main

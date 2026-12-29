@@ -81,6 +81,8 @@ test "each operation can be undone, redone and read again" {
         check_operation(mut c, "Change title") { mut c => c.set_metadata(ids, MetadataChange { field: .Title, value: "It's a title" })? }?
         check_operation(mut c, "Change capture time") { mut c => c.shift_time(ids, -3600)? }?
         check_operation(mut c, "Change location") { mut c => c.set_location([ids[0]], .Some(Location { latitude: 55.6, longitude: 12.5 }))? }?
+        check_operation(mut c, "Change direction") { mut c => c.set_direction([ids[0]], .Some(90.0))? }?
+        check_operation(mut c, "Change location") { mut c => c.set_locations([(ids[1], Location { latitude: 1.0, longitude: 2.0 }), (ids[2], Location { latitude: 3.0, longitude: 4.0, altitude: 5.0 })])? }?
         check_operation(mut c, "Exposure") { mut c => c.set_settings(ids[0], bright, "Exposure")? }?
         check_operation(mut c, "Paste settings") { mut c => c.apply_settings(ids, bright, SettingsParts.all(), "Paste settings")? }?
         check_operation(mut c, "Add snapshot") { mut c => let _ = c.add_snapshot(ids[0], "First")? }?

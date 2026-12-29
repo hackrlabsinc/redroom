@@ -50,6 +50,7 @@ fn XmpNode.read_metadata(n: XmpNode, mut m: Metadata, replaces_camera: bool) {
         m.latitude = camera.latitude
         m.longitude = camera.longitude
         m.altitude = camera.altitude
+        m.direction = camera.direction
     }
     if m.make.is_empty() && m.model.is_empty() {
         m.make = move camera.make
@@ -125,6 +126,8 @@ fn XmpNode.read_camera(n: XmpNode, mut m: Metadata) {
         m.longitude = longitude
         m.altitude = n.positive("exif:GPSAltitude")
         if n.text("exif:GPSAltitudeRef") == .Some("1") { m.altitude = -m.altitude }
+        let direction = n.positive("exif:GPSImgDirection")
+        m.direction = if n.text("exif:GPSImgDirection") is .Some(_) && direction <= 360.0 { .Some(direction) } else { .None }
     }
 }
 
@@ -229,6 +232,10 @@ fn XmpNode.write_camera(mut n: XmpNode, m: Metadata) {
         n.add("exif:GPSLongitude", format_xmp_angle(m.longitude, "E", "W"))
         n.add("exif:GPSAltitudeRef", if m.altitude < 0.0 { "1" } else { "0" })
         n.add("exif:GPSAltitude", ratio_text(std.f64.round(m.altitude * 100.0) / 100.0))
+        if m.direction is .Some(degrees) {
+            n.add("exif:GPSImgDirectionRef", "T")
+            n.add("exif:GPSImgDirection", ratio_text(std.f64.round(degrees * 100.0) / 100.0))
+        }
     }
 }
 

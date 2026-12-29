@@ -4,7 +4,7 @@ priv fn sample_metadata() -> Metadata {
     Metadata {
         make: "Nikon", model: "D810", serial_number: "123", lens: "50mm f/1.8", exposure_time: 0.004, aperture: 5.6, iso: 102400, focal_length: 50.0,
         focal_length_35: 75.0, exposure_bias: -0.3333, exposure_program: "Aperture priority", metering: "Spot", captured: 1431546595, captured_fraction: 60,
-        utc_offset: .Some(-210), has_location: true, latitude: -33.8568, longitude: 151.2153, altitude: 12.5, caption: "Überall", creator: "Jo", copyright: "© Jo",
+        utc_offset: .Some(-210), has_location: true, latitude: -33.8568, longitude: 151.2153, altitude: 12.5, direction: .Some(271.25), caption: "Überall", creator: "Jo", copyright: "© Jo",
         rating: 4, software: "Redroom", ..Metadata {}
     }
 }
