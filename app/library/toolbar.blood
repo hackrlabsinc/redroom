@@ -5,7 +5,7 @@ priv const TOOLBAR_TOGGLE: bloodyui.Class = bloodyui.css("w-[22px] h-[26px] item
 priv const TOOL_TEXT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
 priv const TOOLBAR_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-[18px] bg-border")
 priv const TOOL_DOT: bloodyui.Class = bloodyui.css("w-[11px] h-[11px] rounded-full")
-priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[104px]")
+priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[132px]")
 
 pub fn cell_slider() -> bloodyui.SliderRowOptions {
     bloodyui.SliderRowOptions { min: CELL_SIZES.0, max: CELL_SIZES.1, origin: CELL_SIZES.0, default_value: 180.0, step: 4.0, label_width: 0.0 }
