@@ -1,44 +1,37 @@
 # Redroom
 
-Redroom organizes, develops and publishes photos, with seven modules: Library, Develop, Map, Book, Slideshow, Print and Web. Edits never change the original files, and everything stays on your computer.
+A free and open-source photo library and raw developer for Linux.
 
-It is written in [Blood](https://blood-lang.org), and its window uses [BloodyUI](https://github.com/hackrlabsinc/bloody-ui). It runs on Linux. The code isn't ready for macOS and Windows yet.
+![The Develop module](docs/images/develop.jpg)
 
-## Run it
+- **Organize** photos with folders, collections, keywords, ratings and a map.
+- **Develop** raw files without changing the originals: tone, color, curves, crop, healing, lens blur, HDR and panoramas.
+- **Mask** skies, subjects, people and objects with models that run on your computer.
+- **Share** your work as exported files, books, slideshows, prints and web galleries.
 
-With [Nix](https://nixos.org) and flakes:
+| | |
+| --- | --- |
+| ![Library](docs/images/library.jpg) | ![Masks](docs/images/masks.jpg) |
+| ![Map](docs/images/map.jpg) | ![Book](docs/images/book.jpg) |
+
+## Try it
+
+You need Linux and [Nix](https://nixos.org/download/) with [flakes](https://wiki.nixos.org/wiki/Flakes) turned on:
 
 ```sh
-nix run
+nix run github:hackrlabsinc/redroom
 ```
 
-Redroom keeps its catalog in `~/Pictures/Redroom`. To open another one, pass `--catalog FILE`.
+The first start takes a while: it builds the app and downloads about 400 MB of models for the masks.
 
-Press Ctrl+K to search all commands. The menus show their shortcuts.
+Redroom is new, so keep backups of your photos.
 
-## Files
+## Contribute
 
-- **Opens:** raw files that [LibRaw](https://www.libraw.org) supports, DNG, JPEG, PNG, TIFF, HEIF, AVIF, WebP, JPEG XL and PSD.
-- **Reads edits of other apps:** `.xmp` files next to photos, and `.xmp` and `.lrtemplate` presets. Results can look different, since Redroom has its own raw processing.
-- **Writes edits for other apps:** to `.xmp` files, when you ask for it in the Library menu.
+`nix run .#dev` opens the app and rebuilds it on every save, and `nix run .#check` runs all checks. Start with the [architecture](docs/architecture.md).
 
-## Online services
-
-The Map module downloads tiles from OpenStreetMap, and asks Nominatim when you search for a place. Nothing else goes online.
-
-## Work on it
-
-| Command | What it does |
-| --- | --- |
-| `nix run .#dev` | Opens Redroom and rebuilds it on every save |
-| `nix run .#check` | Checks types, lints and tests |
-| `nix run .#test` | Runs the tests |
-| `nix develop` | Opens a shell with everything that a build needs |
-
-[docs/architecture.md](docs/architecture.md) explains the packages and how a photo gets on the screen.
+Redroom is written in [Blood](https://blood-lang.org) with [BloodyUI](https://github.com/hackrlabsinc/bloody-ui).
 
 ## License
 
-Copyright © 2026 hackrlabs inc.
-
-Redroom is free software under the [GNU General Public License](LICENSE), version 3 or, at your option, any later version. It comes without any warranty. The trained models have [their own licenses](docs/models.md).
+[GPL 3 or later](LICENSE). © 2026 hackrlabs inc. The models have [their own licenses](docs/models.md), and the photos in the screenshots are [CC0](docs/images/credits.md).
