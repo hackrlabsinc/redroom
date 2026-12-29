@@ -42,7 +42,11 @@ pub enum Question {
 }
 
 @derive(Copy, Eq)
-pub enum ColorPurpose { PointColor, MaskRange { mask: u64, part: u64 } }
+pub enum ColorPurpose {
+    PointColor
+    /// For a part of a mask. `adds` keeps the colors that it has.
+    MaskRange { mask: u64, part: u64, adds: bool }
+}
 
 pub enum DevelopJob {
     Render(RenderJob)

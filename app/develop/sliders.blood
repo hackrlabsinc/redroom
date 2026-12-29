@@ -58,6 +58,9 @@ pub enum Slider {
     PupilSize(u64), PupilDarken(u64)
     /// Of the next spot, which isn't part of the settings.
     NewSpot(SpotPart)
+    /// Of the brush for masks.
+    NewStroke(BrushPart)
+    Shape { mask: u64, part: u64, of: ShapePart }
 }
 
 pub const MIXER_PARTS: [MixerPart; 4] = [.Hue, .Saturation, .Luminance, .Gray]
@@ -147,6 +150,10 @@ pub fn Slider.spec(slider: Slider, facts: PhotoFacts) -> SliderSpec {
         .Spot { part: .Opacity, .. } | .NewSpot(.Opacity) => from_zero(100.0)
         .PupilSize(_) => SliderSpec { min: 0.1, max: 15.0, step: 0.1, decimals: 1, default_value: 1.0 }
         .PupilDarken(_) => from_zero(50.0)
+        .NewStroke(.Size) => SliderSpec { min: 0.2, max: 100.0, step: 0.1, decimals: 1, default_value: 8.0, middle: .Some(15.0) }
+        .NewStroke(.Feather) => from_zero(50.0)
+        .NewStroke(_) => from_zero(100.0)
+        .Shape { of, .. } => from_zero(match of { .Feather | .Refine | .Low => 50.0, .High => 100.0, .LowFade => 20.0, .HighFade => 0.0 })
         _ => SliderSpec {}
     }
 }
@@ -225,6 +232,8 @@ pub fn Slider.title(slider: Slider) -> str {
         .Local { part, .. } => part.title()
         .Spot { part, .. } | .NewSpot(part) => match part { .Size => "Size", .Feather => "Feather", .Opacity => "Opacity" }
         .PupilSize(_) => "Pupil size"
+        .NewStroke(part) => match part { .Size => "Size", .Feather => "Feather", .Flow => "Flow", .Density => "Density" }
+        .Shape { of, .. } => match of { .Feather => "Feather", .Refine => "Refine", .Low => "From", .High => "To", .LowFade => "Fade below", .HighFade => "Fade above" }
         .PupilDarken(_) => "Darken"
     }
 }
@@ -260,6 +269,7 @@ pub fn Slider.step_title(slider: Slider) -> str {
         .CropAngle => "Crop angle"
         .MaskAmount(_) | .Local { .. } => "Mask $lower"
         .Spot { .. } | .NewSpot(_) => "Spot $lower"
+        .Shape { .. } | .NewStroke(_) => "Mask $lower"
         .PupilDarken(_) => "Pupil darken"
         _ => title
     }
@@ -363,7 +373,8 @@ pub fn Slider.read(slider: Slider, s: engine.Settings, facts: PhotoFacts) -> f32
         }
         .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius * 100.0 } else { 0.0 }
         .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken } else { 0.0 }
-        .NewSpot(_) => 0.0
+        .NewSpot(_) | .NewStroke(_) => 0.0
+        .Shape { mask, part, of } => if mask < s.masks.len() && part < s.masks[mask].parts.len() { read_shape(s.masks[mask].parts[part].shape, of) } else { 0.0 }
     }
 }
 
@@ -461,7 +472,8 @@ pub fn Slider.write(slider: Slider, mut s: engine.Settings, value: f32, facts: P
         }
         .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius = value / 100.0 }
         .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken = value }
-        .NewSpot(_) => ()
+        .NewSpot(_) | .NewStroke(_) => ()
+        .Shape { mask, part, of } => if mask < s.masks.len() && part < s.masks[mask].parts.len() { s.masks[mask].parts[part].shape = write_shape(s.masks[mask].parts[part].shape, of, value) }
     }
 }
 
