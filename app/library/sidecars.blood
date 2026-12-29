@@ -1,0 +1,115 @@
+/// Metadata and settings in XMP files next to the photos, which other photo apps read too.
+namespace redroom
+
+/// What to write for one photo.
+pub struct SidecarFile { pub photo: u64, pub path: str, pub xmp: codec.Xmp, pub is_raw: bool }
+
+/// A photo to read again from its files.
+pub struct SidecarQuery { pub photo: u64, pub path: str, pub base: engine.Settings }
+
+pub struct SidecarFound { pub photo: u64, pub xmp: codec.Xmp }
+
+pub enum SidecarMsg {
+    /// Writes the files of the selected photos.
+    Save
+    /// Takes over what the files of the selected photos say.
+    Read
+    ToggleAuto
+}
+
+/// How long to wait after a change before the files are written.
+priv const SAVE_DELAY_NS: u64 = 1_500_000_000
+
+pub fn App.update_sidecars(mut app: App, msg: SidecarMsg, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match msg {
+        .Save => { let _ = jobs.side.try_send(.SaveSidecars(app.sidecar_files(app.browse.selection())?)) }
+        .Read => {
+            let queries: Vec<SidecarQuery> = []
+            for id in app.browse.selection() {
+                let .Some(photo) = app.catalog.photo(id) else { continue }
+                if photo.master == 0 { queries.push(SidecarQuery { photo: id, path: app.catalog.photo_path(id), base: engine.Settings.initial(photo.is_raw) }) }
+            }
+            let _ = jobs.side.try_send(.ReadSidecars(move queries))
+        }
+        .ToggleAuto => {
+            app.library.prefs.writes_xmp = !app.library.prefs.writes_xmp
+            app.catalog.touched = Set.new()
+            app.save_library()?
+        }
+    }
+}
+
+/// Virtual copies have no files of their own.
+priv fn App.sidecar_files(app: App, photos: [u64]) -> Vec<SidecarFile> needs { std.sys.Fs } fails { catalog.Error } {
+    let files: Vec<SidecarFile> = []
+    for id in photos {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        if photo.master != 0 || photo.is_missing { continue }
+        let settings: Option<engine.Settings> = if photo.is_edited { .Some(app.catalog.settings(id)?) } else { .None }
+        files.push(SidecarFile { photo: id, path: app.catalog.photo_path(id), xmp: codec.Xmp { metadata: app.catalog.export_metadata(id), settings: move settings }, is_raw: photo.is_raw })
+    }
+    files
+}
+
+/// The files of the photos that changed since the last time.
+fn App.take_changed_sidecars(mut app: App) -> Vec<SidecarFile> needs { std.sys.Fs } {
+    let changed = std.mem.replace(mut app.catalog.touched, Set.new())
+    if !app.library.prefs.writes_xmp { return [] }
+    let photos: Vec<u64> = [photo for photo in changed.items_view()]
+    try { app.sidecar_files(photos)? } catch { _ => [] }
+}
+
+/// Runs before each frame, and writes the files of changed photos if someone wants that.
+pub fn App.prepare_sidecars(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
+    if app.catalog.touched.is_empty() { return }
+    let now = std.perf.now_ns()
+    if app.library.save_at_ns == 0 { app.library.save_at_ns = now + SAVE_DELAY_NS; return }
+    if now < app.library.save_at_ns { return }
+    app.library.save_at_ns = 0
+    let files = app.take_changed_sidecars()
+    if !files.is_empty() { let _ = jobs.side.try_send(.SaveSidecars(move files)) }
+}
+
+/// Where the XMP file of a photo goes. That of a raw file has its name. Others keep
+/// their extension in it, since a raw file with the same name can be next to them.
+fn sidecar_target(path: str, is_raw: bool) -> str needs { std.sys.Fs } {
+    if !is_raw { return "$path.xmp" }
+    if sidecar_of(path) is .Some(known) { known.clone() } else { std.path.join(folder_of(path), "${stem_of(file_name_of(path))}.xmp") }
+}
+
+/// Writes the files that say something new, and returns how many failed.
+pub fn save_sidecars(files: [SidecarFile]) -> u64 needs { std.sys.Fs } {
+    let failed: u64 = 0
+    for file in files {
+        let path = sidecar_target(file.path, file.is_raw)
+        let text = codec.write_xmp(file.xmp, file.is_raw)
+        let old = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        if old == text { continue }
+        try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => failed += 1 }
+    }
+    failed
+}
+
+/// What the photo files and their XMP files say now.
+pub fn read_sidecars(queries: [SidecarQuery]) -> Vec<SidecarFound> needs { codec.Native, std.sys.Fs } {
+    let found: Vec<SidecarFound> = []
+    for query in queries {
+        let own = try { codec.read_metadata(query.path)? } catch { _ => continue }
+        let xmp = codec.Xmp { metadata: own.clone() }
+        if sidecar_of(query.path) is .Some(path) && read_sidecar(path, query.base, own) is .Some(read) {
+            merge_metadata(read.metadata, mut xmp.metadata)
+            if read.settings is .Some(settings) { xmp.settings = .Some(settings.clone()) }
+        }
+        found.push(SidecarFound { photo: query.photo, xmp: move xmp })
+    }
+    found
+}
+
+pub fn App.receive_sidecars(mut app: App, found: [SidecarFound]) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    for one in found {
+        if app.catalog.photo(one.photo) is .None { continue }
+        app.catalog.replace_metadata(one.photo, one.xmp.metadata)?
+        if one.xmp.settings is .Some(settings) { app.catalog.set_settings(one.photo, settings, "Read settings from file")? }
+    }
+    app.refresh()
+}

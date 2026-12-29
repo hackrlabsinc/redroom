@@ -43,8 +43,7 @@ pub fn plan_renames(
 priv fn with_sidecar(m: FileMove) -> Vec<(str, str)> needs { std.sys.Fs } {
     let files: Vec<(str, str)> = [(m.from.clone(), m.to.clone())]
     if sidecar_of(m.from) is .Some(sidecar) {
-        let to = std.path.join(folder_of(m.to), "${stem_of(file_name_of(m.to))}.xmp")
-        files.push((sidecar.clone(), move to))
+        files.push((sidecar.clone(), moved_sidecar(sidecar, m.from, m.to)))
     }
     files
 }
