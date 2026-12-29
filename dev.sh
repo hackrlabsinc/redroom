@@ -32,7 +32,7 @@ rebuild() {
 exec 3< <(
 	exec fswatch --recursive --one-per-batch --latency 0.2 --extended \
 		--event Created --event Updated --event Removed --event Renamed --event MovedTo \
-		--exclude '.*' --include '\.(blood|c|h)$' engine codec vision catalog app
+		--exclude '.*' --include '\.(blood|c|h)$' engine codec vision catalog lettering app
 )
 watcher=$!
 
