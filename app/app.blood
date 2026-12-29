@@ -101,7 +101,10 @@ pub fn App.tell(mut app: App, tone: bloodyui.Tone, title: str, mut cmds: ui.Cmds
 pub fn App.fail_with(mut app: App, e: catalog.Error, mut cmds: ui.Cmds<Msg>) { app.tell(.Destructive, e.message(), mut cmds) }
 
 /// Lists the photos again, after something that decides which ones show changed.
-pub fn App.refresh(mut app: App) needs { std.sys.Clock } { app.browse.refresh(app.catalog) }
+pub fn App.refresh(mut app: App) needs { std.sys.Clock } {
+    app.browse.refresh(app.catalog)
+    app.library.is_stale = true
+}
 
 /// The settings of a photo, or the default ones if the catalog can't be read.
 pub fn App.settings_of(app: App, photo: u64) -> engine.Settings needs { std.sys.Fs } {

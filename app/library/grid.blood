@@ -16,7 +16,7 @@ pub fn App.grid_options(app: App) -> bloodyui.PhotoGridOptions {
     bloodyui.PhotoGridOptions { cell: app.library.prefs.cell, gap: 6.0, pad: 12.0 }
 }
 
-pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent) {
+pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let has_changed = app.library.grid.update(event, app.browse.photos.len(), app.grid_options())
     if has_changed {
         app.browse.selected = Set.new()
@@ -24,7 +24,14 @@ pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent) {
         app.browse.active = if app.library.grid.active is .Some(i) && i < app.browse.photos.len() { app.browse.photos[i] } else { 0 }
         app.browse.anchor = app.browse.active
     }
-    if event is .Open(_) { app.show_library_view(.Loupe) }
+    match event {
+        .Open(_) => app.show_library_view(.Loupe)
+        .Menu { index, x, y } => app.open_photo_menu(index, x, y)
+        .DragStart { x, y } | .DragMove { x, y } => app.drag_photos(x, y)
+        .DragDrop { x, y } => { app.drag_photos(x, y); app.drop_photos(mut cmds)? }
+        .DragCancel => { app.library.folder_tree.drop_target = .None; app.library.collection_tree.drop_target = .None }
+        _ => ()
+    }
 }
 
 /// Has the grid show the shared selection, and asks for the pictures in view.

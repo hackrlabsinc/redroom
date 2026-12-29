@@ -1,0 +1,28 @@
+namespace redroom
+
+test "folders come with what is in them, sorted by name" {
+    let folders: Vec<catalog.Folder> = [
+        catalog.Folder { id: 1, parent: 0, path: "/p", name: "p", total: 5 }
+        catalog.Folder { id: 2, parent: 1, path: "/p/b", name: "b" }
+        catalog.Folder { id: 3, parent: 1, path: "/p/A", name: "A" }
+        catalog.Folder { id: 4, parent: 3, path: "/p/A/x", name: "x" }
+    ]
+    let items = folder_items(folders)
+    assert [item.id for item in items] == [1, 3, 4, 2]
+    assert [item.depth for item in items] == [0, 1, 2, 1]
+    assert items[0].has_children && !items[3].has_children
+}
+
+test "sets come before collections, and fixed ones don't show" {
+    let all: Vec<catalog.Collection> = [
+        catalog.Collection { id: catalog.QUICK_COLLECTION, parent: 0, name: "Quick", kind: .Manual }
+        catalog.Collection { id: 5, parent: 0, name: "Album", kind: .Manual }
+        catalog.Collection { id: 6, parent: 0, name: "Trips", kind: .Set }
+        catalog.Collection { id: 7, parent: 6, name: "Oslo", kind: .Smart }
+    ]
+    let items = collection_items(all, Map.new())
+    assert [item.id for item in items] == [6, 7, 5]
+    assert !items[1].can_drop
+    assert free_collection_name(all, 0, "album") == "album 2"
+    assert free_collection_name(all, 6, "Album") == "Album"
+}

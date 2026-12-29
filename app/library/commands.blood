@@ -1,0 +1,32 @@
+/// The commands of the library, for the menus, the command menu and the keyboard.
+namespace redroom
+
+pub fn library_actions(app: App) -> Vec<Action> {
+    let has_photo = app.browse.active != 0
+    let has_several = app.browse.selected.len() > 1
+    let is_folder = app.browse.source is .Folder { .. }
+    let open = app.open_collection()
+    let is_manual = if open is .Some(one) { one.kind == .Manual } else { false }
+    let is_target = if open is .Some(one) { app.library.prefs.target == one.id } else { false }
+    let actions: Vec<Action> = [
+        Action { label: "Filter bar", msg: .Library(.ToggleFilterBar), keys: letter('\\', PLAIN), is_checked: app.library.prefs.shows_filter }
+        Action { label: "Clear filter", msg: .Library(.ClearFilter), is_disabled: app.browse.filter == (catalog.Filter {}) }
+        Action { label: "Expanded cells", msg: .Library(.ToggleExpandedCells), keys: letter('j', PLAIN), is_checked: app.library.prefs.is_expanded }
+        Action { label: "Show photos in subfolders", msg: .Library(.Sources(.ToggleSubfolders)), is_checked: app.library.prefs.shows_subfolders }
+        Action { label: "Synchronize folder", msg: .Library(.Sources(.SyncFolder)), is_disabled: !is_folder, starts_group: true }
+        Action { label: "Remove folder from catalog", msg: .Library(.Sources(.RemoveFolder)), is_disabled: !is_folder }
+        Action { label: "Duplicate collection", msg: .Library(.Sources(.DuplicateCollection)), is_disabled: open is .None, starts_group: true }
+        Action { label: "Set as target collection", msg: .Library(.Sources(.MakeTarget)), is_disabled: !is_manual, is_checked: is_target }
+        Action { label: "Delete collection", msg: .Library(.Sources(.DeleteCollection)), is_disabled: open is .None }
+        Action { label: "Group into stack", msg: .Library(.Stack), keys: letter('g', CTRL), is_disabled: !has_several, starts_group: true }
+        Action { label: "Unstack", msg: .Library(.Unstack), keys: letter('g', CTRL_SHIFT), is_disabled: !has_photo }
+        Action { label: "Move to top of stack", msg: .Library(.StackOnTop(app.browse.active)), keys: letter('s', SHIFT), is_disabled: !has_photo }
+        Action { label: "Collapse stacks", msg: .Library(.ToggleStacks), keys: letter('s', PLAIN), is_checked: app.browse.collapses_stacks }
+        Action { label: "Show in file manager", msg: .Library(.Reveal(app.browse.active)), keys: letter('r', CTRL), is_disabled: !has_photo, starts_group: true }
+    ]
+    let words = app.open_keyword_set()
+    for i in 0..std.num.min(words.len(), SET_SIZE) {
+        actions.push(Action { label: "Keyword: ${words[i]}", msg: .Library(.Keywords(.UseSet(i))), keys: letter(49 + i.to_u32(), ui.Mods { opt: true }), is_disabled: !has_photo, starts_group: i == 0 })
+    }
+    actions
+}

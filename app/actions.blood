@@ -16,12 +16,12 @@ pub struct Keys { pub key: ui.KeyIn, pub mods: ui.Mods = ui.Mods {} }
 
 pub struct ActionMenu { pub title: str, pub actions: Vec<Action> }
 
-priv const PLAIN: ui.Mods = ui.Mods {}
-priv const SHIFT: ui.Mods = ui.Mods { shift: true }
-priv const CTRL: ui.Mods = ui.Mods { cmd: true }
-priv const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const PLAIN: ui.Mods = ui.Mods {}
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
 
-priv fn letter(ch: u32, mods: ui.Mods) -> Option<Keys> { .Some(Keys { key: .Char { ch }, mods }) }
+fn letter(ch: u32, mods: ui.Mods) -> Option<Keys> { .Some(Keys { key: .Char { ch }, mods }) }
 
 /// How a shortcut reads, such as `Ctrl+Shift+Z`.
 pub fn Keys.text(k: Keys) -> str {
@@ -39,12 +39,14 @@ pub fn Keys.text(k: Keys) -> str {
 
 pub fn App.menus(app: App) -> Vec<ActionMenu> {
     let has_photo = app.browse.active != 0
-    [
+    let menus: Vec<ActionMenu> = [
         ActionMenu { title: "File", actions: file_actions(has_photo) }
         ActionMenu { title: "Edit", actions: edit_actions(app, has_photo) }
         ActionMenu { title: "Photo", actions: photo_actions(app, has_photo) }
         ActionMenu { title: "View", actions: view_actions(app) }
     ]
+    if app.module == .Library { menus.push(ActionMenu { title: "Library", actions: library_actions(app) }) }
+    menus
 }
 
 priv fn file_actions(has_photo: bool) -> Vec<Action> {

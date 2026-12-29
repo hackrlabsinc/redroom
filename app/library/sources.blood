@@ -1,0 +1,319 @@
+/// The left panel of the library: where the photos in the grid come from.
+namespace redroom
+
+pub enum SourceMsg {
+    Folders(bloodyui.TreeEvent)
+    Collections(bloodyui.TreeEvent)
+    ToggleSubfolders
+    NewCollection(catalog.CollectionKind)
+    /// Puts the selected photos in a collection.
+    AddTo(u64)
+    /// Takes the selected photos out of the open collection.
+    RemoveFromOpen
+    /// Edits the name of the open folder or collection.
+    RenameOpen
+    /// These are about the open collection.
+    DuplicateCollection
+    DeleteCollection
+    MakeTarget
+    /// These are about the open folder.
+    SyncFolder
+    RemoveFolder
+}
+
+/// How long a section takes to open.
+priv const OPENING_MS: i64 = 250
+
+/// Counts for the left panel, which only change with the catalog.
+pub struct SourceCounts {
+    pub collections: Map<u64, u64> = Map.new()
+    pub missing: u64 = 0
+    pub rejected: u64 = 0
+}
+
+pub fn App.update_sources(mut app: App, move msg: SourceMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg {
+        .Folders(event) => {
+            let items = folder_items(app.catalog.folders)
+            match event {
+                .Select(id) => app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders })
+                .Menu { id, x, y } => {
+                    app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders })
+                    app.library.popup_kind = .Folder
+                    app.library.popup.open_at(x, y)
+                }
+                .Renamed { id, name } => app.rename_folder(id, name, mut cmds)?
+                .Dropped { id, into } => app.move_folder(id, into, mut cmds)?
+                _ => ()
+            }
+            app.library.folder_tree.update(move event, items, app.library.folder_tree_id.get(), mut cmds)
+        }
+        .Collections(event) => {
+            let items = collection_items(app.catalog.collections, app.library.counts.collections)
+            match event {
+                .Select(id) => app.show_source(.Collection(id))
+                .Menu { id, x, y } => {
+                    app.show_source(.Collection(id))
+                    app.library.popup_kind = .Collection
+                    app.library.popup.open_at(x, y)
+                }
+                .Renamed { id, name } => app.catalog.rename_collection(id, name)?
+                .Dropped { id, into } => app.catalog.move_collection(id, into)?
+                _ => ()
+            }
+            app.library.collection_tree.update(move event, items, app.library.collection_tree_id.get(), mut cmds)
+        }
+        .ToggleSubfolders => {
+            app.library.prefs.shows_subfolders = !app.library.prefs.shows_subfolders
+            app.save_library()?
+            if app.browse.source is .Folder { id, .. } { app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders }) }
+        }
+        .NewCollection(kind) => {
+            if app.library.prefs.closed_sections.find_index({ other => other == "collections" }) is .Some(at) {
+                // The tree has to be there before it can take the keyboard focus.
+                let _ = app.library.prefs.closed_sections.remove(at) ?? ""
+                cmds.after(std.time.millis(OPENING_MS), .Library(.Sources(.NewCollection(kind))))
+            } else { app.new_collection(kind, mut cmds)? }
+        }
+        .AddTo(id) => { app.catalog.add_to_collection(id, app.browse.selection())?; app.refresh() }
+        .RemoveFromOpen => if app.open_manual() != 0 { app.catalog.remove_from_collection(app.open_manual(), app.browse.selection())?; app.refresh() }
+        .RenameOpen => app.rename_open(mut cmds)
+        .DuplicateCollection => {
+            let .Some(one) = app.open_collection() else { return }
+            let name = free_collection_name(app.catalog.collections, one.parent, "${one.name} copy")
+            let (parent, kind, rules, photos) = (one.parent, one.kind, one.rules.clone(), one.photos.clone())
+            let id = app.catalog.add_collection(name, parent, kind, rules)?
+            if !photos.is_empty() { app.catalog.add_to_collection(id, photos)? }
+            app.show_source(.Collection(id))
+        }
+        .DeleteCollection => {
+            let .Some(one) = app.open_collection() else { return }
+            let (id, name) = (one.id, one.name.clone())
+            app.catalog.delete_collection(id)?
+            if app.library.prefs.target == id { app.library.prefs.target = 0; app.save_library()? }
+            app.show_source(.All)
+            app.tell(.Neutral, "Deleted $name", mut cmds)
+        }
+        .MakeTarget => {
+            let .Some(one) = app.open_collection() else { return }
+            if one.kind != .Manual { return }
+            app.library.prefs.target = if app.library.prefs.target == one.id { 0 } else { one.id }
+            app.save_library()?
+        }
+        .SyncFolder => app.sync_open_folder(mut cmds, jobs)?
+        .RemoveFolder => if app.browse.source is .Folder { id, .. } {
+            app.catalog.remove_folder(id)?
+            app.show_source(.All)
+        }
+    }
+}
+
+/// The open collection, unless it's one that is always there.
+pub fn App.open_collection(app: App) -> Option<view catalog.Collection> {
+    let .Collection(id) = app.browse.source else { return .None }
+    if is_fixed_collection(id) { .None } else { app.catalog.collection(id) }
+}
+
+/// Makes a collection in the open set, or next to the open collection, and edits its name.
+priv fn App.new_collection(mut app: App, kind: catalog.CollectionKind, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let parent = if app.open_collection() is .Some(one) { if one.kind == .Set { one.id } else { one.parent } } else { 0 }
+    let title: str = if kind == .Set { "New set" } else { "New collection" }
+    let id = app.catalog.add_collection(free_collection_name(app.catalog.collections, parent, title), parent, kind, catalog.RuleSet {})?
+    app.show_source(.Collection(id))
+    let items = collection_items(app.catalog.collections, app.library.counts.collections)
+    app.library.collection_tree.start_rename(items, id, app.library.collection_tree_id.get(), mut cmds)
+}
+
+priv fn App.rename_open(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.browse.source is .Folder { id, .. } {
+        app.library.folder_tree.start_rename(folder_items(app.catalog.folders), id, app.library.folder_tree_id.get(), mut cmds)
+    } else if app.open_collection() is .Some(one) {
+        let id = one.id
+        let items = collection_items(app.catalog.collections, app.library.counts.collections)
+        app.library.collection_tree.start_rename(items, id, app.library.collection_tree_id.get(), mut cmds)
+    }
+}
+
+/// The open collection that people put photos in, or 0.
+pub fn App.open_manual(app: App) -> u64 {
+    let .Collection(id) = app.browse.source else { return 0 }
+    if app.catalog.collection(id) is .Some(one) && one.kind == .Manual && id != catalog.PREVIOUS_IMPORT { id } else { 0 }
+}
+
+priv fn App.rename_folder(mut app: App, id: u64, name: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let safe = safe_name(name)
+    let .Some(folder) = app.catalog.folder(id) else { return }
+    if safe.is_empty() || safe == folder.name { return }
+    let from = folder.path.clone()
+    app.move_folder_to(id, from, std.path.join(folder_of(from), safe), mut cmds)?
+}
+
+priv fn App.move_folder(mut app: App, id: u64, into: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(folder) = app.catalog.folder(id) else { return }
+    let .Some(target) = app.catalog.folder(into) else { return }
+    let (from, to) = (folder.path.clone(), std.path.join(target.path, folder.name))
+    if std.path.is_under_in(std.path.host_flavor(), target.path, from) { return }
+    app.move_folder_to(id, from, to, mut cmds)?
+}
+
+/// Moves a folder on disk, then in the catalog. If the catalog can't follow, the folder goes back.
+priv fn App.move_folder_to(mut app: App, id: u64, from: str, to: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if from == to { return }
+    if std.sys.Fs.exists(to) ?? true { app.tell(.Destructive, "There is already a folder named ${file_name_of(to)}", mut cmds); return }
+    try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { kind, .. } => {
+        app.tell(.Destructive, "The folder can't be moved: ${kind.message()}", mut cmds)
+        return
+    } }
+    try { app.catalog.relocate_folder(id, to)? } catch { e => {
+        let _ = try std.sys.Fs.rename(to, from)
+        fail e
+    } }
+    app.refresh()
+}
+
+/// Marks photos whose files went away or came back. New files open the import dialog.
+priv fn App.sync_open_folder(mut app: App, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
+    let .Folder { id, .. } = app.browse.source else { return }
+    let .Some(folder) = app.catalog.folder(id) else { return }
+    let path = folder.path.clone()
+    let changes = catalog.sync_folder(app.catalog, id)?
+    if !changes.missing.is_empty() { app.catalog.set_missing(changes.missing, true)? }
+    if !changes.returned.is_empty() { app.catalog.set_missing(changes.returned, false)? }
+    app.refresh()
+    if !changes.new.is_empty() {
+        app.open_import(jobs)
+        app.import.options.mode = .Add
+        app.import.options.includes_subfolders = true
+        app.go_to(path, jobs)
+    } else if changes.missing.is_empty() && changes.returned.is_empty() {
+        app.tell(.Neutral, "The folder is up to date", mut cmds)
+    } else if !changes.missing.is_empty() { app.tell(.Warning, "${changes.missing.len()} photos are missing", mut cmds) }
+}
+
+/// Counts again after the catalog changed.
+pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
+    let counts = SourceCounts {}
+    for photo in app.catalog.photos {
+        if photo.is_missing { counts.missing += 1 }
+        if photo.flag == .Reject { counts.rejected += 1 }
+    }
+    let ids = [one.id for one in app.catalog.collections if one.kind != .Set]
+    for id in ids { counts.collections.insert(id, app.catalog.collection_count(id)) }
+    app.library.counts = move counts
+}
+
+/// What the selected photos that someone drags would go into.
+pub fn App.drag_photos(mut app: App, x: f32, y: f32) {
+    let folders = folder_items(app.catalog.folders)
+    let collections = collection_items(app.catalog.collections, app.library.counts.collections)
+    app.library.folder_tree.drop_target = app.library.folder_tree.item_at(folders, x, y)
+    let over = app.library.collection_tree.item_at(collections, x, y)
+    let takes = if over is .Some(id) && app.catalog.collection(id) is .Some(one) { one.kind == .Manual } else { false }
+    app.library.collection_tree.drop_target = if takes { over } else { .None }
+}
+
+/// Lets go of dragged photos: a collection gets them, and a folder gets their files.
+pub fn App.drop_photos(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (folder, collection) = (app.library.folder_tree.drop_target, app.library.collection_tree.drop_target)
+    app.library.folder_tree.drop_target = .None
+    app.library.collection_tree.drop_target = .None
+    let photos = app.browse.selection()
+    if collection is .Some(id) { app.catalog.add_to_collection(id, photos)?; app.refresh() }
+    if folder is .Some(id) { app.move_photos(photos, id, mut cmds)? }
+}
+
+priv fn App.move_photos(mut app: App, photos: [u64], folder: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(target) = app.catalog.folder(folder) else { return }
+    let path = target.path.clone()
+    let moves: Vec<FileMove> = []
+    let used: Set<str> = Set.new()
+    for id in photos {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        if photo.master != 0 || photo.folder == folder { continue }
+        let name = photo.file_name.clone()
+        let to = std.path.join(path, name)
+        let number: u64 = 2
+        while used.contains(to) || (std.sys.Fs.exists(to) ?? true) {
+            to = std.path.join(path, numbered_name(name, number))
+            number += 1
+        }
+        let _ = used.insert(to.clone())
+        moves.push(FileMove { photo: id, from: app.catalog.photo_path(id), to })
+    }
+    try { move_files(moves)? } catch { std.sys.IoError { kind, .. } => {
+        app.tell(.Destructive, "The photos can't be moved: ${kind.message()}", mut cmds)
+        return
+    } }
+    for one in moves { app.catalog.move_photo(one.photo, path, file_name_of(one.to))? }
+    app.refresh()
+}
+
+priv const SOURCE_LIST: bloodyui.Class = bloodyui.css("w-full")
+priv const SOURCE_ROW: bloodyui.Class = bloodyui.css("w-full h-[26px] px-2 gap-2 items-center rounded-md hover:bg-accent/60")
+priv const SOURCE_OPEN: bloodyui.Class = SOURCE_ROW.with("bg-accent")
+priv const SOURCE_NAME: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const SOURCE_COUNT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const NAVIGATOR: bloodyui.Class = bloodyui.css("w-full items-center justify-center")
+
+pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    library_section(app, mut v, t, "navigator", "Navigator") { mut v =>
+        let width = app.shell.left.size - 32.0
+        let height = width * 0.68
+        let frame = NAVIGATOR.frame(mut v, t)
+        v.row("photo", ui.Box { h: .Fixed { pt: height }, ..frame }) { mut v => if app.browse.active != 0 { draw_picture_of(app, mut v, app.browse.active, width, height) } }
+    }
+    library_section(app, mut v, t, "catalog", "Catalog") { mut v =>
+        let list = SOURCE_LIST.frame(mut v, t)
+        v.col("list", list) { mut v =>
+            source_row(app, mut v, t, "All photographs", .LibraryBig, .All, app.catalog.photos.len())
+            source_row(app, mut v, t, "Quick collection", .CirclePlus, .Collection(catalog.QUICK_COLLECTION), app.library.counts.collections.get(catalog.QUICK_COLLECTION) ?? 0)
+            source_row(app, mut v, t, "Previous import", .Import, .Collection(catalog.PREVIOUS_IMPORT), app.library.counts.collections.get(catalog.PREVIOUS_IMPORT) ?? 0)
+            if app.library.counts.missing > 0 { source_row(app, mut v, t, "Missing photos", .FileQuestionMark, .Missing, app.library.counts.missing) }
+            if app.library.counts.rejected > 0 { source_row(app, mut v, t, "Rejected photos", .FlagOff, .Rejected, app.library.counts.rejected) }
+        }
+    }
+    library_section(app, mut v, t, "folders", "Folders") { mut v =>
+        app.library.folder_tree_id.set(v.scope_id().child("tree"))
+        let items = folder_items(app.catalog.folders)
+        bloodyui.tree(mut v, t, "tree", items, bloodyui.TreeOptions { label: "Folders", fits: true }, app.library.folder_tree) { move event =>
+            .Library(.Sources(.Folders(event)))
+        }
+    }
+    let is_open = app.library.prefs.closed_sections.find_index({ other => other == "collections" }) is .None
+    section_with(mut v, t, "collections", "Collections", is_open, .Library(.ToggleSection("collections")), SectionActions {}, { mut v =>
+        let small = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+        bloodyui.icon_button(mut v, t, "set", "New collection set", .FolderPlus, small, .Library(.Sources(.NewCollection(.Set))))
+        bloodyui.icon_button(mut v, t, "new", "New collection", .Plus, small, .Library(.Sources(.NewCollection(.Manual))))
+    }) { mut v =>
+        app.library.collection_tree_id.set(v.scope_id().child("tree"))
+        let items = collection_items(app.catalog.collections, app.library.counts.collections)
+        bloodyui.tree(mut v, t, "tree", items, bloodyui.TreeOptions { label: "Collections", fits: true }, app.library.collection_tree) { move event =>
+            .Library(.Sources(.Collections(event)))
+        }
+    }
+}
+
+priv fn source_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, icon: bloodyui.Icon, source: catalog.Source, count: u64) {
+    let is_open = app.browse.source == source
+    let row = if is_open { SOURCE_OPEN.frame(mut v, t) } else { SOURCE_ROW.frame(mut v, t) }
+    v.row(title, row) { mut v =>
+        v.on_click(.Library(.SetSource(source)))
+        v.describe_label("$title, $count")
+        v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.icon(mut v, "icon", icon, 14.0, t.muted_foreground)
+        bloodyui.text(mut v, t, "name", title, SOURCE_NAME)
+        v.decorative()
+        bloodyui.text(mut v, t, "count", "$count", SOURCE_COUNT)
+        v.decorative()
+    }
+}
+
+priv fn draw_picture_of(app: App, mut v: ui.View<Msg>, photo: u64, width: f32, height: f32) {
+    let .Some(thumb) = app.thumbs.get(photo) else { return }
+    if thumb.image.is_none() { return }
+    let (w, h) = fit_shape(thumb.width.to_f32() / std.num.max(thumb.height, 1).to_f32(), width, height)
+    v.image("image", ui.Size { w, h }, thumb.image)
+    v.decorative()
+}
