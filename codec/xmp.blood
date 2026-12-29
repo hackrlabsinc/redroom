@@ -1,0 +1,16 @@
+/// XMP, which other photo apps read too: metadata and settings next to a file, and presets.
+namespace codec
+
+/// What an XMP file has. `settings` is `None` if it has no develop settings.
+pub struct Xmp {
+    pub metadata: Metadata = Metadata {}
+    pub settings: Option<engine.Settings> = .None
+    /// The name of a preset, if it is one.
+    pub preset_name: str = ""
+    pub preset_group: str = ""
+}
+
+/// Reads `text`, whose settings change `base`. Settings use the names of Camera Raw.
+pub fn parse_xmp(_text: str, _base: engine.Settings) -> Option<Xmp> { .None }
+
+pub fn write_xmp(_xmp: Xmp, _is_raw: bool) -> str { "" }

@@ -1,0 +1,73 @@
+/// What a file says about its photo.
+namespace codec
+
+@derive(Eq, Show, std.Json)
+pub struct Metadata {
+    /// Upright size, in pixels.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// From 1 to 8, as in Exif.
+    pub orientation: u32 = 1
+
+    pub make: str = ""
+    pub model: str = ""
+    pub serial_number: str = ""
+    pub lens: str = ""
+    /// In seconds.
+    pub exposure_time: f64 = 0.0
+    pub aperture: f32 = 0.0
+    pub iso: u32 = 0
+    /// In millimeters.
+    pub focal_length: f32 = 0.0
+    pub focal_length_35: f32 = 0.0
+    /// In stops.
+    pub exposure_bias: f32 = 0.0
+    pub exposure_program: str = ""
+    pub metering: str = ""
+    pub flash_fired: bool = false
+    pub subject_distance: f32 = 0.0
+    pub software: str = ""
+
+    /// The camera's local time, as seconds since 1970, or 0 for none.
+    pub captured: i64 = 0
+    pub captured_fraction: u32 = 0
+    /// Minutes east of UTC, or `None` if the file doesn't say.
+    pub utc_offset: Option<i32> = .None
+
+    pub has_location: bool = false
+    pub latitude: f64 = 0.0
+    pub longitude: f64 = 0.0
+    /// In meters.
+    pub altitude: f64 = 0.0
+
+    pub title: str = ""
+    pub caption: str = ""
+    pub headline: str = ""
+    pub copyright: str = ""
+    pub creator: str = ""
+    pub creator_title: str = ""
+    pub creator_email: str = ""
+    pub creator_phone: str = ""
+    pub creator_website: str = ""
+    pub creator_address: str = ""
+    pub creator_city: str = ""
+    pub creator_state: str = ""
+    pub creator_postal_code: str = ""
+    pub creator_country: str = ""
+    pub credit: str = ""
+    pub source: str = ""
+    pub usage_terms: str = ""
+    pub instructions: str = ""
+    pub job: str = ""
+    pub sublocation: str = ""
+    pub city: str = ""
+    pub state: str = ""
+    pub country: str = ""
+    pub country_code: str = ""
+    /// Each is a path from the top of the hierarchy, such as `Animals|Birds|Heron`.
+    pub keywords: Vec<str> = []
+    /// From 0 to 5.
+    pub rating: u32 = 0
+    /// Such as `Red`, or empty.
+    pub label: str = ""
+}

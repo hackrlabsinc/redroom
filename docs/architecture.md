@@ -1,0 +1,28 @@
+# Architecture
+
+Redroom is a photo library and raw developer. It is written in [Blood](https://blood-lang.org) 0.0.26, and its window uses [BloodyUI](https://github.com/hackrlabsinc/bloody-ui).
+
+| Package | Owns |
+| --- | --- |
+| `engine` | Everything that develops a photo. No files and no window. |
+| `codec` | Photo files: opening, metadata, XMP, and encoding. Its C code calls LibRaw, libheif and Lensfun. |
+| `catalog` | The library, in one SQLite file: photos, folders, collections, keywords, presets, settings and history |
+| `app` | The window, and the background tasks that open and render photos |
+
+A package only uses the ones above it.
+
+## How a photo gets on the screen
+
+1. `codec.open` decodes the file to an `engine.Source`: linear light with the primaries of Rec. 2020, upright, and balanced for the white that the camera chose.
+2. `engine.Developer` keeps that source and the results of slow steps. `render` applies an `engine.Settings` and returns pixels for the screen, with a histogram and the `Geometry` that maps between the source and the result.
+3. The window uploads the pixels with `ui.Window.replace_image`.
+
+Steps 1 and 2 run on background tasks. The window's `on` sends a job through a channel, and the function that `bloodyui.run_with` calls before each frame collects the results. A newer job for the same purpose replaces an older one that hasn't started.
+
+Positions of masks, spots and guides go from 0 to 1 across the source, so they stay on the same part of the photo when the crop or transform changes. Sizes are fractions of the longer side of the source.
+
+## The order of the engine's steps
+
+Spots and red eyes, lens and geometry (one resampling to the size of the result), noise reduction, white balance and calibration, exposure and tone, texture, clarity and dehaze, masks (they add to the sliders for each pixel), tone curve, color mixer and point color, color grading, sharpening, lens blur, vignette and grain, then the color space of the result.
+
+Sizes in the settings, such as the radius of sharpening, are in pixels of the original, so the engine scales them to the size of the result.

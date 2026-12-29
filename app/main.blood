@@ -1,9 +1,7 @@
 namespace redroom
 
 pub enum Msg { Press }
-pub struct State { pub presses: u64 = 0, pub image: ui.ImageId = ui.ImageId.none(), pub frames: u64 = 0 }
-
-pub struct Frame { pixels: Vec<u8>, width: u64, height: u64 }
+pub struct State { pub presses: u64 = 0, pub image: ui.ImageId = ui.ImageId.none(), pub note: str = "" }
 
 const APP: bloodyui.Class = bloodyui.css("w-full h-full bg-background p-4 gap-4")
 
@@ -11,58 +9,41 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = bloodyui.Theme.dark()
     let app = APP.frame(mut v, t)
     v.col("root", app) { mut v =>
-        bloodyui.button(mut v, t, "press", "Pressed ${s.presses} ${s.frames}", bloodyui.ButtonOptions {}, .Press)
+        bloodyui.button(mut v, t, "press", "Pressed ${s.presses} ${s.note}", bloodyui.ButtonOptions {}, .Press)
         v.image("photo", ui.Size { w: 600.0, h: 400.0 }, s.image)
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match move msg { .Press => s.presses += 1 }
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<u64>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    match move msg { .Press => { s.presses += 1; s.note = if (std.sys.Fs.exists("/etc") ?? false) { "yes" } else { "no" }; let _ = jobs.try_send(s.presses) } }
     move cmds
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, codec.Native } {
-        std.sys.Stdio.eprintln("raw ${codec.Native.raw_version()} ${catalog.answer()}")
-        let shot = std.os.args().len() > 0
-        let window = ui.Window.open(900.0, 600.0, "Redroom", .Dark, if shot { ui.SurfaceMode.Headless } else { ui.SurfaceMode.Standard {} })
+        let window = ui.Window.open(900.0, 600.0, "Redroom", .Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() { return 2 }
         defer window.close()
         let jobs: std.sync.Channel<u64> = std.sync.Channel.new(0)
-        let results: std.sync.Channel<Frame> = std.sync.Channel.new(0)
+        let results: std.sync.Channel<engine.Rendered> = std.sync.Channel.new(0)
         let state = State {}
         let scene = ui.Scene.new<Msg>(900.0, 600.0)
         scope {
             let worker = fork {
+                let photo = engine.Photo { width: 300, height: 200, pixels: Vec.filled(300 * 200 * 3, 0.2) }
+                let developer = engine.Developer.new(engine.Source { photo: move photo })
                 loop {
-                    let job = try { jobs.recv()? } catch { _ => break }
-                    let pixels: Vec<u8> = Vec.filled(1920 * 1280 * 4, 0)
-                    engine.fill(mut pixels.view_of_mut(), 1920, job)
-                    let _ = results.try_send(Frame { pixels: move pixels, width: 1920, height: 1280 })
+                    let _job = try { jobs.recv()? } catch { _ => break }
+                    let _ = results.try_send(developer.render(engine.Settings.initial(true), engine.RenderOptions { width: 1200, height: 800 }))
                 }
             }
-            let n: u64 = 0
-            let _ = jobs.try_send(0)
-            if shot {
-                let turns = bloodyui.Loop.new()
-                for i in 0..5 {
-                    if try { Option.Some(results.recv()?) } catch { _ => .None } is .Some(frame) { state.image = window.replace_image(state.image, frame.pixels.view_of(), frame.width, frame.height); let _ = jobs.try_send(i) }
-                    scene.invalidate()
-                    turns.draw_frame(mut window, mut scene, state, draw)
-                }
-                let ok = window.screenshot("/tmp/opencode/redroom/shot.png")
-                std.sys.Stdio.eprintln("shot $ok")
-            } else { bloodyui.run_with(mut window, mut scene, mut state, draw, on) { mut s, mut w =>
-                let got = false
+            bloodyui.run_with(mut window, mut scene, mut state, draw, { mut s, move msg, move cmds => on(mut s, move msg, move cmds, jobs) }) { mut s, mut w =>
                 if results.try_recv() is .Ok(frame) {
                     s.image = w.replace_image(s.image, frame.pixels.view_of(), frame.width, frame.height)
-                    s.frames += 1
-                    got = true
-                    n += 1
-                    let _ = jobs.try_send(n)
+                    return true
                 }
-                got
-            } }
+                false
+            }
             std.sync.Channel.close(jobs)
             worker.join_ok()
         }

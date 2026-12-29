@@ -1,0 +1,45 @@
+/// The images that the engine reads and makes.
+namespace engine
+
+/// Linear light with the primaries of Rec. 2020 and the white of D65. 1.0 is the brightest that
+/// the camera recorded, and values can go above it. Three numbers per pixel: red, green, blue.
+pub struct Photo {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<f32>
+}
+
+/// How a lens bends and darkens a photo, from a lens database. All terms are for a radius that is
+/// 1 at half of the shorter side.
+@derive(Copy, Eq, Show)
+pub struct LensModel {
+    /// `r_source = r * (1 + a*r + b*r^2 + c*r^3 + d*r^4)`.
+    pub distortion: [f32; 4] = [0.0; 4]
+    /// How much larger red and blue are than green.
+    pub red_scale: f32 = 1.0
+    pub blue_scale: f32 = 1.0
+    /// Light at `r` is `1 + k1*r^2 + k2*r^4 + k3*r^6` of that in the middle.
+    pub vignetting: [f32; 3] = [0.0; 3]
+}
+
+/// A photo as its file has it, turned upright, before any setting.
+pub struct Source {
+    pub photo: Photo
+    pub is_raw: bool = false
+    /// The white that the camera chose. Pixels are already balanced for it.
+    pub as_shot: White = White {}
+    /// None if the lens isn't in the database.
+    pub lens: Option<LensModel> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColorSpace { Srgb, DisplayP3, AdobeRgb, ProPhoto, Rec2020 }
+
+/// Counts of 256 levels of the result, for each channel and for its luminance.
+@derive(Eq)
+pub struct Histogram {
+    pub red: Vec<u32> = []
+    pub green: Vec<u32> = []
+    pub blue: Vec<u32> = []
+    pub luminance: Vec<u32> = []
+}

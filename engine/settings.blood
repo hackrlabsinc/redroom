@@ -1,0 +1,435 @@
+/// Everything that develops a photo. Sliders use the ranges that photographers know from other
+/// raw developers: exposure in stops, most others from -100 to 100, and 0 for no change.
+namespace engine
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WhiteMode { AsShot, Auto, Daylight, Cloudy, Shade, Tungsten, Fluorescent, Flash, Custom }
+
+/// A temperature in kelvin and a tint from green (-150) to magenta (150). For photos that aren't
+/// raw, both are relative, from -100 to 100.
+@derive(Copy, Eq, Show, std.Json)
+pub struct White {
+    pub mode: WhiteMode = .AsShot
+    pub temperature: f32 = 5500.0
+    pub tint: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Tone {
+    /// In stops, from -5 to 5.
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Presence {
+    pub texture: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub dehaze: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub saturation: f32 = 0.0
+}
+
+/// A point of a tone curve. Both go from 0 to 255.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CurvePoint { pub x: f32, pub y: f32 }
+
+/// A tone curve: sliders for four regions, and points for all channels and for each.
+@derive(Eq, Show, std.Json)
+pub struct Curve {
+    pub highlights: f32 = 0.0
+    pub lights: f32 = 0.0
+    pub darks: f32 = 0.0
+    pub shadows: f32 = 0.0
+    /// Where the regions meet, from 0 to 100.
+    pub shadow_split: f32 = 25.0
+    pub midtone_split: f32 = 50.0
+    pub highlight_split: f32 = 75.0
+    /// How much of the saturation that the curve adds stays, from 0 to 100.
+    pub refine_saturation: f32 = 100.0
+    /// Sorted by `x`. Empty means a straight line.
+    pub rgb: Vec<CurvePoint> = []
+    pub red: Vec<CurvePoint> = []
+    pub green: Vec<CurvePoint> = []
+    pub blue: Vec<CurvePoint> = []
+}
+
+/// The hues of the color mixer, in the order of its sliders.
+pub const MIXER_HUES: [str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
+
+/// One number for each of `MIXER_HUES`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Band {
+    pub red: f32 = 0.0
+    pub orange: f32 = 0.0
+    pub yellow: f32 = 0.0
+    pub green: f32 = 0.0
+    pub aqua: f32 = 0.0
+    pub blue: f32 = 0.0
+    pub purple: f32 = 0.0
+    pub magenta: f32 = 0.0
+}
+
+/// The numbers in the order of `MIXER_HUES`.
+pub fn Band.to_array(b: Band) -> [f32; 8] { [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta] }
+
+pub fn Band.from_array(n: [f32; 8]) -> Band {
+    Band { red: n[0], orange: n[1], yellow: n[2], green: n[3], aqua: n[4], blue: n[5], purple: n[6], magenta: n[7] }
+}
+
+/// `b` with `value` for the hue at `index`.
+pub fn Band.with(b: Band, index: u64, value: f32) -> Band {
+    let numbers = b.to_array()
+    numbers[index] = value
+    Band.from_array(numbers)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Mixer {
+    pub hue: Band = Band {}
+    pub saturation: Band = Band {}
+    pub luminance: Band = Band {}
+    /// How bright each hue is in black and white.
+    pub gray: Band = Band {}
+}
+
+/// Changes one color of the photo.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PointColor {
+    /// The picked color: a hue in degrees, and saturation and luminance from 0 to 1.
+    pub hue: f32
+    pub saturation: f32
+    pub luminance: f32
+    pub hue_shift: f32 = 0.0
+    pub saturation_shift: f32 = 0.0
+    pub luminance_shift: f32 = 0.0
+    /// How far around the picked color it reaches, from 0 to 100.
+    pub range: f32 = 50.0
+    /// From -100, which evens out colors in reach, to 100, which spreads them.
+    pub variance: f32 = 0.0
+}
+
+/// The tint of one part of the tones: a hue in degrees, and the others from 0 or -100 to 100.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeWheel {
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub luminance: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Grading {
+    pub shadows: GradeWheel = GradeWheel {}
+    pub midtones: GradeWheel = GradeWheel {}
+    pub highlights: GradeWheel = GradeWheel {}
+    pub global: GradeWheel = GradeWheel {}
+    pub blending: f32 = 50.0
+    pub balance: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sharpening {
+    /// From 0 to 150.
+    pub amount: f32 = 0.0
+    /// In pixels of the original, from 0.5 to 3.
+    pub radius: f32 = 1.0
+    pub detail: f32 = 25.0
+    pub masking: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct NoiseReduction {
+    pub luminance: f32 = 0.0
+    pub luminance_detail: f32 = 50.0
+    pub luminance_contrast: f32 = 0.0
+    pub color: f32 = 0.0
+    pub color_detail: f32 = 50.0
+    pub color_smoothness: f32 = 50.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LensCorrections {
+    pub uses_profile: bool = false
+    /// How much of the profile's distortion and vignetting to correct, from 0 to 200.
+    pub profile_distortion: f32 = 100.0
+    pub profile_vignetting: f32 = 100.0
+    pub removes_chromatic_aberration: bool = false
+    pub distortion: f32 = 0.0
+    pub vignetting: f32 = 0.0
+    pub vignetting_midpoint: f32 = 50.0
+    /// From 0 to 20, for fringes with a hue between the two others, in degrees.
+    pub defringe_purple: f32 = 0.0
+    pub defringe_purple_from: f32 = 270.0
+    pub defringe_purple_to: f32 = 310.0
+    pub defringe_green: f32 = 0.0
+    pub defringe_green_from: f32 = 80.0
+    pub defringe_green_to: f32 = 150.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Upright { Off, Auto, Level, Vertical, Full, Guided }
+
+/// A line that should be horizontal or vertical, from 0 to 1 across the uncropped photo.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Guide { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+@derive(Eq, Show, std.Json)
+pub struct Transform {
+    pub upright: Upright = .Off
+    pub guides: Vec<Guide> = []
+    pub vertical: f32 = 0.0
+    pub horizontal: f32 = 0.0
+    /// In degrees, from -10 to 10.
+    pub rotate: f32 = 0.0
+    pub aspect: f32 = 0.0
+    /// From 50 to 150.
+    pub scale: f32 = 100.0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub constrains_crop: bool = false
+}
+
+/// The part of the photo to keep, from 0 to 1 across it after quarter turns, flips, lens
+/// corrections and `Transform`. The crop turns around its own middle.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Crop {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 1.0
+    pub bottom: f32 = 1.0
+    /// How far to turn the photo clockwise, in degrees from -45 to 45.
+    pub angle: f32 = 0.0
+    /// Quarter turns clockwise, from 0 to 3, then the flips.
+    pub turns: u32 = 0
+    pub flips_horizontally: bool = false
+    pub flips_vertically: bool = false
+    /// Width divided by height that the crop keeps while someone changes it, or 0 for any.
+    pub aspect: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VignetteStyle { HighlightPriority, ColorPriority, PaintOverlay }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Effects {
+    pub vignette_style: VignetteStyle = .HighlightPriority
+    pub vignette: f32 = 0.0
+    pub vignette_midpoint: f32 = 50.0
+    pub vignette_roundness: f32 = 0.0
+    pub vignette_feather: f32 = 50.0
+    pub vignette_highlights: f32 = 0.0
+    pub grain: f32 = 0.0
+    pub grain_size: f32 = 25.0
+    pub grain_roughness: f32 = 50.0
+}
+
+/// Blurs what is away from the focus. Depth is estimated from the photo.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LensBlur {
+    pub is_on: bool = false
+    pub amount: f32 = 50.0
+    /// The nearest and farthest depth in focus, from 0 to 100.
+    pub focus_near: f32 = 0.0
+    pub focus_far: f32 = 30.0
+    pub bokeh: Bokeh = .Circle
+    pub highlights: f32 = 50.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Bokeh { Circle, Bubble, Blade, Ring, CatEye }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Calibration {
+    pub shadow_tint: f32 = 0.0
+    pub red_hue: f32 = 0.0
+    pub red_saturation: f32 = 0.0
+    pub green_hue: f32 = 0.0
+    pub green_saturation: f32 = 0.0
+    pub blue_hue: f32 = 0.0
+    pub blue_saturation: f32 = 0.0
+}
+
+/// The starting look, before any slider.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Profile {
+    Color
+    Neutral
+    Vivid
+    Landscape
+    Portrait
+    Standard
+    Monochrome
+    Artistic1, Artistic2, Artistic3, Artistic4
+    Modern1, Modern2, Modern3, Modern4
+    Vintage1, Vintage2, Vintage3, Vintage4
+    Gray1, Gray2, Gray3, Gray4
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SpotKind { Remove, Heal, Clone }
+
+/// Covers a spot or a stroke with another part of the photo. Positions go from 0 to 1 across the
+/// uncropped photo, and sizes are fractions of its longer side.
+@derive(Eq, Show, std.Json)
+pub struct Spot {
+    pub kind: SpotKind = .Heal
+    /// One point for a round spot, or more for a stroke.
+    pub points: Vec<Dab>
+    pub size: f32
+    pub feather: f32 = 0.0
+    pub opacity: f32 = 100.0
+    /// How far away the part to copy is. `Remove` finds one while `has_source` is false.
+    pub has_source: bool = false
+    pub source_dx: f32 = 0.0
+    pub source_dy: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Dab { pub x: f32, pub y: f32 }
+
+/// Darkens a red pupil. Positions go from 0 to 1, and the radius is a fraction of the longer side.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RedEye {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub darken: f32 = 50.0
+    pub is_pet: bool = false
+}
+
+/// A stroke of a mask's brush.
+@derive(Eq, Show, std.Json)
+pub struct Stroke {
+    pub points: Vec<Dab>
+    /// A fraction of the longer side of the photo.
+    pub size: f32
+    pub feather: f32 = 50.0
+    pub flow: f32 = 100.0
+    pub density: f32 = 100.0
+    pub erases: bool = false
+    pub auto_mask: bool = false
+}
+
+/// What a part of a mask covers. Positions go from 0 to 1 across the uncropped photo.
+@derive(Eq, Show, std.Json)
+pub enum MaskShape {
+    Brush { strokes: Vec<Stroke> }
+    /// Full strength at the start, and none at the end.
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32 }
+    /// `radius_x` and `radius_y` are fractions of the longer side, and `angle` is in degrees.
+    Radial { x: f32, y: f32, radius_x: f32, radius_y: f32, angle: f32, feather: f32 }
+    /// Colors near any of these, each a hue in degrees, and saturation and luminance from 0 to 1.
+    ColorRange { samples: Vec<ColorSample>, refine: f32 }
+    /// Tones between `low` and `high`, from 0 to 100, which fade over the two others.
+    LuminanceRange { low: f32, high: f32, low_fade: f32, high_fade: f32 }
+    Subject
+    Sky
+    Background
+    /// The object inside a rectangle.
+    Object { x0: f32, y0: f32, x1: f32, y1: f32 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorSample { pub hue: f32, pub saturation: f32, pub luminance: f32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MaskOp { Add, Subtract, Intersect }
+
+@derive(Eq, Show, std.Json)
+pub struct MaskPart {
+    pub op: MaskOp = .Add
+    pub shape: MaskShape
+    pub is_inverted: bool = false
+}
+
+/// The sliders of a mask, which add to those of the whole photo.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LocalAdjustments {
+    pub temperature: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+    pub texture: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub dehaze: f32 = 0.0
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub sharpness: f32 = 0.0
+    pub noise: f32 = 0.0
+    pub moire: f32 = 0.0
+    pub defringe: f32 = 0.0
+    pub grain: f32 = 0.0
+    /// A color to lay over the mask: a hue in degrees and a strength from 0 to 100.
+    pub color_hue: f32 = 0.0
+    pub color_strength: f32 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mask {
+    pub name: str
+    pub parts: Vec<MaskPart>
+    pub is_hidden: bool = false
+    pub is_inverted: bool = false
+    /// How much of the adjustments apply, from 0 to 200.
+    pub amount: f32 = 100.0
+    pub adjustments: LocalAdjustments = LocalAdjustments {}
+}
+
+/// The switches at the top of each panel. A panel that is off changes nothing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Panels {
+    pub basic: bool = true
+    pub curve: bool = true
+    pub mixer: bool = true
+    pub grading: bool = true
+    pub detail: bool = true
+    pub lens: bool = true
+    pub transform: bool = true
+    pub effects: bool = true
+    pub calibration: bool = true
+    pub masks: bool = true
+    pub spots: bool = true
+    pub lens_blur: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    pub profile: Profile = .Color
+    /// How much of a creative profile applies, from 0 to 200.
+    pub profile_amount: f32 = 100.0
+    pub is_monochrome: bool = false
+    pub white: White = White {}
+    pub tone: Tone = Tone {}
+    pub presence: Presence = Presence {}
+    pub curve: Curve = Curve {}
+    pub mixer: Mixer = Mixer {}
+    pub point_colors: Vec<PointColor> = []
+    pub grading: Grading = Grading {}
+    pub sharpening: Sharpening = Sharpening {}
+    pub noise: NoiseReduction = NoiseReduction {}
+    pub lens: LensCorrections = LensCorrections {}
+    pub transform: Transform = Transform {}
+    pub crop: Crop = Crop {}
+    pub effects: Effects = Effects {}
+    pub lens_blur: LensBlur = LensBlur {}
+    pub calibration: Calibration = Calibration {}
+    pub spots: Vec<Spot> = []
+    pub red_eyes: Vec<RedEye> = []
+    pub masks: Vec<Mask> = []
+    pub panels: Panels = Panels {}
+}
+
+/// What a photo starts with. Raw files get the sharpening and color noise reduction that a camera
+/// would have applied.
+pub fn Settings.initial(is_raw: bool) -> Settings {
+    if !is_raw { return Settings {} }
+    Settings { sharpening: Sharpening { amount: 40.0 }, noise: NoiseReduction { color: 25.0 }, lens: LensCorrections { removes_chromatic_aberration: true }, ..Settings {} }
+}

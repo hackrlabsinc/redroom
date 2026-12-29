@@ -1,0 +1,17 @@
+namespace engine
+
+test "settings survive JSON" {
+    let s = Settings.initial(true)
+    s.tone.exposure = 1.25
+    s.mixer.hue = s.mixer.hue.with(5, -30.0)
+    s.curve.rgb = [CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 128.0, y: 140.0 }, CurvePoint { x: 255.0, y: 255.0 }]
+    s.masks.push(Mask { name: "Sky", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 0.4 } }] })
+    s.spots.push(Spot { points: [Dab { x: 0.2, y: 0.3 }], size: 0.01 })
+    let text = std.json.encode(s)
+    dbg(text.len())
+    assert std.json.decode<Settings>(text)? == s
+}
+
+test "settings from an older version get defaults" {
+    assert std.json.decode<Settings>("{}")? == Settings {}
+}

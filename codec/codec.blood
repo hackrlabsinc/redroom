@@ -1,0 +1,89 @@
+/// Opens photo files and writes new ones.
+namespace codec
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The path can't be read, and why.
+    Unreadable { path: str, why: str }
+    Unsupported { path: str }
+    Damaged { path: str }
+}
+
+/// File extensions that `open` reads, in lowercase and without a dot.
+pub const RAW_EXTENSIONS: [str; 26] = [
+    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "gpr", "iiq", "k25", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf",
+    "raw", "rw2", "rwl", "srw", "x3f",
+]
+pub const IMAGE_EXTENSIONS: [str; 14] = ["avif", "bmp", "gif", "heic", "heif", "hif", "jpeg", "jpg", "png", "ppm", "qoi", "tif", "tiff", "webp"]
+
+/// The extension of `path`, in lowercase and without a dot.
+pub fn extension(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '.' && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 || path.byte(end - 1) == '/' { "" } else { path[end..path.len()].lower() }
+}
+
+priv fn has(list: [str], name: str) -> bool {
+    for entry in list { if entry == name { return true } }
+    false
+}
+
+pub fn is_raw(path: str) -> bool { has(RAW_EXTENSIONS, extension(path)) }
+pub fn is_photo(path: str) -> bool { is_raw(path) || has(IMAGE_EXTENSIONS, extension(path)) }
+
+/// Opens `path` upright, in the color space of `engine.Photo`. With a `longest` side above 0, the
+/// photo may be smaller than the file, but its longest side is at least that long. That is much
+/// faster for raw files and JPEGs.
+pub fn open(path: str, _longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    fail .Unsupported { path: path.clone() }
+}
+
+/// An upright sRGB picture of `path` whose longest side is `longest` or less, from the preview in
+/// the file if it is big enough.
+pub fn thumbnail(path: str, _longest: u64) -> image.Image needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    fail .Unsupported { path: path.clone() }
+}
+
+pub fn read_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
+    fail .Unsupported { path: path.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FileFormat { Jpeg, Png, Tiff, Dng, Webp, Avif, Heif, Jxl }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetadataChoice { All, AllButCamera, CopyrightAndContact, Copyright, None }
+
+@derive(Eq, Show)
+pub struct EncodeOptions {
+    pub format: FileFormat = .Jpeg
+    /// From 0 to 100.
+    pub quality: u32 = 80
+    /// Lowers the quality until the file is at most this big. 0 for any size.
+    pub max_bytes: u64 = 0
+    pub is_16_bit: bool = false
+    pub space: engine.ColorSpace = .Srgb
+    /// Pixels per inch.
+    pub resolution: f32 = 240.0
+    pub metadata: Metadata = Metadata {}
+    pub choice: MetadataChoice = .All
+    pub removes_location: bool = false
+}
+
+/// What to encode: `pixels_16` if it has any, or else `pixels`, which is RGBA.
+pub struct Picture {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8> = []
+    /// RGB.
+    pub pixels_16: Vec<u16> = []
+}
+
+pub fn encode(_picture: Picture, _options: EncodeOptions) -> Vec<u8> needs { Native, std.tasks.Tasks } fails { Error } {
+    fail .Unsupported { path: "" }
+}
+
+/// A DNG file with the linear pixels of `source`, for merged photos.
+pub fn encode_dng(_source: engine.Source, _metadata: Metadata) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    fail .Unsupported { path: "" }
+}
