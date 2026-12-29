@@ -8,6 +8,8 @@ pub struct Xmp {
     /// The name of a preset, if it is one.
     pub preset_name: str = ""
     pub preset_group: str = ""
+    /// Which settings a preset of ours changes, as the app wrote it, or empty.
+    pub preset_parts: str = ""
 }
 
 /// Reads `text`, whose settings change `base`. Settings use the names of Camera Raw.
@@ -39,6 +41,7 @@ priv fn read_xmp(text: str, base: engine.Settings, photo: Option<Metadata>) -> O
     if root.has("crs:PresetType") || root.has("crs:Name") {
         x.preset_name = root.text("crs:Name") ?? ""
         x.preset_group = root.text("crs:Group") ?? ""
+        x.preset_parts = root.text("redroom:Parts") ?? ""
     }
     // Pictures that were made with settings also list them.
     if !root.has_settings() || root.flag("crs:AlreadyApplied") == .Some(true) { return .Some(move x) }
@@ -105,6 +108,7 @@ pub fn write_xmp(xmp: Xmp, is_raw: bool) -> str {
         root.add("crs:Cluster", "")
         root.children.push(list_node("crs:Name", .Alt, [xmp.preset_name.clone()]))
         root.children.push(list_node("crs:Group", .Alt, [xmp.preset_group.clone()]))
+        if !xmp.preset_parts.is_empty() { root.children.push(XmpNode { name: "redroom:Parts", value: xmp.preset_parts.clone(), kind: .LongText }) }
     }
     root.to_packet()
 }

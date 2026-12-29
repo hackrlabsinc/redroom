@@ -89,7 +89,7 @@ priv fn shifted(amount: f32) -> engine.Curve {
     engine.Curve { rgb: points([(0.0, 0.0), (64.0, 64.0 + amount * 0.8), (128.0, 128.0 + amount), (192.0, 192.0 + amount * 0.7), (255.0, 255.0)]) }
 }
 
-fn built_in_presets() -> Vec<Preset> {
+pub fn built_in_presets() -> Vec<Preset> {
     let presets: Vec<Preset> = []
     push_looks(mut presets, "Color", false, color_looks())
     push_looks(mut presets, "Cinematic", false, cinematic_looks())
