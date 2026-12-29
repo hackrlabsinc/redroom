@@ -79,6 +79,19 @@ priv fn linear_table(points: [CurvePoint], regions: Option<view Curve>) -> Table
     })
 }
 
+/// `count` heights of a line of the panel, evenly from left to right and from 0 to 1, to draw it.
+/// `points` are those of all channels or of one, and `has_regions` adds the four sliders.
+pub fn Curve.heights(c: Curve, points: [CurvePoint], has_regions: bool, count: u64) -> Vec<f32> {
+    let spline = Spline.new(points)
+    let heights: Vec<f32> = []
+    for i in 0..count {
+        let x = i.to_f32() / std.num.max(count - 1, 1).to_f32()
+        let moved = if has_regions { x + c.region_change(x) } else { x }
+        heights.push(std.f32.clamp(spline.at(moved * 255.0) / 255.0, 0.0, 1.0))
+    }
+    heights
+}
+
 /// The curve panel, ready for pixels.
 pub struct CurveStage {
     all: Option<Table>
