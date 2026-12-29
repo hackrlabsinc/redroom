@@ -1,0 +1,68 @@
+/// Which tiles cover the view, and where.
+namespace redroom
+
+pub const MIN_ZOOM: f64 = 2.0
+pub const MAX_ZOOM: f64 = 19.0
+
+/// A tile and where it goes. The world repeats sideways, so a tile can have several spots.
+@derive(Copy, Eq, Show)
+pub struct TileSpot { pub key: TileKey, pub x: f64, pub y: f64, pub size: f64 }
+
+pub fn clamp_zoom(zoom: f64) -> f64 { std.num.clamp(zoom, MIN_ZOOM, MAX_ZOOM) }
+
+/// Keeps the poles at the edges of a view of `height`, or the world in the middle if it is smaller.
+pub fn MapPlace.within(m: MapPlace, height: f64) -> MapPlace {
+    let half = height * 0.5 / m.world_size()
+    let y = to_world(m.latitude, m.longitude).y
+    let kept = if half >= 0.5 { 0.5 } else { std.num.clamp(y, half, 1.0 - half) }
+    if kept == y { return m }
+    let (latitude, _) = to_degrees(WorldPoint { x: 0.5, y: kept })
+    MapPlace { latitude, ..m }
+}
+
+/// The tiles in a view, from the middle outward.
+pub fn MapPlace.tiles_in(m: MapPlace, width: f64, height: f64) -> Vec<TileSpot> {
+    let level = std.num.clamp(std.f64.round(m.zoom), 0.0, MAX_ZOOM)
+    let count = std.f64.pow(2.0, level)
+    let size = m.world_size() / count
+    let middle = to_world(m.latitude, m.longitude)
+    let (left, top) = (width * 0.5 - middle.x * m.world_size(), height * 0.5 - middle.y * m.world_size())
+    let spots: Vec<TileSpot> = []
+    let row = std.num.max(std.f64.floor(-top / size), 0.0)
+    while row < count && top + row * size < height {
+        let column = std.f64.floor(-left / size)
+        while left + column * size < width {
+            let x = column - std.f64.floor(column / count) * count
+            spots.push(TileSpot { key: TileKey { z: level.to_u32(), x: x.to_u32(), y: row.to_u32() }, x: left + column * size, y: top + row * size, size })
+            column += 1.0
+        }
+        row += 1.0
+    }
+    let (x, y) = ((width - size) * 0.5, (height - size) * 0.5)
+    spots.sort_by { a, b => a.distance_to(x, y).to_i64().cmp(b.distance_to(x, y).to_i64()) }
+    spots
+}
+
+priv fn TileSpot.distance_to(s: TileSpot, x: f64, y: f64) -> f64 { (s.x - x) * (s.x - x) + (s.y - y) * (s.y - y) }
+
+/// The tile `levels` above that has this one in it, where it would be.
+pub fn TileSpot.above(s: TileSpot, levels: u32) -> TileSpot {
+    let parts: u32 = 1 << levels
+    let part = s.size
+    TileSpot {
+        key: TileKey { z: s.key.z - levels, x: s.key.x / parts, y: s.key.y / parts }
+        x: s.x - (s.key.x % parts).to_f64() * part, y: s.y - (s.key.y % parts).to_f64() * part, size: s.size * parts.to_f64()
+    }
+}
+
+/// The four tiles that show this one in more detail.
+pub fn TileSpot.below(s: TileSpot) -> [TileSpot; 4] {
+    let half = s.size * 0.5
+    let key = s.key
+    [
+        TileSpot { key: TileKey { z: key.z + 1, x: key.x * 2, y: key.y * 2 }, x: s.x, y: s.y, size: half }
+        TileSpot { key: TileKey { z: key.z + 1, x: key.x * 2 + 1, y: key.y * 2 }, x: s.x + half, y: s.y, size: half }
+        TileSpot { key: TileKey { z: key.z + 1, x: key.x * 2, y: key.y * 2 + 1 }, x: s.x, y: s.y + half, size: half }
+        TileSpot { key: TileKey { z: key.z + 1, x: key.x * 2 + 1, y: key.y * 2 + 1 }, x: s.x + half, y: s.y + half, size: half }
+    ]
+}

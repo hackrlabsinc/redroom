@@ -1,0 +1,184 @@
+/// The map itself: tiles, or lines of latitude and longitude where there are none.
+namespace redroom
+
+/// The wheel zooms by this much for each point.
+priv const WHEEL_STEPS: f64 = 0.0036
+/// How far a picture of a lower zoom is stretched while the right one is on its way.
+priv const MOST_LEVELS_ABOVE: u32 = 4
+
+priv const CREDIT: bloodyui.Class = bloodyui.css("w-fit h-5 px-1.5 items-center gap-2 bg-background/80")
+priv const CREDIT_LINK: bloodyui.Class = bloodyui.css("text-[10px] text-muted-foreground hover:text-foreground")
+
+pub fn map_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    v.key(.Char { ch: '=' }, ui.Mods {}, .Map(.ZoomIn))
+    v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Map(.ZoomIn))
+    v.key(.Char { ch: '-' }, ui.Mods {}, .Map(.ZoomOut))
+    let sides: [(ui.KeyIn, f64, f64); 4] = [(.Left, -0.25, 0.0), (.Right, 0.25, 0.0), (.Up, 0.0, -0.25), (.Down, 0.0, 0.25)]
+    for (key, across, down) in sides { v.key(key, ui.Mods { cmd: true }, .Map(.Pan { across, down })) }
+    let ground = v.style(ui.Style { bg: .Some(t.muted), clip_children: true })
+    v.stack("map", ui.Box { style: ground, h: .Fill }) { mut v =>
+        let room = bloodyui.measured_rect(mut v)
+        let frame = MapFrame { x: room.x.to_f64(), y: room.y.to_f64(), w: room.w.to_f64(), h: room.h.to_f64() }
+        app.map.frame.set(frame)
+        if frame.w <= 0.0 { return }
+        draw_graticule(app.map.prefs.place, mut v, t, frame)
+        draw_tiles(app.map, mut v, frame)
+        v.stack("surface", ui.Box { h: .Fill }) { mut v => v.describe_image("Map") }
+        let is_held = app.map.grip is .Some(_)
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event => map_reply(event, is_held) }
+        draw_credit(app, mut v, t)
+    }
+}
+
+priv fn map_reply(event: ui.InputEvent, is_held: bool) -> ui.Reply<Msg> {
+    let (x, y) = (event.x, event.y)
+    match event.kind {
+        .Down { button: .Left, clicks } => {
+            if clicks == 2 { return .Send(.Map(.ZoomAt { x, y, steps: if event.mods.opt { -1.0 } else { 1.0 } })) }
+            .Send(.Map(.Grab { x, y }))
+        }
+        .Move => if is_held { .Send(.Map(.DragTo { x, y })) } else { .Pass }
+        .Up { .. } | .Cancel => if is_held { .Send(.Map(.LetGo)) } else { .Pass }
+        .Wheel { dy, .. } => .Send(.Map(.ZoomAt { x, y, steps: -dy.to_f64() * WHEEL_STEPS }))
+        _ => .Pass
+    }
+}
+
+/// Tiles that aren't there yet show a part of another zoom.
+priv fn draw_tiles(map: MapState, mut v: ui.View<Msg>, frame: MapFrame) {
+    let spots = map.prefs.place.tiles_in(frame.w, frame.h)
+    let under: Vec<TileSpot> = []
+    for spot in spots {
+        if map.tiles.image(spot.key) is .Some(_) { continue }
+        for levels in 1..=std.num.min(MOST_LEVELS_ABOVE, spot.key.z) {
+            let above = spot.above(levels)
+            if map.tiles.image(above.key) is .None { continue }
+            if under.find_index({ other => other.key == above.key && other.x == above.x }) is .None { under.push(above) }
+            break
+        }
+        if spot.key.z.to_f64() < MAX_ZOOM { for part in spot.below() { if map.tiles.image(part.key) is .Some(_) { under.push(part) } } }
+    }
+    under.sort_by { a, b => a.key.z.cmp(b.key.z) }
+    v.stack("tiles", ui.Box { h: .Fill }) { mut v =>
+        let count: u64 = 0
+        for spot in under { draw_tile(map, mut v, count, spot); count += 1 }
+        for spot in spots { draw_tile(map, mut v, count, spot); count += 1 }
+    }
+    v.decorative()
+}
+
+priv fn draw_tile(map: MapState, mut v: ui.View<Msg>, index: u64, spot: TileSpot) {
+    let .Some(image) = map.tiles.image(spot.key) else { return }
+    // Edges on whole pixels, so that no line shows between two tiles.
+    let scale = map.device_scale.to_f64()
+    let (x, y) = (snap_to_screen(spot.x, scale), snap_to_screen(spot.y, scale))
+    let (right, bottom) = (snap_to_screen(spot.x + spot.size, scale), snap_to_screen(spot.y + spot.size, scale))
+    place_at(mut v, index, x, y, right - x, bottom - y) { mut v, size => v.image("image", size, image) }
+}
+
+priv fn snap_to_screen(points: f64, scale: f64) -> f32 { (std.f64.round(points * scale) / scale).to_f32() }
+
+/// Draws `body` with its corner at a point of the stack it is in, which can be outside of it.
+fn place_at(mut v: ui.View<Msg>, index: u64, x: f32, y: f32, w: f32, h: f32, body: (mut ui.View<Msg>, ui.Size) -> ()) {
+    if x + w <= 0.0 || y + h <= 0.0 { return }
+    // Content longer than its parent sticks out at the start, where it is cut off.
+    v.col_ix(index, ui.Box { w: .Fixed { pt: x + w }, h: .Fixed { pt: y + h }, align: .End, justify: .End }) { mut v => body(mut v, ui.Size { w, h }) }
+}
+
+/// Degrees between two lines.
+priv const GRATICULE_STEPS: [f64; 14] = [30.0, 15.0, 10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002]
+priv const LINE_DISTANCE: f64 = 110.0
+priv const GRATICULE_TEXT: bloodyui.Class = bloodyui.css("w-fit text-[10px] text-muted-foreground")
+
+priv fn graticule_step(place: MapPlace) -> f64 {
+    let step = GRATICULE_STEPS[0]
+    for next in GRATICULE_STEPS { if next / 360.0 * place.world_size() >= LINE_DISTANCE { step = next } }
+    step
+}
+
+priv fn draw_graticule(place: MapPlace, mut v: ui.View<Msg>, t: bloodyui.Theme, frame: MapFrame) {
+    let step = graticule_step(place)
+    let size = place.world_size()
+    let middle = to_world(place.latitude, place.longitude)
+    let across: Vec<(f64, f64)> = []
+    let first = std.f64.ceil(((middle.x - frame.w * 0.5 / size) * 360.0 - 180.0) / step)
+    let i: f64 = first
+    while i * step < (middle.x + frame.w * 0.5 / size) * 360.0 - 180.0 {
+        across.push((i * step, frame.w * 0.5 + ((i * step + 180.0) / 360.0 - middle.x) * size))
+        i += 1.0
+    }
+    let down: Vec<(f64, f64)> = []
+    let (top, _) = place.to_place(0.0, 0.0, frame.w, frame.h)
+    let (bottom, _) = place.to_place(0.0, frame.h, frame.w, frame.h)
+    i = std.f64.ceil(bottom / step)
+    while i * step < top {
+        down.push((i * step, frame.h * 0.5 + (to_world(i * step, 0.0).y - middle.y) * size))
+        i += 1.0
+    }
+    let look = ui.canvas.StrokeStyle.plain(t.border)
+    let (w, h) = (frame.w.to_f32(), frame.h.to_f32())
+    v.canvas_static("graticule", ui.Size { w, h }) { mut c =>
+        for (_, x) in across { c.line(ui.canvas.Pt { x: x.to_f32(), y: 0.0 }, ui.canvas.Pt { x: x.to_f32(), y: h }, look) }
+        for (_, y) in down { c.line(ui.canvas.Pt { x: 0.0, y: y.to_f32() }, ui.canvas.Pt { x: w, y: y.to_f32() }, look) }
+    }
+    v.decorative()
+    v.stack("degrees", ui.Box { h: .Fill }) { mut v =>
+        let index: u64 = 0
+        for (degrees, x) in across { degree_label(mut v, t, index, x.to_f32() + 4.0, 4.0, degrees_text(degrees, "E", "W", step)); index += 1 }
+        for (degrees, y) in down { degree_label(mut v, t, index, 4.0, y.to_f32() + 2.0, degrees_text(degrees, "N", "S", step)); index += 1 }
+    }
+    v.decorative()
+}
+
+priv fn degree_label(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, x: f32, y: f32, text: str) {
+    place_at(mut v, index, x, y, 64.0, 14.0) { mut v, size =>
+        v.row("at", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v => bloodyui.text(mut v, t, "text", text, GRATICULE_TEXT) }
+    }
+}
+
+/// `degrees` with as many decimals as lines `step` apart need, such as `12.5° N`.
+fn degrees_text(degrees: f64, positive: str, negative: str, step: f64) -> str {
+    let wrapped = if degrees > 180.0 { degrees - 360.0 } else if degrees < -180.0 { degrees + 360.0 } else { degrees }
+    let decimals: u64 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else if step >= 0.01 { 2 } else { 3 }
+    if wrapped == 0.0 { return "0°" }
+    let side = if wrapped >= 0.0 { positive } else { negative }
+    "${decimal_text(std.f64.abs(wrapped), decimals)}° $side"
+}
+
+/// A number with exactly this many decimals.
+fn decimal_text(value: f64, decimals: u64) -> str {
+    let parts: u64 = 1
+    for _ in 0..decimals { parts *= 10 }
+    let whole = std.f64.round(std.f64.abs(value) * parts.to_f64()).to_u64()
+    let sign: str = if value < 0.0 && whole > 0 { "-" } else { "" }
+    if decimals == 0 { return "$sign$whole" }
+    let rest = "${whole % parts}"
+    let zeros: str = ""
+    for _ in rest.len()..decimals { zeros.push("0") }
+    "$sign${whole / parts}.$zeros$rest"
+}
+
+/// The credit that the license of the map asks for.
+priv fn draw_credit(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let bar = CREDIT.frame(mut v, t)
+    v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+        v.row("credit", bar) { mut v =>
+            if app.map.tiles.is_offline() { bloodyui.text(mut v, t, "offline", "Map unavailable", bloodyui.css("text-[10px] text-foreground")) }
+            credit_link(mut v, t, "copyright", "© OpenStreetMap contributors", "https://www.openstreetmap.org/copyright")
+            credit_link(mut v, t, "fix", "Report a map issue", "https://www.openstreetmap.org/fixthemap")
+        }
+    }
+}
+
+priv fn credit_link(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, page: str) {
+    v.row(key, ui.Box { w: .Hug }) { mut v => bloodyui.text(mut v, t, "text", label, CREDIT_LINK) }
+    v.on_click(.Map(.Browse(page.clone())))
+    v.describe_label(label)
+}
+
+/// The bar below the center.
+pub fn map_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let zoom = app.map.prefs.place.zoom
+    bloodyui.toolbar_button(mut v, t, "out", "Zoom out", .Minus, bloodyui.ToolbarButtonOptions { is_disabled: zoom <= MIN_ZOOM }, .Map(.ZoomOut))
+    bloodyui.toolbar_button(mut v, t, "in", "Zoom in", .Plus, bloodyui.ToolbarButtonOptions { is_disabled: zoom >= MAX_ZOOM }, .Map(.ZoomIn))
+}

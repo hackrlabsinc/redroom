@@ -59,6 +59,11 @@ fn run(options: Options) -> u8 needs {
         let tasks = fork { run_tasks(jobs) }
         let side = fork { run_side(jobs) }
         let more_side = fork { run_side(jobs) }
+        // Two downloads and a search still leave one for the tiles on disk.
+        let maps = fork { run_map(jobs) }
+        let more_maps = fork { run_map(jobs) }
+        let even_more_maps = fork { run_map(jobs) }
+        let last_maps = fork { run_map(jobs) }
         let pages = fork { run_pages(jobs) }
         let merges = fork { run_merge_previews(jobs) }
         let thumbs = fork { run_thumbs(jobs) }
@@ -74,6 +79,10 @@ fn run(options: Options) -> u8 needs {
         tasks.join_ok()
         side.join_ok()
         more_side.join_ok()
+        maps.join_ok()
+        more_maps.join_ok()
+        even_more_maps.join_ok()
+        last_maps.join_ok()
         pages.join_ok()
         merges.join_ok()
         thumbs.join_ok()

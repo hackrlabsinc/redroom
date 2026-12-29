@@ -1,0 +1,69 @@
+namespace redroom
+
+test "an address and a path get the numbers of the tile" {
+    let tile = TileKey { z: 5, x: 17, y: 11 }
+    assert tile.url("https://tiles.example/{z}/{x}/{y}.png") == "https://tiles.example/5/17/11.png"
+    assert tile.path("/cache") == "/cache/5/17/11.png"
+}
+
+test "a tile lasts as long as the server says, or else a week" {
+    let (status, note) = read_answer("200\tmax-age=3600, stale-while-revalidate=604800\tTue, 29 Dec 2026 14:00:00 GMT\t\"abc\"\t", 1000)
+    assert status == 200
+    assert note == TileNote { expires: 4600, etag: "\"abc\"" }
+    let (_, dated) = read_answer("200\t\tThu, 01 Jan 1970 01:00:00 GMT\t\t", 1000)
+    assert dated.expires == 3600
+    let (_, silent) = read_answer("304\t\t\t\t", 1000)
+    assert silent.expires == 1000 + 7 * 24 * 3600
+    let (nothing, _) = read_answer("", 1000)
+    assert nothing == 0
+}
+
+test "a note survives being saved" {
+    let note = TileNote { expires: 1798670757, etag: "\"8b1d\"", last_modified: "Tue, 29 Dec 2026 14:00:00 GMT" }
+    assert TileNote.decode(note.encode()) == note
+    assert TileNote.decode("") == TileNote {}
+}
+
+test "tiles cover the whole view" {
+    let place = MapPlace { latitude: 48.0, longitude: 11.0, zoom: 6.3 }
+    let spots = place.tiles_in(900.0, 700.0)
+    for x in [0.5f64, 450.0, 899.5] {
+        for y in [0.5f64, 350.0, 699.5] {
+            assert spots.find_index({ s => s.x <= x && x < s.x + s.size && s.y <= y && y < s.y + s.size }) is .Some(_)
+        }
+    }
+}
+
+test "the world repeats sideways but not up and down" {
+    let spots = MapPlace { latitude: 0.0, longitude: 179.0, zoom: 2.0 }.tiles_in(1600.0, 1200.0)
+    for spot in spots { assert spot.key.x < 4 && spot.key.y < 4 }
+    assert spots.len() > 16
+}
+
+test "a tile lies inside the ones above it" {
+    let spot = TileSpot { key: TileKey { z: 4, x: 5, y: 6 }, x: 100.0, y: 200.0, size: 256.0 }
+    let above = spot.above(1)
+    assert above == TileSpot { key: TileKey { z: 3, x: 2, y: 3 }, x: -156.0, y: 200.0, size: 512.0 }
+    assert above.below()[1] == spot
+}
+
+test "the map stops at the poles" {
+    let place = MapPlace { latitude: 84.9, longitude: 20.0, zoom: 4.0 }.within(800.0)
+    let (top, _) = place.to_place(0.0, 0.0, 800.0, 800.0)
+    assert std.f64.abs(top - MAX_LATITUDE) < 0.001
+    assert place.longitude == 20.0
+}
+
+test "a dark tile swaps black and white" {
+    let pixels: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 255]
+    darken_tile(mut pixels)
+    assert pixels[0] < 30 && pixels[4] > 180
+    assert pixels[3] == 255
+}
+
+test "numbers have as many decimals as asked for" {
+    assert decimal_text(12.345, 2) == "12.35"
+    assert decimal_text(-0.05, 1) == "-0.1"
+    assert decimal_text(3.0, 3) == "3.000"
+    assert degrees_text(-12.5, "N", "S", 0.5) == "12.5° S"
+}
