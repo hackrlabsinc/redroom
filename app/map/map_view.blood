@@ -24,8 +24,10 @@ pub fn map_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         v.stack("surface", ui.Box { h: .Fill }) { mut v => v.describe_image("Map") }
         let is_held = app.map.grip is .Some(_)
         v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event => map_reply(event, is_held, app.map.prefs.place) }
+        draw_open_place(app, mut v, t, frame)
         draw_pins(app, mut v, t, frame)
         draw_credit(app, mut v, t)
+        draw_search(app, mut v, t)
     }
 }
 

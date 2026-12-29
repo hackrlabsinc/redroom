@@ -1,0 +1,137 @@
+/// The work behind the enhance dialog: a small part for the preview, and the new files.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub struct EnhanceOptions {
+    pub denoises: bool = true
+    /// From 1 to 100. At 50, the noise that was measured goes away.
+    pub denoise: f32 = 50.0
+    pub doubles_size: bool = false
+    pub makes_stack: bool = false
+}
+
+pub fn EnhanceOptions.strength(o: EnhanceOptions) -> f32 { if o.denoises { o.denoise } else { 0.0 } }
+
+/// What goes at the end of the new file's name.
+pub fn EnhanceOptions.suffix(o: EnhanceOptions) -> str {
+    match (o.denoises, o.doubles_size) { (true, true) => "Enhanced-NR-SR", (false, true) => "Enhanced-SR", _ => "Enhanced-NR" }
+}
+
+pub struct EnhancePhoto { pub id: u64, pub path: str, pub metadata: codec.Metadata, pub settings: engine.Settings }
+
+pub struct EnhanceJob { pub options: EnhanceOptions, pub photos: Vec<EnhancePhoto> }
+
+pub struct EnhancePreviewJob {
+    pub path: str
+    pub settings: engine.Settings
+    pub options: EnhanceOptions
+    /// The middle of the part to show, from 0 to 1 of the photo.
+    pub x: f32
+    pub y: f32
+    pub serial: u64
+}
+
+/// Part of the photo before and after.
+pub struct EnhancePreviewDone {
+    pub serial: u64
+    /// The size of the whole photo.
+    pub full_width: u64 = 0
+    pub full_height: u64 = 0
+    pub area: engine.Region = engine.Region {}
+    /// The whole photo, only with the first preview of a file.
+    pub whole: Option<engine.Rendered> = .None
+    pub before: Option<engine.Rendered> = .None
+    pub after: Option<engine.Rendered> = .None
+    pub error: str = ""
+}
+
+/// The size of the part, in pixels of the photo.
+priv const PART_WIDTH: u64 = 1600
+priv const PART_HEIGHT: u64 = 1200
+priv const WHOLE_SIDE: u64 = 1200
+
+/// The colors and light of `s`, without anything that depends on the place in the photo.
+fn look_of(s: engine.Settings) -> engine.Settings {
+    engine.Settings {
+        lens: engine.LensCorrections {}, transform: engine.Transform {}, crop: engine.Crop {}, effects: engine.Effects {}, lens_blur: engine.LensBlur {}
+        spots: [], red_eyes: [], masks: [], ..s.clone()
+    }
+}
+
+/// The part of a photo around a point, moved to stay inside.
+fn enhance_part(width: u64, height: u64, x: f32, y: f32) -> engine.Region {
+    let (w, h) = (std.num.min(width, PART_WIDTH), std.num.min(height, PART_HEIGHT))
+    let left = std.num.clamp(x * width.to_f32() - w.to_f32() * 0.5, 0.0, (width - w).to_f32()).to_u64()
+    let top = std.num.clamp(y * height.to_f32() - h.to_f32() * 0.5, 0.0, (height - h).to_f32()).to_u64()
+    engine.Region { x: left, y: top, width: w, height: h }
+}
+
+fn cut_out(source: engine.Source, area: engine.Region) -> engine.Source {
+    let pixels: Vec<f32> = Vec.with_capacity(area.width * area.height * 3)
+    for y in area.y..area.y + area.height {
+        let start = (y * source.photo.width + area.x) * 3
+        for i in start..start + area.width * 3 { pixels.push(source.photo.pixels[i]) }
+    }
+    engine.Source { photo: engine.Photo { width: area.width, height: area.height, pixels: move pixels }, is_raw: source.is_raw, as_shot: source.as_shot, lens: source.lens }
+}
+
+/// Renders the part that `job` asks for. `is_new` also gives the whole photo.
+pub fn preview_enhance(job: EnhancePreviewJob, source: engine.Source, is_new: bool) -> EnhancePreviewDone needs { std.tasks.Tasks } {
+    let (width, height) = (source.photo.width, source.photo.height)
+    let area = enhance_part(width, height, job.x, job.y)
+    let look = look_of(job.settings)
+    let part = cut_out(source, area)
+    let better = engine.enhance(part, job.options.strength(), job.options.doubles_size)
+    let whole: Option<engine.Rendered> = .None
+    if is_new {
+        let (w, h) = fit_size((width, height), WHOLE_SIDE, WHOLE_SIDE)
+        let developer = engine.Developer.new(source.clone())
+        whole = .Some(developer.render(look, engine.RenderOptions { width: w, height: h }))
+    }
+    EnhancePreviewDone { serial: job.serial, full_width: width, full_height: height, area, whole: move whole, before: .Some(render_whole(move part, look)), after: .Some(render_whole(move better, look)) }
+}
+
+priv fn render_whole(move source: engine.Source, look: engine.Settings) -> engine.Rendered needs { std.tasks.Tasks } {
+    let (width, height) = (source.photo.width, source.photo.height)
+    let developer = engine.Developer.new(move source)
+    developer.render(look, engine.RenderOptions { width, height })
+}
+
+/// Writes an enhanced copy next to each photo.
+pub fn run_enhance(job: EnhanceJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let count = job.photos.len()
+    let _ = jobs.done.try_send(.Task(.Started { title: if count == 1 { "Enhancing 1 photo" } else { "Enhancing $count photos" } }))
+    for i in 0..count {
+        if jobs.is_cancelled.load(.Acquire) { break }
+        let photo = job.photos[i]
+        let _ = jobs.done.try_send(.Task(.Progress { share: i.to_f32() / count.to_f32(), note: std.path.file_name(photo.path) ?? "" }))
+        let why = try {
+            let file = write_enhanced(photo, job.options)?
+            let _ = jobs.done.try_send(.Task(.Merge(.Merged { file: move file, stack: if job.options.makes_stack { [photo.id] } else { [] } })))
+            continue
+        } catch {
+            std.sys.IoError { path, kind } => "Can't write $path: ${kind.message()}"
+            codec.Error.Unreadable { path, why } => describe(.Unreadable { path, why })
+            codec.Error.Unsupported { path } => if path.is_empty() { "Redroom can't write the enhanced file" } else { describe(.Unsupported { path }) }
+            codec.Error.Damaged { path } => describe(.Damaged { path })
+        }
+        let _ = jobs.done.try_send(.Task(.Merge(.Failed { title: "The photo wasn't enhanced", why: move why })))
+    }
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// A raw photo becomes a DNG, and others a TIFF, so that both look the same with their settings.
+priv fn write_enhanced(photo: EnhancePhoto, o: EnhanceOptions) -> catalog.NewFile needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error, std.sys.IoError } {
+    let better = engine.enhance(codec.open(photo.path, 0)?, o.strength(), o.doubles_size)
+    let (width, height, is_raw) = (better.photo.width, better.photo.height, better.is_raw)
+    let metadata = codec.Metadata { width, height, orientation: 1, ..photo.metadata.clone() }
+    let bytes = if is_raw { codec.encode_dng(better, metadata)? } else {
+        let developer = engine.Developer.new(move better)
+        let engine.Rendered16 { pixels, .. } = developer.render_16(engine.Settings {}, engine.RenderOptions { width, height, space: .ProPhoto })
+        codec.encode(codec.Picture { width, height, pixels_16: move pixels }, codec.EncodeOptions { format: .Tiff, is_16_bit: true, space: .ProPhoto, metadata: metadata.clone() })?
+    }
+    let path = path_beside(photo.path, o.suffix(), if is_raw { "dng" } else { "tif" })
+    std.sys.Fs.write_atomic(path, bytes)?
+    let stat = std.sys.Fs.stat(path)?
+    catalog.NewFile { path: move path, size_bytes: stat.len, modified_ns: stat.modified.ns, metadata: move metadata, settings: .Some(photo.settings.clone()) }
+}

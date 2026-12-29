@@ -214,11 +214,12 @@ priv fn App.start_export(mut app: App, jobs: Jobs, mut cmds: ui.Cmds<Msg>) needs
 /// Gathers what the background task needs to know about `ids`.
 pub fn App.export_job(app: App, ids: [u64], move settings: Vec<ExportSettings>) -> ExportJob needs { std.sys.Fs } {
     let photos: Vec<ExportPhoto> = []
+    let private = private_places(app.catalog)
     for id in ids {
         let .Some(photo) = app.catalog.photo(id) else { continue }
         let sequence = photos.len()
         photos.push(ExportPhoto {
-            path: app.catalog.photo_path(id), settings: app.settings_of(id), metadata: app.catalog.export_metadata(id)
+            path: app.catalog.photo_path(id), settings: app.settings_of(id), metadata: hide_private(app.catalog.export_metadata(id), private)
             names: [s.base_name(photo, sequence) for s in settings]
         })
     }
@@ -250,7 +251,7 @@ pub fn ExportSettings.base_name(s: ExportSettings, photo: catalog.Photo, sequenc
 pub fn App.receive_export(mut app: App, move event: ExportEvent) needs { std.sys.Clock, std.sys.Fs } {
     match move event {
         .Exported { files } => {
-            try { let _ = app.catalog.add_photos(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
+            try { let _ = app.catalog.continue_import(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
             app.refresh()
         }
         .Done { failures, .. } => {

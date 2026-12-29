@@ -1,0 +1,143 @@
+/// Places that people save: a circle with a name. Photos inside it belong to it.
+namespace redroom
+
+@derive(Eq, Show, std.Json)
+pub struct SavedPlace {
+    pub id: u64
+    pub name: str = ""
+    pub latitude: f64 = 0.0
+    pub longitude: f64 = 0.0
+    /// In meters.
+    pub radius: f64 = 500.0
+    /// Exported photos from here don't say where they were taken.
+    pub is_private: bool = false
+}
+
+/// In meters.
+pub const PLACE_RADII: (f64, f64) = (20.0, 50_000.0)
+
+pub enum PlaceMsg {
+    /// Saves a new place there, or in the middle of the map.
+    Add(Option<(f64, f64)>)
+    /// Opens a place and shows it, or closes the open one.
+    Toggle(u64)
+    Rename(str)
+    Radius(bloodyui.SliderRowEvent)
+    TogglePrivate
+    Delete
+    /// Moves the selected photos to its middle.
+    AddPhotos(u64)
+    /// Drags the open circle, at a point in the window.
+    MoveCircle { x: f32, y: f32 }
+    Stretch { x: f32, y: f32 }
+    Save
+}
+
+/// Its name, or what it is called until it has one.
+pub fn SavedPlace.title(p: SavedPlace) -> str { if p.name.is_empty() { "New location" } else { p.name.clone() } }
+
+pub fn SavedPlace.contains(p: SavedPlace, m: codec.Metadata) -> bool {
+    m.has_location && distance(p.latitude, p.longitude, m.latitude, m.longitude) <= p.radius
+}
+
+/// How large `meters` are on the map at this latitude, in points.
+pub fn MapPlace.points_for(m: MapPlace, meters: f64, latitude: f64) -> f64 {
+    let around = 2.0 * PI * EARTH_RADIUS * std.f64.cos(std.num.clamp(latitude, -MAX_LATITUDE, MAX_LATITUDE) * PI / 180.0)
+    meters / around * m.world_size()
+}
+
+fn App.saved_place(app: App, id: u64) -> Option<view SavedPlace> {
+    for place in app.map.prefs.places { if place.id == id { return .Some(place) } }
+    .None
+}
+
+/// How many of the photos on the map are in a place.
+fn App.photos_in(app: App, place: SavedPlace) -> u64 {
+    let count: u64 = 0
+    for one in app.map.placed { if app.catalog.photo(one.photo) is .Some(photo) { if place.contains(photo.metadata) { count += 1 } } }
+    count
+}
+
+/// Changes the open place.
+priv fn App.edit_place(mut app: App, change: (mut SavedPlace) -> ()) {
+    let id = app.map.open_place
+    for i in 0..app.map.prefs.places.len() { if app.map.prefs.places[i].id == id { change(mut app.map.prefs.places[i]) } }
+}
+
+fn App.update_places(mut app: App, move msg: PlaceMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Add(at) => {
+            let view_place = app.map.prefs.place
+            let (latitude, longitude) = at ?? (view_place.latitude, view_place.longitude)
+            // A fifth of what the map shows.
+            let shown = app.map.frame.get().h / view_place.points_for(1.0, latitude)
+            let id = app.map.prefs.next_place
+            app.map.prefs.next_place += 1
+            app.map.prefs.places.push(SavedPlace {
+                id, latitude, longitude, radius: std.num.clamp(shown * 0.2, PLACE_RADII.0, PLACE_RADII.1)
+            })
+            app.map.open_place = id
+            app.shell.left.is_collapsed = false
+            cmds.focus(app.map.place_list.get().index(id).child("editor").child("name"))
+            app.save_map()?
+        }
+        .Toggle(id) => {
+            app.map.open_place = if app.map.open_place == id { 0 } else { id }
+            if app.map.open_place != 0 { app.show_place(id, mut cmds) }
+        }
+        .Rename(name) => app.edit_place { mut place => place.name = name.clone() }
+        .Radius(event) => if app.map.sliders.update(move event, mut cmds) is .Some(change) {
+            app.edit_place { mut place => place.radius = change.value.to_f64() * 1000.0 }
+            if change.is_final { app.save_map()? }
+        }
+        .TogglePrivate => { app.edit_place { mut place => place.is_private = !place.is_private }; app.save_map()? }
+        .Delete => {
+            let id = app.map.open_place
+            if app.map.prefs.places.find_index({ place => place.id == id }) is .Some(at) { let _ = try app.map.prefs.places.remove(at) }
+            app.map.open_place = 0
+            app.save_map()?
+        }
+        .AddPhotos(id) => {
+            let (latitude, longitude) = if app.saved_place(id) is .Some(place) { (place.latitude, place.longitude) } else { return }
+            app.place_photos(app.browse.selection(), latitude, longitude)?
+        }
+        .MoveCircle { x, y } => if app.place_under(x, y) is .Some((latitude, longitude)) {
+            app.edit_place { mut place => place.latitude = latitude; place.longitude = longitude }
+        }
+        .Stretch { x, y } => if app.place_under(x, y) is .Some((latitude, longitude)) {
+            app.edit_place { mut place =>
+                place.radius = std.num.clamp(distance(place.latitude, place.longitude, latitude, longitude), PLACE_RADII.0, PLACE_RADII.1)
+            }
+        }
+        .Save => app.save_map()?
+    }
+}
+
+/// Moves the map so that all of a saved place is in view.
+priv fn App.show_place(mut app: App, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(place) = app.saved_place(id) else { return }
+    let frame = app.map.frame.get()
+    let middle = to_world(place.latitude, place.longitude)
+    let reach = app.map.prefs.place.points_for(place.radius, place.latitude) / app.map.prefs.place.world_size()
+    let corners: [WorldPoint; 2] = [WorldPoint { x: middle.x - reach, y: middle.y - reach }, WorldPoint { x: middle.x + reach, y: middle.y + reach }]
+    if place_around(corners, frame.w, frame.h) is .Some(next) { app.move_map(next, mut cmds) }
+}
+
+/// The places whose photos are exported without a location.
+pub fn private_places(c: catalog.Catalog) -> Vec<SavedPlace> {
+    let .Some(text) = c.preference(MAP_PREFS) else { return [] }
+    let prefs = try { std.json.decode<MapPrefs>(text)? } catch { std.json.Bad { .. } => return [] }
+    [place.clone() for place in prefs.places if place.is_private]
+}
+
+/// The metadata without a location if it is in one of `places`.
+pub fn hide_private(move m: codec.Metadata, places: [SavedPlace]) -> codec.Metadata {
+    for place in places {
+        if place.contains(m) {
+            return codec.Metadata {
+                has_location: false, latitude: 0.0, longitude: 0.0, altitude: 0.0, sublocation: "", city: "", state: "", country: "", country_code: "", ..m
+            }
+        }
+    }
+    m
+}

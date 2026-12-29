@@ -91,7 +91,7 @@ fn App.drag_from_strip(mut app: App, event: bloodyui.PhotoGridEvent) needs { std
 }
 
 /// The latitude and longitude under a point of the window, if it is on the map.
-priv fn App.place_under(app: App, x: f32, y: f32) -> Option<(f64, f64)> {
+fn App.place_under(app: App, x: f32, y: f32) -> Option<(f64, f64)> {
     let frame = app.map.frame.get()
     let (inner_x, inner_y) = (x.to_f64() - frame.x, y.to_f64() - frame.y)
     if inner_x < 0.0 || inner_y < 0.0 || inner_x > frame.w || inner_y > frame.h { return .None }

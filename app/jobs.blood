@@ -86,6 +86,7 @@ pub enum Done {
     Map(MapDone)
     Page(PageDone)
     MergePreview(MergePreviewDone)
+    EnhancePreview(EnhancePreviewDone)
     /// The names of the installed fonts.
     Families(Vec<str>)
     Printers(Vec<str>)
@@ -99,7 +100,7 @@ pub struct Jobs {
     pub side: std.sync.Channel<SideJob>
     pub maps: std.sync.Channel<MapJob>
     pub pages: std.sync.Channel<PageJob>
-    pub merges: std.sync.Channel<MergePreviewJob>
+    pub merges: std.sync.Channel<MergeViewJob>
     pub done: std.sync.Channel<Done>
     /// Set while the running task should stop early.
     pub is_cancelled: std.sync.Atomic<bool>

@@ -7,7 +7,7 @@ pub enum Tool { None, Crop, Heal, RedEye, Mask }
 
 /// The menu that is open. Only one can be.
 @derive(Copy, Eq, Show)
-pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom, Aspect, CropGuide, MaskPreset }
+pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom, Aspect, CropGuide, MaskPreset, CurvePreset, MixerView }
 
 pub struct DevelopState {
     pub work: Working = Working {}
@@ -17,9 +17,14 @@ pub struct DevelopState {
     pub tool: Tool = .None
     pub menu: DevelopMenu = .None
     pub has_lens_profile: bool = false
-    /// The part of the settings that the mixer and the grading panel show.
-    pub mixer_tab: u64 = 0
-    pub grading_tab: u64 = 0
+    pub curve_tab: CurveTab = .Regions
+    curve: bloodyui.CurveState = bloodyui.CurveState {}
+    pub mixer_view: MixerView = .Hue
+    pub mixer_hue: u64 = 0
+    /// The point color whose sliders show.
+    pub point: u64 = 0
+    pub grading_view: GradingView = .Wheels
+    wheels: bloodyui.ColorWheelState = bloodyui.ColorWheelState {}
     pub view: ViewState = ViewState {}
     pub tools: Tools = Tools {}
     /// The slider that someone drags now.
@@ -69,8 +74,9 @@ pub enum DevelopMsg {
     PickBokeh(engine.Bokeh)
     AutoTone
     ToggleSetting(Toggle)
-    PickMixerTab(u64)
-    PickGradingTab(u64)
+    Curve(CurveMsg)
+    Colors(ColorMsg)
+    ClearGuides
     /// Copies the settings of the photo that was active before.
     UsePrevious
     /// Shows in the navigator how the photo would look.
@@ -123,7 +129,12 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
             app.develop.menu = .None
             app.edit("Profile", profile_title(profile), .Now, mut cmds) { mut s => s.profile = profile }?
         }
-        .PickUpright(upright) => app.edit("Upright", upright_title(upright), .Now, mut cmds) { mut s => s.transform.upright = upright }?
+        .PickUpright(upright) => {
+            app.develop.menu = .None
+            app.edit("Upright", upright_title(upright), .Now, mut cmds) { mut s => s.transform.upright = upright }?
+            // Without lines there is nothing to straighten yet.
+            app.develop.tools.pick = if upright == .Guided && app.develop.work.now.transform.guides.is_empty() { .Guide } else { .None }
+        }
         .PickVignetteStyle(style) => {
             app.develop.menu = .None
             app.edit("Vignette style", vignette_style_title(style), .Now, mut cmds) { mut s => s.effects.vignette_style = style }?
@@ -134,8 +145,9 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
         }
         .AutoTone => { app.develop.auto_only = .None; app.ask(.AutoTone, jobs) }
         .ToggleSetting(toggle) => app.edit(toggle.title(), "", .Now, mut cmds) { mut s => toggle.flip(mut s) }?
-        .PickMixerTab(tab) => app.develop.mixer_tab = tab
-        .PickGradingTab(tab) => app.develop.grading_tab = tab
+        .Curve(msg) => app.update_curve(msg, mut cmds)?
+        .Colors(msg) => app.update_colors(msg, mut cmds)?
+        .ClearGuides => app.edit("Clear guides", "", .Now, mut cmds) { mut s => s.transform.guides.clear() }?
         .UsePrevious => app.use_previous(mut cmds)?
         .Try(origin) => app.develop.trial = origin
         .Apply(origin) => app.apply_origin(origin, mut cmds)?

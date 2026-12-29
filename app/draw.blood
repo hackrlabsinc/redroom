@@ -23,8 +23,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
-        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open || app.develop.dialog != .None
-            || app.module == .Library && app.library.dialog != .None
+        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.enhance.is_open || app.command.is_open
+            || app.develop.dialog != .None || app.module == .Library && app.library.dialog != .None
         if !has_dialog {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
@@ -41,6 +41,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if !app.shell.is_full { bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) } }
         if app.import.is_open { import_dialog(app, mut v, t) }
         if app.export.is_open { export_dialog(app, mut v, t) }
+        if app.enhance.is_open { enhance_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }
         if app.module == .Develop { develop_dialog(app, mut v, t) }
         if app.command.is_open {

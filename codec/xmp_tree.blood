@@ -1,0 +1,318 @@
+/// The properties of an XMP packet as a tree, whichever of the many ways the file writes them.
+namespace codec
+
+@derive(Copy, Eq, Show)
+enum XmpKind {
+    Text
+    /// Text that is too long for an attribute.
+    LongText
+    Seq
+    Bag
+    /// The same text in several languages.
+    Alt
+    Fields
+}
+
+/// A property such as `crs:Exposure2012`. The items of a list are named `rdf:li`.
+@derive(Eq, Show)
+struct XmpNode {
+    name: str = ""
+    value: str = ""
+    kind: XmpKind = .Text
+    children: Vec<XmpNode> = []
+}
+
+priv const RDF: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+
+/// Our names for the namespaces. Files can call them anything.
+priv const NAMESPACES: [(str, str); 16] = [
+    ("rdf", RDF), ("x", "adobe:ns:meta/"), ("crs", "http://ns.adobe.com/camera-raw-settings/1.0/"), ("dc", "http://purl.org/dc/elements/1.1/"),
+    ("xmp", "http://ns.adobe.com/xap/1.0/"), ("xmpRights", "http://ns.adobe.com/xap/1.0/rights/"), ("photoshop", "http://ns.adobe.com/photoshop/1.0/"),
+    ("lr", "http://ns.adobe.com/lightroom/1.0/"), ("Iptc4xmpCore", "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"),
+    ("tiff", "http://ns.adobe.com/tiff/1.0/"), ("exif", "http://ns.adobe.com/exif/1.0/"), ("exifEX", "http://cipa.jp/exif/1.0/"),
+    ("aux", "http://ns.adobe.com/exif/1.0/aux/"), ("xmpMM", "http://ns.adobe.com/xap/1.0/mm/"), ("xml", "http://www.w3.org/XML/1998/namespace"),
+    ("redroom", "https://redroom.photos/ns/1.0/"),
+]
+
+/// Deeper files are not from photo apps.
+priv const DEEPEST: u64 = 48
+
+priv fn text_node(name: str, value: str) -> XmpNode { XmpNode { name: name.clone(), value: value.clone() } }
+
+fn XmpNode.add(mut n: XmpNode, name: str, value: str) { n.children.push(text_node(name, value)) }
+
+fn XmpNode.index_of(n: XmpNode, name: str) -> Option<u64> {
+    for i in 0..n.children.len() { if n.children[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn XmpNode.has(n: XmpNode, name: str) -> bool { n.index_of(name) is .Some(_) }
+
+/// The text of the property `name`: the default one if there are several languages, and the first of a list.
+fn XmpNode.text(n: XmpNode, name: str) -> Option<str> {
+    let child = n.children[n.index_of(name)?]
+    if child.children.is_empty() { return .Some(child.value.clone()) }
+    for item in child.children { if item.name == "rdf:li" && item.text("xml:lang") == .Some("x-default") { return .Some(item.value.clone()) } }
+    if child.children[0].name == "rdf:li" { .Some(child.children[0].value.clone()) } else { .None }
+}
+
+fn XmpNode.number(n: XmpNode, name: str) -> Option<f64> { xmp_number(n.text(name)?) }
+
+fn XmpNode.f32_or(n: XmpNode, name: str, otherwise: f32) -> f32 { if n.number(name) is .Some(x) { x.to_f32() } else { otherwise } }
+
+fn XmpNode.flag(n: XmpNode, name: str) -> Option<bool> {
+    let text = n.text(name)?.lower()
+    .Some(text == "true" || text == "1")
+}
+
+/// The items or fields of the property `name`.
+fn XmpNode.items(n: XmpNode, name: str) -> Vec<XmpNode> {
+    let .Some(i) = n.index_of(name) else { return [] }
+    n.children[i].children.clone()
+}
+
+fn XmpNode.texts(n: XmpNode, name: str) -> Vec<str> { [item.value.clone() for item in n.items(name)] }
+
+/// A plain number or a ratio.
+priv fn xmp_number(text: str) -> Option<f64> {
+    let slash = index_in_text(text, "/") ?? text.len()
+    let x = plain_number(text[0..slash])?
+    if slash == text.len() { return .Some(x) }
+    let below = plain_number(text[slash + 1..text.len()])?
+    if below == 0.0 { .None } else { .Some(x / below) }
+}
+
+priv fn plain_number(text: str) -> Option<f64> {
+    let start: u64 = 0
+    while start < text.len() && (text.byte(start) == ' ' || text.byte(start) == '+') { start += 1 }
+    let x = std.num.parse_f64(text[start..text.len()].trim()) ?? return .None
+    // The number for a slider that an app hasn't decided on.
+    if !std.f64.is_finite(x) || x == -999999.0 { .None } else { .Some(x) }
+}
+
+priv fn index_in_text(text: str, part: str) -> Option<u64> {
+    let at = text.find(part) ?? return .None
+    .Some(at)
+}
+
+/// Our name for `name`, whose prefix stands for one of `prefixes`, the last ones first.
+priv fn canonical_name(name: str, prefixes: [(str, str)]) -> str {
+    let colon = name.find(":") ?? return name.clone()
+    let prefix = name[0..colon]
+    let i = prefixes.len()
+    while i > 0 {
+        i -= 1
+        if prefixes[i].0 == prefix { return "${prefixes[i].1}${name[colon..name.len()]}" }
+    }
+    name.clone()
+}
+
+/// What only groups properties, so that its children belong to what is around it.
+priv fn is_wrapper(name: str) -> bool {
+    match name { "rdf:RDF" | "x:xmpmeta" | "x:xapmeta" | "rdf:Description" | "rdf:Seq" | "rdf:Bag" | "rdf:Alt" => true, _ => false }
+}
+
+/// Reads a packet, or nothing if it isn't one or is damaged.
+priv fn parse_xmp_tree(text: str) -> Option<XmpNode> {
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: 268_435_456 })
+    scanner.push(std.bytes.of_str(text))
+    scanner.finish()
+    let prefixes: Vec<(str, str)> = [(name.clone(), name.clone()) for (name, _) in NAMESPACES]
+    let open: Vec<XmpNode> = [XmpNode {}]
+    let has_rdf = false
+    loop {
+        let step = scanner.next() ?? return .None
+        let .Token(token) = step else { break }
+        let d = scanner.buffer()
+        match token.kind {
+            .Text => {
+                let last = open.len() - 1
+                open[last].value.push(xml.decode(token.content(d)))
+            },
+            .Cdata => {
+                let last = open.len() - 1
+                open[last].value.push(std.text.from_utf8_lossy(token.content(d)))
+            },
+            .StartTag | .EmptyTag => {
+                if open.len() > DEEPEST { return .None }
+                let attributes: Vec<(str, str)> = []
+                let list = token.attrs(d)
+                while list.next(d) is .Some(a) {
+                    let name = std.text.from_utf8_lossy(a.qualified(d))
+                    let value = a.value(d)
+                    if name.starts_with("xmlns:") {
+                        for (ours, uri) in NAMESPACES { if uri == value { prefixes.push((name[6..name.len()].clone(), ours.clone())) } }
+                    } else { attributes.push((move name, move value)) }
+                }
+                let node = XmpNode { name: canonical_name(std.text.from_utf8_lossy(token.qualified(d)), prefixes) }
+                if node.name == "rdf:RDF" { has_rdf = true }
+                for (name, value) in attributes {
+                    let ours = canonical_name(name, prefixes)
+                    match ours {
+                        "rdf:about" | "rdf:parseType" | "x:xmptk" | "about" => {},
+                        "rdf:resource" => node.value = value.clone(),
+                        _ => node.add(ours, value),
+                    }
+                }
+                open.push(move node)
+                if token.kind is .EmptyTag { close_node(mut open) }
+            },
+            .EndTag => {
+                if open.len() < 2 { return .None }
+                close_node(mut open)
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+    }
+    if open.len() != 1 || !has_rdf { return .None }
+    let root = open.pop() ?? return .None
+    .Some(move root)
+}
+
+/// Puts the last node into the one before it.
+priv fn close_node(mut open: Vec<XmpNode>) {
+    let node = open.pop() ?? return
+    let last = open.len() - 1
+    if is_wrapper(node.name) {
+        match node.name {
+            "rdf:Seq" => open[last].kind = .Seq,
+            "rdf:Bag" => open[last].kind = .Bag,
+            "rdf:Alt" => open[last].kind = .Alt,
+            _ => {},
+        }
+        open[last].value = ""
+        open[last].children.append_move(move node.children)
+        return
+    }
+    node.value = if node.children.is_empty() || node.name == "rdf:li" { node.value.trim() } else { "" }
+    if node.kind == .Text && !node.children.is_empty() && node.name != "rdf:li" { node.kind = .Fields }
+    open[last].children.push(move node)
+}
+
+priv fn push_escaped(mut out: str, text: str, is_attribute: bool) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    if is_attribute { xml.escape_attr(mut bytes, text) } else { xml.escape_text(mut bytes, text) }
+    out.push(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push(" ") }
+}
+
+/// Writes the fields of `n`: plain ones into the open tag, and the others after it. Returns whether there were any others.
+fn XmpNode.push_fields(n: XmpNode, mut out: str, depth: u64) -> bool {
+    let has_more = false
+    for child in n.children {
+        if child.kind != .Text {
+            has_more = true
+            continue
+        }
+        push_indent(mut out, depth + 1)
+        out.push("${child.name}=\"")
+        push_escaped(mut out, child.value, true)
+        out.push("\"")
+    }
+    if !has_more { return false }
+    out.push(">")
+    for child in n.children { if child.kind != .Text { child.push_property(mut out, depth + 1) } }
+    true
+}
+
+fn XmpNode.push_property(n: XmpNode, mut out: str, depth: u64) {
+    push_indent(mut out, depth)
+    out.push("<${n.name}")
+    let container = match n.kind { .Seq => "rdf:Seq", .Bag => "rdf:Bag", .Alt => "rdf:Alt", _ => "" }
+    if n.kind == .Fields {
+        out.push(">")
+        n.push_description(mut out, depth + 1)
+    } else if container.is_empty() {
+        out.push(">")
+        push_escaped(mut out, n.value, false)
+        out.push("</${n.name}>")
+        return
+    } else {
+        out.push(">")
+        push_indent(mut out, depth + 1)
+        out.push("<$container>")
+        for item in n.children {
+            push_indent(mut out, depth + 2)
+            out.push(if n.kind == .Alt { "<rdf:li xml:lang=\"x-default\">" } else { "<rdf:li>" })
+            if item.children.is_empty() {
+                push_escaped(mut out, item.value, false)
+            } else {
+                item.push_description(mut out, depth + 3)
+                push_indent(mut out, depth + 2)
+            }
+            out.push("</rdf:li>")
+        }
+        push_indent(mut out, depth + 1)
+        out.push("</$container>")
+    }
+    push_indent(mut out, depth)
+    out.push("</${n.name}>")
+}
+
+fn XmpNode.push_description(n: XmpNode, mut out: str, depth: u64) {
+    push_indent(mut out, depth)
+    out.push("<rdf:Description")
+    if n.push_fields(mut out, depth) {
+        push_indent(mut out, depth)
+        out.push("</rdf:Description>")
+    } else { out.push("/>") }
+}
+
+fn XmpNode.uses(n: XmpNode, prefix: str) -> bool { n.name.starts_with(prefix) || n.children.any { child => child.uses(prefix) } }
+
+/// The packet with the properties of `n`.
+fn XmpNode.to_packet(n: XmpNode) -> str {
+    let out = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"$RDF\">\n  <rdf:Description rdf:about=\"\""
+    for (prefix, uri) in NAMESPACES {
+        if prefix != "rdf" && prefix != "x" && prefix != "xml" && n.uses("$prefix:") {
+            push_indent(mut out, 4)
+            out.push("xmlns:$prefix=\"$uri\"")
+        }
+    }
+    if n.push_fields(mut out, 3) { out.push("\n  </rdf:Description>") } else { out.push("/>") }
+    out.push("\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>")
+    move out
+}
+
+/// Whether `found` has everything that `n` has. Other apps add fields and write numbers in their own way.
+fn XmpNode.is_kept_in(n: XmpNode, found: XmpNode) -> bool {
+    if n.children.is_empty() {
+        if n.value == found.value { return true }
+        // Numbers, one or several.
+        let ours = split_numbers(n.value)
+        let theirs = split_numbers(found.value)
+        if ours.is_empty() || ours.len() != theirs.len() { return n.value.lower() == found.value.lower() }
+        for i in 0..ours.len() { if !(std.f64.abs(ours[i] - theirs[i]) < 0.00002) { return false } }
+        return true
+    }
+    if n.children[0].name == "rdf:li" {
+        if n.children.len() != found.children.len() { return false }
+        for i in 0..n.children.len() { if !n.children[i].is_kept_in(found.children[i]) { return false } }
+        return true
+    }
+    for child in n.children {
+        let .Some(at) = found.index_of(child.name) else { return false }
+        if !child.is_kept_in(found.children[at]) { return false }
+    }
+    true
+}
+
+/// The numbers in `text` between commas and spaces, or none if something else is there too. A letter
+/// may be in front, as in the dabs of brushes.
+priv fn split_numbers(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for word in text.replace(",", " ").split(" ") {
+        if word.is_empty() || (word == "d" && out.is_empty()) { continue }
+        let .Some(x) = xmp_number(word) else { return [] }
+        out.push(x)
+    }
+    move out
+}
+
+priv fn list_node(name: str, kind: XmpKind, items: [str]) -> XmpNode {
+    XmpNode { name: name.clone(), kind, children: [text_node("rdf:li", item) for item in items] }
+}

@@ -8,6 +8,11 @@ pub struct MapPrefs {
     pub is_locked: bool = false
     /// Where tiles come from. Anyone can point it at another server in the same form.
     pub tile_url: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    pub search_url: str = SEARCH_URL
+    pub places: Vec<SavedPlace> = []
+    /// The id of the next saved place. 0 means none.
+    pub next_place: u64 = 1
+    pub closed_sections: Vec<str> = []
 }
 
 /// Where the map is in the window, as of the last frame.
@@ -34,6 +39,12 @@ pub struct MapState {
     open_pin: Option<u64> = .None
     open_from: u64 = 0
     drag: Option<MapDrag> = .None
+    /// The saved place that is open in the panel and has its circle on the map, or 0.
+    open_place: u64 = 0
+    /// Where the list of saved places is, to give the name of a new one the keyboard.
+    place_list: std.cell.Cell<ui.Id> = no_node()
+    search: MapSearch = MapSearch {}
+    sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
     filter: FilterKind = .All
     menu: bloodyui.MenuState = bloodyui.MenuState {}
     menu_target: MapTarget = .Place { latitude: 0.0, longitude: 0.0 }
@@ -41,6 +52,8 @@ pub struct MapState {
     moves: u64 = 0
     has_loaded: bool = false
 }
+
+priv fn no_node() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.Id.none()) }
 
 priv fn new_map_frame() -> std.cell.Cell<MapFrame> { std.cell.Cell.new(MapFrame {}) }
 
@@ -68,13 +81,16 @@ pub enum MapMsg {
     RemoveLocation
     /// Also takes away the city, country and so on.
     RemoveAllLocation
+    Places(PlaceMsg)
+    Search(SearchMsg)
+    ToggleSection(str)
     OpenMenu { target: MapTarget, x: f32, y: f32 }
     Menu(bloodyui.MenuEvent)
     Browse(str)
     Nothing
 }
 
-priv const MAP_PREFS: str = "map"
+const MAP_PREFS: str = "map"
 priv const SETTLE_AFTER_MS: i64 = 300
 /// The images that filmstrip and pins get while the map needs the others.
 priv const THUMBS_WITH_MAP: u64 = 100
@@ -92,10 +108,7 @@ pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jo
         .ZoomIn => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.floor(place.zoom + 1.001)), ..place }, mut cmds)
         .ZoomOut => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.ceil(place.zoom - 1.001)), ..place }, mut cmds)
         .Pan { across, down } => app.move_map(place.pan(-across * frame.w, -down * frame.h), mut cmds)
-        .Settle { moves } => if moves == app.map.moves {
-            app.save_map()?
-            if app.map.filter == .InView { app.apply_location_filter() }
-        }
+        .Settle { moves } => if moves == app.map.moves { app.settle_map()? }
         .ShowSelected => app.show_photos(app.browse.selection(), mut cmds)
         .Pins(msg) => app.update_pins(msg)?
         .SetFilter(filter) => { app.map.filter = filter; app.apply_location_filter() }
@@ -103,6 +116,12 @@ pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jo
         .PlaceSelected { latitude, longitude } => app.place_photos(app.browse.selection(), latitude, longitude)?
         .RemoveLocation => app.remove_location(false)?
         .RemoveAllLocation => app.remove_location(true)?
+        .Places(msg) => app.update_places(move msg, mut cmds)?
+        .Search(msg) => app.update_search(move msg, jobs)?
+        .ToggleSection(name) => {
+            if app.map.prefs.closed_sections.find_index({ other => other == name }) is .Some(at) { let _ = try app.map.prefs.closed_sections.remove(at) } else { app.map.prefs.closed_sections.push(move name) }
+            app.save_map()?
+        }
         .OpenMenu { target, x, y } => {
             app.map.menu_target = target
             if target is .Pin(id) { app.select_pin(id, true) }
@@ -123,6 +142,17 @@ fn App.move_map(mut app: App, place: MapPlace, mut cmds: ui.Cmds<Msg>) {
     app.map.prefs.place = place.within(app.map.frame.get().h)
     app.map.moves += 1
     cmds.after(std.time.millis(SETTLE_AFTER_MS), .Map(.Settle { moves: app.map.moves }))
+}
+
+/// Shows another place at once and for good.
+fn App.jump_map(mut app: App, place: MapPlace) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.map.prefs.place = place.within(app.map.frame.get().h)
+    app.settle_map()?
+}
+
+priv fn App.settle_map(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.save_map()?
+    if app.map.filter == .InView { app.apply_location_filter() }
 }
 
 /// Reads the preferences the first time that the module shows.
@@ -154,10 +184,10 @@ pub fn App.share_images(mut app: App, mut window: ui.Window) needs { ui.WindowHo
 pub fn App.receive_map(mut app: App, mut window: ui.Window, move done: MapDone) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     match move done {
         .Tile { tile, is_dark, width, height, pixels, is_fresh } => app.map.tiles.receive(mut window, tile, is_dark, width, height, pixels, is_fresh)
+        // A place that can't be saved is only forgotten after a restart.
+        .Found { text, places } => try { app.receive_found(text, move places)? } catch { _ => () }
         .Fetched { tiles, failed } => app.map.tiles.receive_fetched(tiles, failed, std.sys.Clock.now())
     }
 }
-
-pub fn map_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
 pub fn map_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

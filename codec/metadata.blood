@@ -103,6 +103,7 @@ priv fn read_start(path: str, length: u64) -> Vec<u8> needs { std.sys.Fs } fails
 priv fn apply_parts(parts: FileParts, mut m: Metadata) {
     let exif = read_exif(parts.exif, mut m)
     read_iptc(if parts.iptc.is_empty() { exif.iptc } else { parts.iptc }, mut m)
+    read_embedded_xmp(if parts.xmp.is_empty() { exif.xmp } else { parts.xmp }, mut m)
 }
 
 priv fn read_picture_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
@@ -128,6 +129,7 @@ priv fn read_picture_metadata(path: str) -> Metadata needs { Native, std.sys.Fs 
             exif = read_exif(d, mut m)
         }
         read_iptc(exif.iptc, mut m)
+        read_embedded_xmp(exif.xmp, mut m)
     } else {
         apply_parts(parts, mut m)
         m.width = parts.width
@@ -153,6 +155,7 @@ priv const TEXT_MAKE: u32 = 0
 priv const TEXT_MODEL: u32 = 1
 priv const TEXT_LENS: u32 = 2
 priv const TEXT_SERIAL: u32 = 3
+priv const TEXT_XMP: u32 = 6
 
 priv fn raw_text(handle: u64, which: u32) -> Vec<u8> needs { Native } {
     let out: Vec<u8> = Vec.filled(256, 0)
@@ -183,6 +186,7 @@ priv fn read_raw_exif(path: str, d: [u8], mut m: Metadata) -> FileParts needs { 
         exif = read_exif(read_file(path)?, mut m)
     }
     parts.iptc = move exif.iptc
+    parts.xmp = move exif.xmp
     move parts
 }
 
@@ -193,6 +197,8 @@ priv fn read_raw_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fa
     defer Native.raw_close(handle)
     let m = Metadata {}
     let parts = read_raw_exif(path, read_start(path, PREFIX)?, mut m)?
+    // Canon's newer files have it in a box, which LibRaw finds.
+    if parts.xmp.is_empty() { parts.xmp = raw_text(handle, TEXT_XMP) }
     apply_parts(parts, mut m)
 
     let info = RawInfo {}

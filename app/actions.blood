@@ -92,6 +92,7 @@ priv fn photo_actions(app: App, has_photo: bool) -> Vec<Action> {
         let keys: Option<Keys> = match kind { .Hdr => letter('h', CTRL), .Panorama => letter('m', CTRL), .HdrPanorama => .None }
         actions.push(Action { label: label.clone(), msg: .Merge(.Open(kind)), keys, is_disabled: !has_several, starts_group: kind == .Hdr })
     }
+    actions.push(Action { label: "Enhance…", msg: .Enhance(.Open), keys: letter('i', ui.Mods { ctrl: true, opt: true }), is_disabled: !has_photo })
     // X swaps the sides of a crop in Develop.
     if app.module == .Develop { let _ = try actions.pop() }
     for stars in 0..=5 {

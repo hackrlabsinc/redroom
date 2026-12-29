@@ -6,6 +6,8 @@ pub enum MapJob {
     Load { tile: TileKey, folder: str, is_dark: bool }
     /// Downloads tiles one after the other over one connection.
     Fetch { tiles: Vec<TileKey>, folder: str, url: str, is_dark: bool }
+    /// Asks where `text` is, after `wait_ns`.
+    Search { text: str, url: str, wait_ns: u64 }
     /// Opens a page in the browser.
     Browse(str)
 }
@@ -13,6 +15,8 @@ pub enum MapJob {
 pub enum MapDone {
     /// `pixels` is empty if the tile isn't there or can't be read.
     Tile { tile: TileKey, is_dark: bool, width: u64, height: u64, pixels: Vec<u8>, is_fresh: bool }
+    /// `places` is `None` if nobody answered.
+    Found { text: str, places: Option<Vec<FoundPlace>> }
     /// A download ended. The tiles that worked came before.
     Fetched { tiles: Vec<TileKey>, failed: Vec<TileKey> }
 }
@@ -28,6 +32,7 @@ pub fn run_map(jobs: Jobs) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, s
         match move job {
             .Load { tile, folder, is_dark } => send_tile(tile, folder, is_dark, jobs)
             .Fetch { tiles, folder, url, is_dark } => run_fetch(tiles, folder, url, is_dark, jobs)
+            .Search { text, url, wait_ns } => run_search(text, url, wait_ns, jobs)
             .Browse(page) => {
                 let command = std.sys.command(opener())
                 std.sys.arg(mut command, page)

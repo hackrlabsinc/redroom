@@ -43,6 +43,7 @@ priv fn encode_extras(options: EncodeOptions, m: Metadata) -> Extras {
     if options.choice != .None {
         extras.exif = write_exif(m, extras.resolution, options.space)
         extras.iptc = write_iptc(m)
+        extras.xmp = embedded_xmp(m)
     }
     move extras
 }
@@ -135,6 +136,11 @@ priv fn encode_webp(p: Picture, options: EncodeOptions, extras: Extras) -> Optio
     .Some(move out)
 }
 
+priv const XMP_HEADER: [u8] = b"http://ns.adobe.com/xap/1.0/\0"
+
+/// The packet for the inside of a photo that we write.
+priv fn embedded_xmp(m: Metadata) -> Vec<u8> { std.bytes.of_str(write_xmp(Xmp { metadata: Metadata { software: "Redroom", ..m.clone() } }, false)) }
+
 priv const JPEG_CHUNK: u64 = 65533
 
 priv fn push_segment(mut out: Vec<u8>, marker: u8, header: [u8], body: [u8]) {
@@ -161,6 +167,7 @@ priv fn jpeg_front(extras: Extras) -> Vec<u8> {
         if body.len() % 2 == 1 { body.push(0) }
         push_segment(mut out, 0xed, resource, body)
     }
+    push_segment(mut out, 0xe1, XMP_HEADER, extras.xmp)
     push_segment(mut out, 0xe2, b"ICC_PROFILE\0\x01\x01", extras.icc)
     move out
 }
@@ -324,6 +331,11 @@ priv fn encode_png(p: Picture, is_deep: bool, extras: Extras) -> Vec<u8> needs {
     size.push(1)
     push_chunk(mut out, ['p', 'H', 'Y', 's'], size)
     if !extras.exif.is_empty() { push_chunk(mut out, ['e', 'X', 'I', 'f'], extras.exif) }
+    if !extras.xmp.is_empty() {
+        let text: Vec<u8> = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec()
+        text.push_bytes(extras.xmp)
+        push_chunk(mut out, ['i', 'T', 'X', 't'], text)
+    }
     let data = packed(rows, 1_048_576)
     let sent: u64 = 0
     while sent < data.len() {
@@ -391,6 +403,7 @@ priv fn encode_tiff(p: Picture, is_deep: bool, options: EncodeOptions, m: Metada
         fields.append_move(move exif)
     }
     if !extras.iptc.is_empty() { fields.push(bytes_field(33723, 7, extras.iptc)) }
+    if !extras.xmp.is_empty() { fields.push(bytes_field(700, 1, extras.xmp)) }
     let first = push_directory(mut out, move fields)
     out.put_u32_le(4, first)
     move out

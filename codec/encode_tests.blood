@@ -10,7 +10,11 @@ priv fn sample_to_encode(is_deep: bool) -> Picture {
 
 priv fn metadata_of(d: [u8]) -> Metadata needs { Native } {
     let m = Metadata {}
-    if kind_of(d) == .Tiff { read_iptc(read_exif(d, mut m).iptc, mut m) } else { apply_parts(parts_of(d, kind_of(d)), mut m) }
+    if kind_of(d) == .Tiff {
+        let exif = read_exif(d, mut m)
+        read_iptc(exif.iptc, mut m)
+        read_embedded_xmp(exif.xmp, mut m)
+    } else { apply_parts(parts_of(d, kind_of(d)), mut m) }
     m
 }
 
@@ -26,7 +30,8 @@ test "encoded files read back with the same light and metadata" {
                 assert photo.width == 40 && photo.height == 24
                 assert_is_sample(photo, if format == .Png || format == .Tiff { 0.004 } else { 0.04 })
                 let m = metadata_of(file)
-                assert (format != .Jpeg && format != .Tiff) || m.city == "Oslo"
+                assert find_bytes(file, b"photoshop:City=\"Oslo\"") is .Some(_)
+                assert m.city == "Oslo" && m.keywords == sample_metadata().keywords
                 assert m.model == "D810" && m.captured == 1431546595 && m.has_location && m.caption == "Überall"
             }
         }
