@@ -18,6 +18,8 @@ pub struct Catalog {
     /// The built-in presets, then the person's.
     pub presets: Vec<Preset> = []
     pub path: str
+    /// Photos whose settings or metadata changed, also by undoing. The app empties it.
+    pub touched: Set<u64> = Set.new<u64>()
     /// A `std.hot` box with the database, since a struct with the database itself couldn't be in the
     /// state of a window. 0 after `close`.
     priv db: u64 = 0
