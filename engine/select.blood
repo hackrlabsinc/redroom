@@ -1,0 +1,617 @@
+/// Finds the sky, the subject, or the object in a rectangle. There is no neural network here:
+/// colors, edges, sharpness and position decide.
+namespace engine
+
+/// The longer side of the photo that colors are compared at.
+priv const CUT_SIDE: u64 = 288
+/// How many groups of colors describe each side of a cut.
+priv const COLOR_GROUPS: u64 = 5
+/// How much neighbors want to stay together, compared to how much colors pull them apart.
+priv const COHESION: f32 = 7.0
+
+/// How likely each pixel is part of the selection, from 0 to 1, and which side some must be on.
+priv struct Hint {
+    likely: Vec<f32>
+    /// 1 for pixels that must be inside, -1 for those outside, and 0 for all others.
+    fixed: Vec<i8>
+}
+
+/// `photo`, made small enough for a cut.
+priv fn shrink_for_cut(photo: Photo) -> Photo needs { std.tasks.Tasks } {
+    shrink_photo(photo, std.num.max((std.num.max(photo.width, photo.height) + CUT_SIDE - 1) / CUT_SIDE, 1))
+}
+
+priv fn empty_plane_like(photo: Photo) -> Plane { blank_plane(photo.width, photo.height) }
+
+// Shared steps
+
+/// The links of a grid cut: weak across edges of `colors`.
+priv fn links_between(colors: Photo, cohesion: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let width = colors.width
+    let height = colors.height
+    let sum: f32 = 0.0
+    for y in 0..height {
+        for x in 1..width { sum += square_distance(color_at_index(colors, y * width + x), color_at_index(colors, y * width + x - 1)) }
+    }
+    let sharpness = 0.5 / std.f32.max(sum / (width * height).to_f32(), 0.00001)
+    let links: Vec<f32> = Vec.filled(width * height * 8, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut links.view_of_mut(), width * 8) { y, mut out =>
+        for x in 0..width {
+            let here = color_at_index(colors, y * width + x)
+            for d in 0..8u64 {
+                let nx = x.to_i64() + NEIGHBOR_X[d]
+                let ny = y.to_i64() + NEIGHBOR_Y[d]
+                if nx < 0 || ny < 0 || nx >= width.to_i64() || ny >= height.to_i64() { continue }
+                let there = color_at_index(colors, ny.to_u64() * width + nx.to_u64())
+                let closeness = if d < 4 { 1.0f32 } else { 0.7071f32 }
+                out[x * 8 + d] = cohesion * closeness * (0.04 + std.f32.exp(-sharpness * square_distance(here, there)))
+            }
+        }
+    }
+    links
+}
+
+/// Splits `colors` in two, starting from `hint`: groups of colors are learned from each side, the
+/// cheapest cut between them gives better sides, and so on.
+priv fn refine_split(colors: Photo, hint: Hint, trust: f32, rounds: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let count = colors.width * colors.height
+    let links = links_between(colors, COHESION)
+    let inside = [if hint.fixed[i] != 0 { hint.fixed[i] > 0 } else { hint.likely[i] > 0.5 } for i in 0..count]
+    for round in 0..rounds {
+        // The first round trusts clear hints more. Later ones follow the cut.
+        let inner = [if inside[i] { if round == 0 { hint.likely[i] } else { 1.0f32 } } else { 0.0f32 } for i in 0..count]
+        let outer = [if inside[i] { 0.0f32 } else if round == 0 { 1.0 - hint.likely[i] } else { 1.0f32 } for i in 0..count]
+        let inner_model = fit_model(colors, inner, COLOR_GROUPS)
+        let outer_model = fit_model(colors, outer, COLOR_GROUPS)
+        if inner_model.groups.is_empty() || outer_model.groups.is_empty() { return inside }
+        let pull: Vec<f32> = Vec.filled(count, 0.0)
+        std.tasks.par_for_chunks_mut<f32>(mut pull.view_of_mut(), colors.width) { y, mut out =>
+            for x in 0..out.len() {
+                let i = y * colors.width + x
+                let color = color_at_index(colors, i)
+                let evidence = std.f32.clamp(likelihood(inner_model, color) - likelihood(outer_model, color), -6.0, 6.0)
+                let prior = std.f32.clamp(hint.likely[i], 0.02, 0.98)
+                out[x] = if hint.fixed[i] != 0 { hint.fixed[i].to_f32() * 1000.0 } else { evidence + trust * std.f32.ln(prior / (1.0 - prior)) }
+            }
+        }
+        let next = cut_grid(colors.width, colors.height, move pull, links.clone())
+        let changed: u64 = 0
+        for i in 0..count { if next[i] != inside[i] { changed += 1 } }
+        inside = move next
+        if changed * 1000 < count { break }
+    }
+    inside
+}
+
+/// Labels parts that hang together, from 1, where `inside` is `value`. Returns the size of each.
+priv fn label_parts(inside: [bool], width: u64, value: bool, mut labels: Vec<u32>) -> Vec<u64> {
+    let height = inside.len() / width
+    let sizes: Vec<u64> = [0]
+    let open: Vec<u64> = []
+    for start in 0..inside.len() {
+        if labels[start] != 0 || inside[start] != value { continue }
+        let label = sizes.len().to_u32()
+        let size: u64 = 0
+        labels[start] = label
+        open.push(start)
+        while !open.is_empty() {
+            let last = open.len() - 1
+            let i = open[last]
+            open.truncate(last)
+            size += 1
+            let x = i % width
+            let y = i / width
+            for (other, exists) in [(i.wrapping_sub(1), x > 0), (i + 1, x + 1 < width), (i.wrapping_sub(width), y > 0), (i + width, y + 1 < height)] {
+                if exists && labels[other] == 0 && inside[other] == value {
+                    labels[other] = label
+                    open.push(other)
+                }
+            }
+        }
+        sizes.push(size)
+    }
+    sizes
+}
+
+/// Fills holes smaller than `largest` pixels.
+priv fn fill_small_gaps(mut inside: Vec<bool>, width: u64, largest: u64) {
+    let labels: Vec<u32> = Vec.filled(inside.len(), 0)
+    let sizes = label_parts(inside, width, false, mut labels)
+    for i in 0..inside.len() { if labels[i] != 0 && sizes[labels[i].to_u64()] < largest { inside[i] = true } }
+}
+
+/// Turns a coarse split into a soft selection of `photo` that follows its edges. The split covers
+/// all of `photo`.
+priv fn soften(inside: [bool], width: u64, height: u64, photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    let coarse = Plane { width, height, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in inside] }
+    let guide = rooted(photo)
+    let full = enlarge_to(blur(coarse, gaussian(0.6)), photo.width, photo.height)
+    let step = std.num.max(photo.width / width, 1)
+    let edges = apply_colors(fit_to_colors(full, guide, step * 2 + 1, 0.0004), guide)
+    let finer = apply_colors(fit_to_colors(edges, guide, step + 1, 0.0001), guide)
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = row_of(finer, y)
+        for x in 0..out.len() { out[x] = ramp(0.12, 0.88, row[x]) }
+    }
+}
+
+priv fn enlarge_to(plane: Plane, width: u64, height: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(width, height) { y, mut out =>
+        let v = (y.to_f32() + 0.5) / height.to_f32()
+        for x in 0..out.len() { out[x] = value_between(plane, (x.to_f32() + 0.5) / width.to_f32(), v) }
+    }
+}
+
+/// The fitted values at the size they were fitted at.
+priv fn apply_colors(fit: ColorFit, guide: Photo) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let row = photo_row(guide, y)
+        let start = y * out.len()
+        for x in 0..out.len() {
+            let i = start + x
+            out[x] = fit.slopes[0].values[i] * row[x * 3] + fit.slopes[1].values[i] * row[x * 3 + 1] + fit.slopes[2].values[i] * row[x * 3 + 2] + fit.offset.values[i]
+        }
+    }
+}
+
+// Sky
+
+/// The sky in `photo`, or nothing if it seems to have none. `photo` is linear.
+priv fn select_sky(photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    if photo.width < 8 || photo.height < 8 { return empty_plane_like(photo) }
+    let small = shrink_for_cut(photo)
+    let colors = oklab_photo(small)
+    let hint = sky_hint(colors)
+    let width = small.width
+    let certain: u64 = 0
+    for value in hint.likely { if value > 0.8 { certain += 1 } }
+    if certain * 30 < width * small.height { return empty_plane_like(photo) }
+    let inside = refine_split(colors, hint, 2.4, 4)
+
+    // Keep parts that reach the top, or that are as likely to be sky, such as between branches.
+    let labels: Vec<u32> = Vec.filled(inside.len(), 0)
+    let sizes = label_parts(inside, width, true, mut labels)
+    let likely: Vec<f32> = Vec.filled(sizes.len(), 0.0)
+    let reaches_top: Vec<bool> = Vec.filled(sizes.len(), false)
+    for i in 0..inside.len() {
+        let label = labels[i].to_u64()
+        likely[label] += hint.likely[i]
+        if i < width * 2 { reaches_top[label] = true }
+    }
+    for i in 0..inside.len() {
+        let label = labels[i].to_u64()
+        let least: f32 = if reaches_top[label] { 0.35 } else { 0.62 }
+        if inside[i] && likely[label] < least * sizes[label].to_f32() { inside[i] = false }
+    }
+    soften(inside, width, small.height, photo)
+}
+
+/// Sky is smooth, blue or bright, and above everything else.
+priv fn sky_hint(colors: Photo) -> Hint {
+    let width = colors.width
+    let count = width * colors.height
+    // A dim photo has a dim sky, and what is much darker than its top isn't sky.
+    let brighten = std.f32.clamp(0.88 / std.f32.max(share_below([colors.pixels[i * 3] for i in 0..count], 0.9), 0.05), 1.0, 1.5)
+    let seems = [sky_color(color_at_index(colors, i), brighten) for i in 0..count]
+    let top = [color_at_index(colors, i) for i in 0..width * std.num.max(colors.height / 6, 1) if seems[i] > 0.4]
+    if top.len() * 40 < width { return Hint { likely: Vec.filled(count, 0.0), fixed: Vec.filled(count, 0) } }
+    let lights = [color[0] for color in top]
+    let usual = share_below(lights, 0.3)
+    let reached = reach_from_top(colors, seems, top)
+    if is_backdrop(reached, width) { return Hint { likely: Vec.filled(count, 0.0), fixed: Vec.filled(count, 0) } }
+    let looks = Vec.from_fn(count) { i =>
+        let smoothness = 1.0 - ramp(0.05, 0.16, local_roughness(colors, i % width, i / width))
+        let nearness = if reached[i] { 1.0f32 } else { 0.2f32 }
+        seems[i] * smoothness * nearness * ramp(usual * 0.58, usual * 0.8, colors.pixels[i * 3])
+    }
+    let ends = horizon(looks, darkening(colors), width)
+    let likely = Vec.from_fn(count) { i =>
+        if i / width >= ends[i % width] { looks[i] * 0.3 } else if reached[i] { 0.55 + 0.43 * looks[i] } else { 0.2f32 }
+    }
+    Hint { likely: move likely, fixed: Vec.filled(count, 0) }
+}
+
+/// The value that `share` of `values` stay below.
+priv fn share_below(values: [f32], share: f32) -> f32 {
+    let sorted = values.to_vec()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted[(share * (sorted.len() - 1).to_f32()).to_u64()]
+}
+
+/// Which pixels a walk from the top gets to. It crosses gentle changes of color, and any edge to a
+/// cloud or to a color that the sky has at the top.
+priv fn reach_from_top(colors: Photo, seems: [f32], top: [[f32; 3]]) -> Vec<bool> {
+    let width = colors.width
+    let samples = [top[i * top.len() / 48] for i in 0..std.num.min(top.len(), 48)]
+    let reached: Vec<bool> = Vec.filled(seems.len(), false)
+    let open: Vec<u64> = []
+    for x in 0..width { if seems[x] > 0.4 { reached[x] = true; open.push(x) } }
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let i = open[last]
+        open.truncate(last)
+        let here = color_at_index(colors, i)
+        let is_cloud = cloudiness(here, 1.0) > 0.5
+        for d in 0..4u64 {
+            let x = (i % width).to_i64() + NEIGHBOR_X[d]
+            let y = (i / width).to_i64() + NEIGHBOR_Y[d]
+            if x < 0 || y < 0 || x >= width.to_i64() || y >= colors.height.to_i64() { continue }
+            let other = y.to_u64() * width + x.to_u64()
+            if reached[other] || seems[other] < 0.15 { continue }
+            let there = color_at_index(colors, other)
+            let is_gentle = square_distance(here, there) < 0.0006 && !(is_cloud && there[2] > 0.02)
+            if is_gentle || cloudiness(there, 1.0) > 0.5 || (samples.any { s => square_distance(s, there) < 0.0016 }) {
+                reached[other] = true
+                open.push(other)
+            }
+        }
+    }
+    reached
+}
+
+/// Whether what looks like sky goes down to the bottom around other things, as a bright wall does.
+priv fn is_backdrop(reached: [bool], width: u64) -> bool {
+    let all: u64 = 0
+    let bottom: u64 = 0
+    for i in 0..reached.len() {
+        if !reached[i] { continue }
+        all += 1
+        if i + width >= reached.len() { bottom += 1 }
+    }
+    bottom * 6 > width && all * 5 < reached.len() * 4
+}
+
+priv fn cloudiness(color: [f32; 3], brighten: f32) -> f32 {
+    ramp(0.6, 0.8, color[0] * brighten) * (1.0 - ramp(0.018, 0.042, std.f32.sqrt(color[1] * color[1] + color[2] * color[2])))
+}
+
+/// From 0 to 1: how much darker each pixel is than those just above it.
+priv fn darkening(colors: Photo) -> Vec<f32> {
+    let width = colors.width
+    Vec.from_fn(width * colors.height) { i =>
+        if i / width < 3 || i / width + 2 >= colors.height { return 0.0f32 }
+        let above = colors.pixels[(i - width * 2) * 3] + colors.pixels[(i - width * 3) * 3]
+        let below = colors.pixels[i * 3] + colors.pixels[(i + width) * 3]
+        ramp(0.03, 0.14, (above - below) * 0.5)
+    }
+}
+
+/// For each column, the row where the sky ends, preferably at a jump in `edges`. Above it, most
+/// pixels look like sky, and below it most don't. Neighboring columns end at similar rows, but a
+/// tower may stick out.
+priv fn horizon(looks: [f32], edges: [f32], width: u64) -> Vec<u64> {
+    let height = looks.len() / width
+    let rows = height + 1
+    let slope = 24.0 / height.to_f32()
+    let steepest = height.to_f32() * 0.12
+    // The best total for all columns up to each one, by the row where that column ends.
+    let totals: Vec<f32> = Vec.filled(rows * width, 0.0)
+    let origins: Vec<u64> = Vec.filled(rows * width, 0)
+    for x in 0..width {
+        let near: Vec<f32> = Vec.filled(rows, 0.0)
+        let from: Vec<u64> = Vec.filled(rows, 0)
+        if x > 0 {
+            let best: u64 = 0
+            for y in 0..rows {
+                near[y] = totals[(x - 1) * rows + y]
+                from[y] = y
+                if near[y] > near[best] { best = y }
+            }
+            for y in 1..rows { if near[y - 1] - slope > near[y] { near[y] = near[y - 1] - slope; from[y] = from[y - 1] } }
+            for back in 1..rows {
+                let y = rows - 1 - back
+                if near[y + 1] - slope > near[y] { near[y] = near[y + 1] - slope; from[y] = from[y + 1] }
+            }
+            let jump = totals[(x - 1) * rows + best] - steepest
+            for y in 0..rows { if jump > near[y] { near[y] = jump; from[y] = best } }
+        }
+        let gain: f32 = 0.0
+        for y in 0..rows {
+            let edge = if y < height { edges[y * width + x] } else { 0.0 }
+            totals[x * rows + y] = near[y] + gain + edge * height.to_f32() * 0.08
+            origins[x * rows + y] = from[y]
+            if y < height { gain += looks[y * width + x] * (1.1 - 0.5 * y.to_f32() / height.to_f32()) - 0.42 }
+        }
+    }
+    let ends: Vec<u64> = Vec.filled(width, 0)
+    let last = (width - 1) * rows
+    for y in 0..rows { if totals[last + y] > totals[last + ends[width - 1]] { ends[width - 1] = y } }
+    for back in 1..width {
+        let x = width - 1 - back
+        ends[x] = origins[(x + 1) * rows + ends[x + 1]]
+    }
+    ends
+}
+
+/// The largest difference to a neighbor, in Oklab.
+priv fn local_roughness(colors: Photo, x: u64, y: u64) -> f32 {
+    let here = color_at_index(colors, y * colors.width + x)
+    let largest: f32 = 0.0
+    for d in 0..8u64 {
+        let nx = std.num.clamp(x.to_i64() + NEIGHBOR_X[d], 0, colors.width.to_i64() - 1).to_u64()
+        let ny = std.num.clamp(y.to_i64() + NEIGHBOR_Y[d], 0, colors.height.to_i64() - 1).to_u64()
+        largest = std.f32.max(largest, square_distance(here, color_at_index(colors, ny * colors.width + nx)))
+    }
+    std.f32.sqrt(largest)
+}
+
+/// How much a color looks like sky: blue, gray and bright, or the glow and mauve of a sunset. Its
+/// light is multiplied by `brighten`.
+priv fn sky_color(color: [f32; 3], brighten: f32) -> f32 {
+    let light = color[0] * brighten
+    let blue = ramp(0.0, 0.035, -color[2]) * (1.0 - ramp(0.02, 0.07, color[1])) * ramp(0.2, 0.42, light)
+    let glow = ramp(0.5, 0.75, light) * ramp(0.0, 0.03, color[2]) * ramp(-0.03, 0.02, color[1]) * 0.8
+    let dusk = ramp(0.45, 0.62, light) * ramp(-0.005, 0.01, color[1]) * (1.0 - ramp(0.02, 0.05, std.f32.abs(color[2]))) * 0.75
+    std.f32.max(std.f32.max(blue, cloudiness(color, brighten)), std.f32.max(glow, dusk))
+}
+
+// Subject
+
+/// What the photo is about. `photo` is linear, and `sky` is its sky.
+priv fn select_subject(photo: Photo, sky: Plane) -> Plane needs { std.tasks.Tasks } {
+    if photo.width < 8 || photo.height < 8 { return empty_plane_like(photo) }
+    let small = shrink_for_cut(photo)
+    let colors = oklab_photo(small)
+    let width = small.width
+    let likely = saliency(photo, colors, sky)
+    let hint = Hint { likely: move likely, fixed: Vec.filled(width * small.height, 0) }
+    let inside = refine_split(colors, hint, 3.0, 4)
+    keep_main_parts(mut inside, width, hint.likely)
+    fill_small_gaps(mut inside, width, inside.len() / 400)
+    soften(inside, width, small.height, photo)
+}
+
+/// Keeps the part with the most saliency, and others that come close.
+priv fn keep_main_parts(mut inside: Vec<bool>, width: u64, likely: [f32]) {
+    let labels: Vec<u32> = Vec.filled(inside.len(), 0)
+    let sizes = label_parts(inside, width, true, mut labels)
+    let weights: Vec<f32> = Vec.filled(sizes.len(), 0.0)
+    let most: f32 = 0.0
+    for i in 0..inside.len() { if inside[i] { weights[labels[i].to_u64()] += likely[i] * likely[i] } }
+    for weight in weights { most = std.f32.max(most, weight) }
+    for i in 0..inside.len() { if inside[i] && weights[labels[i].to_u64()] < most * 0.22 { inside[i] = false } }
+}
+
+/// How much each pixel stands out, from 0 to 1, at the size of `colors`.
+priv fn saliency(photo: Photo, colors: Photo, sky: Plane) -> Vec<f32> needs { std.tasks.Tasks } {
+    let width = colors.width
+    let height = colors.height
+    let count = width * height
+    let barrier = stretched(barrier_distance(colors))
+    let rarity = stretched(border_difference(colors))
+    let (focus, focus_weight) = focus_map(photo, sky, width, height)
+    let rising = rising_parts(sky, width, height)
+    let bands = side_to_side(colors)
+    let raw: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..count {
+        let x = (i % width).to_f32() / width.to_f32() - 0.5
+        let y = (i / width).to_f32() / height.to_f32() - 0.5
+        let center = std.f32.exp(-(x * x * 5.0 + (y - 0.04) * (y - 0.04) * 4.0))
+        let differs = std.f32.sqrt(barrier[i] * rarity[i])
+        let stands_out = mix(differs, focus[i] * (0.55 + 0.45 * differs), focus_weight)
+        let is_sky = value_between(sky, x + 0.5, y + 0.5)
+        raw[i] = std.f32.max(stands_out * (1.0 - 0.85 * bands[i]), rising[i]) * (0.25 + 0.75 * center) * (1.0 - 0.9 * is_sky)
+    }
+    let smooth = blur(Plane { width, height, values: move raw }, gaussian(2.5))
+    let even = stretched(smooth.values)
+    let limit = splitting_value(even)
+    // The splitting value becomes 0.5.
+    [if v < limit { v / limit * 0.5 } else { 0.5 + (v - limit) / std.f32.max(1.0 - limit, 0.01) * 0.5 } for v in even]
+}
+
+/// From 0 to 1: how much each pixel looks like both ends of its row. The sea, a treeline or a wall
+/// goes from side to side, and a subject doesn't.
+priv fn side_to_side(colors: Photo) -> Vec<f32> {
+    let width = colors.width
+    let height = colors.height
+    let reach = std.num.max(height / 24, 1)
+    Vec.from_fn(width * height) { i =>
+        let here = color_at_index(colors, i)
+        let y = i / width
+        let left = std.f32.MAX
+        let right = std.f32.MAX
+        for row in y - std.num.min(y, reach)..std.num.min(y + reach + 1, height) {
+            left = std.f32.min(left, square_distance(here, color_at_index(colors, row * width + 1)))
+            right = std.f32.min(right, square_distance(here, color_at_index(colors, (row + 1) * width - 2)))
+        }
+        1.0 - ramp(0.03, 0.1, std.f32.sqrt(std.f32.max(left, right)))
+    }
+}
+
+/// Marks what rises out of the ground into the sky, such as a person or a tower, with 1. All 0
+/// without a sky, or if too much rises to be a subject.
+priv fn rising_parts(sky: Plane, width: u64, height: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let result: Vec<f32> = Vec.filled(width * height, 0.0)
+    let small = enlarge_to(sky, width, height)
+    let ends = Vec.from_fn(width) { x =>
+        let y = height
+        while y > 0 && small.values[(y - 1) * width + x] < 0.5 { y -= 1 }
+        y
+    }
+    let sorted = ends.clone()
+    sorted.sort()
+    let usual = sorted[width / 2]
+    if usual < height / 10 { return result }
+    let rises = Vec.from_fn(width * height) { i => small.values[i] < 0.5 && i / width < std.num.max(ends[i % width], usual) && i / width + height / 40 < usual }
+    let labels: Vec<u32> = Vec.filled(width * height, 0)
+    let sizes = label_parts(rises, width, true, mut labels)
+    // What comes in from the side is a slope or a tree.
+    let is_cut_off: Vec<bool> = Vec.filled(sizes.len(), false)
+    for y in 0..height {
+        is_cut_off[labels[y * width].to_u64()] = true
+        is_cut_off[labels[(y + 1) * width - 1].to_u64()] = true
+    }
+    for x in 0..width { is_cut_off[labels[x].to_u64()] = true }
+    let marked: u64 = 0
+    for i in 0..result.len() {
+        if rises[i] && !is_cut_off[labels[i].to_u64()] { result[i] = 1.0; marked += 1 }
+    }
+    if marked * 4 > width * height || marked * 200 < width * height { return Vec.filled(width * height, 0.0) }
+    result
+}
+
+/// `values` from 0 to 1, without outliers.
+priv fn stretched(values: [f32]) -> Vec<f32> {
+    let sorted = values.to_vec()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let low = sorted[sorted.len() / 50]
+    let high = std.f32.max(sorted[sorted.len() - 1 - sorted.len() / 50], low + 0.00001)
+    [clamp_unit((v - low) / (high - low)) for v in values]
+}
+
+/// The value between 0 and 1 that best splits `values` into two groups (Otsu's method).
+priv fn splitting_value(values: [f32]) -> f32 {
+    let counts: [f32; 64] = [0.0; 64]
+    for v in values { counts[(clamp_unit(v) * 63.0).to_u64()] += 1.0 }
+    let total = values.len().to_f32()
+    let mean: f32 = 0.0
+    for i in 0..64u64 { mean += counts[i] * i.to_f32() / total }
+    let below: f32 = 0.0
+    let below_sum: f32 = 0.0
+    let best: f32 = 0.0
+    let result: u64 = 32
+    for i in 0..63u64 {
+        below += counts[i] / total
+        below_sum += counts[i] * i.to_f32() / total
+        if below <= 0.0 || below >= 1.0 { continue }
+        let gap = mean * below - below_sum
+        let between_groups = gap * gap / (below * (1.0 - below))
+        if between_groups > best { best = between_groups; result = i }
+    }
+    std.f32.clamp((result.to_f32() + 1.0) / 64.0, 0.28, 0.75)
+}
+
+/// How much color has to change on the way to the edge of the photo, along the best way. Things
+/// that the edge doesn't cut have clear borders all around (minimum barrier distance).
+priv fn barrier_distance(colors: Photo) -> Vec<f32> {
+    let width = colors.width
+    let height = colors.height
+    let count = width * height
+    let result: Vec<f32> = Vec.filled(count, 0.0)
+    for c in 0..3u64 {
+        let value = [colors.pixels[i * 3 + c] for i in 0..count]
+        let high = value.clone()
+        let low = value.clone()
+        let distance = Vec.from_fn(count) { i =>
+            let is_edge = i % width == 0 || i % width == width - 1 || i < width || i >= count - width
+            if is_edge { 0.0f32 } else { std.f32.MAX }
+        }
+        for pass in 0..4u64 {
+            for step in 0..count {
+                let i = if pass % 2 == 0 { step } else { count - 1 - step }
+                let x = i % width
+                let y = i / width
+                if x == 0 || y == 0 || x == width - 1 || y == height - 1 { continue }
+                for from in if pass % 2 == 0 { [i - 1, i - width] } else { [i + 1, i + width] } {
+                    let higher = std.f32.max(high[from], value[i])
+                    let lower = std.f32.min(low[from], value[i])
+                    if higher - lower < distance[i] {
+                        distance[i] = higher - lower
+                        high[i] = higher
+                        low[i] = lower
+                    }
+                }
+            }
+        }
+        // Hue differences are smaller numbers than those of light.
+        let weight: f32 = if c == 0 { 0.6 } else { 1.6 }
+        for i in 0..count { result[i] += distance[i] * weight }
+    }
+    result
+}
+
+/// How unlike the colors near the left, right and top edges each pixel is.
+priv fn border_difference(colors: Photo) -> Vec<f32> needs { std.tasks.Tasks } {
+    let width = colors.width
+    let height = colors.height
+    let margin = std.num.max(std.num.min(width, height) / 14, 1)
+    let weights = Vec.from_fn(width * height) { i =>
+        let x = i % width
+        let y = i / width
+        let is_side = x < margin || x >= width - margin || y < margin
+        if is_side { 1.0f32 } else if y >= height - margin { 0.25f32 } else { 0.0f32 }
+    }
+    let model = fit_model(colors, weights, COLOR_GROUPS)
+    [std.f32.sqrt(std.f32.clamp(8.0 - likelihood(model, color_at_index(colors, i)), 0.0, 30.0)) for i in 0..width * height]
+}
+
+/// Where the photo is sharp, at a smaller size, and how much that says about the subject: a lot
+/// if the rest is blurred, and nothing if all of it is sharp. Sky is never sharp, so it doesn't
+/// count.
+priv fn focus_map(photo: Photo, sky: Plane, width: u64, height: u64) -> (Vec<f32>, f32) needs { std.tasks.Tasks } {
+    let light = plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        for x in 0..out.len() { out[x] = std.f32.sqrt(std.f32.max(luminance_of(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]), 0.0)) }
+    }
+    let soft = blur(light, gaussian(1.2))
+    let detail = plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let sharp = row_of(light, y)
+        let smooth = row_of(soft, y)
+        for x in 0..out.len() { out[x] = std.f32.min(std.f32.abs(sharp[x] - smooth[x]), 0.06) }
+    }
+    let wide = blur(detail, gaussian(std.num.max(photo.width, photo.height).to_f32() * 0.014))
+    let values = stretched(enlarge_to(wide, width, height).values)
+    let ground = enlarge_to(sky, width, height)
+    let sum: f32 = 0.0
+    let total: f32 = 0.0
+    for i in 0..values.len() {
+        let weight = 1.0 - ground.values[i]
+        sum += values[i] * weight
+        total += weight
+    }
+    let mean = sum / std.f32.max(total, 1.0)
+    let result = [std.f32.sqrt(value) for value in values]
+    (move result, 0.75 * (1.0 - ramp(0.25, 0.5, mean)))
+}
+
+// Object
+
+/// The object inside `box`, whose sides are from 0 to 1 across `photo`.
+priv fn select_object(photo: Photo, box: [f32; 4]) -> Plane needs { std.tasks.Tasks } {
+    let left = std.f32.min(box[0], box[2])
+    let right = std.f32.max(box[0], box[2])
+    let top = std.f32.min(box[1], box[3])
+    let bottom = std.f32.max(box[1], box[3])
+    let result = empty_plane_like(photo)
+    // A part around the rectangle shows what is outside, at more detail than the whole photo.
+    let margin_x = (right - left) * 0.3 + 0.01
+    let margin_y = (bottom - top) * 0.3 + 0.01
+    let from_x = (clamp_unit(left - margin_x) * photo.width.to_f32()).to_u64()
+    let from_y = (clamp_unit(top - margin_y) * photo.height.to_f32()).to_u64()
+    let to_x = std.f32.ceil(clamp_unit(right + margin_x) * photo.width.to_f32()).to_u64()
+    let to_y = std.f32.ceil(clamp_unit(bottom + margin_y) * photo.height.to_f32()).to_u64()
+    if to_x < from_x + 8 || to_y < from_y + 8 { return result }
+    let part = part_of(photo, from_x, from_y, to_x - from_x, to_y - from_y)
+    let small = shrink_for_cut(part)
+    let colors = oklab_photo(small)
+    let count = small.width * small.height
+    let likely: Vec<f32> = Vec.filled(count, 0.0)
+    let fixed: Vec<i8> = Vec.filled(count, 0)
+    for i in 0..count {
+        let x = (from_x.to_f32() + ((i % small.width).to_f32() + 0.5) / small.width.to_f32() * part.width.to_f32()) / photo.width.to_f32()
+        let y = (from_y.to_f32() + ((i / small.width).to_f32() + 0.5) / small.height.to_f32() * part.height.to_f32()) / photo.height.to_f32()
+        if x < left || x > right || y < top || y > bottom { fixed[i] = -1; continue }
+        // The middle of the rectangle is more likely part of the object than its corners.
+        let u = (x - left) / std.f32.max(right - left, 0.0001) * 2.0 - 1.0
+        let v = (y - top) / std.f32.max(bottom - top, 0.0001) * 2.0 - 1.0
+        likely[i] = 0.82 - 0.27 * (u * u + v * v)
+    }
+    let hint = Hint { likely: move likely, fixed: move fixed }
+    let inside = refine_split(colors, hint, 0.7, 6)
+    let squares = [value * value for value in hint.likely]
+    keep_main_parts(mut inside, small.width, squares)
+    fill_small_gaps(mut inside, small.width, count / 400)
+    let soft = soften(inside, small.width, small.height, part)
+    for y in 0..part.height {
+        for x in 0..part.width { result.values[(from_y + y) * photo.width + from_x + x] = soft.values[y * part.width + x] }
+    }
+    result
+}
+
+priv fn part_of(photo: Photo, x: u64, y: u64, width: u64, height: u64) -> Photo {
+    let pixels: Vec<f32> = Vec.with_capacity(width * height * 3)
+    for row in y..y + height {
+        for i in (row * photo.width + x) * 3..(row * photo.width + x + width) * 3 { pixels.push(photo.pixels[i]) }
+    }
+    Photo { width, height, pixels: move pixels }
+}

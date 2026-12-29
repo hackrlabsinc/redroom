@@ -1,0 +1,147 @@
+/// Groups of colors, which tell a selection from what is around it.
+namespace engine
+
+/// How different two colors in Oklab look. Light counts less, so that shade isn't an edge.
+@inline(always)
+priv fn color_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let light = (a[0] - b[0]) * 0.6
+    let red = a[1] - b[1]
+    let yellow = a[2] - b[2]
+    std.f32.sqrt(light * light + red * red + yellow * yellow)
+}
+
+/// `photo`, which is linear, in Oklab.
+priv fn oklab_photo(photo: Photo) -> Photo needs { std.tasks.Tasks } {
+    let cube_root = Table.new(std.f32.cbrt)
+    let pixels: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { y, mut out =>
+        let row = photo_row(photo, y)
+        for x in 0..photo.width {
+            let (light, red, yellow) = to_oklab(cube_root, std.f32.max(row[x * 3], 0.0), std.f32.max(row[x * 3 + 1], 0.0), std.f32.max(row[x * 3 + 2], 0.0))
+            out[x * 3] = light
+            out[x * 3 + 1] = red
+            out[x * 3 + 2] = yellow
+        }
+    }
+    Photo { width: photo.width, height: photo.height, pixels: move pixels }
+}
+
+/// One group: a middle, and how far its colors spread in each direction.
+@derive(Copy)
+priv struct ColorGroup {
+    middle: [f32; 3] = [0.0; 3]
+    /// The upper half of the inverse of the covariance.
+    inverse: [f32; 6] = [0.0; 6]
+    /// The logarithm of the share of colors in the group, divided by its size.
+    weight: f32 = -1000.0
+}
+
+/// A mixture of Gaussians.
+priv struct ColorModel { groups: Vec<ColorGroup> }
+
+/// Colors differ at least this much within a group, squared.
+priv const LEAST_SPREAD: f32 = 0.0001
+
+/// Fits up to `count` groups to the pixels of `colors` whose weight is above 0.
+priv fn fit_model(colors: Photo, weights: [f32], count: u64) -> ColorModel needs { std.tasks.Tasks } {
+    let picked: Vec<u64> = []
+    for i in 0..weights.len() { if weights[i] > 0.0 { picked.push(i) } }
+    if picked.is_empty() { return ColorModel { groups: [] } }
+    let middles = first_middles(colors, picked, count)
+    let nearest: Vec<u64> = Vec.filled(picked.len(), 0)
+    for _ in 0..8u64 {
+        for i in 0..picked.len() { nearest[i] = nearest_middle(middles, color_at_index(colors, picked[i])) }
+        let sums: Vec<[f32; 4]> = Vec.filled(middles.len(), [0.0; 4])
+        for i in 0..picked.len() {
+            let color = color_at_index(colors, picked[i])
+            let weight = weights[picked[i]]
+            for c in 0..3u64 { sums[nearest[i]][c] += color[c] * weight }
+            sums[nearest[i]][3] += weight
+        }
+        for g in 0..middles.len() {
+            if sums[g][3] > 0.0 { middles[g] = [sums[g][0] / sums[g][3], sums[g][1] / sums[g][3], sums[g][2] / sums[g][3]] }
+        }
+    }
+    let spreads: Vec<[f32; 7]> = Vec.filled(middles.len(), [0.0; 7])
+    let total: f32 = 0.0
+    for i in 0..picked.len() {
+        let g = nearest[i]
+        let color = color_at_index(colors, picked[i])
+        let weight = weights[picked[i]]
+        let d = [color[0] - middles[g][0], color[1] - middles[g][1], color[2] - middles[g][2]]
+        let products = [d[0] * d[0], d[0] * d[1], d[0] * d[2], d[1] * d[1], d[1] * d[2], d[2] * d[2], 1.0]
+        for k in 0..7u64 { spreads[g][k] += products[k] * weight }
+        total += weight
+    }
+    let groups: Vec<ColorGroup> = []
+    for g in 0..middles.len() { if spreads[g][6] > 0.0 { groups.push(group_of(middles[g], spreads[g], total)) } }
+    ColorModel { groups: move groups }
+}
+
+@inline(always)
+priv fn color_at_index(colors: Photo, index: u64) -> [f32; 3] { [colors.pixels[index * 3], colors.pixels[index * 3 + 1], colors.pixels[index * 3 + 2]] }
+
+@inline(always)
+priv fn square_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    x * x + y * y + z * z
+}
+
+/// Starts with colors far from each other.
+priv fn first_middles(colors: Photo, picked: [u64], count: u64) -> Vec<[f32; 3]> {
+    let middles: Vec<[f32; 3]> = [color_at_index(colors, picked[picked.len() / 2])]
+    let step = picked.len() / 4000 + 1
+    while middles.len() < count {
+        let farthest: f32 = 0.0002
+        let next: Option<[f32; 3]> = .None
+        let i: u64 = 0
+        while i < picked.len() {
+            let color = color_at_index(colors, picked[i])
+            let distance = square_distance(color, middles[nearest_middle(middles, color)])
+            if distance > farthest { farthest = distance; next = .Some(color) }
+            i += step
+        }
+        let .Some(color) = next else { break }
+        middles.push(color)
+    }
+    middles
+}
+
+priv fn nearest_middle(middles: [[f32; 3]], color: [f32; 3]) -> u64 {
+    let best: u64 = 0
+    let least = std.f32.MAX
+    for g in 0..middles.len() {
+        let distance = square_distance(color, middles[g])
+        if distance < least { least = distance; best = g }
+    }
+    best
+}
+
+/// `sums` has the weighted products of differences from `middle`, and the weight of the group.
+priv fn group_of(middle: [f32; 3], sums: [f32; 7], total: f32) -> ColorGroup {
+    let m: [f32; 6] = [0.0; 6]
+    for k in 0..6u64 { m[k] = sums[k] / sums[6] }
+    for k in [0u64, 3, 5] { m[k] += LEAST_SPREAD }
+    let c0 = m[3] * m[5] - m[4] * m[4]
+    let c1 = m[2] * m[4] - m[1] * m[5]
+    let c2 = m[1] * m[4] - m[2] * m[3]
+    let size = std.f32.max(m[0] * c0 + m[1] * c1 + m[2] * c2, 0.0000000000001)
+    let inverse = [c0 / size, c1 / size, c2 / size, (m[0] * m[5] - m[2] * m[2]) / size, (m[1] * m[2] - m[0] * m[4]) / size, (m[0] * m[3] - m[1] * m[1]) / size]
+    ColorGroup { middle, inverse, weight: std.f32.ln(sums[6] / total) - 0.5 * std.f32.ln(size) }
+}
+
+/// The logarithm of how likely `color` is in the model, up to a constant that all models share.
+priv fn likelihood(model: ColorModel, color: [f32; 3]) -> f32 {
+    let best: f32 = -1000.0
+    for g in model.groups {
+        let x = color[0] - g.middle[0]
+        let y = color[1] - g.middle[1]
+        let z = color[2] - g.middle[2]
+        let m = g.inverse
+        let distance = x * (m[0] * x + 2.0 * (m[1] * y + m[2] * z)) + y * (m[3] * y + 2.0 * m[4] * z) + z * m[5] * z
+        best = std.f32.max(best, g.weight - 0.5 * distance)
+    }
+    best
+}

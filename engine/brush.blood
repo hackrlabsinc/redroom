@@ -1,0 +1,132 @@
+/// Draws the strokes of a mask's brush.
+namespace engine
+
+/// The longer side of a drawing, in pixels.
+priv const BRUSH_SIDE: f32 = 2048.0
+/// How far apart dabs are, as a part of the brush's radius.
+priv const DAB_SPACING: f32 = 0.15
+
+/// Strokes that are already drawn. A longer list of strokes only draws what is new.
+priv struct BrushDrawing {
+    strokes: Vec<Stroke>
+    plane: Plane
+    /// How far the last stroke went since its last dab, in pixels.
+    since_dab: f32 = 0.0
+    /// When it was last used, to forget the oldest.
+    used: u64 = 0
+}
+
+priv fn new_drawing(source_width: f32, source_height: f32) -> BrushDrawing {
+    let scale = BRUSH_SIDE / std.f32.max(source_width, source_height)
+    let width = std.num.max(std.f32.round(source_width * scale).to_u64(), 1)
+    let height = std.num.max(std.f32.round(source_height * scale).to_u64(), 1)
+    BrushDrawing { strokes: [], plane: blank_plane(width, height) }
+}
+
+/// Whether adding to the drawing gives `strokes`.
+priv fn can_continue(d: BrushDrawing, strokes: [Stroke]) -> bool {
+    let count = d.strokes.len()
+    if count > strokes.len() { return false }
+    for i in 0..count {
+        let old = d.strokes[i]
+        let new = strokes[i]
+        if old == new { continue }
+        // Only the last stroke can have become longer.
+        if i + 1 != count || old.points.len() > new.points.len() { return false }
+        let is_same_brush = old.size == new.size && old.feather == new.feather && old.flow == new.flow && old.density == new.density
+        if !is_same_brush || old.erases != new.erases || old.auto_mask != new.auto_mask { return false }
+        for p in 0..old.points.len() { if old.points[p] != new.points[p] { return false } }
+    }
+    true
+}
+
+/// Draws what `strokes` has and the drawing hasn't. `colors` is the source in Oklab, for auto-mask.
+priv fn continue_drawing(mut d: BrushDrawing, strokes: [Stroke], colors: Photo) {
+    let count = d.strokes.len()
+    if count > 0 {
+        let drawn = d.strokes[count - 1].points.len()
+        draw_stroke(mut d, strokes[count - 1], drawn, colors)
+    }
+    for i in count..strokes.len() {
+        d.since_dab = 0.0
+        draw_stroke(mut d, strokes[i], 0, colors)
+    }
+    d.strokes = strokes.to_vec()
+}
+
+/// Draws the points of `stroke` from index `first`.
+priv fn draw_stroke(mut d: BrushDrawing, stroke: Stroke, first: u64, colors: Photo) {
+    let width = d.plane.width.to_f32()
+    let height = d.plane.height.to_f32()
+    let radius = std.f32.max(stroke.size * std.f32.max(width, height) * 0.5, 0.5)
+    let spacing = std.f32.max(radius * DAB_SPACING, 0.5)
+    let flow = clamp_unit(stroke.flow / 100.0)
+    // One pass of the brush adds about as much as one click.
+    let gradual = 1.0 - std.f32.pow(1.0 - flow, spacing / radius * 0.7)
+    for i in first..stroke.points.len() {
+        let to = stroke.points[i]
+        if i == 0 {
+            draw_dab(mut d.plane, stroke, radius, flow, to.x, to.y, colors)
+            continue
+        }
+        let from = stroke.points[i - 1]
+        let dx = (to.x - from.x) * width
+        let dy = (to.y - from.y) * height
+        let length = std.f32.sqrt(dx * dx + dy * dy)
+        let along = spacing - d.since_dab
+        while along <= length {
+            let part = along / length
+            draw_dab(mut d.plane, stroke, radius, gradual, mix(from.x, to.x, part), mix(from.y, to.y, part), colors)
+            along += spacing
+        }
+        d.since_dab = length - (along - spacing)
+    }
+}
+
+/// Moves each pixel under the brush toward its density, or toward 0 when it erases.
+priv fn draw_dab(mut plane: Plane, stroke: Stroke, radius: f32, flow: f32, x: f32, y: f32, colors: Photo) {
+    let cx = x * plane.width.to_f32() - 0.5
+    let cy = y * plane.height.to_f32() - 0.5
+    let last_x = (plane.width - 1).to_f32()
+    let last_y = (plane.height - 1).to_f32()
+    if cx + radius < -1.0 || cy + radius < -1.0 || cx - radius > last_x + 1.0 || cy - radius > last_y + 1.0 { return }
+    let left = std.f32.clamp(cx - radius - 1.0, 0.0, last_x).to_u64()
+    let right = std.f32.clamp(cx + radius + 2.0, 0.0, last_x).to_u64()
+    let top = std.f32.clamp(cy - radius - 1.0, 0.0, last_y).to_u64()
+    let bottom = std.f32.clamp(cy + radius + 2.0, 0.0, last_y).to_u64()
+    let density = clamp_unit(stroke.density / 100.0)
+    let hard = radius * (1.0 - clamp_unit(stroke.feather / 100.0))
+    let inner = std.f32.max(std.f32.min(hard, radius - 0.5), 0.0)
+    let outer = std.f32.max(radius, inner + 1.0)
+    let sees_colors = stroke.auto_mask && colors.width > 0
+    let middle = if sees_colors { color_near(colors, x, y) } else { [0.0f32; 3] }
+    for py in top..=bottom {
+        let dy = py.to_f32() - cy
+        for px in left..=right {
+            let dx = px.to_f32() - cx
+            let square = dx * dx + dy * dy
+            if square >= outer * outer { continue }
+            let strength = if square <= inner * inner { 1.0 } else { 1.0 - ramp(inner, outer, std.f32.sqrt(square)) }
+            if sees_colors {
+                let color = color_near(colors, (px.to_f32() + 0.5) / plane.width.to_f32(), (py.to_f32() + 0.5) / plane.height.to_f32())
+                strength *= 1.0 - ramp(0.035, 0.09, color_distance(color, middle))
+            }
+            let at = py * plane.width + px
+            let value = plane.values[at]
+            if stroke.erases {
+                plane.values[at] = value - std.f32.max(value - (1.0 - density * strength), 0.0) * flow
+            } else {
+                plane.values[at] = value + std.f32.max(density * strength - value, 0.0) * flow
+            }
+        }
+    }
+}
+
+/// The color of the pixel nearest to a point, from 0 to 1 across `photo`.
+@inline
+priv fn color_near(photo: Photo, x: f32, y: f32) -> [f32; 3] {
+    let column = std.num.min((std.f32.max(x, 0.0) * photo.width.to_f32()).to_u64(), photo.width - 1)
+    let row = std.num.min((std.f32.max(y, 0.0) * photo.height.to_f32()).to_u64(), photo.height - 1)
+    let at = (row * photo.width + column) * 3
+    [photo.pixels[at], photo.pixels[at + 1], photo.pixels[at + 2]]
+}

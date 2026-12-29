@@ -278,3 +278,103 @@ priv fn fit_to_guide(values: Plane, guide: Plane, radius: u64, flatness: f32) ->
     }
     EdgeFit { slope: box_blur(slope, radius), offset: box_blur(offset, radius) }
 }
+
+/// Values as a weighted sum of a photo's channels, for a coarse grid of places.
+priv struct ColorFit { slopes: [Plane; 3], offset: Plane }
+
+/// Like `fit_to_guide`, but also sees edges between colors with the same light. `guide` has the
+/// size of `values`.
+priv fn fit_to_colors(values: Plane, guide: Photo, radius: u64, flatness: f32) -> ColorFit needs { std.tasks.Tasks } {
+    let mean = [box_blur(channel_plane(guide, 0), radius), box_blur(channel_plane(guide, 1), radius), box_blur(channel_plane(guide, 2), radius)]
+    let mean_value = box_blur(values, radius)
+    let shared = [box_blur(weighted_channel(values, guide, 0), radius), box_blur(weighted_channel(values, guide, 1), radius), box_blur(weighted_channel(values, guide, 2), radius)]
+    let squares = [
+        box_blur(channel_product(guide, 0, 0), radius), box_blur(channel_product(guide, 0, 1), radius), box_blur(channel_product(guide, 0, 2), radius),
+        box_blur(channel_product(guide, 1, 1), radius), box_blur(channel_product(guide, 1, 2), radius), box_blur(channel_product(guide, 2, 2), radius),
+    ]
+    // The three slopes of each place, one after the other.
+    let slopes: Vec<f32> = Vec.filled(values.width * values.height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut slopes.view_of_mut(), std.num.max(values.width * 3, 1)) { y, mut out =>
+        for x in 0..values.width {
+            let i = y * values.width + x
+            let m = [mean[0].values[i], mean[1].values[i], mean[2].values[i]]
+            let spread = [
+                squares[0].values[i] - m[0] * m[0] + flatness, squares[1].values[i] - m[0] * m[1], squares[2].values[i] - m[0] * m[2],
+                squares[3].values[i] - m[1] * m[1] + flatness, squares[4].values[i] - m[1] * m[2], squares[5].values[i] - m[2] * m[2] + flatness,
+            ]
+            let v = mean_value.values[i]
+            let solved = solve_symmetric(spread, [shared[0].values[i] - m[0] * v, shared[1].values[i] - m[1] * v, shared[2].values[i] - m[2] * v])
+            for c in 0..3u64 { out[x * 3 + c] = solved[c] }
+        }
+    }
+    let packed = Photo { width: values.width, height: values.height, pixels: move slopes }
+    let offset = plane_by_rows(values.width, values.height) { y, mut out =>
+        let row = photo_row(packed, y)
+        for x in 0..out.len() {
+            let i = y * out.len() + x
+            out[x] = mean_value.values[i] - row[x * 3] * mean[0].values[i] - row[x * 3 + 1] * mean[1].values[i] - row[x * 3 + 2] * mean[2].values[i]
+        }
+    }
+    ColorFit {
+        slopes: [box_blur(channel_plane(packed, 0), radius), box_blur(channel_plane(packed, 1), radius), box_blur(channel_plane(packed, 2), radius)]
+        offset: box_blur(offset, radius)
+    }
+}
+
+/// Solves a system whose matrix is `[[m0, m1, m2], [m1, m3, m4], [m2, m4, m5]]`.
+priv fn solve_symmetric(m: [f32; 6], v: [f32; 3]) -> [f32; 3] {
+    let c0 = m[3] * m[5] - m[4] * m[4]
+    let c1 = m[2] * m[4] - m[1] * m[5]
+    let c2 = m[1] * m[4] - m[2] * m[3]
+    let scale = 1.0 / (m[0] * c0 + m[1] * c1 + m[2] * c2)
+    let c3 = m[0] * m[5] - m[2] * m[2]
+    let c4 = m[1] * m[2] - m[0] * m[4]
+    let c5 = m[0] * m[3] - m[1] * m[1]
+    [(c0 * v[0] + c1 * v[1] + c2 * v[2]) * scale, (c1 * v[0] + c3 * v[1] + c4 * v[2]) * scale, (c2 * v[0] + c4 * v[1] + c5 * v[2]) * scale]
+}
+
+priv fn channel_plane(photo: Photo, channel: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        for x in 0..out.len() { out[x] = row[x * 3 + channel] }
+    }
+}
+
+priv fn channel_product(photo: Photo, a: u64, b: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        for x in 0..out.len() { out[x] = row[x * 3 + a] * row[x * 3 + b] }
+    }
+}
+
+priv fn weighted_channel(values: Plane, photo: Photo, channel: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        let weights = row_of(values, y)
+        for x in 0..out.len() { out[x] = row[x * 3 + channel] * weights[x] }
+    }
+}
+
+/// `photo` with the square root of its values, which is closer to how bright they look.
+priv fn rooted(photo: Photo) -> Photo needs { std.tasks.Tasks } {
+    let pixels: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { y, mut out =>
+        let row = photo_row(photo, y)
+        for i in 0..out.len() { out[i] = std.f32.sqrt(std.f32.clamp(row[i], 0.0, 4.0)) }
+    }
+    Photo { width: photo.width, height: photo.height, pixels: move pixels }
+}
+
+/// The value between the four pixels around a point, from 0 to 1 across the plane.
+priv fn value_between(plane: Plane, x: f32, y: f32) -> f32 {
+    let px = std.f32.clamp(x * plane.width.to_f32() - 0.5, 0.0, (plane.width - 1).to_f32())
+    let py = std.f32.clamp(y * plane.height.to_f32() - 0.5, 0.0, (plane.height - 1).to_f32())
+    let left = px.to_u64()
+    let top = py.to_u64()
+    let right = std.num.min(left + 1, plane.width - 1)
+    let below = std.num.min(top + 1, plane.height - 1) * plane.width
+    let above = top * plane.width
+    let part = px - left.to_f32()
+    let first = mix(plane.values[above + left], plane.values[above + right], part)
+    mix(first, mix(plane.values[below + left], plane.values[below + right], part), py - top.to_f32())
+}

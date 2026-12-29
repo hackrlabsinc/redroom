@@ -1,0 +1,157 @@
+namespace engine
+
+priv fn no_look() -> Photo { Photo { width: 0, height: 0, pixels: [] } }
+
+priv fn wide_geometry() -> Geometry { Geometry { source_width: 3000.0, source_height: 2000.0 } }
+
+priv fn mask_of(move parts: Vec<MaskPart>) -> Mask { Mask { name: "", parts: move parts } }
+
+/// The whole of a 300 by 200 result.
+priv fn render_mask(mask: Mask) -> Plane needs { std.tasks.Tasks } {
+    let cache = SelectionCache.new()
+    mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, no_look(), mut cache)
+}
+
+priv fn value_at(p: Plane, x: u64, y: u64) -> f32 { p.values[y * p.width + x] }
+
+priv fn is_about(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "a linear gradient goes from full to none" {
+    provide { std.tasks.PoolTasks } {
+        let plane = render_mask(mask_of([MaskPart { shape: .Linear { x0: 0.5, y0: 0.25, x1: 0.5, y1: 0.75 } }]))
+        assert value_at(plane, 10, 20) == 1.0
+        assert is_about(value_at(plane, 10, 99), 0.5)
+        assert value_at(plane, 290, 180) == 0.0
+    }
+}
+
+test "a slanted gradient is square to its line on a wide photo" {
+    provide { std.tasks.PoolTasks } {
+        // The line goes 100 pixels right and 100 down, so its middle is at (150, 100).
+        let plane = render_mask(mask_of([MaskPart { shape: .Linear { x0: 100.0 / 300.0, y0: 50.0 / 200.0, x1: 200.0 / 300.0, y1: 150.0 / 200.0 } }]))
+        assert is_about(value_at(plane, 180, 69), 0.5)
+        assert is_about(value_at(plane, 120, 129), 0.5)
+    }
+}
+
+test "a radial mask is as round as its radii say, and turns" {
+    provide { std.tasks.PoolTasks } {
+        // 60 pixels wide each way, 30 high.
+        let flat = render_mask(mask_of([MaskPart { shape: .Radial { x: 0.5, y: 0.5, radius_x: 0.2, radius_y: 0.1, angle: 0.0, feather: 0.0 } }]))
+        assert value_at(flat, 205, 100) == 1.0
+        assert value_at(flat, 215, 100) == 0.0
+        assert value_at(flat, 150, 125) == 1.0
+        assert value_at(flat, 150, 135) == 0.0
+        let upright = render_mask(mask_of([MaskPart { shape: .Radial { x: 0.5, y: 0.5, radius_x: 0.2, radius_y: 0.1, angle: 90.0, feather: 0.0 } }]))
+        assert value_at(upright, 150, 155) == 1.0
+        assert value_at(upright, 185, 100) == 0.0
+        let soft = render_mask(mask_of([MaskPart { shape: .Radial { x: 0.5, y: 0.5, radius_x: 0.2, radius_y: 0.2, angle: 0.0, feather: 100.0 } }]))
+        assert value_at(soft, 180, 100) > 0.4 && value_at(soft, 180, 100) < 0.6
+    }
+}
+
+test "parts add, subtract and intersect" {
+    provide { std.tasks.PoolTasks } {
+        let circle = MaskShape.Radial { x: 0.5, y: 0.5, radius_x: 0.2, radius_y: 0.2, angle: 0.0, feather: 0.0 }
+        let other = MaskShape.Radial { x: 0.6, y: 0.5, radius_x: 0.2, radius_y: 0.2, angle: 0.0, feather: 0.0 }
+        // Pixels at x = 100, 150 and 230 are in the first, in both, and in the second.
+        for (op, expected) in [(MaskOp.Add, [1.0f32, 1.0, 1.0]), (MaskOp.Subtract, [1.0f32, 0.0, 0.0]), (MaskOp.Intersect, [0.0f32, 1.0, 0.0])] {
+            let plane = render_mask(mask_of([MaskPart { shape: circle.clone() }, MaskPart { op, shape: other.clone() }]))
+            assert value_at(plane, 100, 100) == expected[0]
+            assert value_at(plane, 150, 100) == expected[1]
+            assert value_at(plane, 230, 100) == expected[2]
+        }
+        let outside = render_mask(mask_of([MaskPart { shape: circle.clone(), is_inverted: true }]))
+        assert value_at(outside, 150, 100) == 0.0 && value_at(outside, 10, 10) == 1.0
+        let inverted = render_mask(Mask { name: "", parts: [MaskPart { shape: circle.clone() }], is_inverted: true })
+        assert value_at(inverted, 150, 100) == 0.0 && value_at(inverted, 10, 10) == 1.0
+    }
+}
+
+test "an area shows the same as that part of the whole" {
+    provide { std.tasks.PoolTasks } {
+        let mask = mask_of([
+            MaskPart { shape: .Radial { x: 0.4, y: 0.6, radius_x: 0.3, radius_y: 0.2, angle: 20.0, feather: 60.0 } },
+            MaskPart { shape: .Brush { strokes: [Stroke { points: [Dab { x: 0.2, y: 0.2 }, Dab { x: 0.8, y: 0.5 }], size: 0.1 }] } },
+        ])
+        let whole = render_mask(mask)
+        let cache = SelectionCache.new()
+        let area = Region { x: 70, y: 33, width: 101, height: 77 }
+        let part = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), mut cache)
+        for y in 0..77u64 { for x in 0..101u64 { assert std.f32.abs(value_at(part, x, y) - value_at(whole, x + 70, y + 33)) < 0.002 } }
+    }
+}
+
+test "a brush paints, erases, and stops at its density" {
+    provide { std.tasks.PoolTasks } {
+        let across = [Dab { x: 0.1, y: 0.5 }, Dab { x: 0.9, y: 0.5 }]
+        let stroke = Stroke { points: across.to_vec(), size: 0.1, feather: 0.0, density: 60.0 }
+        let plane = render_mask(mask_of([MaskPart { shape: .Brush { strokes: [stroke.clone()] } }]))
+        // The brush is 30 pixels wide.
+        assert is_about(value_at(plane, 150, 100), 0.6)
+        assert is_about(value_at(plane, 150, 112), 0.6)
+        assert value_at(plane, 150, 118) == 0.0
+        let eraser = Stroke { points: [Dab { x: 0.5, y: 0.3 }, Dab { x: 0.5, y: 0.7 }], size: 0.1, feather: 0.0, erases: true }
+        let erased = render_mask(mask_of([MaskPart { shape: .Brush { strokes: [move stroke, move eraser] } }]))
+        assert is_about(value_at(erased, 150, 100), 0.0)
+        assert is_about(value_at(erased, 100, 100), 0.6)
+    }
+}
+
+test "a stroke that grows point by point looks like one drawn at once" {
+    provide { std.tasks.PoolTasks } {
+        let points = Vec.from_fn(20) { i => Dab { x: 0.1 + i.to_f32() * 0.04, y: 0.5 + 0.2 * std.f32.sin(i.to_f32() * 0.7) } }
+        let growing = SelectionCache.new()
+        let area = Region { width: 300, height: 200 }
+        let last = blank_plane(0, 0)
+        for count in 1..=20u64 {
+            let mask = mask_of([MaskPart { shape: .Brush { strokes: [Stroke { points: points[0..count].to_vec(), size: 0.06, flow: 40.0 }] } }])
+            last = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), mut growing)
+        }
+        assert growing.drawings.len() == 1
+        let whole = render_mask(mask_of([MaskPart { shape: .Brush { strokes: [Stroke { points: move points, size: 0.06, flow: 40.0 }] } }]))
+        assert largest_difference(last.values, whole.values) < 0.0001
+    }
+}
+
+/// A blue half and a red half.
+priv fn two_colors() -> Photo {
+    let pixels = Vec.from_fn(300 * 200 * 3) { i =>
+        let is_left = i / 3 % 300 < 150
+        if i % 3 == 0 { if is_left { 0.05f32 } else { 0.4f32 } } else if i % 3 == 1 { 0.08f32 } else if is_left { 0.5f32 } else { 0.05f32 }
+    }
+    Photo { width: 300, height: 200, pixels: move pixels }
+}
+
+test "auto-mask stays on the color where the brush is" {
+    provide { std.tasks.PoolTasks } {
+        let look = two_colors()
+        let cache = SelectionCache.new()
+        cache.prepare(look)
+        let stroke = Stroke { points: [Dab { x: 0.47, y: 0.2 }, Dab { x: 0.47, y: 0.8 }], size: 0.2, feather: 0.0, auto_mask: true }
+        let mask = mask_of([MaskPart { shape: .Brush { strokes: [move stroke] } }])
+        let plane = mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, look, mut cache)
+        assert value_at(plane, 140, 100) > 0.95
+        assert value_at(plane, 156, 100) < 0.05
+    }
+}
+
+test "a color range picks its color, and a luminance range its tones" {
+    provide { std.tasks.PoolTasks } {
+        let look = two_colors()
+        let cache = SelectionCache.new()
+        let area = Region { width: 300, height: 200 }
+        let blue = ColorSample.from_linear(0.05, 0.08, 0.5)
+        let colors = mask_plane(mask_of([MaskPart { shape: .ColorRange { samples: [blue], refine: 50.0 } }]), wide_geometry(), 300, 200, area, look, mut cache)
+        assert value_at(colors, 50, 50) > 0.99
+        assert value_at(colors, 250, 50) < 0.01
+        let ramped = gray_photo(300, 200) { x, _ => decode_srgb(x.to_f32() / 299.0) }
+        let tones = mask_plane(
+            mask_of([MaskPart { shape: .LuminanceRange { low: 40.0, high: 60.0, low_fade: 20.0, high_fade: 10.0 } }]), wide_geometry(), 300, 200, area, ramped, mut cache,
+        )
+        assert value_at(tones, 150, 50) == 1.0
+        assert is_about(value_at(tones, 90, 50), 0.5)
+        assert value_at(tones, 55, 50) == 0.0
+        assert value_at(tones, 215, 50) == 0.0
+    }
+}

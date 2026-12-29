@@ -162,8 +162,8 @@ priv fn remove_faint(a: Plane, b: Plane, shrinkage: Shrinkage, is_pair: bool) ->
         blur_into(coarse_a, spline(step), mut next_a)
         if is_pair { blur_into(coarse_b, spline(step), mut next_b) }
         let gains = detail_gains(coarse_a, next_a, coarse_b, next_b, step, limit)
-        add_details(mut clean_a, coarse_a, next_a, gains)
-        if is_pair { add_details(mut clean_b, coarse_b, next_b, gains) }
+        add_kept_details(mut clean_a, coarse_a, next_a, gains)
+        if is_pair { add_kept_details(mut clean_b, coarse_b, next_b, gains) }
         std.mem.swap(mut coarse_a, mut next_a)
         if is_pair { std.mem.swap(mut coarse_b, mut next_b) }
         step *= 2
@@ -236,7 +236,7 @@ priv fn write_gains(mut out: [f32], energy: [f32], step: u64, share: f32, limit:
 }
 
 /// `to += (fine - coarse) * gains`.
-priv fn add_details(mut to: Plane, fine: Plane, coarse: Plane, gains: Plane) needs { std.tasks.Tasks } {
+priv fn add_kept_details(mut to: Plane, fine: Plane, coarse: Plane, gains: Plane) needs { std.tasks.Tasks } {
     let width = to.width
     std.tasks.par_for_chunks_mut<f32>(mut to.values.view_of_mut(), width) { y, mut out =>
         let sharp = row_of(fine, y)

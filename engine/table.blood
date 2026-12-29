@@ -1,0 +1,52 @@
+/// Functions of one number as tables, because a pixel can't afford a power or a logarithm.
+namespace engine
+
+/// Values of a function from 0 to 64, with 64 entries for each doubling. Straight lines between
+/// them stay within 0.003% for powers, and are exact for a straight line.
+pub struct Table {
+    values: Vec<f32>
+    /// At 0.
+    start: f32
+}
+
+priv const LOWEST: f32 = 0.00000095367431640625
+priv const LOWEST_INVERSE: f32 = 1048576.0
+/// The bits of `LOWEST`, without the 17 that `Table.at` interpolates with.
+priv const FIRST_BITS: u32 = 6848
+priv const ENTRIES: u64 = 1664
+priv const HIGHEST: f32 = 63.99
+
+pub fn Table.new(f: |f32| -> f32 from { f }) -> Table {
+    let values: Vec<f32> = Vec.with_capacity(ENTRIES + 1)
+    for i in 0..=ENTRIES { values.push(f(std.f32.from_bits((FIRST_BITS + i.to_u32()) << 17))) }
+    Table { values: move values, start: f(0.0) }
+}
+
+/// The value at `x`, or at the nearest end of the table.
+@inline(always)
+pub fn Table.at(t: Table, x: f32) -> f32 {
+    if !(x > LOWEST) { return if x > 0.0 { t.start + (t.values[0] - t.start) * x * LOWEST_INVERSE } else { t.start } }
+    let bits = std.f32.to_bits(std.f32.min(x, HIGHEST))
+    let index = ((bits >> 17) - FIRST_BITS).to_u64()
+    let part = (bits & 0x1ffff).to_f32() * 0.00000762939453125
+    let low = t.values[index]
+    low + (t.values[index + 1] - low) * part
+}
+
+/// Within 0.0001 of the logarithm. `x` must be above 0.
+@inline(always)
+pub fn fast_log2(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let exponent = (bits >> 23).to_f32() - 127.0
+    let m = std.f32.from_bits((bits & 0x7fffff) | 0x3f800000) - 1.0
+    exponent + m * (1.4417403 + m * (-0.7077702 + m * (0.4123442 + m * (-0.1903190 + m * 0.0440047))))
+}
+
+/// Within 0.001% of the power of 2, for `x` from -100 to 100.
+@inline(always)
+pub fn fast_exp2(x: f32) -> f32 {
+    let whole = std.f32.floor(x)
+    let t = x - whole
+    let scale = std.f32.from_bits(((whole + 127.0).to_u32()) << 23)
+    scale * (1.0 + t * (0.6931536 + t * (0.2401442 + t * (0.0558586 + t * (0.0089484 + t * 0.0018952)))))
+}

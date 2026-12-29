@@ -1,0 +1,98 @@
+/// Color spaces, and the conversions between them.
+namespace engine
+
+/// How bright each channel of `Photo` looks.
+pub const LUMINANCE: [f32; 3] = [0.2627, 0.6780, 0.0593]
+
+@inline
+pub fn luminance(r: f32, g: f32, b: f32) -> f32 { 0.2627 * r + 0.6780 * g + 0.0593 * b }
+
+/// The curve of sRGB, for screens. It goes on above 1.
+pub fn encode_srgb(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+pub fn decode_srgb(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+/// Linear sRGB from the channels of `Photo`, and back.
+pub const TO_SRGB: [f32; 9] = [1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+pub const FROM_SRGB: [f32; 9] = [0.6274039, 0.3292830, 0.0433131, 0.0690973, 0.9195404, 0.0113623, 0.0163914, 0.0880133, 0.8955953]
+
+/// The sample for a linear color of `Photo` between 0 and 1: hue, saturation and lightness of the
+/// color in sRGB, as in HSL.
+pub fn ColorSample.from_linear(r: f32, g: f32, b: f32) -> ColorSample {
+    let c = transform_color(TO_SRGB, [r, g, b])
+    for i in 0..3u64 { c[i] = encode_srgb(std.f32.clamp(c[i], 0.0, 1.0)) }
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let lightness = (high + low) * 0.5
+    let spread = high - low
+    if spread < 0.0001 { return ColorSample { hue: 0.0, saturation: 0.0, luminance: lightness } }
+    let sixth = if high == c[0] { (c[1] - c[2]) / spread } else if high == c[1] { (c[2] - c[0]) / spread + 2.0 } else { (c[0] - c[1]) / spread + 4.0 }
+    let saturation = spread / (1.0 - std.f32.abs(2.0 * lightness - 1.0))
+    ColorSample { hue: std.f32.rem_euclid(sixth * 60.0, 360.0), saturation: std.f32.min(saturation, 1.0), luminance: lightness }
+}
+
+/// The opposite of `from_linear`.
+pub fn ColorSample.to_linear(s: ColorSample) -> [f32; 3] {
+    let reach = s.saturation * std.f32.min(s.luminance, 1.0 - s.luminance)
+    let out: [f32; 3] = [0.0; 3]
+    let offsets: [f32; 3] = [0.0, 8.0, 4.0]
+    for i in 0..3u64 {
+        let k = std.f32.rem_euclid(offsets[i] + s.hue / 30.0, 12.0)
+        out[i] = decode_srgb(s.luminance - reach * std.f32.clamp(std.f32.min(k - 3.0, 9.0 - k), -1.0, 1.0))
+    }
+    transform_color(FROM_SRGB, out)
+}
+
+/// Linear colors of each `ColorSpace` from the channels of `Photo`. The white of ProPhoto is D50.
+pub fn ColorSpace.from_photo(space: ColorSpace) -> [f32; 9] {
+    match space {
+        .Srgb => TO_SRGB
+        .DisplayP3 => [1.3435783, -0.2821797, -0.0613986, -0.0652975, 1.0757879, -0.0104905, 0.0028218, -0.0195985, 1.0167767]
+        .AdobeRgb => [1.1519784, -0.0975031, -0.0544753, -0.1245505, 1.1328999, -0.0083494, -0.0225304, -0.0498065, 1.0723369]
+        .ProPhoto => [0.8351873, 0.0488688, 0.1159438, 0.0540332, 0.9289184, 0.0170483, -0.0023420, 0.0363322, 0.9660099]
+        .Rec2020 => IDENTITY
+    }
+}
+
+/// The transfer curve of a space: from linear light to what a file stores, both from 0 to 1.
+pub fn ColorSpace.encode(space: ColorSpace, x: f32) -> f32 {
+    match space {
+        .Srgb | .DisplayP3 => encode_srgb(x)
+        .AdobeRgb => std.f32.pow(std.f32.max(x, 0.0), 256.0 / 563.0)
+        .ProPhoto => if x < 0.001953125 { x * 16.0 } else { std.f32.pow(x, 1.0 / 1.8) }
+        .Rec2020 => if x < 0.018053968 { x * 4.5 } else { 1.0992968 * std.f32.pow(x, 0.45) - 0.0992968 }
+    }
+}
+
+/// Oklab from the channels of `Photo`: a lightness, and how red and how yellow the color is.
+/// `cube_root` is a table of the cube root.
+@inline(always)
+pub fn to_oklab(cube_root: Table, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let l = cube_root.at(0.6167558 * r + 0.3601984 * g + 0.0230458 * b)
+    let m = cube_root.at(0.2651331 * r + 0.6358394 * g + 0.0990276 * b)
+    let s = cube_root.at(0.1001026 * r + 0.2039065 * g + 0.6959908 * b)
+    (0.2104543 * l + 0.7936178 * m - 0.0040720 * s, 1.9779985 * l - 2.4285922 * m + 0.4505937 * s, 0.0259040 * l + 0.7827718 * m - 0.8086758 * s)
+}
+
+@inline(always)
+pub fn from_oklab(light: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l = light + 0.3963378 * a + 0.2158038 * b
+    let m = light - 0.1055613 * a - 0.0638542 * b
+    let s = light - 0.0894842 * a - 1.2914855 * b
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    (
+        2.1399067 * l3 - 1.2463895 * m3 + 0.1064828 * s3,
+        -0.8847359 * l3 + 2.1632310 * m3 - 0.2784951 * s3,
+        -0.0485738 * l3 - 0.4545031 * m3 + 1.5030769 * s3,
+    )
+}
+
+/// The direction of a hue of the color wheel in Oklab, with a length of 1.
+pub fn hue_direction(hue: f32) -> (f32, f32) {
+    let c = ColorSample { hue, saturation: 1.0, luminance: 0.5 }.to_linear()
+    let (_, a, b) = to_oklab(Table.new({ x => std.f32.cbrt(x) }), c[0], c[1], c[2])
+    let length = std.f32.sqrt(a * a + b * b)
+    (a / length, b / length)
+}
