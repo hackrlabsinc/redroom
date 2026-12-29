@@ -6,6 +6,7 @@ pub enum TaskJob {
     Export(ExportJob)
     Merge(MergeJob)
     Pages(PageOutput)
+    Video(VideoJob)
 }
 
 pub enum TaskEvent {
@@ -29,6 +30,7 @@ pub fn run_tasks(jobs: Jobs) needs {
             .Import(import) => run_import(import, jobs)
             .Export(export) => run_export(export, jobs)
             .Pages(output) => run_page_output(output, jobs)
+            .Video(video) => run_video(video, jobs)
             .Merge(merge) => run_merge(merge, jobs)
         }
     }

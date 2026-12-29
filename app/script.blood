@@ -151,7 +151,7 @@ fn parse_key(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
     let last = parts[parts.len() - 1]
     let key: ui.KeyIn = match last {
         "Left" => .Left, "Right" => .Right, "Up" => .Up, "Down" => .Down, "Enter" => .Enter, "Escape" => .Escape, "Tab" => .Tab
-        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End, "F2" => .F { n: 2 }
+        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End, "F2" => .F { n: 2 }, "F5" => .F { n: 5 }
         _ => if last.len() == 1 { .Char { ch: last.byte(0).to_u32() } } else { return .None }
     }
     .Some((key, mods))

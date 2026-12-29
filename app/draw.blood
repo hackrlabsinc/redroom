@@ -23,6 +23,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
+        if app.is_presenting() { draw_player(app, mut v); return }
         let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open || app.develop.dialog != .None
             || app.module == .Library && app.library.dialog != .None
         if !has_dialog {

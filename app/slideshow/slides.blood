@@ -1,0 +1,118 @@
+/// The slides as pages.
+namespace redroom
+
+/// A slide in a show: which one it is of all photos, for its text.
+@derive(Copy)
+pub struct SlidePlace { pub slide: Slide, pub number: u64 = 1, pub total: u64 = 1 }
+
+@derive(Copy, Eq, Show)
+pub enum SlideLayer {
+    /// The whole slide.
+    Flat
+    /// The slide with an opening where its photo moves.
+    Mount
+    /// Only the photo, as large as it gets.
+    Moving
+}
+
+/// The slide with everything on it. `is_open` leaves out the photo.
+pub fn App.slide_page(app: App, s: SlideshowSettings, place: SlidePlace, aspect: f32, is_open: bool) -> Page needs { std.sys.Fs } {
+    match place.slide {
+        .Intro => s.title_page(s.intro, aspect)
+        .Ending => s.title_page(s.ending, aspect)
+        .Photo(id) => app.photo_slide(s, id, place, aspect, is_open)
+    }
+}
+
+priv fn App.photo_slide(app: App, s: SlideshowSettings, id: u64, place: SlidePlace, aspect: f32, is_open: bool) -> Page needs { std.sys.Fs } {
+    let page = Page { width: SLIDE_HEIGHT * aspect, height: SLIDE_HEIGHT, background: s.background }
+    let whole = page.frame()
+    if s.has_wash { page.items.push(.Fill(PageFill { frame: whole, ink: s.background, to: .Some(s.wash_ink), angle: s.wash_angle, opacity: s.wash_opacity * 0.01 })) }
+    if s.has_backdrop && s.backdrop != 0 && app.catalog.photo(s.backdrop) is .Some(_) {
+        page.items.push(.Photo(PagePhoto { photo: s.backdrop, aspect: app.aspect_of(s.backdrop), frame: whole, covers: true, opacity: s.backdrop_opacity * 0.01 }))
+    }
+    if s.has_identity && s.is_identity_behind { page.items.push(.Mark { mark: s.identity.clone(), frame: whole }) }
+    let .Some(photo) = app.catalog.photo(id) else { return page }
+    let item = PagePhoto { is_opening: is_open, ..s.photo_on_slide(id, app.aspect_of(id), aspect) }
+    let visible = item.visible()
+    page.items.push(.Photo(item))
+    if app.export.watermark(s.watermark) is .Some(mark) { page.items.push(.Mark { mark: move mark, frame: visible }) }
+    if s.has_rating && photo.metadata.rating > 0 { page.items.push(.Text(s.rating.item(expand_caption(s.rating.template, photo, place.number, place.total), whole, visible, s.text_shadow))) }
+    if s.has_texts {
+        for text in s.texts {
+            let shown = expand_caption(text.template, photo, place.number, place.total)
+            if !shown.trim().is_empty() { page.items.push(.Text(text.item(shown, whole, visible, s.text_shadow))) }
+        }
+    }
+    if s.has_identity && !s.is_identity_behind { page.items.push(.Mark { mark: s.identity.clone(), frame: whole }) }
+    page
+}
+
+/// The photo between the margins. `shape` is its width by its height, and `aspect` that of the slide.
+pub fn SlideshowSettings.photo_on_slide(s: SlideshowSettings, id: u64, shape: f32, aspect: f32) -> PagePhoto {
+    PagePhoto {
+        photo: id, aspect: shape, frame: s.content(aspect), covers: s.covers
+        stroke: if s.has_stroke { s.stroke } else { 0.0 }, stroke_ink: s.stroke_ink, shadow: s.shadow
+    }
+}
+
+priv fn SlideshowSettings.title_page(s: SlideshowSettings, title: SlideTitle, aspect: f32) -> Page {
+    let page = Page { width: SLIDE_HEIGHT * aspect, height: SLIDE_HEIGHT, background: title.background }
+    let whole = page.frame()
+    let middle = Anchor { column: 1, row: 1 }
+    page.items.push(if title.has_identity {
+        PageItem.Mark { mark: Watermark { ink: title.ink, size: title.identity_size, sizing: .Proportional, anchor: middle, opacity: 100.0, ..s.identity.clone() }, frame: whole }
+    } else {
+        PageItem.Text(PageText { frame: whole.inset(SLIDE_HEIGHT * 0.08), text: title.text.clone(), face: s.identity.face.clone(), size: title.size, ink: title.ink, align: .Center, vertical: .Middle })
+    })
+    page
+}
+
+/// `shown` at the place of the text. `slide` and `photo` are what it can stay at.
+priv fn SlideText.item(t: SlideText, shown: str, slide: Frame, photo: Frame, shadow: Shadow) -> PageText {
+    PageText {
+        frame: t.base(slide, photo).moved(t.x, t.y), text: shown.clone(), face: t.face.clone(), size: t.size, ink: t.ink, opacity: t.opacity * 0.01, shadow
+        align: match t.anchor.column { 0 => .Left, 1 => .Center, _ => .Right }
+        vertical: match t.anchor.row { 0 => .Top, 1 => .Middle, _ => .Bottom }
+    }
+}
+
+pub fn SlideText.base(t: SlideText, slide: Frame, photo: Frame) -> Frame { if t.is_on_photo { photo } else { slide } }
+
+/// About how wide letters are, by their size. Only the background tasks can measure text.
+priv const LETTER_WIDTH: f32 = 0.55
+
+/// About where `shown` is on the slide, to find it under the pointer.
+pub fn SlideText.bounds(t: SlideText, shown: str, base: Frame) -> Frame {
+    let count: f32 = 0.0
+    for _ in shown.chars() { count += 1.0 }
+    let (width, height) = (std.num.min(std.num.max(count, 2.0) * t.size * LETTER_WIDTH, base.width), t.size * 1.25)
+    Frame {
+        x: base.x + t.x + (base.width - width) * 0.5 * t.anchor.column.to_f32(), y: base.y + t.y + (base.height - height) * 0.5 * t.anchor.row.to_f32()
+        width, height
+    }
+}
+
+/// Moves the text so that it covers `to`, and has it stay at the closest of the nine places.
+pub fn SlideText.move_to(mut t: SlideText, to: Frame, base: Frame) {
+    if base.width <= 0.0 || base.height <= 0.0 { return }
+    t.anchor = Anchor { column: third_of((to.x + to.width * 0.5 - base.x) / base.width), row: third_of((to.y + to.height * 0.5 - base.y) / base.height) }
+    t.x = std.f32.round(to.x - base.x - (base.width - to.width) * 0.5 * t.anchor.column.to_f32())
+    t.y = std.f32.round(to.y - base.y - (base.height - to.height) * 0.5 * t.anchor.row.to_f32())
+}
+
+priv fn third_of(share: f32) -> u32 { if share < 1.0 / 3.0 { 0 } else if share < 2.0 / 3.0 { 1 } else { 2 } }
+
+/// How the photo of a slide moves, or none for a title. `turn` picks the direction.
+pub fn App.slide_motion(app: App, s: SlideshowSettings, slide: Slide, aspect: f32, turn: u64) -> Option<SlideMotion> needs { std.sys.Fs } {
+    let .Photo(id) = slide else { return .None }
+    let photo = s.photo_on_slide(id, app.aspect_of(id), aspect)
+    .Some(SlideMotion { opening: photo.visible(), photo: photo.placed(), growth: motion_growth(s.motion), turn })
+}
+
+/// A page with only the photo, to be drawn `1 + growth` times as large.
+pub fn App.moving_page(app: App, slide: Slide, motion: SlideMotion) -> Page needs { std.sys.Fs } {
+    let page = Page { width: motion.photo.width, height: motion.photo.height, background: BLACK }
+    if slide is .Photo(id) { page.items.push(.Photo(PagePhoto { photo: id, aspect: app.aspect_of(id), frame: page.frame(), covers: true })) }
+    page
+}

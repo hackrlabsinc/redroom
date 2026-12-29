@@ -1,0 +1,21 @@
+/// The commands of the Slideshow menu.
+namespace redroom
+
+pub fn slideshow_actions(app: App) -> Vec<Action> {
+    let is_empty = app.slideshow.show.slides.is_empty()
+    [
+        Action { label: "Play slideshow", msg: .Slideshow(.Play { is_full: true }), keys: .Some(Keys { key: .F { n: 5 } }), is_disabled: is_empty }
+        Action { label: "Preview slideshow", msg: .Slideshow(.Play { is_full: false }), keys: .Some(Keys { key: .Enter, mods: ui.Mods { opt: true } }), is_disabled: is_empty || app.slideshow.is_playing }
+        Action { label: "Export slideshow", msg: .Slideshow(.Export), keys: letter('j', CTRL), is_disabled: is_empty, starts_group: true }
+        Action { label: "Show guides", msg: .Slideshow(.Change(SlideshowSettings { has_guides: !app.slideshow.settings.has_guides, ..app.slideshow.settings.clone() })), keys: letter('h', CTRL_SHIFT), is_checked: app.slideshow.settings.has_guides, starts_group: true }
+    ]
+}
+
+/// The commands that change the rating, flag or label of the active photo.
+pub fn App.rating_actions(app: App) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    for menu in app.menus() {
+        for action in menu.actions { if !action.is_disabled && action.msg is .Rate(_) | .SetFlag(_) | .SetLabel(_) { actions.push(action.clone()) } }
+    }
+    actions
+}

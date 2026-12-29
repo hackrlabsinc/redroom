@@ -1,0 +1,195 @@
+/// Writes a slideshow as a video, by sending its frames to `ffmpeg`.
+namespace redroom
+
+pub struct VideoSlide {
+    /// Everything but the photo if that moves.
+    pub page: Page
+    pub motion: Option<SlideMotion>
+    /// Only the photo, if it moves.
+    pub photo: Option<Page>
+}
+
+pub struct VideoJob {
+    pub slides: Vec<VideoSlide>
+    pub sources: Map<u64, PhotoSource>
+    pub settings: SlideshowSettings
+    pub width: u64
+    pub height: u64
+    /// Without `.mp4`.
+    pub path: str
+    pub ffmpeg: str
+}
+
+pub const VIDEO_RATE: u64 = 30
+
+/// A slide with its photos developed, ready for any of its frames.
+struct ReadySlide {
+    mount: image.Image
+    photo: image.Image
+    motion: Option<SlideMotion>
+}
+
+/// What a frame of the video shows.
+@derive(Copy, Eq, Show)
+pub struct VideoFrame {
+    pub slide: u64
+    /// Seconds since the slide began to fade in.
+    pub elapsed: f32
+    /// How much of the next slide covers it, from 0 to 1.
+    pub next: f32
+}
+
+/// Seconds from the start of one slide to that of the next. A manual show has no length of its own,
+/// so a video of it uses the last one.
+priv fn SlideshowSettings.video_step(s: SlideshowSettings) -> f32 { std.num.max(s.hold + s.fade, 0.1) }
+
+pub fn SlideshowSettings.video_frames(s: SlideshowSettings, count: u64) -> u64 {
+    std.f32.round(s.duration(count) * VIDEO_RATE.to_f32()).to_u64()
+}
+
+pub fn SlideshowSettings.video_frame(s: SlideshowSettings, index: u64, count: u64) -> VideoFrame {
+    let at = index.to_f32() / VIDEO_RATE.to_f32() + s.fade
+    let slide = std.num.min((at / s.video_step()).to_u64(), count - 1)
+    let elapsed = at - slide.to_f32() * s.video_step()
+    if slide > 0 && elapsed < s.fade {
+        return VideoFrame { slide: slide - 1, elapsed: elapsed + s.video_step(), next: fade_share(elapsed, s.fade) }
+    }
+    VideoFrame { slide, elapsed, next: 0.0 }
+}
+
+pub fn run_video(job: VideoJob, jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let _ = jobs.done.try_send(.Task(.Started { title: "Writing video" }))
+    let failures: Vec<ExportFailure> = []
+    let path = "${unused_base(job.path, ".mp4")}.mp4"
+    let is_done = try { write_video(job, path, jobs, mut failures)? } catch {
+        std.sys.IoError { path, kind } => { failures.push(ExportFailure { path, why: kind.message() }); false }
+    }
+    if !is_done { let _ = try std.sys.Fs.remove(path) }
+    if is_done && !jobs.is_scripted && failures.is_empty() { start_program(opener(), [path], mut failures) }
+    let _ = jobs.done.try_send(.Task(.Export(.Done { count: if is_done { 1 } else { 0 }, failures: move failures })))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// Returns whether the whole video is there.
+priv fn write_video(job: VideoJob, path: str, jobs: Jobs, mut failures: Vec<ExportFailure>) -> bool needs {
+    codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let s = job.settings
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let encoder = std.sys.spawn_stdin(encoder_command(job, path))?
+    let slides: Map<u64, ReadySlide> = Map.new()
+    let count = job.slides.len()
+    let frames = s.video_frames(count)
+    let kept: Vec<u8> = []
+    let kept_of: Option<u64> = .None
+    let error: Option<std.sys.IoError> = .None
+    for i in 0..frames {
+        if jobs.is_cancelled.load(.Acquire) { std.sys.PipeChild.abort(move encoder); return false }
+        let frame = s.video_frame(i, count)
+        if i % VIDEO_RATE == 0 {
+            let _ = jobs.done.try_send(.Task(.Progress { share: i.to_f32() / frames.to_f32(), note: "Slide ${frame.slide + 1} of $count" }))
+        }
+        for index in [frame.slide, frame.slide + 1] {
+            if index >= count || slides.contains(index) || (index > frame.slide && frame.next <= 0.0) { continue }
+            slides.insert(index, ready_slide(job, index, mut failures))
+        }
+        if frame.slide > 0 { let _ = slides.remove(frame.slide - 1) }
+        // Nothing changes while a slide without motion stays.
+        let is_still = frame.next <= 0.0 && job.slides[frame.slide].motion is .None
+        if !is_still || kept_of != .Some(frame.slide) {
+            kept = draw_video_frame(job, slides, frame)
+            kept_of = if is_still { .Some(frame.slide) } else { .None }
+        }
+        try { std.sys.PipeChild.write_all(mut encoder, kept)? } catch { e => { error = .Some(e); break } }
+    }
+    let output = std.sys.PipeChild.close(move encoder)?
+    if output.status is .Code { code: 0 } { return true }
+    // Why it stopped says more than that it did.
+    let lines = output.stderr.trim().lines()
+    let why = if lines.is_empty() { if error is .Some(e) { e.kind.message() } else { "ffmpeg stopped" } } else { lines[lines.len() - 1].clone() }
+    failures.push(ExportFailure { path: path.clone(), why })
+    false
+}
+
+/// Takes raw frames from its input. `quality` from 1 to 100 becomes a rate factor from 40 to 14.
+priv fn encoder_command(job: VideoJob, path: str) -> std.sys.Command {
+    let command = std.sys.command(job.ffmpeg)
+    let factor = std.f32.round(40.0 - job.settings.quality.to_f32() * 0.26).to_u64()
+    let words: Vec<str> = [
+        "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${job.width}x${job.height}", "-r", "$VIDEO_RATE", "-i", "-"
+        "-an", "-c:v", "libx264", "-crf", "$factor", "-preset", "medium"
+        // Players take the colors of HD video from this, and most play only this kind of H.264.
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-pix_fmt", "yuv420p"
+        "-movflags", "+faststart", path.clone()
+    ]
+    for word in words { std.sys.arg(mut command, word) }
+    command
+}
+
+priv fn ready_slide(job: VideoJob, index: u64, mut failures: Vec<ExportFailure>) -> ReadySlide needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+    let slide = job.slides[index]
+    let resolution = job.height.to_f32() / SLIDE_HEIGHT * POINTS_PER_INCH
+    let mount = draw_slide_picture(slide.page, resolution, job, mut failures)
+    let largest = if slide.motion is .Some(motion) { 1.0 + motion.growth } else { 1.0 }
+    let photo = if slide.photo is .Some(page) { draw_slide_picture(page, resolution * largest, job, mut failures) } else { no_picture() }
+    ReadySlide { mount: move mount, photo: move photo, motion: slide.motion }
+}
+
+priv fn draw_slide_picture(page: Page, resolution: f32, job: VideoJob, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+    let output = PageOutput { title: "", pages: [], sources: job.sources.clone(), target: .Jpegs(""), resolution, sharpening: .Screen }
+    let Canvas { width, height, pixels, .. } = draw_full_page(page, output, mut failures)
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}
+
+priv fn draw_video_frame(job: VideoJob, slides: Map<u64, ReadySlide>, frame: VideoFrame) -> Vec<u8> needs { std.tasks.Tasks } {
+    let pixels: Vec<u8> = Vec.filled(job.width * job.height * 4, 255)
+    let s = job.settings
+    let .Some(current) = slides.get_view(frame.slide) else { return pixels }
+    let next = slides.get_view(frame.slide + 1)
+    let width = job.width
+    let scale = job.height.to_f32() / SLIDE_HEIGHT
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 4) { row, mut line =>
+        current.draw_row(row, width, scale, s.progress(frame.elapsed), 1.0, mut line)
+        if frame.next > 0.0 && next is .Some(slide) { slide.draw_row(row, width, scale, s.progress(frame.elapsed - s.video_step()), frame.next, mut line) }
+    }
+    pixels
+}
+
+/// Puts one row of the slide over `line`, with `opacity` from 0 to 1.
+fn ReadySlide.draw_row(r: ReadySlide, row: u64, width: u64, scale: f32, progress: f32, opacity: f32, mut line: [u8]) {
+    if r.mount.w.to_u64() != width || row >= r.mount.h.to_u64() { return }
+    let placed = if r.motion is .Some(motion) { motion.placed(progress) } else { Frame {} }
+    let across = r.photo.w.to_f32() / std.num.max(placed.width * scale, 1.0)
+    let down = r.photo.h.to_f32() / std.num.max(placed.height * scale, 1.0)
+    let y = (row.to_f32() + 0.5 - placed.y * scale) * down - 0.5
+    for x in 0..width {
+        let from = (row * width + x) * 4
+        let cover = r.mount.pixels[from + 3].to_f32() / 255.0
+        for channel in 0..3u64 {
+            let level = r.mount.pixels[from + channel].to_f32()
+            if cover < 1.0 {
+                let behind = sample_smoothly(r.photo, (x.to_f32() + 0.5 - placed.x * scale) * across - 0.5, y, channel)
+                level = behind + (level - behind) * cover
+            }
+            let to = x * 4 + channel
+            let before = line[to].to_f32()
+            line[to] = (before + (level - before) * opacity + 0.5).to_u8()
+        }
+    }
+}
+
+/// The level between the four pixels around a point. Points outside get those at the edge.
+fn sample_smoothly(picture: image.Image, x: f32, y: f32, channel: u64) -> f32 {
+    if picture.w == 0 || picture.h == 0 { return 0.0 }
+    let (last_x, last_y) = (picture.w.to_u64() - 1, picture.h.to_u64() - 1)
+    let (x, y) = (std.num.clamp(x, 0.0, last_x.to_f32()), std.num.clamp(y, 0.0, last_y.to_f32()))
+    let (left, top) = (x.to_u64(), y.to_u64())
+    let (right, bottom) = (std.num.min(left + 1, last_x), std.num.min(top + 1, last_y))
+    let (share_x, share_y) = (x - left.to_f32(), y - top.to_f32())
+    let width = picture.w.to_u64()
+    let upper = mix_levels(picture.pixels[(top * width + left) * 4 + channel], picture.pixels[(top * width + right) * 4 + channel], share_x)
+    let lower = mix_levels(picture.pixels[(bottom * width + left) * 4 + channel], picture.pixels[(bottom * width + right) * 4 + channel], share_x)
+    upper + (lower - upper) * share_y
+}
+
+priv fn mix_levels(from: u8, to: u8, share: f32) -> f32 { from.to_f32() + (to.to_f32() - from.to_f32()) * share }

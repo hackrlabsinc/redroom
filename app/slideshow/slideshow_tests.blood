@@ -1,0 +1,126 @@
+namespace redroom
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Runs a show for `seconds`, 50 frames a second, with every picture there.
+priv fn run_show(mut p: Playback, s: SlideshowSettings, mut now: u64, seconds: f32) {
+    for _ in 0..(seconds * 50.0).to_u64() {
+        now += SECOND / 50
+        p.advance(now, s) { _ => true }
+    }
+}
+
+test "linked margins move together, and never leave their range" {
+    let s = SlideshowSettings {}
+    s.set_margin(.Top, 100.4)
+    assert s.left == 100.0 && s.right == 100.0 && s.top == 100.0 && s.bottom == 100.0
+    let free = s.with_links(false)
+    free.set_margin(.Right, 9000.0)
+    assert free.right == LARGEST_MARGIN && free.left == 100.0
+    assert free.with_links(true).right == 100.0
+}
+
+test "titles surround the photos of a show" {
+    let s = SlideshowSettings { intro: SlideTitle { is_on: true }, ending: SlideTitle { is_on: true } }
+    assert s.slides([4, 5]) == [.Intro, .Photo(4), .Photo(5), .Ending]
+    assert s.slides([]).is_empty()
+}
+
+test "a random order has each photo once, with the first one first" {
+    let photos: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let order = shuffled_photos(photos, 5, 42)
+    assert order[0] == 5
+    assert order.len() == 8
+    for photo in photos { assert order.contains(photo) }
+    assert shuffled_photos(photos, 5, 42) == order
+}
+
+test "a show holds and fades each slide, then ends" {
+    let s = SlideshowSettings { hold: 2.0, fade: 1.0 }
+    let p = Playback { slides: s.slides([1, 2]) }
+    let now = SECOND
+    run_show(mut p, s, mut now, 1.5)
+    assert p.at == 0
+    run_show(mut p, s, mut now, 1.0)
+    assert p.at == 1 && p.previous == .Some(0)
+    let halfway = p.opacity(s)
+    assert halfway > 0.1 && halfway < 0.9
+    run_show(mut p, s, mut now, 1.0)
+    assert p.previous is .None && p.opacity(s) == 1.0
+    run_show(mut p, s, mut now, 3.0)
+    assert p.is_over
+}
+
+test "a show waits for the next slide, and for the person in manual mode" {
+    let s = SlideshowSettings { hold: 0.5, fade: 0.0 }
+    let p = Playback { slides: s.slides([1, 2]) }
+    for i in 1..200u64 { p.advance(i * SECOND / 50, s) { index => index == 0 } }
+    assert p.at == 0 && !p.is_over
+    let manual = SlideshowSettings { is_manual: true, ..s.clone() }
+    let now = 10 * SECOND
+    run_show(mut p, manual, mut now, 5.0)
+    assert p.at == 0
+    p.step(1)
+    run_show(mut p, manual, mut now, 0.1)
+    assert p.at == 1
+    p.step(1)
+    assert p.is_over
+}
+
+test "a paused show stands still but can be stepped through" {
+    let s = SlideshowSettings { hold: 0.5, fade: 0.5 }
+    let p = Playback { slides: s.slides([1, 2, 3]), is_paused: true }
+    let now = SECOND
+    run_show(mut p, s, mut now, 3.0)
+    assert p.at == 0 && p.elapsed == s.fade
+    p.step(1)
+    p.step(1)
+    run_show(mut p, s, mut now, 0.1)
+    assert p.at == 2 && p.opacity(s) == 1.0
+}
+
+test "a moving photo always covers its opening" {
+    let opening = Frame { x: 100.0, y: 50.0, width: 600.0, height: 400.0 }
+    for turn in 0..8u64 {
+        let motion = SlideMotion { opening, photo: opening, growth: motion_growth(100.0), turn }
+        for i in 0..=20u64 {
+            let placed = motion.placed(i.to_f32() / 20.0)
+            assert placed.x <= opening.x + 0.01 && placed.y <= opening.y + 0.01
+            assert placed.right() >= opening.right() - 0.01 && placed.bottom() >= opening.bottom() - 0.01
+        }
+    }
+}
+
+test "a text that is moved stays at the closest place" {
+    let slide = Frame { width: 1920.0, height: 1080.0 }
+    let text = SlideText { size: 40.0 }
+    let area = text.bounds("Hello", slide)
+    text.move_to(area.moved(-900.0, -900.0), slide)
+    assert text.anchor == (Anchor { column: 0, row: 0 })
+    let moved = text.bounds("Hello", slide)
+    assert std.f32.abs(moved.x - (area.x - 900.0)) <= 1.0 && std.f32.abs(moved.y - (area.y - 900.0)) <= 1.0
+}
+
+test "a video has the length of its show and fades between slides" {
+    let s = SlideshowSettings { hold: 2.0, fade: 1.0 }
+    assert s.video_frames(3) == 240
+    assert s.video_frame(0, 3) == (VideoFrame { slide: 0, elapsed: 1.0, next: 0.0 })
+    let middle = s.video_frame(75, 3)
+    assert middle.slide == 0 && middle.next == 0.5
+    assert s.video_frame(239, 3).slide == 2
+}
+
+test "an opening in a page is clear, with its border and texts over it" {
+    let photo = PagePhoto { photo: 1, aspect: 1.0, frame: Frame { x: 10.0, y: 10.0, width: 20.0, height: 20.0 }, stroke: 2.0, stroke_ink: WHITE, is_opening: true }
+    let page = Page { width: 40.0, height: 40.0, background: BLACK, items: [.Photo(photo)] }
+    let canvas = provide { lettering.Native } { page.draw(1.0, [no_picture()]) }
+    assert canvas.pixels[(20 * 40 + 20) * 4 + 3] == 0
+    assert canvas.pixels[(20 * 40 + 5) * 4 + 3] == 255
+    assert canvas.pixels[(20 * 40 + 10) * 4] == 255 && canvas.pixels[(20 * 40 + 10) * 4 + 3] == 255
+}
+
+test "slideshow settings survive being saved" {
+    let s = SlideshowSettings { texts: [SlideText { template: "{caption}" }], intro: SlideTitle { is_on: true, text: "Hi" } }
+    try { assert std.json.decode<SlideshowSettings>(std.json.encode(s))? == s } catch { _ => assert false }
+    assert clock_text(125.4) == "2:05"
+}

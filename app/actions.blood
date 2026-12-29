@@ -32,7 +32,7 @@ pub fn Keys.text(k: Keys) -> str {
     if k.mods.shift { text.push(if on_mac { "⇧" } else { "Shift+" }) }
     let name: str = match k.key {
         .Char { ch } => if ch == 32 { "Space" } else { std.text.upper(std.text.from_scalar(ch)) }
-        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", _ => ""
+        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", .F { n } => "F$n", _ => ""
     }
     "$text$name"
 }
@@ -49,6 +49,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
     menus.push(ActionMenu { title: "Library", actions: move actions })
     if app.module == .Map { menus.push(ActionMenu { title: "Map", actions: map_actions(app) }) }
+    if app.module == .Slideshow { menus.push(ActionMenu { title: "Slideshow", actions: slideshow_actions(app) }) }
     menus
 }
 

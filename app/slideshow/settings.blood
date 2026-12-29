@@ -1,0 +1,243 @@
+/// What a slideshow looks like and how it plays.
+namespace redroom
+
+/// Lengths on a slide are in points of a slide this tall, so that they look the same on any screen.
+pub const SLIDE_HEIGHT: f32 = 1080.0
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SlideShape { Screen, Wide, Standard }
+
+pub const SLIDE_SHAPES: [SlideShape; 3] = [.Screen, .Wide, .Standard]
+
+pub fn SlideShape.title(s: SlideShape) -> str { match s { .Screen => "Screen", .Wide => "16:9", .Standard => "4:3" } }
+
+/// Width by height. `screen` is the shape of the window.
+pub fn SlideShape.aspect(s: SlideShape, screen: f32) -> f32 { match s { .Screen => screen, .Wide => 16.0 / 9.0, .Standard => 4.0 / 3.0 } }
+
+/// Text over each slide, from a template such as `{title}`.
+@derive(Eq, Show, std.Json)
+pub struct SlideText {
+    pub template: str = "{title}"
+    pub face: lettering.Face = lettering.Face {}
+    pub ink: Ink = WHITE
+    pub size: f32 = 32.0
+    pub opacity: f32 = 100.0
+    /// The place on the slide, or on the photo, that the text stays at.
+    pub anchor: Anchor = Anchor { column: 1, row: 2 }
+    pub is_on_photo: bool = false
+    /// How far it is from there, to the right and down.
+    pub x: f32 = 0.0
+    pub y: f32 = -24.0
+}
+
+/// A slide before or after the photos.
+@derive(Eq, Show, std.Json)
+pub struct SlideTitle {
+    pub is_on: bool = false
+    pub background: Ink = BLACK
+    /// Shows the identity plate instead of `text`.
+    pub has_identity: bool = false
+    pub text: str = ""
+    pub ink: Ink = WHITE
+    /// Of the text in points, or of the identity plate in percent of the slide's width.
+    pub size: f32 = 72.0
+    pub identity_size: f32 = 40.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SlideFormat { Pdf, Jpeg, Video }
+
+pub fn SlideFormat.title(f: SlideFormat) -> str { match f { .Pdf => "PDF", .Jpeg => "JPEG files", .Video => "Video" } }
+
+/// The heights of exported slides, in pixels.
+pub const SLIDE_SIZES: [u64; 3] = [720, 1080, 2160]
+
+@derive(Eq, Show, std.Json)
+pub struct SlideshowSettings {
+    pub uses: PhotoUse = .All
+
+    pub covers: bool = false
+    pub has_stroke: bool = false
+    pub stroke: f32 = 2.0
+    pub stroke_ink: Ink = WHITE
+    pub shadow: Shadow = Shadow { is_on: true, opacity: 60.0, offset: 10.0, radius: 24.0 }
+
+    pub shape: SlideShape = .Screen
+    pub has_guides: bool = true
+    pub is_linked: bool = true
+    pub left: f32 = 72.0
+    pub right: f32 = 72.0
+    pub top: f32 = 72.0
+    pub bottom: f32 = 72.0
+
+    pub has_identity: bool = false
+    pub identity: Watermark = Watermark {
+        name: "Identity plate", text: "Your name", size: 16.0, opacity: 100.0, shadow: Shadow {}, anchor: Anchor { column: 0, row: 0 }
+    }
+    pub is_identity_behind: bool = false
+    pub has_rating: bool = false
+    pub rating: SlideText = SlideText { template: "{rating}", anchor: Anchor { column: 0, row: 0 }, is_on_photo: true, x: 20.0, y: 16.0 }
+    pub has_texts: bool = true
+    pub texts: Vec<SlideText> = []
+    pub watermark: str = ""
+    /// Of the rating and the texts. Lengths are percent of the size of the letters.
+    pub text_shadow: Shadow = Shadow {}
+
+    pub background: Ink = Ink { r: 24, g: 24, b: 24 }
+    pub has_wash: bool = false
+    pub wash_ink: Ink = BLACK
+    pub wash_opacity: f32 = 100.0
+    pub wash_angle: f32 = 45.0
+    pub has_backdrop: bool = false
+    /// A photo of the catalog behind the others, or 0.
+    pub backdrop: u64 = 0
+    pub backdrop_opacity: f32 = 50.0
+
+    pub intro: SlideTitle = SlideTitle {}
+    pub ending: SlideTitle = SlideTitle {}
+
+    pub is_manual: bool = false
+    /// In seconds.
+    pub hold: f32 = 4.0
+    pub fade: f32 = 1.0
+    pub has_motion: bool = false
+    pub motion: f32 = 40.0
+    pub is_random: bool = false
+    pub repeats: bool = true
+
+    pub format: SlideFormat = .Pdf
+    pub export_height: u64 = 1080
+    pub quality: u32 = 90
+    pub folder: str = "~/Pictures/Slideshows"
+}
+
+/// The slide without its margins.
+pub fn SlideshowSettings.content(s: SlideshowSettings, aspect: f32) -> Frame {
+    Frame { width: SLIDE_HEIGHT * aspect, height: SLIDE_HEIGHT }.inset_by(s.left, s.top, s.right, s.bottom)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlideEdge { Left, Right, Top, Bottom }
+
+/// The widest that a margin can be, so that there is always room for the photo.
+pub const LARGEST_MARGIN: f32 = 480.0
+
+/// Moves a margin, and the others too while they are linked.
+pub fn SlideshowSettings.set_margin(mut s: SlideshowSettings, edge: SlideEdge, value: f32) {
+    let to = std.num.clamp(std.f32.round(value), 0.0, LARGEST_MARGIN)
+    if s.is_linked || edge == .Left { s.left = to }
+    if s.is_linked || edge == .Right { s.right = to }
+    if s.is_linked || edge == .Top { s.top = to }
+    if s.is_linked || edge == .Bottom { s.bottom = to }
+}
+
+/// Linking gives all margins the size of the left one.
+pub fn SlideshowSettings.with_links(s: SlideshowSettings, is_linked: bool) -> SlideshowSettings {
+    let changed = SlideshowSettings { is_linked, ..s.clone() }
+    if is_linked { changed.set_margin(.Left, s.left) }
+    changed
+}
+
+pub fn SlideshowSettings.with_text(s: SlideshowSettings, index: u64, move text: SlideText) -> SlideshowSettings {
+    let changed = s.clone()
+    if index < changed.texts.len() { changed.texts[index] = move text }
+    changed
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlideNumber {
+    Stroke, ShadowOpacity, ShadowOffset, ShadowRadius, ShadowAngle
+    Left, Right, Top, Bottom
+    RatingSize, RatingOpacity
+    TextShadowOpacity, TextShadowOffset, TextShadowRadius, TextShadowAngle
+    WashOpacity, WashAngle, BackdropOpacity
+    IntroSize, EndingSize
+    Hold, Fade, Motion
+    Quality
+    /// These are of the text with this index.
+    TextSize(u64), TextOpacity(u64)
+}
+
+pub fn SlideshowSettings.number(s: SlideshowSettings, number: SlideNumber) -> f32 {
+    match number {
+        .Stroke => s.stroke
+        .ShadowOpacity => s.shadow.opacity
+        .ShadowOffset => s.shadow.offset
+        .ShadowRadius => s.shadow.radius
+        .ShadowAngle => s.shadow.angle
+        .Left => s.left
+        .Right => s.right
+        .Top => s.top
+        .Bottom => s.bottom
+        .RatingSize => s.rating.size
+        .RatingOpacity => s.rating.opacity
+        .TextShadowOpacity => s.text_shadow.opacity
+        .TextShadowOffset => s.text_shadow.offset
+        .TextShadowRadius => s.text_shadow.radius
+        .TextShadowAngle => s.text_shadow.angle
+        .WashOpacity => s.wash_opacity
+        .WashAngle => s.wash_angle
+        .BackdropOpacity => s.backdrop_opacity
+        .IntroSize => s.intro.shown_size()
+        .EndingSize => s.ending.shown_size()
+        .Hold => s.hold
+        .Fade => s.fade
+        .Motion => s.motion
+        .Quality => s.quality.to_f32()
+        .TextSize(index) => if index < s.texts.len() { s.texts[index].size } else { 0.0 }
+        .TextOpacity(index) => if index < s.texts.len() { s.texts[index].opacity } else { 0.0 }
+    }
+}
+
+pub fn SlideshowSettings.set_number(mut s: SlideshowSettings, number: SlideNumber, value: f32) {
+    match number {
+        .Stroke => s.stroke = value
+        .ShadowOpacity => s.shadow.opacity = value
+        .ShadowOffset => s.shadow.offset = value
+        .ShadowRadius => s.shadow.radius = value
+        .ShadowAngle => s.shadow.angle = value
+        .Left => s.set_margin(.Left, value)
+        .Right => s.set_margin(.Right, value)
+        .Top => s.set_margin(.Top, value)
+        .Bottom => s.set_margin(.Bottom, value)
+        .RatingSize => s.rating.size = value
+        .RatingOpacity => s.rating.opacity = value
+        .TextShadowOpacity => s.text_shadow.opacity = value
+        .TextShadowOffset => s.text_shadow.offset = value
+        .TextShadowRadius => s.text_shadow.radius = value
+        .TextShadowAngle => s.text_shadow.angle = value
+        .WashOpacity => s.wash_opacity = value
+        .WashAngle => s.wash_angle = value
+        .BackdropOpacity => s.backdrop_opacity = value
+        .IntroSize => s.intro.set_shown_size(value)
+        .EndingSize => s.ending.set_shown_size(value)
+        .Hold => s.hold = value
+        .Fade => s.fade = value
+        .Motion => s.motion = value
+        .Quality => s.quality = value.to_u32()
+        .TextSize(index) => if index < s.texts.len() { s.texts[index].size = value }
+        .TextOpacity(index) => if index < s.texts.len() { s.texts[index].opacity = value }
+    }
+}
+
+priv fn SlideTitle.shown_size(t: SlideTitle) -> f32 { if t.has_identity { t.identity_size } else { t.size } }
+
+priv fn SlideTitle.set_shown_size(mut t: SlideTitle, value: f32) { if t.has_identity { t.identity_size = value } else { t.size = value } }
+
+/// The templates that come with Redroom.
+pub fn slideshow_templates() -> Vec<Saved<SlideshowSettings>> {
+    let caption = SlideText { template: "{caption}", size: 34.0, y: -40.0 }
+    let exposure = SlideText { template: "{exposure}  {iso}  {focal}", size: 24.0, anchor: Anchor { column: 0, row: 2 }, x: 96.0, y: -32.0 }
+    let camera = SlideText { template: "{camera}", size: 24.0, anchor: Anchor { column: 2, row: 2 }, x: -96.0, y: -32.0 }
+    let plain = Shadow { is_on: false, ..SlideshowSettings {}.shadow }
+    [
+        Saved { name: "Default", settings: SlideshowSettings {} }
+        Saved { name: "Widescreen", settings: SlideshowSettings { background: BLACK, shadow: plain, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, has_guides: false } }
+        Saved { name: "Crop to fill", settings: SlideshowSettings { covers: true, background: BLACK, shadow: plain, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, has_guides: false, has_motion: true } }
+        Saved { name: "Caption and rating", settings: SlideshowSettings {
+            is_linked: false, left: 96.0, right: 96.0, top: 72.0, bottom: 144.0, has_stroke: true, has_rating: true, texts: [move caption]
+            has_wash: true, background: Ink { r: 70, g: 70, b: 74 }
+        } }
+        Saved { name: "Exif metadata", settings: SlideshowSettings { background: BLACK, shadow: plain, is_linked: false, left: 96.0, right: 96.0, top: 72.0, bottom: 108.0, texts: [move exposure, move camera] } }
+    ]
+}
