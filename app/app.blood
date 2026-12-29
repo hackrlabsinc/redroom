@@ -48,6 +48,7 @@ pub enum Msg {
     Merge(MergeMsg)
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
+    MenuBar(bloodyui.MenuBarEvent)
     Quit
 }
 
@@ -77,6 +78,7 @@ pub struct App {
     pub activity: Option<Activity> = .None
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
     pub command: bloodyui.CommandState = bloodyui.CommandState {}
+    pub menu_bar: bloodyui.MenuBarState = bloodyui.MenuBarState {}
 }
 
 /// The running background task.

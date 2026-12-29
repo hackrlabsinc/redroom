@@ -125,6 +125,23 @@ priv fn view_actions(app: App) -> Vec<Action> {
     actions
 }
 
+/// The same commands for the menu bar.
+pub fn App.bar_menus(app: App) -> Vec<bloodyui.Menu<Msg>> {
+    [bloodyui.Menu { title: menu.title.clone(), items: bar_items(menu.actions) } for menu in app.menus()]
+}
+
+priv fn bar_items(actions: [Action]) -> Vec<bloodyui.MenuItem<Msg>> {
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    for action in actions {
+        if action.starts_group { items.push(bloodyui.MenuItem { is_separator: true }) }
+        items.push(bloodyui.MenuItem {
+            label: action.label.clone(), msg: .Some(action.msg.clone()), shortcut: if action.keys is .Some(keys) { keys.text() } else { "" }
+            is_checked: action.is_checked, is_disabled: action.is_disabled
+        })
+    }
+    items
+}
+
 /// Binds the shortcuts of all enabled commands. Call it in the root of the window.
 pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
     // The first binding of a key wins.
