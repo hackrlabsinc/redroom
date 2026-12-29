@@ -2,7 +2,7 @@
 namespace redroom
 
 /// Returns whether the window has to draw again.
-pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool needs { ui.WindowHost, lettering.Native, std.sys.Clock, std.sys.Fs } {
     let has_changed = false
     app.scale = bloodyui.pixels_per_point(window)
     while jobs.done.try_recv() is .Ok(done) {

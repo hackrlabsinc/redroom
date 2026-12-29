@@ -1,0 +1,68 @@
+namespace redroom
+
+fn sample_gallery(photos: [str], folder: str) -> WebJob {
+    let large = ExportSettings { existing: .Overwrite, resize: .LongEdge, edge: 60.0 }
+    let small = ExportSettings { existing: .Overwrite, resize: .LongEdge, edge: 30.0 }
+    let export = sample_export(photos, [move large, move small])
+    let texts = [GalleryPhoto { id: 1, aspect: 1.0, title: "One" } for _ in photos]
+    WebJob { title: "Export", settings: GallerySettings {}, export: move export, photos: move texts, folder: folder.clone(), opens: false }
+}
+
+test "a gallery only replaces a gallery" {
+    provide { std.sys.MemFs } {
+        assert gallery_folder("/out/a") == "/out/a"
+        std.sys.Fs.make_dir_all("/out/a")?
+        assert gallery_folder("/out/a") == "/out/a"
+        std.sys.Fs.write("/out/a/index.html", b"mine")?
+        assert gallery_folder("/out/a") == "/out/a-2"
+        std.sys.Fs.write("/out/a/redroom-gallery.txt", b"index.html\n../../secret\nphotos/../x\nphotos/a.jpg\n/etc/x\n")?
+        assert gallery_folder("/out/a") == "/out/a"
+        assert old_gallery_files("/out/a") == ["index.html", "photos/a.jpg"]
+    }
+}
+
+test "exporting again removes the photos that left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-web")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bytes = image.jpeg_encode(image.Image { w: 90, h: 60, pixels: Vec.filled(90 * 60 * 4, 200) }, 80)?
+        let (first, second) = (dir.join("a.jpg")?, dir.join("b.jpg")?)
+        std.sys.Fs.write(first, bytes)?
+        std.sys.Fs.write(second, bytes)?
+        let out = dir.join("site")?
+        let jobs = Jobs.new()
+        defer Jobs.release(move jobs)
+        run_web(sample_gallery([first.clone(), second.clone()], out), jobs)
+        assert std.sys.Fs.exists("$out/photos/photo-2.jpg")? && std.sys.Fs.exists("$out/thumbs/photo-2.jpg")?
+        let page = std.sys.Fs.read_text("$out/index.html")?
+        assert page.contains("data-width=\"60\" data-height=\"40\"") && page.contains("width=\"30\" height=\"20\"")
+        std.sys.Fs.write("$out/notes.txt", b"keep")?
+        run_web(sample_gallery([first.clone(), dir.join("missing.jpg")?], out), jobs)
+        assert std.sys.Fs.exists("$out/photos/photo.jpg")? && !std.sys.Fs.exists("$out/photos/photo-2.jpg")?
+        assert !std.sys.Fs.read_text("$out/index.html")?.contains("photo-2.jpg")
+        assert std.sys.Fs.exists("$out/notes.txt")?
+        let failed: u64 = 0
+        while jobs.done.try_recv() is .Ok(done) { if done is .Task(.Export(.Done { failures, .. })) { failed += failures.len() } }
+        assert failed == 1
+    }
+}
+
+test "a cancelled export leaves nothing new behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-web")?
+        defer std.r#test.TempDir.close(move dir)?
+        let photo = dir.join("a.jpg")?
+        std.sys.Fs.write(photo, image.jpeg_encode(image.Image { w: 90, h: 60, pixels: Vec.filled(90 * 60 * 4, 200) }, 80)?)?
+        let jobs = Jobs.new()
+        defer Jobs.release(move jobs)
+        let out = dir.join("site")?
+        jobs.is_cancelled.store(true, .Release)
+        run_web(sample_gallery([photo.clone()], out), jobs)
+        assert !std.sys.Fs.exists(out)?
+        jobs.is_cancelled.store(false, .Release)
+        run_web(sample_gallery([photo.clone()], out), jobs)
+        jobs.is_cancelled.store(true, .Release)
+        run_web(sample_gallery([photo.clone()], out), jobs)
+        assert std.sys.Fs.exists("$out/index.html")? && std.sys.Fs.exists("$out/photos/photo.jpg")?
+    }
+}

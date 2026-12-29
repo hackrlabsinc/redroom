@@ -1,24 +1,347 @@
 /// A gallery for a website.
 namespace redroom
 
-pub struct WebState {}
+pub struct WebState {
+    pub settings: GallerySettings = GallerySettings {}
+    pub page: u64 = 0
+    /// The photo that the preview shows in full, counted in the whole gallery.
+    pub shown: Option<u64> = .None
+    /// Whether the preview, and the colors in the panel, are those for people who prefer dark pages.
+    pub shows_dark: bool = false
+    pub is_phone: bool = false
+    pub view: bloodyui.ImageViewerState = gallery_view()
+    pub photo_view: bloodyui.ImageViewerState = gallery_view()
+    pub about: bloodyui.TextAreaState = bloodyui.TextAreaState {}
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub menu: str = ""
+    pub folded: Set<str> = Set.new()
+    pub templates: Vec<Saved<GallerySettings>> = []
+    pub template_list: SavedList = SavedList {}
+    pub galleries: Vec<Saved<GallerySettings>> = []
+    pub gallery_list: SavedList = SavedList {}
+    /// What the preview shows, and what that was made from.
+    pub preview: GalleryPage = GalleryPage { page: Page { width: 0.0, height: 0.0 } }
+    made_from: Option<GalleryKey> = .None
+    logo: GalleryLogo = GalleryLogo {}
+    /// What the last frame found out: the size of the center, and the field of the description.
+    room: std.cell.Cell<ui.Size> = new_gallery_room()
+    about_field: std.cell.Cell<ui.Id> = new_about_field()
+    is_loaded: bool = false
+}
 
-pub enum WebMsg { Nothing }
+priv fn gallery_view() -> bloodyui.ImageViewerState {
+    let view = bloodyui.ImageViewerState {}
+    view.show(0.0, 0.0)
+    view
+}
+
+priv fn new_gallery_room() -> std.cell.Cell<ui.Size> { std.cell.Cell.new(ui.Size { w: 0.0, h: 0.0 }) }
+priv fn new_about_field() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.Id.none()) }
+
+/// Everything that the layout of the preview depends on.
+@derive(Eq)
+priv struct GalleryKey {
+    settings: GallerySettings
+    photos: Vec<GalleryPhoto>
+    count: u64
+    page: u64
+    shown: Option<u64>
+    is_dark: bool
+    width: f32
+    height: f32
+    logo_aspect: f32
+    watermark: Option<Watermark>
+}
+
+/// The shape of the logo at `path`, or 0 if it can't be read.
+priv struct GalleryLogo { path: str = "", aspect: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum GalleryNumber { Columns, Rows, RowHeight, ThumbSize, Gap, Border, PerPage, LargeSize, Quality }
+
+pub enum WebMsg {
+    Change(GallerySettings)
+    Slide { number: GalleryNumber, event: bloodyui.SliderRowEvent }
+    About(bloodyui.TextAreaEvent)
+    Menu(str)
+    Fold(str)
+    Template(SavedMsg)
+    Gallery(SavedMsg)
+    View(bloodyui.ViewerEvent)
+    Do(GalleryAction)
+    ShowDark(bool)
+    ShowPhone(bool)
+    Export
+    /// Exports to a folder of its own that the next preview replaces.
+    OpenPreview
+}
+
+priv const WEB_SETTINGS: str = "web.settings"
+priv const WEB_TEMPLATES: str = "web.templates"
+priv const WEB_GALLERIES: str = "web.galleries"
+priv const PHONE_WIDTH: f32 = 390.0
+/// The preview is drawn in strips of this height, so that scrolling draws only what is new.
+pub const GALLERY_STRIP: f32 = 512.0
 
 pub fn App.update_web(mut app: App, move msg: WebMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs
+    std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .Change(settings) => {
+            app.web.settings = move settings
+            app.web.menu = ""
+            app.save_web()?
+        }
+        .Slide { number, event } => if app.web.sliders.update(move event, mut cmds) is .Some(change) {
+            app.web.settings.set_number(number, change.value)
+            if change.is_final { app.save_web()? }
+        }
+        .About(event) => {
+            app.web.about.update(move event, app.web.about_field.get(), mut cmds)
+            if app.web.settings.description != app.web.about.value {
+                app.web.settings.description = app.web.about.value.clone()
+                app.save_web()?
+            }
+        }
+        .Menu(key) => app.web.menu = if app.web.menu == key { "" } else { move key }
+        .Fold(key) => toggle_in(mut app.web.folded, key)
+        .Template(change) => match update_saved(mut app.web.template_list, mut app.web.templates, move change, app.web.settings, []) {
+            .None => ()
+            .Load => {
+                let picked = app.web.template_list.picked.clone()
+                let now = app.web.settings.clone()
+                for saved in gallery_templates() { if saved.name == picked { app.use_gallery(saved.settings.keeping(now)) } }
+                for saved in app.web.templates { if saved.name == picked { app.use_gallery(saved.settings.keeping(now)) } }
+                app.save_web()?
+            }
+            .Store => app.catalog.set_preference(WEB_TEMPLATES, std.json.encode(app.web.templates))?
+        }
+        .Gallery(change) => {
+            let photos = app.used_photos(app.web.settings.uses)
+            match update_saved(mut app.web.gallery_list, mut app.web.galleries, move change, app.web.settings, photos) {
+                .None => ()
+                .Load => {
+                    let picked = app.web.gallery_list.picked.clone()
+                    for saved in app.web.galleries {
+                        if saved.name != picked { continue }
+                        app.use_gallery(GallerySettings { uses: .Selected, ..saved.settings.clone() })
+                        app.browse.show_only(saved.photos)
+                    }
+                    app.save_web()?
+                }
+                .Store => app.catalog.set_preference(WEB_GALLERIES, std.json.encode(app.web.galleries))?
+            }
+        }
+        .View(event) => {
+            // The preview keeps the size that the page has in a browser.
+            if event is .ZoomAt { .. } | .Toggle { .. } { return }
+            let options = app.gallery_view_options()
+            if app.web.shown is .Some(_) { app.web.photo_view.update(event, options) } else { app.web.view.update(event, options) }
+            if event is .Pointer(pointer) && pointer.kind is .Down { .. } {
+                for spot in app.web.preview.spots { if spot.frame.has(pointer.x, pointer.y) { app.go_in_gallery(spot.action); return } }
+            }
+        }
+        .Do(action) => app.go_in_gallery(action)
+        .ShowDark(shows_dark) => app.web.shows_dark = shows_dark
+        .ShowPhone(is_phone) => { app.web.is_phone = is_phone; app.web.view = gallery_view() }
+        .Export => {
+            let s = app.web.settings
+            if s.folder.trim().is_empty() { app.tell(.Destructive, "Choose a folder", mut cmds); return }
+            let folder = expand_home(s.folder, std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/")
+            app.send_gallery(std.path.join(folder, s.export_name()), s.opens, jobs)
+        }
+        .OpenPreview => app.send_gallery("${app.thumbs.cache}/web", true, jobs)
+    }
+}
+
+priv fn App.use_gallery(mut app: App, move settings: GallerySettings) {
+    app.web.about = bloodyui.TextAreaState.of(settings.description)
+    app.web.settings = move settings
+    app.go_in_gallery(.Page(0))
+}
+
+priv fn App.go_in_gallery(mut app: App, action: GalleryAction) {
+    match action {
+        .Show(index) => { app.web.shown = .Some(index); app.web.photo_view = gallery_view() }
+        .Page(page) => { app.web.page = page; app.web.shown = .None; app.web.view = gallery_view() }
+        .Close => app.web.shown = .None
+    }
+}
+
+priv fn App.save_web(mut app: App) needs { std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(WEB_SETTINGS, std.json.encode(app.web.settings))?
+}
+
+/// The name of the folder that an export makes.
+pub fn GallerySettings.export_name(s: GallerySettings) -> str {
+    if s.folder_name.trim().is_empty() { url_name(s.name(), "gallery") } else { safe_file_name(s.folder_name) }
+}
+
+fn GallerySettings.number(s: GallerySettings, number: GalleryNumber) -> f32 {
+    match number {
+        .Columns => s.columns.to_f32()
+        .Rows => s.rows.to_f32()
+        .RowHeight => s.row_height
+        .ThumbSize => s.thumb_size
+        .Gap => s.gap
+        .Border => s.border
+        .PerPage => s.per_page.to_f32()
+        .LargeSize => s.large_size
+        .Quality => s.quality.to_f32()
+    }
+}
+
+fn GallerySettings.set_number(mut s: GallerySettings, number: GalleryNumber, value: f32) {
+    match number {
+        .Columns => s.columns = value.to_u64()
+        .Rows => s.rows = value.to_u64()
+        .RowHeight => s.row_height = value
+        .ThumbSize => s.thumb_size = value
+        .Gap => s.gap = value
+        .Border => s.border = value
+        .PerPage => s.per_page = value.to_u64()
+        .LargeSize => s.large_size = value
+        .Quality => s.quality = value.to_u32()
+    }
+}
+
+/// A photo with the texts that the settings ask for. `index` is its place in the gallery.
+priv fn App.gallery_photo(app: App, photo: catalog.Photo, index: u64, count: u64) -> GalleryPhoto needs { std.sys.Fs } {
+    let s = app.web.settings
+    GalleryPhoto {
+        id: photo.id, aspect: app.aspect_of(photo.id)
+        title: if s.has_photo_title { expand_caption(s.photo_title, photo, index + 1, count).trim() } else { "" }
+        caption: if s.has_photo_caption { expand_caption(s.photo_caption, photo, index + 1, count).trim() } else { "" }
+    }
+}
+
+priv fn App.gallery_photos(app: App, ids: [u64], first: u64, count: u64) -> Vec<GalleryPhoto> needs { std.sys.Fs } {
+    let photos: Vec<GalleryPhoto> = []
+    for i in 0..ids.len() { if app.catalog.photo(ids[i]) is .Some(photo) { photos.push(app.gallery_photo(photo, first + i, count)) } }
+    photos
+}
+
+priv fn App.send_gallery(mut app: App, folder: str, opens: bool, jobs: Jobs) needs { std.sys.Fs } {
+    let s = app.web.settings.clone()
+    let ids: Vec<u64> = [id for id in app.used_photos(s.uses) if app.catalog.photo(id) is .Some(_)]
+    if ids.is_empty() { return }
+    let large = ExportSettings {
+        existing: .Overwrite, format: .Jpeg, quality: s.quality, resize: .LongEdge, edge: s.large_size, resolution: 72.0
+        sharpening: s.sharpening, sharpening_amount: s.sharpening_amount, metadata: s.metadata, removes_location: s.removes_location, watermark: s.watermark.clone()
+    }
+    let small = ExportSettings { quality: 80, edge: s.thumb_pixels(), metadata: .None, ..large.clone() }
+    let export = app.export_job(ids, [move large, move small])
+    for photo in mut export.photos { for name in mut photo.names { name = url_name(name, "photo") } }
+    let photos = app.gallery_photos(ids, 0, ids.len())
+    let _ = jobs.tasks.try_send(.Web(WebJob { title: "Exporting gallery", settings: move s, export: move export, photos: move photos, folder: folder.clone(), opens }))
+}
+
+/// Whether the picture that `logo` names could be read.
+pub fn WebState.has_logo(s: WebState) -> bool { s.logo.aspect > 0.0 || s.logo.path != s.settings.logo }
+
+/// Whether the preview has the dark palette.
+pub fn WebState.is_dark(s: WebState) -> bool { s.settings.theme == .Dark || s.settings.theme == .Auto && s.shows_dark }
+
+pub fn App.gallery_view_options(app: App) -> bloodyui.ViewerOptions {
+    let page = app.web.preview.page
+    let room = app.web.room.get()
+    bloodyui.ViewerOptions {
+        label: "Preview of the gallery", picture: ui.Size { w: page.width, h: std.num.max(page.height, room.h) }, device_scale: app.scale
+        has_tool: true, wheel_pans: true
+    }
+}
+
+priv fn App.load_web(mut app: App) {
+    if app.web.is_loaded { return }
+    app.web.settings = app.saved(WEB_SETTINGS, GallerySettings {})
+    app.web.templates = app.saved(WEB_TEMPLATES, [])
+    app.web.galleries = app.saved(WEB_GALLERIES, [])
+    app.web.about = bloodyui.TextAreaState.of(app.web.settings.description)
+    app.web.shows_dark = app.is_dark
+    app.export.watermarks = app.saved(WATERMARKS, [])
+    app.web.is_loaded = true
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_web(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+pub fn App.prepare_web(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, lettering.Native, std.sys.Fs } {
+    app.load_web()
+    let room = app.web.room.get()
+    if room.w <= 0.0 { return }
+    app.lay_out_gallery(room)
+    let ratio = bloodyui.ViewerZoom.Ratio(app.scale)
+    app.web.view.set_zoom(ratio)
+    app.web.photo_view.set_zoom(ratio)
+    let part = if app.web.shown is .Some(_) { app.web.photo_view.visible_part() } else { app.web.view.visible_part() }
+    let page = app.web.preview.page.clone()
+    let strips = gallery_strips(page.height)
+    // One strip more on both sides, for scrolling.
+    let first = (part.y / GALLERY_STRIP).to_u64()
+    let end = ((part.y + std.num.max(part.h, room.h)) / GALLERY_STRIP).to_u64() + 2
+    for index in (if first > 0 { first - 1 } else { 0 })..std.num.min(end, strips) {
+        app.show_page(jobs, PageKey { view: .Web, index }, page.strip(index), app.scale)
+    }
+}
 
-pub fn web_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn gallery_strips(height: f32) -> u64 { std.f32.ceil(height / GALLERY_STRIP).to_u64() }
 
-pub fn web_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+/// Lays out what the preview shows, if anything about it changed.
+priv fn App.lay_out_gallery(mut app: App, room: ui.Size) needs { lettering.Native, std.sys.Fs } {
+    let s = app.web.settings.clone()
+    if app.web.logo.path != s.logo { app.web.logo = GalleryLogo { path: s.logo.clone(), aspect: logo_aspect(s.logo) } }
+    let ids = app.used_photos(s.uses)
+    let count = ids.len()
+    let pages = s.page_count(count)
+    app.web.page = std.num.min(app.web.page, pages - 1)
+    if app.web.shown is .Some(index) && index >= count { app.web.shown = .None }
+    // Closing a photo goes to the page that it is on.
+    if app.web.shown is .Some(index) && s.page_size() > 0 { app.web.page = index / s.page_size() }
+    let (first, end) = if app.web.shown is .Some(index) { (index, index + 1) } else { s.page_range(app.web.page, count) }
+    let key = GalleryKey {
+        photos: app.gallery_photos(ids[first..end], first, count), count, page: app.web.page, shown: app.web.shown, is_dark: app.web.is_dark()
+        width: if app.web.is_phone { std.num.min(PHONE_WIDTH, room.w) } else { room.w }, height: room.h
+        logo_aspect: app.web.logo.aspect, watermark: app.export.watermark(s.watermark), settings: move s
+    }
+    if app.web.made_from is .Some(old) && old == key { return }
+    let look = GalleryLook { settings: key.settings.clone(), palette: key.settings.palette(key.is_dark), watermark: key.watermark.clone() }
+    app.web.preview = if key.shown is .Some(index) && !key.photos.is_empty() { look.photo_page(key.photos[0], index, count, key.width, key.height) } else {
+        look.index_page(GalleryPart { photos: key.photos.clone(), first, count, page: key.page, pages }, key.width, key.logo_aspect)
+    }
+    app.web.made_from = .Some(move key)
+}
 
-pub fn web_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+priv fn logo_aspect(path: str) -> f32 needs { std.sys.Fs } {
+    if path.trim().is_empty() { return 0.0 }
+    let .Some(logo) = read_picture(path) else { return 0.0 }
+    if logo.h == 0 { 0.0 } else { logo.w.to_f32() / logo.h.to_f32() }
+}
 
-/// The bar below the center.
-pub fn web_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+/// The part of a long page between two lines, as a page of its own.
+fn Page.strip(p: Page, index: u64) -> Page {
+    let top = index.to_f32() * GALLERY_STRIP
+    let height = std.num.min(p.height - top, GALLERY_STRIP)
+    let shown = Frame { y: top, width: p.width, height }
+    let strip = Page { width: p.width, height, background: p.background }
+    for item in p.items {
+        // Shadows and letters reach out of their frames.
+        let frame = item.frame().inset(-16.0)
+        if frame.y < shown.bottom() && frame.bottom() > shown.y { strip.items.push(item.raised(top)) }
+    }
+    strip
+}
+
+priv fn PageItem.frame(item: PageItem) -> Frame {
+    match item { .Fill(fill) => fill.frame, .Photo(photo) => photo.frame, .Text(text) => text.frame, .Mark { frame, .. } => frame }
+}
+
+/// The item `by` points higher up.
+priv fn PageItem.raised(item: PageItem, by: f32) -> PageItem {
+    match item {
+        .Fill(fill) => .Fill(PageFill { frame: fill.frame.moved(0.0, -by), ..fill })
+        .Photo(photo) => .Photo(PagePhoto { frame: photo.frame.moved(0.0, -by), ..photo })
+        .Text(text) => .Text(PageText { frame: text.frame.moved(0.0, -by), ..text.clone() })
+        .Mark { mark, frame, clip } => {
+            let inside: Option<Frame> = if clip is .Some(all) { .Some(all.moved(0.0, -by)) } else { .None }
+            .Mark { mark: mark.clone(), frame: frame.moved(0.0, -by), clip: inside }
+        }
+    }
+}

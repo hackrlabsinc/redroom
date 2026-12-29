@@ -1,0 +1,179 @@
+/// The panels, the preview and the toolbar of the Web module.
+namespace redroom
+
+priv const WEB_EMPTY: bloodyui.Class = bloodyui.css("w-full h-full items-center justify-center")
+priv const WEB_EMPTY_TEXT: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
+
+priv fn web_change(move settings: GallerySettings) -> Msg { .Web(.Change(move settings)) }
+
+priv fn web_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: WebState, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    section(mut v, t, key, title, !s.folded.contains(key), .Web(.Fold(key.clone())), body)
+}
+
+pub fn web_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    web_section(mut v, t, app.web, "templates", "Templates") { mut v =>
+        saved_list(mut v, t, "list", "template", [saved.name.clone() for saved in gallery_templates()], [saved.name.clone() for saved in app.web.templates], app.web.template_list, { move msg => .Web(.Template(move msg)) })
+    }
+    web_section(mut v, t, app.web, "galleries", "Saved galleries") { mut v =>
+        saved_list(mut v, t, "list", "gallery", [], [saved.name.clone() for saved in app.web.galleries], app.web.gallery_list, { move msg => .Web(.Gallery(move msg)) })
+    }
+}
+
+pub fn web_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.web.settings
+    web_section(mut v, t, app.web, "style", "Layout style") { mut v =>
+        web_choice(mut v, t, app.web, "style", "Style", [style.title() for style in GALLERY_STYLES], index_in(GALLERY_STYLES, s.style)) { index => web_change(GallerySettings { style: GALLERY_STYLES[index], ..s.clone() }) }
+    }
+    web_section(mut v, t, app.web, "site", "Site info") { mut v => draw_site_info(app, mut v, t) }
+    web_section(mut v, t, app.web, "colors", "Color palette") { mut v => draw_gallery_colors(mut v, t, app.web) }
+    web_section(mut v, t, app.web, "appearance", "Appearance") { mut v => draw_gallery_appearance(mut v, t, app.web) }
+    web_section(mut v, t, app.web, "info", "Image info") { mut v => draw_image_info(mut v, t, s) }
+    web_section(mut v, t, app.web, "output", "Output settings") { mut v => draw_gallery_output(app, mut v, t) }
+    web_section(mut v, t, app.web, "export", "Export location") { mut v => draw_gallery_export(mut v, t, s) }
+}
+
+priv fn web_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: WebState, key: str, label: str, options: [str], selected: u64, pick: (u64) -> Msg) {
+    choice_row(mut v, t, key, label, options, selected, s.menu, .Web(.Menu(key.clone())), pick)
+}
+
+priv fn web_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: WebState, key: str, label: str, number: GalleryNumber, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Web(.Slide { number, event: move event }) })
+}
+
+priv fn draw_site_info(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.web.settings
+    text_row(mut v, t, "site", "Site title", s.site_title, "") { move typed => web_change(GallerySettings { site_title: move typed, ..s.clone() }) }
+    text_row(mut v, t, "title", "Collection title", s.title, "") { move typed => web_change(GallerySettings { title: move typed, ..s.clone() }) }
+    app.web.about_field.set(v.scope_id().child("about"))
+    let width = app.shell.right.size - 32.0
+    bloodyui.text_area(mut v, t, "about", bloodyui.Field { label: "Collection description" }, app.web.about, width, bloodyui.TextAreaRows { min: 2, max: 8 }, { move event => .Web(.About(move event)) })
+    text_row(mut v, t, "contact", "Contact info", s.contact, "") { move typed => web_change(GallerySettings { contact: move typed, ..s.clone() }) }
+    text_row(mut v, t, "link", "Web or mail link", s.link, "you@example.com") { move typed => web_change(GallerySettings { link: move typed, ..s.clone() }) }
+    if !s.link.trim().is_empty() && gallery_link(s.link) is .None {
+        form_row(mut v, t, "link-error", "") { mut v => form_error(mut v, t, "text", "Not a web or mail address") }
+    }
+    text_row(mut v, t, "logo", "Logo", s.logo, "/photos/logo.png") { move typed => web_change(GallerySettings { logo: move typed, ..s.clone() }) }
+    if !s.logo.trim().is_empty() && !app.web.has_logo() {
+        form_row(mut v, t, "logo-error", "") { mut v => form_error(mut v, t, "text", "Can't open this picture") }
+    }
+}
+
+priv fn draw_gallery_colors(mut v: ui.View<Msg>, t: bloodyui.Theme, state: WebState) {
+    let s = state.settings
+    web_choice(mut v, t, state, "theme", "Light or dark", [theme.title() for theme in GALLERY_THEMES], index_in(GALLERY_THEMES, s.theme)) { index => web_change(GallerySettings { theme: GALLERY_THEMES[index], ..s.clone() }) }
+    if s.theme == .Auto {
+        let segments = [bloodyui.Segment { label: "Light" }, bloodyui.Segment { label: "Dark" }]
+        bloodyui.segmented(mut v, t, "palette", "Palette", segments, if state.shows_dark { 1 } else { 0 }, bloodyui.SegmentedOptions { is_full: true }) { index => .Web(.ShowDark(index == 1)) }
+    }
+    let is_dark = state.is_dark()
+    let palette = if is_dark { s.dark } else { s.light }
+    for which in GALLERY_INKS {
+        ink_row(mut v, t, which.title(), which.title(), palette.ink(which)) { ink =>
+            let changed = palette.with_ink(which, ink)
+            web_change(if is_dark { GallerySettings { dark: changed, ..s.clone() } } else { GallerySettings { light: changed, ..s.clone() } })
+        }
+    }
+}
+
+priv fn draw_gallery_appearance(mut v: ui.View<Msg>, t: bloodyui.Theme, state: WebState) {
+    let s = state.settings
+    match s.style {
+        .Track => web_number(mut v, t, state, "row-height", "Row height", .RowHeight, number_options(80.0, 600.0, 10.0, 0))
+        .Classic => {
+            web_number(mut v, t, state, "rows", "Rows", .Rows, number_options(1.0, 12.0, 1.0, 0))
+            web_number(mut v, t, state, "columns", "Columns", .Columns, number_options(1.0, 12.0, 1.0, 0))
+            web_number(mut v, t, state, "thumb-size", "Thumbnail size", .ThumbSize, number_options(80.0, 480.0, 10.0, 0))
+        }
+        .Grid | .Square => {
+            web_number(mut v, t, state, "columns", "Columns", .Columns, number_options(1.0, 12.0, 1.0, 0))
+            web_number(mut v, t, state, "thumb-size", "Smallest size", .ThumbSize, number_options(80.0, 480.0, 10.0, 0))
+        }
+    }
+    if s.style != .Classic { web_number(mut v, t, state, "gap", "Spacing", .Gap, number_options(0.0, 64.0, 1.0, 0)) }
+    if s.style == .Grid {
+        web_choice(mut v, t, state, "shape", "Photo shape", [shape.title() for shape in GALLERY_SHAPES], index_in(GALLERY_SHAPES, s.shape)) { index => web_change(GallerySettings { shape: GALLERY_SHAPES[index], ..s.clone() }) }
+    }
+    web_number(mut v, t, state, "border", "Photo borders", .Border, number_options(0.0, 20.0, 1.0, 0))
+    check_row(mut v, t, "shadow", "Drop shadow", s.has_shadow, web_change(GallerySettings { has_shadow: !s.has_shadow, ..s.clone() }))
+    check_row(mut v, t, "numbers", "Numbers", s.has_numbers, web_change(GallerySettings { has_numbers: !s.has_numbers, ..s.clone() }))
+    if s.style == .Classic { return }
+    check_row(mut v, t, "pages", "Several pages", s.has_pages, web_change(GallerySettings { has_pages: !s.has_pages, ..s.clone() }))
+    if s.has_pages { web_number(mut v, t, state, "per-page", "Photos per page", .PerPage, bloodyui.SliderRowOptions { middle: .Some(60.0), ..number_options(4.0, 500.0, 1.0, 0) }) }
+}
+
+priv fn draw_image_info(mut v: ui.View<Msg>, t: bloodyui.Theme, s: GallerySettings) {
+    check_row(mut v, t, "has-title", "Title", s.has_photo_title, web_change(GallerySettings { has_photo_title: !s.has_photo_title, ..s.clone() }))
+    if s.has_photo_title { caption_rows(mut v, t, "title", "Text", s.photo_title) { move typed => web_change(GallerySettings { photo_title: move typed, ..s.clone() }) } }
+    check_row(mut v, t, "has-caption", "Caption", s.has_photo_caption, web_change(GallerySettings { has_photo_caption: !s.has_photo_caption, ..s.clone() }))
+    if s.has_photo_caption { caption_rows(mut v, t, "caption", "Text", s.photo_caption) { move typed => web_change(GallerySettings { photo_caption: move typed, ..s.clone() }) } }
+}
+
+priv fn draw_gallery_output(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.web.settings
+    web_number(mut v, t, app.web, "large", "Large size in px", .LargeSize, bloodyui.SliderRowOptions { middle: .Some(2400.0), groups_digits: true, ..number_options(640.0, 8000.0, 10.0, 0) })
+    web_number(mut v, t, app.web, "quality", "Quality", .Quality, number_options(1.0, 100.0, 1.0, 0))
+    web_choice(mut v, t, app.web, "metadata", "Metadata", [metadata_title(choice) for choice in METADATA_CHOICES], index_in(METADATA_CHOICES, s.metadata)) { index => web_change(GallerySettings { metadata: METADATA_CHOICES[index], ..s.clone() }) }
+    check_row(mut v, t, "place", "Remove location", s.removes_location, web_change(GallerySettings { removes_location: !s.removes_location, ..s.clone() }))
+    watermark_choice(mut v, t, app.export.watermarks, s.watermark, app.web.menu, .Web(.Menu("watermark"))) { move name => web_change(GallerySettings { watermark: move name, ..s.clone() }) }
+    web_choice(mut v, t, app.web, "sharpening", "Sharpen for", [sharpening_title(choice) for choice in OUTPUT_SHARPENINGS], index_in(OUTPUT_SHARPENINGS, s.sharpening)) { index => web_change(GallerySettings { sharpening: OUTPUT_SHARPENINGS[index], ..s.clone() }) }
+    if s.sharpening == .None { return }
+    web_choice(mut v, t, app.web, "amount", "Amount", [amount_title(choice) for choice in SHARPENING_AMOUNTS], index_in(SHARPENING_AMOUNTS, s.sharpening_amount)) { index => web_change(GallerySettings { sharpening_amount: SHARPENING_AMOUNTS[index], ..s.clone() }) }
+}
+
+priv fn draw_gallery_export(mut v: ui.View<Msg>, t: bloodyui.Theme, s: GallerySettings) {
+    text_row(mut v, t, "folder", "Folder", s.folder, "~/Pictures/Exports") { move typed => web_change(GallerySettings { folder: move typed, ..s.clone() }) }
+    text_row(mut v, t, "name", "Subfolder", s.folder_name, GallerySettings { folder_name: "", ..s.clone() }.export_name()) { move typed => web_change(GallerySettings { folder_name: move typed, ..s.clone() }) }
+    check_row(mut v, t, "opens", "Open in browser", s.opens, web_change(GallerySettings { opens: !s.opens, ..s.clone() }))
+}
+
+pub fn web_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let page = app.web.preview.page
+    if app.browse.photos.is_empty() {
+        let empty = WEB_EMPTY.frame(mut v, t)
+        v.col("empty", empty) { mut v => bloodyui.text(mut v, t, "text", "No photos", WEB_EMPTY_TEXT) }
+        return
+    }
+    let options = app.gallery_view_options()
+    let images: Vec<bloodyui.ViewerImage> = []
+    for index in 0..gallery_strips(page.height) {
+        let strip = app.pages.get(PageKey { view: .Web, index })
+        if strip.image.is_none() { continue }
+        let top = index.to_f32() * GALLERY_STRIP
+        images.push(bloodyui.ViewerImage { image: strip.image, area: ui.Rect { x: 0.0, y: top, w: page.width, h: strip.height.to_f32() / app.scale } })
+    }
+    // The page goes on below its end, and until its strips are drawn.
+    let background = v.style(ui.Style { bg: .Some(page.background.color()) })
+    v.col("page", ui.Box { h: .Fill, align: .Center }) { mut v => v.rect("background", ui.Box { style: background, w: .Fixed { pt: page.width }, h: .Fill }) }
+    v.decorative()
+    v.stack("gallery", ui.Box { h: .Fill }) { mut v =>
+        if app.web.shown is .Some(index) {
+            v.key(.Escape, ui.Mods {}, .Web(.Do(.Close)))
+            if index > 0 { v.key(.Left, ui.Mods {}, .Web(.Do(.Show(index - 1)))) }
+            if index + 1 < app.used_photos(app.web.settings.uses).len() { v.key(.Right, ui.Mods {}, .Web(.Do(.Show(index + 1)))) }
+        }
+        if app.web.shown is .Some(_) { draw_gallery_view(app, mut v, t, "photo", app.web.photo_view, images, options) } else { draw_gallery_view(app, mut v, t, "preview", app.web.view, images, options) }
+    }
+}
+
+priv fn draw_gallery_view(
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, view: bloodyui.ImageViewerState, images: [bloodyui.ViewerImage], options: bloodyui.ViewerOptions,
+) {
+    bloodyui.image_viewer(mut v, t, key, images, options, view, { mut _v, move space => app.web.room.set(space.size) }, { event => .Web(.View(event)) })
+}
+
+/// The bar below the center.
+pub fn web_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.web.settings
+    let count = app.used_photos(s.uses).len()
+    photo_use_buttons(mut v, t, "uses", s.uses) { uses => web_change(GallerySettings { uses, ..s.clone() }) }
+    if app.web.shown is .Some(_) { bloodyui.button(mut v, t, "back", "Back to gallery", bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Web(.Do(.Close))) } else {
+        let pages = s.page_count(count)
+        if pages > 1 { page_turner(mut v, t, "pages", app.web.page, pages, .Web(.Do(.Page(std.num.max(app.web.page, 1) - 1))), .Web(.Do(.Page(app.web.page + 1)))) }
+    }
+    v.space()
+    let is_busy = count == 0 || app.activity.is_some()
+    let sizes = [bloodyui.Segment { label: "Desktop", icon: .Some(.Monitor), is_icon_only: true }, bloodyui.Segment { label: "Phone", icon: .Some(.Smartphone), is_icon_only: true }]
+    bloodyui.segmented(mut v, t, "size", "Size of the preview", sizes, if app.web.is_phone { 1 } else { 0 }, bloodyui.SegmentedOptions {}) { index => .Web(.ShowPhone(index == 1)) }
+    bloodyui.button(mut v, t, "browser", "Preview in browser", bloodyui.ButtonOptions { size: .Small, variant: .Outline, is_disabled: is_busy }, .Web(.OpenPreview))
+    bloodyui.button(mut v, t, "export", "Export", bloodyui.ButtonOptions { size: .Small, is_disabled: is_busy }, .Web(.Export))
+}

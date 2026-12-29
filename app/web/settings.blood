@@ -1,0 +1,220 @@
+/// How a web gallery looks and what it says, as templates keep it.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GalleryStyle {
+    /// Cells of one size.
+    Grid
+    /// Squares close to each other.
+    Square
+    /// Rows of one height, as wide as the page.
+    Track
+    /// Numbered cells with a page for each photo. Works without JavaScript.
+    Classic
+}
+
+pub const GALLERY_STYLES: [GalleryStyle; 4] = [.Grid, .Square, .Track, .Classic]
+
+pub fn GalleryStyle.title(s: GalleryStyle) -> str {
+    match s { .Grid => "Grid gallery", .Square => "Square gallery", .Track => "Track gallery", .Classic => "Classic gallery" }
+}
+
+/// Which of the two palettes visitors get.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GalleryTheme { Auto, Light, Dark }
+
+pub const GALLERY_THEMES: [GalleryTheme; 3] = [.Auto, .Light, .Dark]
+
+pub fn GalleryTheme.title(t: GalleryTheme) -> str { match t { .Auto => "Visitor's setting", .Light => "Light", .Dark => "Dark" } }
+
+/// The shape of the cells of a grid.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GalleryShape {
+    /// Shows all of each photo, in a square cell.
+    Original
+    Wide
+    Standard
+    Tall
+}
+
+pub const GALLERY_SHAPES: [GalleryShape; 4] = [.Original, .Wide, .Standard, .Tall]
+
+pub fn GalleryShape.title(s: GalleryShape) -> str { match s { .Original => "As shot", .Wide => "3:2", .Standard => "4:3", .Tall => "4:5" } }
+
+/// Width by height.
+pub fn GalleryShape.aspect(s: GalleryShape) -> f32 { match s { .Original => 1.0, .Wide => 1.5, .Standard => 4.0 / 3.0, .Tall => 0.8 } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GalleryPalette {
+    pub background: Ink = WHITE
+    pub text: Ink = Ink { r: 23, g: 23, b: 23 }
+    pub detail: Ink = Ink { r: 97, g: 97, b: 97 }
+    pub cells: Ink = Ink { r: 245, g: 245, b: 245 }
+    pub borders: Ink = Ink { r: 214, g: 214, b: 214 }
+    pub numbers: Ink = Ink { r: 97, g: 97, b: 97 }
+}
+
+pub const DARK_PALETTE: GalleryPalette = GalleryPalette {
+    background: Ink { r: 18, g: 18, b: 18 }, text: Ink { r: 237, g: 237, b: 237 }, detail: Ink { r: 163, g: 163, b: 163 }
+    cells: Ink { r: 32, g: 32, b: 32 }, borders: Ink { r: 58, g: 58, b: 58 }, numbers: Ink { r: 163, g: 163, b: 163 }
+}
+
+/// The colors of a palette that people choose.
+@derive(Copy, Eq, Show)
+pub enum GalleryInk { Background, Text, Detail, Cells, Borders, Numbers }
+
+pub const GALLERY_INKS: [GalleryInk; 6] = [.Background, .Text, .Detail, .Cells, .Borders, .Numbers]
+
+pub fn GalleryInk.title(i: GalleryInk) -> str {
+    match i { .Background => "Background", .Text => "Text", .Detail => "Detail text", .Cells => "Cells", .Borders => "Borders", .Numbers => "Numbers" }
+}
+
+pub fn GalleryPalette.ink(p: GalleryPalette, which: GalleryInk) -> Ink {
+    match which { .Background => p.background, .Text => p.text, .Detail => p.detail, .Cells => p.cells, .Borders => p.borders, .Numbers => p.numbers }
+}
+
+pub fn GalleryPalette.with_ink(p: GalleryPalette, which: GalleryInk, ink: Ink) -> GalleryPalette {
+    match which {
+        .Background => GalleryPalette { background: ink, ..p }
+        .Text => GalleryPalette { text: ink, ..p }
+        .Detail => GalleryPalette { detail: ink, ..p }
+        .Cells => GalleryPalette { cells: ink, ..p }
+        .Borders => GalleryPalette { borders: ink, ..p }
+        .Numbers => GalleryPalette { numbers: ink, ..p }
+    }
+}
+
+/// Lengths are in CSS pixels, which are points on the screen.
+@derive(Eq, Show, std.Json)
+pub struct GallerySettings {
+    pub style: GalleryStyle = .Grid
+
+    pub site_title: str = ""
+    pub title: str = "Gallery"
+    pub description: str = ""
+    pub contact: str = ""
+    /// A web or mail address for `contact`.
+    pub link: str = ""
+    /// The path of a picture above the titles, or empty.
+    pub logo: str = ""
+
+    pub theme: GalleryTheme = .Auto
+    pub light: GalleryPalette = GalleryPalette {}
+    pub dark: GalleryPalette = DARK_PALETTE
+
+    /// The most columns. Narrow windows get fewer.
+    pub columns: u64 = 4
+    pub rows: u64 = 4
+    pub row_height: f32 = 260.0
+    /// The smallest width of a cell, and its exact width in a classic gallery.
+    pub thumb_size: f32 = 160.0
+    pub gap: f32 = 12.0
+    pub shape: GalleryShape = .Original
+    /// The width of the border around each photo.
+    pub border: f32 = 0.0
+    pub has_shadow: bool = false
+    pub has_numbers: bool = false
+    /// Splits the gallery into pages. A classic one always has them.
+    pub has_pages: bool = false
+    pub per_page: u64 = 60
+
+    pub has_photo_title: bool = true
+    pub photo_title: str = "{title}"
+    pub has_photo_caption: bool = true
+    pub photo_caption: str = "{caption}"
+
+    /// The longer side of the large photos in pixels.
+    pub large_size: f32 = 2048.0
+    pub quality: u32 = 80
+    pub metadata: codec.MetadataChoice = .CopyrightAndContact
+    pub removes_location: bool = true
+    /// The name of a watermark, or empty for none.
+    pub watermark: str = ""
+    pub sharpening: engine.OutputSharpening = .Screen
+    pub sharpening_amount: engine.Amount = .Standard
+
+    pub uses: PhotoUse = .All
+    pub folder: str = "~/Pictures/Exports"
+    /// The name of the new folder, or empty to use the title.
+    pub folder_name: str = ""
+    pub opens: bool = true
+}
+
+pub fn gallery_templates() -> Vec<Saved<GallerySettings>> {
+    [
+        Saved { name: "Grid gallery", settings: GallerySettings {} }
+        Saved { name: "Square gallery", settings: GallerySettings { style: .Square, columns: 5, thumb_size: 150.0, gap: 4.0 } }
+        Saved { name: "Track gallery", settings: GallerySettings { style: .Track, gap: 6.0 } }
+        Saved { name: "Classic gallery", settings: GallerySettings { style: .Classic, thumb_size: 220.0, has_numbers: true, border: 1.0 } }
+    ]
+}
+
+/// `settings` of a template with what belongs to this gallery and not to its look.
+pub fn GallerySettings.keeping(settings: GallerySettings, now: GallerySettings) -> GallerySettings {
+    GallerySettings {
+        site_title: now.site_title.clone(), title: now.title.clone(), description: now.description.clone(), contact: now.contact.clone()
+        link: now.link.clone(), logo: now.logo.clone(), uses: now.uses, folder: now.folder.clone(), folder_name: now.folder_name.clone(), opens: now.opens
+        ..settings.clone()
+    }
+}
+
+/// How many photos a page has, or 0 for all of them.
+pub fn GallerySettings.page_size(s: GallerySettings) -> u64 {
+    if s.style == .Classic { return std.num.max(s.columns * s.rows, 1) }
+    if s.has_pages { std.num.max(s.per_page, 1) } else { 0 }
+}
+
+pub fn GallerySettings.page_count(s: GallerySettings, photos: u64) -> u64 {
+    let size = s.page_size()
+    if size == 0 || photos == 0 { 1 } else { (photos + size - 1) / size }
+}
+
+/// The first photo of a page, and the one after its last.
+pub fn GallerySettings.page_range(s: GallerySettings, page: u64, photos: u64) -> (u64, u64) {
+    let size = s.page_size()
+    if size == 0 { return (0, photos) }
+    (std.num.min(page * size, photos), std.num.min((page + 1) * size, photos))
+}
+
+/// Whether cells crop photos to their shape.
+pub fn GallerySettings.covers(s: GallerySettings) -> bool { s.style == .Square || s.style == .Grid && s.shape != .Original }
+
+/// The palette for a visitor who prefers dark pages or not.
+pub fn GallerySettings.palette(s: GallerySettings, prefers_dark: bool) -> GalleryPalette {
+    match s.theme { .Light => s.light, .Dark => s.dark, .Auto => if prefers_dark { s.dark } else { s.light } }
+}
+
+/// The longer side of the thumbnails in pixels: enough for sharp screens, where a cell is largest.
+pub fn GallerySettings.thumb_pixels(s: GallerySettings) -> f32 {
+    let widest = match s.style {
+        .Classic => s.thumb_size
+        .Track => s.row_height * 1.5 * 1.3
+        .Grid | .Square => (MAX_GALLERY_WIDTH - (s.columns - 1).to_f32() * s.gap) / s.columns.to_f32()
+    }
+    // A photo that covers its cell is larger than it.
+    let longest = if s.covers() { widest * 1.5 } else { widest }
+    std.num.min(std.num.clamp(std.f32.round(longest * 2.0), 480.0, 1600.0), s.large_size)
+}
+
+/// A link for what someone typed as an address, or `None` if it isn't a web or mail address.
+pub fn gallery_link(typed: str) -> Option<str> {
+    let address = typed.trim()
+    if address.is_empty() || address.contains(" ") { return .None }
+    let lower = std.text.lower(address)
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") { return .Some(address) }
+    if address.contains("@") && !address.contains("/") && !address.contains(":") { return .Some("mailto:$address") }
+    if address.contains(":") && !address.contains("/") || address.contains("://") || lower.starts_with("javascript:") || lower.starts_with("data:") { return .None }
+    if address.contains(".") { .Some("https://$address") } else { .None }
+}
+
+/// `text` as a part of a web address: lowercase letters, digits and dashes.
+pub fn url_name(text: str, otherwise: str) -> str {
+    let name: str = ""
+    let bytes: [u8] = std.text.lower(text)
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte >= 'a' && byte <= 'z' || byte >= '0' && byte <= '9' || byte == '_' { name.push_byte(byte) } else if !name.is_empty() && !name.ends_with("-") { name.push("-") }
+    }
+    while name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() { otherwise.clone() } else { name }
+}
