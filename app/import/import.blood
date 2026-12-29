@@ -163,7 +163,10 @@ priv fn App.start_import(mut app: App, jobs: Jobs) needs { std.sys.Clock, std.sy
     for preset in app.catalog.presets {
         if options.preset != 0 && preset.id == options.preset { settings = .Some(preset.settings.clone()); parts = preset.parts }
     }
+    let metadata: Vec<catalog.MetadataChange> = []
+    for preset in app.library.prefs.metadata_presets { if !options.metadata_preset.is_empty() && preset.name == options.metadata_preset { metadata = preset.changes.clone() } }
     let job = ImportJob {
+        metadata: move metadata
         source: if app.import.sources.is_empty() { "" } else { app.import.sources[0].clone() }
         files: app.import.chosen(), options: move options, settings: move settings, parts
     }

@@ -28,6 +28,7 @@ pub struct LibraryPrefs {
     pub first_info: Vec<Fact> = [.FileName, .Captured, .Dimensions]
     pub second_info: Vec<Fact> = [.FileName, .Exposure, .Iso, .FocalLength, .Camera, .Lens]
     pub recent_keywords: Vec<str> = []
+    pub metadata_presets: Vec<MetadataPreset> = []
     pub keyword_sets: Vec<KeywordSet> = default_keyword_sets()
     /// The open keyword set. 0 has the recent keywords.
     pub keyword_set: u64 = 0
@@ -60,6 +61,8 @@ pub struct LibraryState {
     pub menu: FilterMenu = .None
     /// The values and counts of each column of the filter bar.
     pub facet_values: Vec<Vec<(str, u64)>> = []
+    pub dialog: LibraryDialog = .None
+    pub form: LibraryForm = LibraryForm {}
     pub popup: bloodyui.MenuState = bloodyui.MenuState {}
     pub popup_kind: LibraryPopup = .Sort
     /// Where the trees are in the window, for keyboard focus. Drawing them writes it.
@@ -107,6 +110,7 @@ pub enum LibraryMsg {
     FlagPhoto { photo: u64, flag: catalog.Flag }
     Loupe(LoupeMsg)
     Quick(QuickMsg)
+    Dialog(DialogMsg)
     KeywordList(KeywordListMsg)
     Sources(SourceMsg)
     SlideCell(bloodyui.SliderRowEvent)
@@ -167,6 +171,7 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .Grid(event) => app.update_grid(event, mut cmds)?
         .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
         .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
+        .Dialog(msg) => app.update_dialog(move msg, mut cmds, jobs)?
         .Quick(msg) => app.update_quick(msg)?
         .KeywordList(msg) => app.update_keyword_list(move msg, mut cmds)?
         .Loupe(msg) => app.update_loupe(msg)?
@@ -319,14 +324,17 @@ pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    library_section(app, mut v, t, "histogram", "Histogram", { mut v => library_histogram(app, mut v, t) })
-    library_section(app, mut v, t, "quick develop", "Quick develop", { mut v => quick_develop_panel(app, mut v, t) })
-    library_section(app, mut v, t, "keywording", "Keywording", { mut v => keyword_panel(app, mut v, t) })
+    let has_photo = app.browse.active != 0
+    if has_photo {
+        library_section(app, mut v, t, "histogram", "Histogram", { mut v => library_histogram(app, mut v, t) })
+        library_section(app, mut v, t, "quick develop", "Quick develop", { mut v => quick_develop_panel(app, mut v, t) })
+        library_section(app, mut v, t, "keywording", "Keywording", { mut v => keyword_panel(app, mut v, t) })
+    }
     let is_open = app.shows_section("keyword list")
     section_with(mut v, t, "keyword list", "Keyword list", is_open, .Library(.ToggleSection("keyword list")), SectionActions {}, { mut v =>
         bloodyui.icon_button(mut v, t, "new", "New keyword", .Plus, bloodyui.ButtonOptions { variant: .Ghost, size: .Small }, .Library(.KeywordList(.New { parent: 0 })))
     }) { mut v => keyword_list_panel(app, mut v, t) }
-    library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
+    if has_photo { library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) }) }
 }
 
 fn App.shows_section(app: App, name: str) -> bool { app.library.prefs.closed_sections.find_index({ other => other == name }) is .None }

@@ -2,7 +2,13 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum LibraryPopup { Sort, Photo, Folder, Collection, Keyword, Preset, White }
+pub enum LibraryPopup {
+    Sort, Photo, Folder, Collection, Keyword, Preset, White, MetadataPreset, NameToken
+    /// These are for a rule of a smart collection.
+    RuleField { row: u64 }
+    RuleOp { row: u64 }
+    RuleValue { row: u64 }
+}
 
 /// The menu that is open, or was last. Draw it last in the window.
 pub fn library_menu(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
@@ -22,6 +28,11 @@ pub fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         .Keyword => keyword_menu_items(app)
         .Preset => preset_menu_items(app)
         .White => white_menu_items(app)
+        .MetadataPreset => metadata_preset_items(app)
+        .NameToken => name_token_items()
+        .RuleField { row } => rule_field_items(app, row)
+        .RuleOp { row } => rule_op_items(app, row)
+        .RuleValue { row } => rule_value_items(app, row)
     }
 }
 
@@ -90,7 +101,11 @@ priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     items.push(menu_choice("Reset settings", .ResetSettings, false))
     items.push(menu_break())
     items.push(menu_choice("Show in file manager", .Library(.Reveal(photo)), false))
+    items.push(menu_choice("Rename…", .Library(.Dialog(.Open(.Rename))), false))
+    items.push(menu_choice("Change capture time…", .Library(.Dialog(.Open(.CaptureTime))), false))
     items.push(menu_choice("Export…", .Export(.Open), false))
+    items.push(menu_break())
+    items.push(menu_choice("Delete…", .Library(.Dialog(.Open(.Delete))), false))
     items
 }
 
@@ -110,12 +125,14 @@ priv fn collection_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     let items: Vec<bloodyui.MenuItem<Msg>> = []
     if one.kind == .Set {
         items.push(menu_choice("New collection", .Library(.Sources(.NewCollection(.Manual))), false))
+        items.push(menu_choice("New smart collection…", .Library(.Dialog(.Open(.Smart { id: 0 }))), false))
         items.push(menu_choice("New collection set", .Library(.Sources(.NewCollection(.Set))), false))
         items.push(menu_break())
     }
     if one.kind == .Manual {
         items.push(bloodyui.MenuItem { label: "Set as target collection", msg: .Some(.Library(.Sources(.MakeTarget))), is_checked: app.library.prefs.target == one.id })
     }
+    if one.kind == .Smart { items.push(menu_choice("Edit rules…", .Library(.Dialog(.Open(.Smart { id: one.id }))), false)) }
     items.push(menu_choice("Rename", .Library(.Sources(.RenameOpen)), false))
     if one.kind != .Set { items.push(menu_choice("Duplicate", .Library(.Sources(.DuplicateCollection)), false)) }
     items.push(menu_break())

@@ -59,13 +59,18 @@ pub fn library_actions(app: App) -> Vec<Action> {
         Action { label: "Show photos in subfolders", msg: .Library(.Sources(.ToggleSubfolders)), is_checked: app.library.prefs.shows_subfolders }
         Action { label: "Synchronize folder", msg: .Library(.Sources(.SyncFolder)), is_disabled: !is_folder, starts_group: true }
         Action { label: "Remove folder from catalog", msg: .Library(.Sources(.RemoveFolder)), is_disabled: !is_folder }
-        Action { label: "Duplicate collection", msg: .Library(.Sources(.DuplicateCollection)), is_disabled: open is .None, starts_group: true }
+        Action { label: "New smart collection…", msg: .Library(.Dialog(.Open(.Smart { id: 0 }))), starts_group: true }
+        Action { label: "Duplicate collection", msg: .Library(.Sources(.DuplicateCollection)), is_disabled: open is .None }
         Action { label: "Set as target collection", msg: .Library(.Sources(.MakeTarget)), is_disabled: !is_manual, is_checked: is_target }
         Action { label: "Delete collection", msg: .Library(.Sources(.DeleteCollection)), is_disabled: open is .None }
         Action { label: "Group into stack", msg: .Library(.Stack), keys: letter('g', CTRL), is_disabled: !has_several, starts_group: true }
         Action { label: "Unstack", msg: .Library(.Unstack), keys: letter('g', CTRL_SHIFT), is_disabled: !has_photo }
         Action { label: "Move to top of stack", msg: .Library(.StackOnTop(app.browse.active)), keys: letter('S', SHIFT), is_disabled: !has_photo }
         Action { label: "Collapse stacks", msg: .Library(.ToggleStacks), keys: letter('s', PLAIN), is_checked: app.browse.collapses_stacks }
+        Action { label: "Rename photos…", msg: .Library(.Dialog(.Open(.Rename))), keys: .Some(Keys { key: .F { n: 2 } }), is_disabled: !has_photo, starts_group: true }
+        Action { label: "Change capture time…", msg: .Library(.Dialog(.Open(.CaptureTime))), is_disabled: !has_photo }
+        Action { label: "Find duplicates", msg: .Library(.Dialog(.FindDuplicates)) }
+        Action { label: "Delete photos…", msg: .Library(.Dialog(.Open(.Delete))), keys: .Some(Keys { key: .Delete }), is_disabled: !has_photo }
         Action { label: "Show in file manager", msg: .Library(.Reveal(app.browse.active)), keys: letter('r', CTRL), is_disabled: !has_photo, starts_group: true }
     ]
     for action in loupe_actions(app) { actions.push(action.clone()) }

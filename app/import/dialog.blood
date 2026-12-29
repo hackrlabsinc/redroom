@@ -2,7 +2,7 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum ImportMenu { None, Layout, Preset, Collection }
+pub enum ImportMenu { None, Layout, Preset, Metadata, Collection }
 
 priv const IMPORT_PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
 priv const IMPORT_TOP: bloodyui.Class = bloodyui.css("w-full h-12 px-4 gap-3 items-center bg-sidebar")
@@ -192,6 +192,7 @@ priv fn draw_options(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.
     v.col("apply", group) { mut v =>
         bloodyui.text(mut v, t, "title", "Apply during import", GROUP_TITLE)
         draw_preset(app, mut v, t)
+        draw_metadata_choice(app, mut v, t)
         draw_option(mut v, t, "keywords", "Keywords", o.keywords, "", { text => options_with(o, { mut n => n.keywords = text.clone() }) })
         draw_collection(app, mut v, t)
     }
@@ -229,6 +230,21 @@ priv fn draw_preset(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
     bloodyui.select(mut v, t, "preset", "Develop preset", titles, active, app.import.menu == .Preset, .Import(.OpenMenu(.Preset))) { index =>
         options_with(o, { mut n => n.preset = if index == 0 { 0 } else { app.catalog.presets[index - 1].id } })
+    }
+}
+
+priv fn draw_metadata_choice(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let presets = app.library.prefs.metadata_presets
+    if presets.is_empty() { return }
+    let o = app.import.options
+    let titles: Vec<str> = ["No metadata preset"]
+    let active: u64 = 0
+    for i in 0..presets.len() {
+        titles.push(presets[i].name.clone())
+        if presets[i].name == o.metadata_preset { active = i + 1 }
+    }
+    bloodyui.select(mut v, t, "metadata", "Metadata preset", titles, active, app.import.menu == .Metadata, .Import(.OpenMenu(.Metadata))) { index =>
+        options_with(o, { mut n => n.metadata_preset = if index == 0 { "" } else { titles[index].clone() } })
     }
 }
 
