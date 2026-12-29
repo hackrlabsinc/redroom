@@ -1,0 +1,111 @@
+/// Which photos the window shows, and which are selected.
+namespace redroom
+
+pub struct Browse {
+    pub source: catalog.Source = .All
+    pub filter: catalog.Filter = catalog.Filter {}
+    pub is_filtering: bool = true
+    pub sort: catalog.Sort = catalog.Sort {}
+    pub collapses_stacks: bool = true
+    /// The photos in the grid and the filmstrip, in order.
+    pub photos: Vec<u64> = []
+    /// Always has `active`, unless there are no photos.
+    pub selected: Set<u64> = Set.new()
+    /// The photo that panels and the large views show, or 0.
+    pub active: u64 = 0
+    /// Where a range of a Shift-click starts.
+    pub anchor: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectHow {
+    Only
+    /// Adds the photo, or takes it out.
+    Toggle
+    /// Everything between the last one and this one.
+    Range
+    /// Keeps the selection, and shows another photo of it.
+    Activate
+}
+
+pub fn Browse.index_of(b: Browse, photo: u64) -> Option<u64> {
+    for i in 0..b.photos.len() { if b.photos[i] == photo { return .Some(i) } }
+    .None
+}
+
+/// The selected photos in the order of the grid.
+pub fn Browse.selection(b: Browse) -> Vec<u64> { [photo for photo in b.photos if b.selected.contains(photo)] }
+
+pub fn Browse.select(mut b: Browse, photo: u64, how: SelectHow) {
+    match how {
+        .Only => { b.selected = Set.new(); let _ = b.selected.insert(photo); b.active = photo; b.anchor = photo }
+        .Activate => {
+            if !b.selected.contains(photo) { b.selected = Set.new(); let _ = b.selected.insert(photo) }
+            b.active = photo
+        }
+        .Toggle => {
+            b.anchor = photo
+            if !b.selected.contains(photo) {
+                let _ = b.selected.insert(photo)
+                b.active = photo
+                return
+            }
+            if b.selected.len() == 1 { return }
+            let _ = b.selected.remove(photo)
+            if b.active == photo { b.active = first_of(b.selection()) }
+        }
+        .Range => {
+            let to = b.index_of(photo) ?? return
+            let from = b.index_of(b.anchor) ?? to
+            b.selected = Set.new()
+            for i in std.num.min(from, to)..=std.num.max(from, to) { let _ = b.selected.insert(b.photos[i]) }
+            b.active = photo
+        }
+    }
+}
+
+pub fn Browse.select_all(mut b: Browse) {
+    for photo in b.photos { let _ = b.selected.insert(photo) }
+    if b.active == 0 { b.active = first_of(b.photos) }
+}
+
+/// Leaves only the active photo selected.
+pub fn Browse.select_none(mut b: Browse) {
+    b.selected = Set.new()
+    if b.active != 0 { let _ = b.selected.insert(b.active) }
+}
+
+pub fn Browse.invert(mut b: Browse) {
+    let others: Vec<u64> = [photo for photo in b.photos if !b.selected.contains(photo)]
+    if others.is_empty() { return }
+    b.selected = Set.new()
+    for photo in others { let _ = b.selected.insert(photo) }
+    b.active = others[0]
+}
+
+/// Moves `offset` photos from the active one. It stops at either end.
+pub fn Browse.step(mut b: Browse, offset: i64, extends: bool) {
+    if b.photos.is_empty() { return }
+    let at = b.index_of(b.active) ?? 0
+    let to = std.num.clamp(at.to_i64() + offset, 0, b.photos.len().to_i64() - 1).to_u64()
+    let photo = b.photos[to]
+    if extends { b.select(photo, .Range) } else if b.selected.len() > 1 && b.selected.contains(photo) { b.select(photo, .Activate) } else { b.select(photo, .Only) }
+}
+
+/// Lists the photos again after the source, the filter or the catalog changed. The active photo
+/// stays, or else the one that takes its place.
+pub fn Browse.refresh(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock } {
+    let was_at = b.index_of(b.active) ?? 0
+    let everything = catalog.Filter {}
+    b.photos = if b.is_filtering { c.find(b.source, b.filter, b.sort, b.collapses_stacks) } else { c.find(b.source, everything, b.sort, b.collapses_stacks) }
+    let shown: Set<u64> = Set.new()
+    for photo in b.photos { let _ = shown.insert(photo) }
+    let kept: Set<u64> = Set.new()
+    for photo in b.selected.items_view() { if shown.contains(photo) { let _ = kept.insert(photo) } }
+    b.selected = move kept
+    if b.photos.is_empty() { b.active = 0; return }
+    if !shown.contains(b.active) { b.active = b.photos[std.num.min(was_at, b.photos.len() - 1)] }
+    let _ = b.selected.insert(b.active)
+}
+
+priv fn first_of(photos: [u64]) -> u64 { if photos.len() == 0 { 0 } else { photos[0] } }

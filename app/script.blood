@@ -1,0 +1,116 @@
+/// Drives the window without showing it, for tests and pictures of the app.
+///
+/// A script has one step per line:
+/// - `click KEYS` and `double KEYS` click the middle of a node, from its keys: `root/top/develop`
+/// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
+/// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
+/// - `type TEXT` types into the focused field
+/// - `wait` lets the background tasks finish, and `wait MS` waits that long
+/// - `shot PATH` saves a PNG, at two pixels per point
+/// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
+namespace redroom
+
+fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, path: str) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost
+} {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return } }
+    let turns = bloodyui.Loop.new()
+    settle(mut turns, mut window, mut scene, mut app, jobs, 400)
+    for line in text.lines() {
+        let words = line.trim().split(" ")
+        let rest: str = if words.len() > 1 { std.text.join(words.slice(1, words.len()), " ") } else { "" }
+        match words[0] {
+            "" | "#" => continue
+            "wait" => settle(mut turns, mut window, mut scene, mut app, jobs, if rest.is_empty() { 1500 } else { std.num.parse_u64(rest) ?? 0 })
+            "shot" => if !window.screenshot(rest) { std.sys.Stdio.eprintln("Can't save $rest") }
+            "nodes" => print_nodes(scene, rest)
+            _ => if !act(mut scene, mut app, jobs, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
+        }
+        settle(mut turns, mut window, mut scene, mut app, jobs, 60)
+    }
+}
+
+/// Draws frames for `ms` milliseconds.
+priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, ms: u64) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost
+} {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        if before_frame(mut app, mut window, jobs) { scene.invalidate() }
+        send(mut scene, mut app, jobs, .Tick { now_ns: std.perf.now_ns() })
+        turns.draw_frame(mut window, mut scene, app, draw)
+        if std.perf.now_ns() >= end { return }
+        try { std.tasks.sleep(std.time.millis(8))? } catch { _ => return }
+    }
+}
+
+priv fn send(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, move input: ui.Input) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    pass_on(mut scene, mut app, input, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) })
+}
+
+priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mut App, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg>) {
+    scene.input_with(mut app, input, draw, on)
+}
+
+/// Does one step, and returns whether it could.
+priv fn act(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], rest: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match words[0] {
+        "click" | "double" => {
+            let .Some((x, y)) = middle_of(scene, rest) else { return false }
+            let times: u64 = if words[0] == "double" { 2 } else { 1 }
+            send(mut scene, mut app, jobs, .Move { x, y })
+            for _ in 0..times {
+                send(mut scene, mut app, jobs, .Down { x, y })
+                send(mut scene, mut app, jobs, .Up { x, y })
+            }
+        }
+        "down" | "move" | "up" => {
+            if words.len() != 3 { return false }
+            let x = (std.num.parse_f64(words[1]) ?? return false).to_f32()
+            let y = (std.num.parse_f64(words[2]) ?? return false).to_f32()
+            send(mut scene, mut app, jobs, match words[0] { "down" => .Down { x, y }, "up" => .Up { x, y }, _ => .Move { x, y } })
+        }
+        "type" => send(mut scene, mut app, jobs, .Commit { text: rest.clone() })
+        "key" => {
+            let .Some((key, mods)) = parse_key(rest) else { return false }
+            send(mut scene, mut app, jobs, .Key { key, mods })
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn middle_of(scene: ui.Scene<Msg>, path: str) -> Option<(f32, f32)> {
+    let keys = path.split("/")
+    let id = ui.key(keys[0])
+    for i in 1..keys.len() { id = id.child(keys[i]) }
+    let rect = scene.rect_of(id)?
+    .Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5))
+}
+
+/// Reads a key such as `Right`, `g` or `ctrl+shift+z`.
+fn parse_key(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let parts = name.split("+")
+    for i in 0..parts.len() - 1 {
+        match parts[i] { "ctrl" => mods.cmd = true, "shift" => mods.shift = true, "alt" => mods.opt = true, _ => return .None }
+    }
+    let last = parts[parts.len() - 1]
+    let key: ui.KeyIn = match last {
+        "Left" => .Left, "Right" => .Right, "Up" => .Up, "Down" => .Down, "Enter" => .Enter, "Escape" => .Escape, "Tab" => .Tab
+        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End
+        _ => if last.len() == 1 { .Char { ch: last.byte(0).to_u32() } } else { return .None }
+    }
+    .Some((key, mods))
+}
+
+priv fn print_nodes(scene: ui.Scene<Msg>, wanted: str) needs { std.sys.Stdio } {
+    let decl = scene.slab.v.decl
+    for i in 0..decl.id.len() {
+        let .Some(node) = scene.a11y.node(decl.id[i]) else { continue }
+        let .Some(rect) = scene.rect_of(decl.id[i]) else { continue }
+        let label = "${node.label}"
+        if !wanted.is_empty() && !std.text.lower(label).contains(std.text.lower(wanted)) { continue }
+        std.sys.Stdio.eprintln("${node.role} \"$label\" at ${rect.x.to_i64()} ${rect.y.to_i64()} ${rect.w.to_i64()} ${rect.h.to_i64()}")
+    }
+}

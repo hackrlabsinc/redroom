@@ -1,54 +1,83 @@
+/// Opens the window, with the background tasks around it.
 namespace redroom
 
-pub enum Msg { Press }
-pub struct State { pub presses: u64 = 0, pub image: ui.ImageId = ui.ImageId.none(), pub note: str = "" }
+priv const WIDTH: f32 = 1480.0
+priv const HEIGHT: f32 = 940.0
 
-const APP: bloodyui.Class = bloodyui.css("w-full h-full bg-background p-4 gap-4")
-
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = bloodyui.Theme.dark()
-    let app = APP.frame(mut v, t)
-    v.col("root", app) { mut v =>
-        bloodyui.button(mut v, t, "press", "Pressed ${s.presses} ${s.note}", bloodyui.ButtonOptions {}, .Press)
-        v.image("photo", ui.Size { w: 600.0, h: 400.0 }, s.image)
-    }
+/// What the command line asks for.
+pub struct Options {
+    /// The catalog to open, or empty for the one that was open last.
+    pub catalog: str = ""
+    /// Draws without a window, does what `script` says, and saves pictures of it. For tests.
+    pub script: str = ""
+    pub width: f32 = WIDTH
+    pub height: f32 = HEIGHT
 }
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<u64>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
-    match move msg { .Press => { s.presses += 1; s.note = if (std.sys.Fs.exists("/etc") ?? false) { "yes" } else { "no" }; let _ = jobs.try_send(s.presses) } }
-    move cmds
+pub fn Options.from_args(args: [str]) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { return .None }
+        let value = args[i + 1]
+        match args[i] {
+            "--catalog" => o.catalog = value.clone()
+            "--script" => o.script = value.clone()
+            _ => return .None
+        }
+        i += 2
+    }
+    .Some(move o)
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, codec.Native } {
-        let window = ui.Window.open(900.0, 600.0, "Redroom", .Dark, ui.SurfaceMode.Standard {})
-        if !window.is_open() { return 2 }
-        defer window.close()
-        let jobs: std.sync.Channel<u64> = std.sync.Channel.new(0)
-        let results: std.sync.Channel<engine.Rendered> = std.sync.Channel.new(0)
-        let state = State {}
-        let scene = ui.Scene.new<Msg>(900.0, 600.0)
-        scope {
-            let worker = fork {
-                let photo = engine.Photo { width: 300, height: 200, pixels: Vec.filled(300 * 200 * 3, 0.2) }
-                let developer = engine.Developer.new(engine.Source { photo: move photo })
-                loop {
-                    let _job = try { jobs.recv()? } catch { _ => break }
-                    let _ = results.try_send(developer.render(engine.Settings.initial(true), engine.RenderOptions { width: 1200, height: 800 }))
-                }
-            }
-            bloodyui.run_with(mut window, mut scene, mut state, draw, { mut s, move msg, move cmds => on(mut s, move msg, move cmds, jobs) }) { mut s, mut w =>
-                if results.try_recv() is .Ok(frame) {
-                    s.image = w.replace_image(s.image, frame.pixels.view_of(), frame.width, frame.height)
-                    return true
-                }
-                false
-            }
-            std.sync.Channel.close(jobs)
-            worker.join_ok()
+        let .Some(options) = Options.from_args(std.os.args()) else {
+            std.sys.Stdio.eprintln("Usage: redroom [--catalog FILE]")
+            return 2
         }
-        std.sync.Channel.release(move jobs)
-        std.sync.Channel.release(move results)
-        0
+        try { run(options)? } catch { e => { std.sys.Stdio.eprintln(e.message()); 1 } }
     }
+}
+
+fn run(options: Options) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, codec.Native
+} fails { catalog.Error } {
+    let path = if options.catalog.is_empty() { default_catalog() } else { options.catalog.clone() }
+    let open = catalog.Catalog.open(path)?
+    let app = App { catalog: move open, thumbs: Thumbs { cache: "$path.previews" } }
+    app.refresh()
+    let mode = if options.script.is_empty() { ui.SurfaceMode.Standard {} } else { ui.SurfaceMode.Headless }
+    let window = ui.Window.open(options.width, options.height, "Redroom", .Dark, mode)
+    if !window.is_open() { return 2 }
+    defer window.close()
+    let scene = ui.Scene.new<Msg>(options.width, options.height)
+    let jobs = Jobs.new()
+    scope {
+        let develop = fork { run_develop(jobs) }
+        let tasks = fork { run_tasks(jobs) }
+        let thumbs = fork { run_thumbs(jobs) }
+        let more_thumbs = fork { run_thumbs(jobs) }
+        let even_more_thumbs = fork { run_thumbs(jobs) }
+        if options.script.is_empty() {
+            bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) }) { mut app, mut window =>
+                before_frame(mut app, mut window, jobs)
+            }
+        } else { run_script(mut window, mut scene, mut app, jobs, options.script) }
+        Jobs.close(jobs)
+        develop.join_ok()
+        tasks.join_ok()
+        thumbs.join_ok()
+        more_thumbs.join_ok()
+        even_more_thumbs.join_ok()
+    }
+    Jobs.release(move jobs)
+    app.catalog.close()
+    0
+}
+
+/// `Pictures/Redroom/Redroom.catalog` in the home folder.
+priv fn default_catalog() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+    "$home/Pictures/Redroom/Redroom.catalog"
 }

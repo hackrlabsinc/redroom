@@ -1,0 +1,91 @@
+/// The small pictures that the window has uploaded.
+namespace redroom
+
+/// The window holds 256 images, and the large views, avatars and brushes need some of them.
+priv const MAX_THUMBS: u64 = 220
+/// Few enough that the photos in view come first after a quick scroll.
+priv const MAX_WAITING: u64 = 24
+pub const THUMB_SIDE: u64 = 512
+
+pub struct Thumb {
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub width: u64 = 0
+    pub height: u64 = 0
+    revision: u64 = 0
+    used: u64 = 0
+    is_waiting: bool = false
+    has_failed: bool = false
+}
+
+pub struct Thumbs {
+    pub cache: str
+    by_photo: Map<u64, Thumb> = Map.new()
+    /// The photos that views showed since the last request.
+    wanted: Vec<u64> = []
+    waiting: u64 = 0
+    turn: u64 = 0
+}
+
+pub fn Thumbs.get(t: Thumbs, photo: u64) -> Option<view Thumb> { t.by_photo.get_view(photo) }
+
+/// Asks for the pictures of `photos`, which are the ones in view.
+pub fn Thumbs.want(mut t: Thumbs, photos: [u64]) {
+    t.wanted.clear()
+    for photo in photos { t.wanted.push(photo) }
+}
+
+/// Sends jobs for the photos in view that have no current picture.
+pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
+    t.turn += 1
+    for i in 0..t.wanted.len() {
+        let id = t.wanted[i]
+        let .Some(photo) = c.photo(id) else { continue }
+        if t.is_current(id, photo.revision) { continue }
+        if t.waiting >= MAX_WAITING { return }
+        let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some(try { c.settings(id)? } catch { _ => engine.Settings {} }) } else { .None }
+        let job = ThumbJob { photo: id, revision: photo.revision, path: c.photo_path(id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
+        if jobs.thumbs.try_send(move job) is .Err(_) { return }
+        t.waiting += 1
+        let turn = t.turn
+        let _ = t.by_photo.update_or_insert(id, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
+    }
+}
+
+/// Whether the picture of a photo is current or on its way. Marks it as in use.
+priv fn Thumbs.is_current(mut t: Thumbs, photo: u64, revision: u64) -> bool {
+    let turn = t.turn
+    let is_current = false
+    let _ = t.by_photo.modify(photo) { mut thumb =>
+        thumb.used = turn
+        is_current = thumb.is_waiting || thumb.revision == revision && (thumb.has_failed || !thumb.image.is_none())
+    }
+    is_current
+}
+
+/// Uploads a picture that a task made.
+pub fn Thumbs.receive(mut t: Thumbs, mut window: ui.Window, photo: u64, revision: u64, width: u64, height: u64, pixels: [u8]) needs { ui.WindowHost } {
+    if t.waiting > 0 { t.waiting -= 1 }
+    let old = if t.by_photo.get_view(photo) is .Some(thumb) { thumb.image } else { ui.ImageId.none() }
+    if pixels.len() == 0 {
+        let _ = t.by_photo.modify(photo) { mut thumb => thumb.is_waiting = false; thumb.has_failed = true; thumb.revision = revision }
+        return
+    }
+    if old.is_none() { t.make_room(mut window) }
+    let image = window.replace_image(old, pixels, width, height)
+    t.by_photo.insert(photo, Thumb { image, width, height, revision, used: t.turn })
+}
+
+/// Releases the picture that was in view the longest ago, once there are too many.
+priv fn Thumbs.make_room(mut t: Thumbs, mut window: ui.Window) needs { ui.WindowHost } {
+    let count: u64 = 0
+    let oldest: u64 = 0
+    let oldest_turn = std.u64.MAX
+    for i in 0..t.by_photo.len() {
+        let thumb = t.by_photo.values_view()[i]
+        if thumb.image.is_none() { continue }
+        count += 1
+        if thumb.used < oldest_turn { oldest_turn = thumb.used; oldest = t.by_photo.keys_view()[i] }
+    }
+    if count < MAX_THUMBS { return }
+    if t.by_photo.remove(oldest) is .Some(thumb) { window.release_image(thumb.image) }
+}

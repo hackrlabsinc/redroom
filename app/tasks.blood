@@ -1,0 +1,22 @@
+/// Long work with progress, one at a time: importing, exporting and merging.
+namespace redroom
+
+pub enum TaskJob {
+    Nothing
+}
+
+pub enum TaskEvent {
+    Started { title: str }
+    /// From 0 to 1.
+    Progress { share: f32, note: str }
+    Finished { note: str }
+    Failed { why: str }
+}
+
+pub fn run_tasks(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        jobs.is_cancelled.store(false, .Release)
+        match move job { .Nothing => () }
+    }
+}

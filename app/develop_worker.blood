@@ -1,0 +1,89 @@
+/// The task that opens and renders the photo on the screen.
+namespace redroom
+
+/// Opened photos to keep, so that going back to one is instant.
+priv const OPEN_PHOTOS: u64 = 3
+
+/// The longest side to open a photo with at first. Opening all of it takes longer, and only
+/// zooming in needs that.
+priv const PREVIEW_SIDE: u64 = 2560
+
+priv struct Opened {
+    photo: u64
+    developer: engine.Developer
+    is_full: bool
+}
+
+/// Renders until the channel closes.
+pub fn run_develop(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let open: Vec<Opened> = []
+    loop {
+        let first = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let waiting: Vec<DevelopJob> = [move first]
+        while jobs.develop.try_recv() is .Ok(next) { add_job(mut waiting, move next) }
+        for job in move waiting {
+            // A job that arrived meanwhile may replace this one, but only one that also renders.
+            run_job(mut open, move job, jobs)
+        }
+    }
+}
+
+/// Adds `next`, in place of an older render for the same slot.
+fn add_job(mut waiting: Vec<DevelopJob>, move next: DevelopJob) {
+    if next is .Render(new) {
+        let slot = new.slot
+        waiting.retain { job => if job is .Render(old) { old.slot != slot } else { true } }
+    }
+    waiting.push(move next)
+}
+
+priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    match move job {
+        .Forget(photo) => open.retain { opened => opened.photo != photo }
+        .Render(render) => {
+            let longest = std.num.max(render.options.width, render.options.height)
+            let needs_full = longest > PREVIEW_SIDE
+            if !open_photo(mut open, render.photo, render.path, needs_full, jobs) { return }
+            let last = open.len() - 1
+            let picture = open[last].developer.render(render.settings, render.options)
+            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture })
+        }
+        .Ask { photo, path, settings, question } => {
+            if !open_photo(mut open, photo, path, false, jobs) { return }
+            let last = open.len() - 1
+            let answer = find_answer(mut open[last].developer, settings, question)
+            let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
+        }
+    }
+}
+
+priv fn find_answer(mut developer: engine.Developer, settings: engine.Settings, question: Question) -> Answer needs { std.tasks.Tasks } {
+    match question {
+        .AutoTone => .Settings(developer.auto_tone(settings))
+        .AutoWhite => .White(developer.auto_white(settings))
+        .WhiteAt { x, y } => .White(developer.white_at(settings, x, y))
+        .ColorAt { x, y, purpose } => .Color { sample: developer.color_at(settings, x, y), purpose }
+        .SpotSource(index) => .Spot { index, spot: developer.find_source(settings, settings.spots[index]) }
+    }
+}
+
+/// Moves `photo` to the end of `open`, opening it first if needed. Returns whether it is there.
+priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: bool, jobs: Jobs) -> bool needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    for i in 0..open.len() {
+        if open[i].photo != photo { continue }
+        if open[i].is_full || !needs_full {
+            let found = open.remove(i) ?? { return false }
+            open.push(move found)
+            return true
+        }
+        let _ = try open.remove(i)
+        break
+    }
+    let source = try { codec.open(path, if needs_full { 0 } else { PREVIEW_SIDE })? } catch { e => {
+        let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
+        return false
+    } }
+    while open.len() >= OPEN_PHOTOS { let _ = try open.remove(0) }
+    open.push(Opened { photo, developer: engine.Developer.new(move source), is_full: needs_full })
+    true
+}

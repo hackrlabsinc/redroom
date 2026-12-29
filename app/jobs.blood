@@ -1,0 +1,120 @@
+/// The background tasks. The window sends jobs through channels and never waits for them.
+namespace redroom
+
+/// Which picture on the screen a render is for. A newer job for a slot replaces an older one that
+/// hasn't started.
+@derive(Copy, Eq, Hash, Show)
+pub enum Slot {
+    /// The whole photo, as large as the screen shows it.
+    Fit
+    /// The part in view, while zoomed in.
+    Detail
+    /// The photo before its settings, or with those of the comparison.
+    Before
+    BeforeDetail
+    /// A small one for the navigator, while the pointer is over a preset.
+    Try
+}
+
+pub struct RenderJob {
+    pub photo: u64
+    pub path: str
+    pub settings: engine.Settings
+    pub options: engine.RenderOptions
+    pub slot: Slot
+    /// Grows with each job, so that a late result can't replace a newer one.
+    pub serial: u64
+}
+
+/// Something about the open photo that only its pixels can answer.
+@derive(Copy)
+pub enum Question {
+    AutoTone
+    AutoWhite
+    /// White or color at a point of the source, from 0 to 1.
+    WhiteAt { x: f32, y: f32 }
+    ColorAt { x: f32, y: f32, purpose: ColorPurpose }
+    /// The source for the spot with this index.
+    SpotSource(u64)
+}
+
+@derive(Copy, Eq)
+pub enum ColorPurpose { PointColor, MaskRange { mask: u64, part: u64 } }
+
+pub enum DevelopJob {
+    Render(RenderJob)
+    Ask { photo: u64, path: str, settings: engine.Settings, question: Question }
+    /// The file changed, so open it again.
+    Forget(u64)
+}
+
+pub enum Answer {
+    Settings(engine.Settings)
+    White(engine.White)
+    Color { sample: engine.ColorSample, purpose: ColorPurpose }
+    Spot { index: u64, spot: engine.Spot }
+}
+
+pub struct ThumbJob {
+    pub photo: u64
+    pub revision: u64
+    pub path: str
+    /// `None` for a photo without changes, which can use the preview in its file.
+    pub settings: Option<engine.Settings>
+    pub longest: u64
+    pub cache: str
+}
+
+/// Everything that background tasks send back.
+pub enum Done {
+    Rendered { photo: u64, slot: Slot, serial: u64, picture: engine.Rendered }
+    /// The full size of the open photo with its crop, and without.
+    Opened { photo: u64, width: u64, height: u64 }
+    OpenFailed { photo: u64, why: str }
+    Answered { photo: u64, answer: Answer }
+    /// `pixels` is empty if the file can't be shown.
+    Thumb { photo: u64, revision: u64, width: u64, height: u64, pixels: Vec<u8> }
+    Task(TaskEvent)
+}
+
+/// The channels to and from the background tasks.
+pub struct Jobs {
+    pub develop: std.sync.Channel<DevelopJob>
+    pub thumbs: std.sync.Channel<ThumbJob>
+    pub tasks: std.sync.Channel<TaskJob>
+    pub done: std.sync.Channel<Done>
+    /// Set while the running task should stop early.
+    pub is_cancelled: std.sync.Atomic<bool>
+}
+
+pub fn Jobs.new() -> Jobs {
+    Jobs {
+        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), done: std.sync.Channel.new(0)
+        is_cancelled: std.sync.Atomic.new(false)
+    }
+}
+
+/// Ends the tasks once each has finished what it is doing.
+pub fn Jobs.close(jobs: Jobs) {
+    jobs.is_cancelled.store(true, .Release)
+    std.sync.Channel.close(jobs.develop)
+    std.sync.Channel.close(jobs.thumbs)
+    std.sync.Channel.close(jobs.tasks)
+    std.sync.Channel.close(jobs.done)
+}
+
+pub fn Jobs.release(move jobs: Jobs) {
+    let Jobs { develop, thumbs, tasks, done, .. } = move jobs
+    std.sync.Channel.release(move develop)
+    std.sync.Channel.release(move thumbs)
+    std.sync.Channel.release(move tasks)
+    std.sync.Channel.release(move done)
+}
+
+pub fn describe(e: codec.Error) -> str {
+    match e {
+        .Unreadable { path, why } => "Can't read ${path}: $why"
+        .Unsupported { path } => "Redroom can't open files like ${path}"
+        .Damaged { path } => "${path} is damaged"
+    }
+}

@@ -1,0 +1,28 @@
+/// What happens between frames: results of the background tasks arrive, and new jobs go out.
+namespace redroom
+
+/// Returns whether the window has to draw again.
+pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    let has_changed = false
+    while jobs.done.try_recv() is .Ok(done) {
+        receive(mut app, mut window, move done)
+        has_changed = true
+    }
+    app.thumbs.request(app.catalog, jobs)
+    has_changed
+}
+
+priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    match move done {
+        .Thumb { photo, revision, width, height, pixels } => app.thumbs.receive(mut window, photo, revision, width, height, pixels)
+        .Rendered { photo, slot, serial, picture } => { let _ = app.previews.receive(mut window, photo, slot, serial, move picture) }
+        .Opened { .. } => ()
+        .OpenFailed { photo, why } => if photo == app.browse.active { app.previews.error = move why; app.previews.is_working = false }
+        .Answered { .. } => ()
+        .Task(event) => match move event {
+            .Started { title } => app.activity = .Some(Activity { title: move title })
+            .Progress { share, note } => if app.activity is .Some(running) { app.activity = .Some(Activity { title: running.title.clone(), share, note: move note }) }
+            .Finished { .. } | .Failed { .. } => app.activity = .None
+        }
+    }
+}

@@ -1,0 +1,86 @@
+/// The state of the window, and what each message does to it.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Module { Library, Develop, Map, Book, Slideshow, Print, Web }
+
+pub const MODULES: [Module; 7] = [.Library, .Develop, .Map, .Book, .Slideshow, .Print, .Web]
+
+pub fn Module.title(m: Module) -> str {
+    match m { .Library => "Library", .Develop => "Develop", .Map => "Map", .Book => "Book", .Slideshow => "Slideshow", .Print => "Print", .Web => "Web" }
+}
+
+/// Every module draws and updates its own part of `App`, in its own folder.
+pub enum Msg {
+    Open(Module)
+    Select { photo: u64, how: SelectHow }
+    Step { offset: i64, extends: bool }
+    SelectAll
+    SelectNone
+    SelectInverse
+    /// These change every selected photo in the grid, and only the active one elsewhere.
+    Rate(u32)
+    /// Adds to the rating.
+    RateBy(i32)
+    SetFlag(catalog.Flag)
+    SetLabel(catalog.Label)
+    Rotate { is_clockwise: bool }
+    Undo
+    Redo
+    CopySettings
+    PasteSettings
+    ResetSettings
+    MakeVirtualCopy
+    ToggleQuickCollection
+    ToggleTheme
+    ToggleInfo
+    CancelTask
+    Toasts(bloodyui.ToastEvent)
+    Command(bloodyui.CommandEvent)
+    Quit
+}
+
+pub struct App {
+    pub catalog: catalog.Catalog
+    pub is_dark: bool = true
+    pub module: Module = .Library
+    pub browse: Browse = Browse {}
+    pub thumbs: Thumbs
+    pub previews: Previews = Previews {}
+    /// Physical pixels per point of the window.
+    pub scale: f32 = 1.0
+    pub copied: Option<engine.Settings> = .None
+    pub copied_parts: catalog.SettingsParts = catalog.SettingsParts {}
+    pub activity: Option<Activity> = .None
+    pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
+    pub command: bloodyui.CommandState = bloodyui.CommandState {}
+}
+
+/// The running background task.
+pub struct Activity {
+    pub title: str
+    pub share: f32 = 0.0
+    pub note: str = ""
+}
+
+/// The photos that a command changes.
+pub fn App.targets(app: App) -> Vec<u64> {
+    if app.module == .Library { return app.browse.selection() }
+    if app.browse.active == 0 { [] } else { [app.browse.active] }
+}
+
+/// Shows a short message.
+pub fn App.tell(mut app: App, tone: bloodyui.Tone, title: str, mut cmds: ui.Cmds<Msg>) {
+    app.toasts.update(.Show(bloodyui.Toast { tone, title: title.clone() }), { move event => Msg.Toasts(move event) }, mut cmds)
+}
+
+/// Shows a failure that nothing else on the screen explains.
+pub fn App.fail_with(mut app: App, e: catalog.Error, mut cmds: ui.Cmds<Msg>) { app.tell(.Destructive, e.message(), mut cmds) }
+
+/// Lists the photos again, after something that decides which ones show changed.
+pub fn App.refresh(mut app: App) needs { std.sys.Clock } { app.browse.refresh(app.catalog) }
+
+/// The settings of a photo, or the default ones if the catalog can't be read.
+pub fn App.settings_of(app: App, photo: u64) -> engine.Settings needs { std.sys.Fs } {
+    try { app.catalog.settings(photo)? } catch { _ => engine.Settings {} }
+}

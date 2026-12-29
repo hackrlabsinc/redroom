@@ -1,0 +1,11 @@
+namespace redroom
+
+const PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
+
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    let page = PAGE.frame(mut v, t)
+    v.stack("root", page) { mut v =>
+        bloodyui.toasts(mut v, t, "toasts", app.toasts, { move event => .Toasts(move event) })
+    }
+}

@@ -1,0 +1,59 @@
+/// The tasks that make small pictures for the grid and the filmstrip, and keep them on disk.
+namespace redroom
+
+pub fn run_thumbs(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let picture = try { load_thumb(job)? } catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+        let image.Image { w, h, pixels } = move picture
+        let _ = jobs.done.try_send(.Thumb { photo: job.photo, revision: job.revision, width: w.to_u64(), height: h.to_u64(), pixels: move pixels })
+    }
+}
+
+/// Where the picture of a photo with a revision of its settings is kept.
+fn thumb_path(cache: str, photo: u64, revision: u64, longest: u64) -> str {
+    "$cache/${photo % 256}/$photo-$revision-$longest.jpg"
+}
+
+priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+    let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
+    if read_cached(path) is .Some(kept) { return kept }
+    let made = if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { codec.thumbnail(job.path, job.longest)? }
+    write_cached(path, made)
+    move made
+}
+
+priv fn read_cached(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    try { .Some(image.decode(bytes, image.Caps.default())?) } catch { _ => .None }
+}
+
+/// A picture that can't be kept is made again next time.
+priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
+    let bytes = try { image.jpeg_encode(picture, 88)? } catch { _ => return }
+    let folder = try { std.path.parent(path)? } catch { _ => return }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        // Renaming keeps a half-written file from being read.
+        let partial = "$path.partial"
+        std.sys.Fs.write(partial, bytes)?
+        std.sys.Fs.rename(partial, path)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// The photo with its settings, so that its longest side is `longest`.
+fn develop_thumb(path: str, settings: engine.Settings, longest: u64) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+    let developer = engine.Developer.new(codec.open(path, longest * 2)?)
+    let (width, height) = fit_size(developer.size(settings), longest, longest)
+    let picture = developer.render(settings, engine.RenderOptions { width, height })
+    let engine.Rendered { pixels, .. } = move picture
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}
+
+/// The largest size with the shape of `size` that fits in `width` by `height`.
+pub fn fit_size(size: (u64, u64), width: u64, height: u64) -> (u64, u64) {
+    if size.0 == 0 || size.1 == 0 { return (1, 1) }
+    let (w, h) = (size.0.to_f64(), size.1.to_f64())
+    let scale = std.num.min(width.to_f64() / w, height.to_f64() / h)
+    (std.num.max((w * scale + 0.5).to_u64(), 1), std.num.max((h * scale + 0.5).to_u64(), 1))
+}

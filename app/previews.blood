@@ -1,0 +1,72 @@
+/// The large pictures of the open photo.
+namespace redroom
+
+/// A picture on the screen, and what it shows.
+@derive(Copy)
+pub struct Preview {
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub photo: u64 = 0
+    pub serial: u64 = 0
+    /// The size of the whole photo at the zoom that this was made for, and the part it has.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub area: engine.Region = engine.Region {}
+    pub geometry: engine.Geometry = engine.Geometry {}
+}
+
+pub struct Previews {
+    pub fit: Preview = Preview {}
+    pub detail: Preview = Preview {}
+    pub before: Preview = Preview {}
+    pub before_detail: Preview = Preview {}
+    pub trial: Preview = Preview {}
+    pub histogram: engine.Histogram = engine.Histogram {}
+    /// The photo that is opening, for a spinner.
+    pub is_working: bool = false
+    pub error: str = ""
+    /// The jobs that were sent last, by slot.
+    sent: Map<Slot, Sent> = Map.new()
+    serial: u64 = 0
+}
+
+priv struct Sent { photo: u64, options: engine.RenderOptions, settings: engine.Settings, serial: u64 }
+
+pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
+    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial }
+}
+
+priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
+    match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview }
+}
+
+/// Asks for a render, unless the last one for the slot was the same.
+pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions) {
+    if p.sent.get_view(slot) is .Some(sent) && sent.photo == photo && sent.options == options && sent.settings == settings { return }
+    p.serial += 1
+    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, slot, serial: p.serial }
+    if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
+    if slot == .Fit { p.is_working = true }
+    p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
+}
+
+/// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.
+pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, move picture: engine.Rendered) -> bool needs { ui.WindowHost } {
+    let old = p.get(slot)
+    if serial < old.serial { return false }
+    let .Some(sent) = p.sent.get_view(slot) else { return false }
+    let whole = if serial == sent.serial { sent.options } else { engine.RenderOptions { width: picture.width, height: picture.height } }
+    let is_last = serial == sent.serial
+    if !is_last && (slot == .Detail || slot == .BeforeDetail) { return false }
+    let image = window.replace_image(old.image, picture.pixels.view_of(), picture.width, picture.height)
+    let area = if whole.area.width == 0 { engine.Region { width: picture.width, height: picture.height } } else { whole.area }
+    p.set(slot, Preview { image, photo, serial, width: whole.width, height: whole.height, area, geometry: picture.geometry })
+    if slot == .Fit {
+        p.error = ""
+        if is_last { p.is_working = false }
+        p.histogram = std.mem.replace(mut picture.histogram, engine.Histogram {})
+    }
+    true
+}
+
+/// Has the next requests render again, after the file or something outside the settings changed.
+pub fn Previews.forget(mut p: Previews) { p.sent.clear() }
