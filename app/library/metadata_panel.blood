@@ -50,7 +50,7 @@ fn App.save_draft(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { cata
 }
 
 priv const FACT_ROW: bloodyui.Class = bloodyui.css("w-full min-h-6 gap-3 items-center")
-priv const FACT_NAME: bloodyui.Class = bloodyui.css("w-[92px] text-xs text-muted-foreground")
+priv const FACT_NAME: bloodyui.Class = bloodyui.css("w-[102px] text-xs text-muted-foreground")
 priv const FACT_VALUE: bloodyui.Class = bloodyui.css("w-full text-xs")
 priv const FIELD_TEXT: bloodyui.Class = bloodyui.css("text-xs rounded-md border border-input bg-background")
 priv const GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
@@ -90,7 +90,7 @@ priv fn draw_metadata_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, ph
     if app.library.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }
     let row = FACT_ROW.frame(mut v, t)
     let style = v.style(ui.Style {
-        color: .Some(t.foreground), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
+        color: .Some(if value.is_empty() { t.muted_foreground } else { t.foreground }), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
         ..FIELD_TEXT.style(t)
     })
     v.row(field.title(), row) { mut v =>

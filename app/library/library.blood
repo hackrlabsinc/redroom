@@ -30,6 +30,10 @@ pub struct LibraryState {
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
     pub draft: Option<FieldDraft> = .None
+    /// The open menu of the filter bar.
+    pub menu: FilterMenu = .None
+    /// The values and counts of each column of the filter bar.
+    pub facet_values: Vec<Vec<(str, u64)>> = []
     has_loaded: bool = false
 }
 
@@ -62,6 +66,7 @@ pub enum LibraryMsg {
     ToggleStacks
     Reveal(u64)
     Metadata(MetadataMsg)
+    OpenMenu(FilterMenu)
 }
 
 priv const LIBRARY_PREFS: str = "library"
@@ -77,11 +82,12 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .ToggleFacet { column, value } => app.set_filter(toggle_facet(app.browse.filter, app.library.prefs.facets, column, value))
         .SetFacet { column, facet } => {
             if column >= app.library.prefs.facets.len() { return }
+            app.library.menu = .None
             app.library.prefs.facets[column] = facet
             app.set_filter(keep_facets(app.browse.filter, app.library.prefs.facets))
             app.save_library()?
         }
-        .ToggleFilterBar => { app.library.prefs.shows_filter = !app.library.prefs.shows_filter; app.save_library()? }
+        .ToggleFilterBar => { app.library.prefs.shows_filter = !app.library.prefs.shows_filter; app.count_facets(); app.save_library()? }
         .ToggleFiltering => { app.browse.is_filtering = !app.browse.is_filtering; app.refresh() }
         .ToggleFilterLock => { app.library.prefs.is_filter_locked = !app.library.prefs.is_filter_locked; app.save_library()? }
         .ClearFilter => app.set_filter(catalog.Filter {})
@@ -105,6 +111,7 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .AutoStack(seconds) => { app.catalog.auto_stack(app.browse.photos, seconds)?; app.refresh() }
         .ToggleStacks => { app.browse.collapses_stacks = !app.browse.collapses_stacks; app.refresh() }
         .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
+        .OpenMenu(menu) => app.library.menu = if app.library.menu == menu { .None } else { menu }
         .Metadata(msg) => app.update_metadata(move msg)?
     }
 }
@@ -137,13 +144,16 @@ pub fn App.show_source(mut app: App, source: catalog.Source) needs { std.sys.Clo
     app.browse.source = source
     if !app.library.prefs.is_filter_locked { app.browse.filter = catalog.Filter {} }
     app.refresh()
+    app.count_facets()
     if app.library.view == .Compare || app.library.view == .Survey { app.library.view = .Grid }
 }
 
 priv fn App.set_filter(mut app: App, move filter: catalog.Filter) needs { std.sys.Clock } {
     app.browse.filter = move filter
     app.browse.is_filtering = true
+    app.library.menu = .None
     app.refresh()
+    app.count_facets()
 }
 
 priv fn App.set_sort(mut app: App, sort: catalog.Sort) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
@@ -207,7 +217,14 @@ pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) need
 
 pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
-pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+priv const CENTER_COLUMN: bloodyui.Class = bloodyui.css("w-full h-full")
+
+pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let column = CENTER_COLUMN.frame(mut v, t)
+    v.col("library", column) { mut v =>
+        if app.library.view == .Grid && app.library.prefs.shows_filter { filter_bar(app, mut v, t) }
+    }
+}
 
 pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
