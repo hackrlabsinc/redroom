@@ -1,0 +1,67 @@
+/// Folders and collections as rows of trees.
+namespace redroom
+
+/// The folders of the catalog, each followed by those in it.
+pub fn folder_items(folders: [catalog.Folder]) -> Vec<bloodyui.TreeItem> {
+    let items: Vec<bloodyui.TreeItem> = []
+    add_folders(folders, 0, 0, mut items)
+    items
+}
+
+priv fn add_folders(folders: [catalog.Folder], parent: u64, depth: u64, mut items: Vec<bloodyui.TreeItem>) {
+    let here: Vec<u64> = [i for i in 0..folders.len() if folders[i].parent == parent]
+    here.sort_by { a, b => std.text.cmp(std.text.lower(folders[a].name), std.text.lower(folders[b].name)) }
+    for i in here {
+        let folder = folders[i]
+        let has_children = false
+        for other in folders { if other.parent == folder.id { has_children = true } }
+        items.push(bloodyui.TreeItem {
+            id: folder.id, label: folder.name.clone(), depth, icon: .Some(.Folder), count: .Some(folder.total)
+            has_children, can_rename: true, can_drag: true, can_drop: true
+        })
+        add_folders(folders, folder.id, depth + 1, mut items)
+    }
+}
+
+/// The collections that people made: sets first, then by name.
+pub fn collection_items(collections: [catalog.Collection], counts: Map<u64, u64>) -> Vec<bloodyui.TreeItem> {
+    let items: Vec<bloodyui.TreeItem> = []
+    add_collections(collections, counts, 0, 0, mut items)
+    items
+}
+
+priv fn add_collections(collections: [catalog.Collection], counts: Map<u64, u64>, parent: u64, depth: u64, mut items: Vec<bloodyui.TreeItem>) {
+    let here: Vec<u64> = [i for i in 0..collections.len() if collections[i].parent == parent && !is_fixed_collection(collections[i].id)]
+    here.sort_by { a, b =>
+        let (is_set, is_other_set) = (collections[a].kind == .Set, collections[b].kind == .Set)
+        if is_set != is_other_set { return if is_set { .Less } else { .Greater } }
+        std.text.cmp(std.text.lower(collections[a].name), std.text.lower(collections[b].name))
+    }
+    for i in here {
+        let one = collections[i]
+        let has_children = false
+        for other in collections { if other.parent == one.id { has_children = true } }
+        let icon: bloodyui.Icon = match one.kind { .Set => .Archive, .Manual => .Images, .Smart => .Settings2 }
+        let count: Option<u64> = if one.kind == .Set { .None } else { .Some(counts.get(one.id) ?? 0) }
+        items.push(bloodyui.TreeItem {
+            id: one.id, label: one.name.clone(), depth, icon: .Some(icon), count
+            has_children, can_rename: true, can_drag: true, can_drop: one.kind != .Smart
+        })
+        add_collections(collections, counts, one.id, depth + 1, mut items)
+    }
+}
+
+pub fn is_fixed_collection(id: u64) -> bool { id == catalog.QUICK_COLLECTION || id == catalog.PREVIOUS_IMPORT }
+
+/// `name`, or with a number if a collection next to it has that name.
+pub fn free_collection_name(collections: [catalog.Collection], parent: u64, name: str) -> str {
+    let taken: Set<str> = Set.new()
+    for one in collections { if one.parent == parent { let _ = taken.insert(std.text.lower(one.name)) } }
+    let candidate = name.clone()
+    let number: u64 = 2
+    while taken.contains(std.text.lower(candidate)) {
+        candidate = "$name $number"
+        number += 1
+    }
+    candidate
+}

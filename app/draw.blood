@@ -28,6 +28,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             bloodyui.separator(mut v, t, "line")
             draw_body(app, mut v, t)
         }
+        if app.module == .Library { library_menu(app, mut v, t) }
         if app.import.is_open { import_dialog(app, mut v, t) }
         if app.export.is_open { export_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }

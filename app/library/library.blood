@@ -19,6 +19,7 @@ pub struct LibraryPrefs {
     pub target: u64 = 0
     pub closed_sections: Vec<str> = []
     pub writes_xmp: bool = false
+    pub shows_subfolders: bool = true
     pub metadata_set: MetadataSet = .Default
     pub recent_keywords: Vec<str> = []
     pub keyword_sets: Vec<KeywordSet> = default_keyword_sets()
@@ -34,14 +35,27 @@ pub struct LibraryState {
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
     pub grid: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
+    pub folder_tree: bloodyui.TreeState = bloodyui.TreeState {}
+    pub collection_tree: bloodyui.TreeState = bloodyui.TreeState {}
+    pub counts: SourceCounts = SourceCounts {}
+    /// Whether the catalog changed since the last count.
+    pub is_stale: bool = true
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
     pub draft: Option<FieldDraft> = .None
     pub typed_keywords: str = ""
     /// The open menu of the filter bar or a panel.
     pub menu: FilterMenu = .None
     /// The values and counts of each column of the filter bar.
     pub facet_values: Vec<Vec<(str, u64)>> = []
+    pub popup: bloodyui.MenuState = bloodyui.MenuState {}
+    pub popup_kind: LibraryPopup = .Sort
+    /// Where the trees are in the window, for keyboard focus. Drawing them writes it.
+    pub folder_tree_id: std.cell.Cell<ui.Id> = new_tree_id()
+    pub collection_tree_id: std.cell.Cell<ui.Id> = new_tree_id()
     has_loaded: bool = false
 }
+
+priv fn new_tree_id() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.key("tree")) }
 
 pub enum LibraryMsg {
     SetView(LibraryView)
@@ -75,9 +89,14 @@ pub enum LibraryMsg {
     /// These change one photo, whatever is selected.
     RatePhoto { photo: u64, rating: u32 }
     FlagPhoto { photo: u64, flag: catalog.Flag }
+    Sources(SourceMsg)
+    SlideCell(bloodyui.SliderRowEvent)
     Metadata(MetadataMsg)
     Keywords(KeywordMsg)
     OpenMenu(FilterMenu)
+    /// Opens the menu for sorting next to its button.
+    OpenSort(ui.Rect)
+    Popup(bloodyui.MenuEvent)
 }
 
 priv const LIBRARY_PREFS: str = "library"
@@ -123,10 +142,17 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .ToggleStacks => { app.browse.collapses_stacks = !app.browse.collapses_stacks; app.refresh() }
         .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
         .OpenMenu(menu) => app.library.menu = if app.library.menu == menu { .None } else { menu }
+        .OpenSort(button) => { app.library.popup_kind = .Sort; app.library.popup.open_under(button) }
+        .Popup(event) => app.library.popup.update(event, app.popup_items(), mut cmds)
         .Keywords(msg) => app.update_keywords(move msg)?
-        .Grid(event) => app.update_grid(event)
+        .Grid(event) => app.update_grid(event, mut cmds)?
         .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
         .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
+        .Sources(msg) => app.update_sources(move msg, mut cmds, jobs)?
+        .SlideCell(event) => if app.library.sliders.update(move event, mut cmds) is .Some(change) {
+            app.library.prefs.cell = change.value
+            if change.is_final { app.save_library()? }
+        }
         .Metadata(msg) => app.update_metadata(move msg)?
     }
 }
@@ -154,6 +180,12 @@ fn App.show_library_view(mut app: App, view: LibraryView) {
     app.library.view = view
 }
 
+/// Has the trees show which source is open.
+priv fn App.follow_source(mut app: App) {
+    app.library.folder_tree.selected = if app.browse.source is .Folder { id, .. } { .Some(id) } else { .None }
+    app.library.collection_tree.selected = if app.browse.source is .Collection(id) && !is_fixed_collection(id) { .Some(id) } else { .None }
+}
+
 /// Shows other photos. Without a lock, they start unfiltered.
 pub fn App.show_source(mut app: App, source: catalog.Source) needs { std.sys.Clock } {
     app.browse.source = source
@@ -174,6 +206,7 @@ priv fn App.set_filter(mut app: App, move filter: catalog.Filter) needs { std.sy
 priv fn App.set_sort(mut app: App, sort: catalog.Sort) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     app.browse.sort = sort
     app.library.prefs.sort = sort
+    app.library.menu = .None
     app.save_library()?
     app.refresh()
 }
@@ -228,10 +261,12 @@ fn keep_facets(filter: catalog.Filter, facets: [catalog.Facet]) -> catalog.Filte
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     app.load_library()
+    if app.library.is_stale { app.library.is_stale = false; app.count_sources() }
+    app.follow_source()
     if app.library.view == .Grid { app.prepare_grid() }
 }
 
-pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) { source_panels(app, mut v, t) }
 
 priv const CENTER_COLUMN: bloodyui.Class = bloodyui.css("w-full h-full")
 
@@ -239,7 +274,10 @@ pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let column = CENTER_COLUMN.frame(mut v, t)
     v.col("library", column) { mut v =>
         if app.library.view == .Grid && app.library.prefs.shows_filter { filter_bar(app, mut v, t) }
-        if app.library.view == .Grid { draw_grid(app, mut v, t) }
+        let view = CENTER_COLUMN.frame(mut v, t)
+        v.stack("view", view) { mut v =>
+            if app.library.view == .Grid { draw_grid(app, mut v, t) }
+        }
     }
 }
 
@@ -248,19 +286,9 @@ pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
 }
 
-/// The shortcuts of this module. Call it in the root of the window while the module is open.
-pub fn library_shortcuts(app: App, mut v: ui.View<Msg>) {
-    for i in 0..std.num.min(app.open_keyword_set().len(), SET_SIZE) {
-        v.key(.Char { ch: 49 + i.to_u32() }, ui.Mods { opt: true }, .Library(.Keywords(.UseSet(i))))
-    }
-    v.key(.Char { ch: '\\' }, ui.Mods {}, .Library(.ToggleFilterBar))
-}
-
 /// A section that stays open or closed after a restart.
 fn library_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, name: str, title: str, body: (mut ui.View<Msg>) -> ()) {
     let is_open = app.library.prefs.closed_sections.find_index({ other => other == name }) is .None
     section(mut v, t, name, title, is_open, .Library(.ToggleSection(name.clone())), body)
 }
 
-/// The bar below the center.
-pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

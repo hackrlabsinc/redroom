@@ -6,6 +6,7 @@ pub enum FilterMenu { None, TextField, TextRule, RatingRule, Column(u64), Keywor
 
 priv const FILTER_BAR: bloodyui.Class = bloodyui.css("w-full bg-sidebar")
 priv const BAR_ROW: bloodyui.Class = bloodyui.css("w-full px-3 py-2 gap-2 items-center")
+priv const MARK_ROW: bloodyui.Class = bloodyui.css("w-full px-3 pb-2 gap-1 items-center")
 priv const TEXT_BOX: bloodyui.Class = bloodyui.css("w-full min-w-[120px]")
 priv const PICKER: bloodyui.Class = bloodyui.css("w-[188px]")
 priv const NARROW_PICKER: bloodyui.Class = bloodyui.css("w-[116px]")
@@ -76,6 +77,12 @@ priv fn draw_text_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
                 filter_with(filter, { mut f => f.text = text.clone() })
             }
         }
+        let is_locked = app.library.prefs.is_filter_locked
+        draw_chip(mut v, t, "lock", "Lock filter", is_locked, .Library(.ToggleFilterLock)) { mut v =>
+            bloodyui.icon(mut v, "icon", if is_locked { .Lock } else { .LockOpen }, 14.0, if is_locked { t.foreground } else { t.muted_foreground })
+        }
+        let options = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: filter == catalog.Filter {} }
+        bloodyui.button(mut v, t, "clear", "Clear", options, .Library(.ClearFilter))
     }
 }
 
@@ -98,13 +105,13 @@ priv fn draw_chip(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, 
 
 priv fn draw_attributes(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let filter = app.browse.filter
-    let row = BAR_ROW.frame(mut v, t)
+    let row = MARK_ROW.frame(mut v, t)
     let gap = FILTER_GAP.frame(mut v, t)
     let picker = NARROW_PICKER.frame(mut v, t)
     v.row("attributes", row) { mut v =>
         for flag in catalog.FLAGS {
             let is_on = filter.flags.contains(flag)
-            let name: bloodyui.Icon = match flag { .Pick => .Flag, .None => .FlagOff, .Reject => .X }
+            let name: bloodyui.Icon = match flag { .Pick => .Flag, .None => .Minus, .Reject => .FlagOff }
             draw_chip(mut v, t, flag.title(), flag.title(), is_on, filter_with(filter, { mut f => f.flags = toggled(filter.flags, flag) })) { mut v =>
                 bloodyui.icon(mut v, "icon", name, 14.0, if is_on { t.foreground } else { t.muted_foreground })
             }
@@ -137,13 +144,6 @@ priv fn draw_attributes(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         draw_kind(mut v, t, "Edited", filter.is_edited, { value => filter_with(filter, { mut f => f.is_edited = value }) })
         draw_kind(mut v, t, "Virtual copies", filter.is_copy, { value => filter_with(filter, { mut f => f.is_copy = value }) })
         draw_kind(mut v, t, "Raw", filter.is_raw, { value => filter_with(filter, { mut f => f.is_raw = value }) })
-        v.space()
-        let is_locked = app.library.prefs.is_filter_locked
-        draw_chip(mut v, t, "lock", "Lock filter", is_locked, .Library(.ToggleFilterLock)) { mut v =>
-            bloodyui.icon(mut v, "icon", if is_locked { .Lock } else { .LockOpen }, 14.0, if is_locked { t.foreground } else { t.muted_foreground })
-        }
-        let options = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: filter == catalog.Filter {} }
-        bloodyui.button(mut v, t, "clear", "Clear", options, .Library(.ClearFilter))
     }
 }
 

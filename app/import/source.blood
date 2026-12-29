@@ -39,3 +39,9 @@ pub fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// Looking through everything below these would take minutes.
 pub fn is_too_wide(path: str, home: str) -> bool { path == home || folder_of(path) == path || path == "/home" || path == "/Users" }
+
+/// Whether one of the folders to scan is too wide, whatever folder is open next to them.
+pub fn has_wide_folder(folders: [str], home: str) -> bool {
+    for folder in folders { if is_too_wide(folder, home) { return true } }
+    false
+}

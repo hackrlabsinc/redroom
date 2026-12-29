@@ -1,0 +1,119 @@
+/// The menus of the library that open from a button or with a right click.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum LibraryPopup { Sort, Photo, Folder, Collection }
+
+/// The menu that is open, or was last. Draw it last in the window.
+pub fn library_menu(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if !app.library.popup.is_open() { return }
+    bloodyui.menu(mut v, t, "library-menu", app.popup_items(), app.library.popup) { event => .Library(.Popup(event)) }
+}
+
+pub fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    match app.library.popup_kind {
+        .Sort => [
+            bloodyui.MenuItem { label: key.title(), msg: .Some(.Library(.SortBy(key))), is_checked: app.browse.sort.by == key }
+            for key in catalog.SORT_KEYS
+        ]
+        .Photo => photo_items(app)
+        .Folder => folder_menu_items(app)
+        .Collection => collection_menu_items(app)
+    }
+}
+
+/// Opens the menu of a photo, which gets selected unless it is one of the selected ones.
+pub fn App.open_photo_menu(mut app: App, index: Option<u64>, x: f32, y: f32) {
+    let .Some(at) = index else { return }
+    if at >= app.browse.photos.len() { return }
+    let photo = app.browse.photos[at]
+    if !app.browse.selected.contains(photo) { app.browse.select(photo, .Only) }
+    app.library.popup_kind = .Photo
+    app.library.popup.open_at(x, y)
+}
+
+priv fn menu_break() -> bloodyui.MenuItem<Msg> { bloodyui.MenuItem { is_separator: true } }
+
+priv fn menu_choice(label: str, move msg: Msg, is_disabled: bool) -> bloodyui.MenuItem<Msg> {
+    bloodyui.MenuItem { label: label.clone(), msg: .Some(move msg), is_disabled }
+}
+
+priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let has_several = app.browse.selected.len() > 1
+    let photo = app.browse.active
+    let (rating, flag, label): (u32, catalog.Flag, catalog.Label) = if app.catalog.photo(photo) is .Some(found) {
+        (found.metadata.rating, found.flag, found.label)
+    } else { (0, .None, .None) }
+    let flags: Vec<bloodyui.MenuItem<Msg>> = [
+        bloodyui.MenuItem { label: one.title(), msg: .Some(.SetFlag(one)), is_checked: one == flag } for one in catalog.FLAGS
+    ]
+    let ratings: Vec<bloodyui.MenuItem<Msg>> = []
+    for stars in 0..=5 {
+        let name: str = match stars { 0 => "No stars", 1 => "1 star", _ => "$stars stars" }
+        ratings.push(bloodyui.MenuItem { label: name, msg: .Some(.Rate(stars.to_u32())), is_checked: stars.to_u32() == rating })
+    }
+    let labels: Vec<bloodyui.MenuItem<Msg>> = [
+        bloodyui.MenuItem { label: one.title(), msg: .Some(.SetLabel(one)), is_checked: one == label } for one in catalog.LABELS
+    ]
+    let targets: Vec<bloodyui.MenuItem<Msg>> = [
+        menu_choice(one.name, .Library(.Sources(.AddTo(one.id))), false)
+        for one in app.catalog.collections if one.kind == .Manual && !is_fixed_collection(one.id)
+    ]
+    let has_targets = !targets.is_empty()
+    let stacking: Vec<bloodyui.MenuItem<Msg>> = [
+        menu_choice("Group into stack", .Library(.Stack), !has_several)
+        menu_choice("Unstack", .Library(.Unstack), false)
+        menu_choice("Move to top of stack", .Library(.StackOnTop(photo)), false)
+    ]
+    let items: Vec<bloodyui.MenuItem<Msg>> = [
+        bloodyui.MenuItem { label: "Flag", items: move flags }
+        bloodyui.MenuItem { label: "Rating", items: move ratings }
+        bloodyui.MenuItem { label: "Color label", items: move labels }
+        menu_break()
+        menu_choice("Add to quick collection", .ToggleQuickCollection, false)
+        bloodyui.MenuItem { label: "Add to collection", is_disabled: !has_targets, items: move targets }
+    ]
+    if app.open_manual() != 0 { items.push(menu_choice("Remove from collection", .Library(.Sources(.RemoveFromOpen)), false)) }
+    items.push(bloodyui.MenuItem { label: "Stacking", items: move stacking })
+    items.push(menu_choice("Create virtual copy", .MakeVirtualCopy, false))
+    items.push(menu_break())
+    items.push(menu_choice("Rotate left", .Rotate { is_clockwise: false }, false))
+    items.push(menu_choice("Rotate right", .Rotate { is_clockwise: true }, false))
+    items.push(menu_break())
+    items.push(menu_choice("Copy settings", .CopySettings, false))
+    items.push(menu_choice("Paste settings", .PasteSettings, app.copied is .None))
+    items.push(menu_choice("Reset settings", .ResetSettings, false))
+    items.push(menu_break())
+    items.push(menu_choice("Show in file manager", .Library(.Reveal(photo)), false))
+    items.push(menu_choice("Export…", .Export(.Open), false))
+    items
+}
+
+priv fn folder_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let .Folder { id, .. } = app.browse.source else { return [] }
+    [
+        menu_choice("Synchronize folder", .Library(.Sources(.SyncFolder)), false)
+        menu_choice("Rename", .Library(.Sources(.RenameOpen)), false)
+        bloodyui.MenuItem { label: "Show photos in subfolders", msg: .Some(.Library(.Sources(.ToggleSubfolders))), is_checked: app.library.prefs.shows_subfolders }
+        menu_break()
+        menu_choice("Remove from catalog", .Library(.Sources(.RemoveFolder)), app.catalog.folder(id) is .None)
+    ]
+}
+
+priv fn collection_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let .Some(one) = app.open_collection() else { return [] }
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    if one.kind == .Set {
+        items.push(menu_choice("New collection", .Library(.Sources(.NewCollection(.Manual))), false))
+        items.push(menu_choice("New collection set", .Library(.Sources(.NewCollection(.Set))), false))
+        items.push(menu_break())
+    }
+    if one.kind == .Manual {
+        items.push(bloodyui.MenuItem { label: "Set as target collection", msg: .Some(.Library(.Sources(.MakeTarget))), is_checked: app.library.prefs.target == one.id })
+    }
+    items.push(menu_choice("Rename", .Library(.Sources(.RenameOpen)), false))
+    if one.kind != .Set { items.push(menu_choice("Duplicate", .Library(.Sources(.DuplicateCollection)), false)) }
+    items.push(menu_break())
+    items.push(menu_choice("Delete", .Library(.Sources(.DeleteCollection)), false))
+    items
+}
