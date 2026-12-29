@@ -141,11 +141,23 @@ priv fn orientation_of_flip(flip: u32) -> u32 {
     match flip { 3 => 3, 5 => 8, 6 => 6, _ => 1 }
 }
 
-priv fn open_raw(path: str, longest: u64) -> engine.Source needs { Native, std.tasks.Tasks } fails { Error } {
+/// Errors of LibRaw from here down mean that the file is broken, and those above that it doesn't
+/// know the file.
+priv const LIBRAW_DATA_ERROR: i32 = -100008
+
+priv fn open_raw(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let handle = Native.raw_open(std.bytes.of_str(path))
-    if handle == 0 { fail .Unsupported { path: path.clone() } }
+    if handle == 0 {
+        // Says why, if the file can't be read at all.
+        let _ = read_start(path, 1)?
+        fail .Unsupported { path: path.clone() }
+    }
     defer Native.raw_close(handle)
-    if Native.raw_unpack(handle) != 0 { fail .Damaged { path: path.clone() } }
+    let result = Native.raw_unpack(handle)
+    if result != 0 {
+        if result <= LIBRAW_DATA_ERROR { fail .Damaged { path: path.clone() } }
+        fail .Unsupported { path: path.clone() }
+    }
     let info = RawInfo {}
     Native.raw_info(handle, mut info)
     let color = info.color()

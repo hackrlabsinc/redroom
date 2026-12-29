@@ -266,6 +266,8 @@ priv fn read_exif(d: [u8], mut m: Metadata) -> ExifParts {
     for e in entries {
         let bytes = d[e.at..e.at + e.count * tiff_kind_size(e.kind)]
         match e.tag {
+            // Panasonic's raw files.
+            0x17 => if d[2] == 0x55 { m.iso = t.number(d, e, 0).to_u32() },
             0x100 => m.width = t.number(d, e, 0).to_u64(),
             0x101 => m.height = t.number(d, e, 0).to_u64(),
             0x10e => m.caption = text_of(bytes),
