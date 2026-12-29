@@ -69,6 +69,15 @@ pub fn Browse.select_all(mut b: Browse) {
     if b.active == 0 { b.active = first_of(b.photos) }
 }
 
+/// Selects those of `photos` that are in the filmstrip.
+pub fn Browse.show_only(mut b: Browse, photos: [u64]) {
+    let shown: Vec<u64> = [photo for photo in b.photos if photos.any({ other => other == photo })]
+    if shown.is_empty() { return }
+    b.selected = Set.new()
+    for photo in shown { let _ = b.selected.insert(photo) }
+    b.active = shown[0]
+}
+
 /// Leaves only the active photo selected.
 pub fn Browse.select_none(mut b: Browse) {
     b.selected = Set.new()

@@ -54,7 +54,10 @@ pub fn Page.draw(page: Page, scale: f32, pictures: [image.Image]) -> Canvas need
 }
 
 priv fn Canvas.fill(mut c: Canvas, fill: PageFill) {
-    let box = c.box(fill.frame)
+    // A line thinner than a pixel still shows.
+    let thinnest = 1.0 / c.scale
+    let frame = Frame { width: std.num.max(fill.frame.width, thinnest), height: std.num.max(fill.frame.height, thinnest), ..fill.frame }
+    let box = c.box(if fill.frame.width > 0.0 && fill.frame.height > 0.0 { frame } else { fill.frame })
     let radians = fill.angle * 3.14159265 / 180.0
     let (dx, dy) = (std.f32.cos(radians), 0.0 - std.f32.sin(radians))
     let to = fill.to ?? fill.ink

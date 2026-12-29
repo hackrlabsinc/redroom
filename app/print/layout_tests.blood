@@ -1,0 +1,38 @@
+namespace redroom
+
+test "a grid fills the page between its margins" {
+    let s = PrintSettings { paper: "Letter", rows: 2, columns: 3, gap_x: 9.0, gap_y: 20.0 }
+    let cells = s.grid_cells()
+    assert cells.len() == 6
+    assert std.f32.abs(cells[0].width - 174.0) < 0.01
+    assert std.f32.abs(cells[5].right() - 576.0) < 0.01
+    assert std.f32.abs(cells[5].bottom() - 756.0) < 0.01
+}
+
+test "photos go on as many pages as they need" {
+    let s = PrintSettings { rows: 2, columns: 2 }
+    assert s.page_count(0) == 1
+    assert s.page_count(9) == 3
+    let last = s.slots(2, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert last[0].photo == 9
+    assert last[1].photo == 0
+    let repeated = PrintSettings { repeats: true, ..s.clone() }
+    assert repeated.page_count(9) == 9
+    assert repeated.slots(1, [1, 2])[3].photo == 2
+}
+
+test "package cells don't overlap, and go on a new page when one is full" {
+    let s = PrintSettings { style: .PicturePackage, paper: "Letter" }
+    for _ in 0..5 { s.add_cell(5.0, 7.0) }
+    assert s.package_pages() == 5
+    s.add_cell(2.0, 2.5)
+    assert s.cells[5].page == 0
+    for i in 0..s.cells.len() { for j in 0..i { if s.cells[i].page == s.cells[j].page { assert !is_over(s.cells[i].frame, s.cells[j].frame) } } }
+    assert s.page_count(2) == 10
+}
+
+test "a moved cell stops at edges that are close" {
+    let s = PrintSettings { style: .CustomPackage, paper: "Letter", cells: [PackageCell { frame: Frame { x: 36.0, y: 36.0, width: 100.0, height: 100.0 } }, PackageCell { frame: Frame { x: 300.0, y: 300.0, width: 50.0, height: 50.0 } }] }
+    assert s.settle_cell(1, Frame { x: 139.0, y: 200.0, width: 50.0, height: 50.0 }) == Frame { x: 136.0, y: 200.0, width: 50.0, height: 50.0 }
+    assert s.settle_cell(1, Frame { x: -40.0, y: 200.0, width: 50.0, height: 50.0 }).x == 0.0
+}

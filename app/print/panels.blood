@@ -1,0 +1,225 @@
+/// The panels, the page and the toolbar of the Print module.
+namespace redroom
+
+priv const PRINT_CHIPS: bloodyui.Class = bloodyui.css("w-full gap-1")
+
+priv fn print_change(move settings: PrintSettings) -> Msg { .Print(.Change(move settings)) }
+
+priv fn print_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    section(mut v, t, key, title, !s.folded.contains(key), .Print(.Fold(key.clone())), body)
+}
+
+pub fn print_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    print_section(mut v, t, app.print, "templates", "Templates") { mut v =>
+        saved_list(mut v, t, "list", "template", [saved.name.clone() for saved in print_templates()], [saved.name.clone() for saved in app.print.templates], app.print.template_list, { move msg => .Print(.Template(move msg)) })
+    }
+    print_section(mut v, t, app.print, "prints", "Saved prints") { mut v =>
+        saved_list(mut v, t, "list", "print", [], [saved.name.clone() for saved in app.print.prints], app.print.print_list, { move msg => .Print(.SavedPrint(move msg)) })
+    }
+}
+
+pub fn print_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.print.settings
+    print_section(mut v, t, app.print, "style", "Layout style") { mut v =>
+        bloodyui.radio_group(mut v, t, "style", [style.title() for style in PRINT_STYLES], index_in(PRINT_STYLES, s.style)) { index => print_change(PrintSettings { style: PRINT_STYLES[index], ..s.clone() }) }
+    }
+    print_section(mut v, t, app.print, "image", "Image settings") { mut v => draw_print_image(mut v, t, app.print) }
+    print_section(mut v, t, app.print, "layout", "Layout") { mut v => draw_print_layout(mut v, t, app.print) }
+    if s.style != .Grid { print_section(mut v, t, app.print, "cells", "Cells") { mut v => draw_print_cells(mut v, t, app.print) } }
+    print_section(mut v, t, app.print, "guides", "Guides") { mut v =>
+        check_row(mut v, t, "rulers", "Rulers", s.has_rulers, print_change(PrintSettings { has_rulers: !s.has_rulers, ..s.clone() }))
+        check_row(mut v, t, "margins", "Margins", s.has_margin_guides, print_change(PrintSettings { has_margin_guides: !s.has_margin_guides, ..s.clone() }))
+        check_row(mut v, t, "cells", "Image cells", s.has_cell_guides, print_change(PrintSettings { has_cell_guides: !s.has_cell_guides, ..s.clone() }))
+    }
+    print_section(mut v, t, app.print, "page", "Page") { mut v => draw_print_extras(app, mut v, t) }
+    print_section(mut v, t, app.print, "job", "Print job") { mut v => draw_print_job(app, mut v, t) }
+}
+
+priv fn print_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key: str, label: str, options: [str], selected: u64, pick: (u64) -> Msg) {
+    choice_row(mut v, t, key, label, options, selected, s.menu, .Print(.Menu(key.clone())), pick)
+}
+
+priv fn print_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key: str, label: str, number: PrintNumber, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Print(.Slide { number, event: move event }) })
+}
+
+/// A slider for a length of up to `most` points, in the unit of the print.
+priv fn print_length(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key: str, label: str, number: PrintNumber, most: f32) {
+    let unit = s.settings.unit.per_inch(s.settings.resolution)
+    print_number(mut v, t, s, key, label, number, number_options(0.0, std.num.max(most * unit / POINTS_PER_INCH, 0.1), 0.01, 2))
+}
+
+priv fn draw_print_image(mut v: ui.View<Msg>, t: bloodyui.Theme, state: PrintState) {
+    let s = state.settings
+    check_row(mut v, t, "covers", "Zoom to fill", s.covers, print_change(PrintSettings { covers: !s.covers, ..s.clone() }))
+    check_row(mut v, t, "rotates", "Rotate to fit", s.rotates, print_change(PrintSettings { rotates: !s.rotates, ..s.clone() }))
+    if s.style == .Grid { check_row(mut v, t, "repeats", "Repeat one photo per page", s.repeats, print_change(PrintSettings { repeats: !s.repeats, ..s.clone() })) }
+    check_row(mut v, t, "stroke", "Stroke border", s.has_stroke, print_change(PrintSettings { has_stroke: !s.has_stroke, ..s.clone() }))
+    if s.has_stroke {
+        print_number(mut v, t, state, "width", "Width in pt", .Stroke, number_options(0.25, 20.0, 0.25, 2))
+        ink_row(mut v, t, "ink", "Color", s.stroke_ink) { ink => print_change(PrintSettings { stroke_ink: ink, ..s.clone() }) }
+    }
+}
+
+priv fn draw_print_layout(mut v: ui.View<Msg>, t: bloodyui.Theme, state: PrintState) {
+    let s = state.settings
+    let (width, height) = s.size()
+    let units: [LengthUnit; 2] = [.Inches, .Centimeters]
+    print_choice(mut v, t, state, "paper", "Paper", [paper.name.clone() for paper in PAPERS], paper_index(s.paper)) { index => print_change(PrintSettings { paper: PAPERS[index].name.clone(), ..s.clone() }) }
+    segment_row(mut v, t, "orientation", "Orientation", ["Portrait", "Landscape"], if s.is_landscape { 1 } else { 0 }) { index => print_change(PrintSettings { is_landscape: index == 1, ..s.clone() }) }
+    segment_row(mut v, t, "unit", "Ruler units", ["Inches", "Centimeters"], index_in(units, s.unit)) { index => print_change(PrintSettings { unit: units[index], ..s.clone() }) }
+    print_length(mut v, t, state, "left", "Left margin", .Left, width * 0.45)
+    print_length(mut v, t, state, "right", "Right margin", .Right, width * 0.45)
+    print_length(mut v, t, state, "top", "Top margin", .Top, height * 0.45)
+    print_length(mut v, t, state, "bottom", "Bottom margin", .Bottom, height * 0.45)
+    if s.style != .Grid { return }
+    let (cell_width, cell_height) = s.largest_cell()
+    print_number(mut v, t, state, "rows", "Rows", .Rows, number_options(1.0, 15.0, 1.0, 0))
+    print_number(mut v, t, state, "columns", "Columns", .Columns, number_options(1.0, 15.0, 1.0, 0))
+    if s.rows > 1 { print_length(mut v, t, state, "gap-y", "Vertical gap", .GapY, height * 0.2) }
+    if s.columns > 1 { print_length(mut v, t, state, "gap-x", "Horizontal gap", .GapX, width * 0.2) }
+    print_length(mut v, t, state, "cell-height", "Cell height", .CellHeight, cell_height)
+    print_length(mut v, t, state, "cell-width", "Cell width", .CellWidth, cell_width)
+    check_row(mut v, t, "square", "Keep square", s.keeps_square, print_change(PrintSettings { keeps_square: !s.keeps_square, ..s.clone() }))
+}
+
+priv fn paper_index(name: str) -> u64 {
+    for i in 0..PAPERS.len() { if PAPERS[i].name == name { return i } }
+    1
+}
+
+priv fn draw_print_cells(mut v: ui.View<Msg>, t: bloodyui.Theme, state: PrintState) {
+    let s = state.settings
+    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+    let line = PRINT_CHIPS.frame(mut v, t)
+    for row in 0..PACKAGE_SIZES.len() / 3 {
+        v.row_ix(row, line) { mut v =>
+            for i in row * 3..row * 3 + 3 { bloodyui.button(mut v, t, "size-$i", PACKAGE_SIZES[i].name, small, .Print(.AddCell(i))) }
+        }
+    }
+    if s.cells.is_empty() { return }
+    if state.cell is .Some(_) {
+        v.row("cell", line) { mut v =>
+            if s.style == .CustomPackage { bloodyui.button(mut v, t, "fill", "Place photo", small, .Print(.FillCell)) }
+            bloodyui.button(mut v, t, "turn", "Rotate cell", small, .Print(.TurnCell))
+            bloodyui.button(mut v, t, "delete", "Delete cell", small, .Print(.DeleteCell))
+        }
+    }
+    v.row("all", line) { mut v =>
+        bloodyui.button(mut v, t, "arrange", "Auto layout", small, .Print(.ArrangeCells))
+        bloodyui.button(mut v, t, "clear", "Clear layout", small, .Print(.ClearCells))
+    }
+    check_row(mut v, t, "snaps", "Snap to edges", s.snaps, print_change(PrintSettings { snaps: !s.snaps, ..s.clone() }))
+}
+
+priv fn draw_print_extras(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.print.settings
+    check_row(mut v, t, "background", "Page background color", s.has_background, print_change(PrintSettings { has_background: !s.has_background, ..s.clone() }))
+    if s.has_background { ink_row(mut v, t, "background-ink", "Color", s.background) { ink => print_change(PrintSettings { background: ink, ..s.clone() }) } }
+    check_row(mut v, t, "identity", "Identity plate", s.has_identity, print_change(PrintSettings { has_identity: !s.has_identity, ..s.clone() }))
+    if s.has_identity {
+        if s.identity.kind == .Text {
+            text_row(mut v, t, "identity-text", "Text", s.identity.text, "Your name") { move typed => print_change(PrintSettings { identity: Watermark { text: move typed, ..s.identity.clone() }, ..s.clone() }) }
+        }
+        draw_mark_form(mut v, t, s.identity, MarkForm { menu: app.print.menu.clone(), sliders: app.print.sliders, families: app.pages.families }, { move event => .Print(.Identity(move event)) })
+        if !s.is_identity_on_photos { check_row(mut v, t, "behind", "Render behind image", s.is_identity_behind, print_change(PrintSettings { is_identity_behind: !s.is_identity_behind, ..s.clone() })) }
+        check_row(mut v, t, "each", "Render on every image", s.is_identity_on_photos, print_change(PrintSettings { is_identity_on_photos: !s.is_identity_on_photos, ..s.clone() }))
+    }
+    watermark_choice(mut v, t, app.export.watermarks, s.watermark, app.print.menu, .Print(.Menu("watermark"))) { move name => print_change(PrintSettings { watermark: move name, ..s.clone() }) }
+    check_row(mut v, t, "numbers", "Page numbers", s.has_page_numbers, print_change(PrintSettings { has_page_numbers: !s.has_page_numbers, ..s.clone() }))
+    check_row(mut v, t, "info", "Page info", s.has_page_info, print_change(PrintSettings { has_page_info: !s.has_page_info, ..s.clone() }))
+    check_row(mut v, t, "marks", "Crop marks", s.has_crop_marks, print_change(PrintSettings { has_crop_marks: !s.has_crop_marks, ..s.clone() }))
+    check_row(mut v, t, "photo-info", "Photo info", s.has_photo_info, print_change(PrintSettings { has_photo_info: !s.has_photo_info, ..s.clone() }))
+    if s.has_photo_info {
+        caption_rows(mut v, t, "photo-info-text", "Text", s.photo_info) { move typed => print_change(PrintSettings { photo_info: move typed, ..s.clone() }) }
+        print_number(mut v, t, app.print, "photo-info-size", "Font size", .InfoSize, number_options(5.0, 36.0, 1.0, 0))
+    }
+}
+
+priv fn draw_print_job(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.print.settings
+    segment_row(mut v, t, "output", "Print to", [output.title() for output in PRINT_OUTPUTS], index_in(PRINT_OUTPUTS, s.output)) { index => print_change(PrintSettings { output: PRINT_OUTPUTS[index], ..s.clone() }) }
+    if s.output == .Printer {
+        let printers = app.pages.printers
+        if printers.is_empty() { form_note(mut v, t, "none", "No printer found") } else {
+            bloodyui.radio_group(mut v, t, "printer", printers, index_in(printers, s.printer)) { index => print_change(PrintSettings { printer: printers[index].clone(), ..s.clone() }) }
+            print_number(mut v, t, app.print, "copies", "Copies", .Copies, number_options(1.0, 50.0, 1.0, 0))
+        }
+    } else {
+        text_row(mut v, t, "folder", "Folder", s.folder, "~/Pictures/Prints") { move typed => print_change(PrintSettings { folder: move typed, ..s.clone() }) }
+        print_number(mut v, t, app.print, "quality", "JPEG quality", .Quality, number_options(1.0, 100.0, 1.0, 0))
+    }
+    check_row(mut v, t, "draft", "Draft mode printing", s.is_draft, print_change(PrintSettings { is_draft: !s.is_draft, ..s.clone() }))
+    print_number(mut v, t, app.print, "resolution", "Pixels per inch", .Resolution, number_options(72.0, 720.0, 1.0, 0))
+    if s.is_draft { return }
+    print_choice(mut v, t, app.print, "sharpening", "Sharpen for", [sharpening_title(choice) for choice in OUTPUT_SHARPENINGS], index_in(OUTPUT_SHARPENINGS, s.sharpening)) { index => print_change(PrintSettings { sharpening: OUTPUT_SHARPENINGS[index], ..s.clone() }) }
+    if s.sharpening != .None {
+        segment_row(mut v, t, "amount", "Sharpening amount", [amount_title(choice) for choice in SHARPENING_AMOUNTS], index_in(SHARPENING_AMOUNTS, s.sharpening_amount)) { index => print_change(PrintSettings { sharpening_amount: SHARPENING_AMOUNTS[index], ..s.clone() }) }
+    }
+}
+
+pub fn print_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.print.settings
+    let (width, height) = s.size()
+    let preview = app.pages.get(PageKey { view: .Print })
+    let images: Vec<bloodyui.ViewerImage> = []
+    if !preview.image.is_none() { images.push(bloodyui.ViewerImage { image: preview.image, area: ui.Rect { x: 0.0, y: 0.0, w: width, h: height } }) }
+    if app.print.cell is .Some(_) { v.key(.Delete, ui.Mods {}, .Print(.DeleteCell)) }
+    v.key(.PageDown, ui.Mods {}, .Print(.Turn(1)))
+    v.key(.PageUp, ui.Mods {}, .Print(.Turn(-1)))
+    v.key(.Char { ch: 112 }, ui.Mods { cmd: true }, .Print(.Print))
+    bloodyui.image_viewer(mut v, t, "page", images, app.print_view_options(), app.print.view, { mut v, move space => draw_print_guides(app, mut v, t, space) }) { event => .Print(.View(event)) }
+}
+
+priv const GUIDE: ui.Color = ui.Color.from_rgb(0x3b82f6, 0.8)
+
+priv fn draw_print_guides(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let s = app.print.settings
+    if space.scale <= 0.0 { return }
+    let thin = ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.55), width: 1.0 }
+    let (width, height) = s.size()
+    let slots = s.slots(app.print.page, app.printed_photos())
+    let picked = app.print.cell
+    v.canvas("guides", space.size) { mut c, _ =>
+        // White paper needs an edge on a light background.
+        outline_frame(mut c, space, Frame { width, height }, ui.canvas.StrokeStyle { ink: t.border, width: 1.0 })
+        if s.has_margin_guides { outline_frame(mut c, space, s.content(), ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.3), ..thin }) }
+        for slot in slots {
+            let is_picked = s.style != .Grid && picked is .Some(index) && index == slot.cell
+            if is_picked { outline_frame(mut c, space, slot.frame, ui.canvas.StrokeStyle { ink: GUIDE, width: 2.0 }) }
+            else if s.has_cell_guides { outline_frame(mut c, space, slot.frame, thin) }
+        }
+        if s.has_rulers { draw_ruler_ticks(mut c, space, s, thin) }
+    }
+    v.decorative()
+}
+
+/// A tick for each unit along the top and left of the page, and shorter ones between them.
+priv fn draw_ruler_ticks(mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, s: PrintSettings, stroke: ui.canvas.StrokeStyle) {
+    let (width, height) = s.size()
+    let parts: u64 = if s.unit == .Inches { 4 } else { 2 }
+    let step = POINTS_PER_INCH / s.unit.per_inch(s.resolution) / parts.to_f32()
+    let corner = space.to_view(0.0, 0.0)
+    for i in 0..(width / step).to_u64() + 1 {
+        let at = space.to_view(step * i.to_f32(), 0.0).x
+        let length: f32 = if i % parts == 0 { 10.0 } else { 5.0 }
+        c.line(ui.canvas.Pt { x: at, y: corner.y - 4.0 }, ui.canvas.Pt { x: at, y: corner.y - 4.0 - length }, stroke)
+    }
+    for i in 0..(height / step).to_u64() + 1 {
+        let at = space.to_view(0.0, step * i.to_f32()).y
+        let length: f32 = if i % parts == 0 { 10.0 } else { 5.0 }
+        c.line(ui.canvas.Pt { x: corner.x - 4.0, y: at }, ui.canvas.Pt { x: corner.x - 4.0 - length, y: at }, stroke)
+    }
+}
+
+/// The bar below the center.
+pub fn print_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.print.settings
+    let photos = app.printed_photos()
+    let count = s.page_count(photos.len())
+    if s.style != .CustomPackage { photo_use_buttons(mut v, t, "uses", s.uses) { uses => print_change(PrintSettings { uses, ..s.clone() }) } }
+    v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+    page_turner(mut v, t, "pages", app.print.page, count, .Print(.Turn(-1)), .Print(.Turn(1)))
+    let label = match s.output { .Printer => "Print", .Pdf => "Save PDF", .Jpeg => "Save JPEGs" }
+    bloodyui.button(mut v, t, "print", label, bloodyui.ButtonOptions { size: .Small, is_disabled: photos.is_empty() }, .Print(.Print))
+}
