@@ -1,24 +1,136 @@
 /// Changing how a photo looks.
 namespace redroom
 
-pub struct DevelopState {}
+/// The tools under the histogram. Each replaces what the pointer does on the photo.
+@derive(Copy, Eq, Show)
+pub enum Tool { None, Crop, Heal, RedEye, Mask }
 
-pub enum DevelopMsg { Nothing }
+/// The menu that is open. Only one can be.
+@derive(Copy, Eq, Show)
+pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh }
+
+pub struct DevelopState {
+    pub work: Working = Working {}
+    pub prefs: DevelopPrefs = DevelopPrefs {}
+    has_prefs: bool = false
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub tool: Tool = .None
+    pub menu: DevelopMenu = .None
+    pub has_lens_profile: bool = false
+    /// The part of the settings that the mixer and the grading panel show.
+    pub mixer_tab: u64 = 0
+    pub grading_tab: u64 = 0
+    /// The only slider to take from the next automatic settings, or none for all of them.
+    auto_only: Option<Slider> = .None
+    /// The photo that was open before this one, or 0.
+    pub previous: u64 = 0
+    /// Counts the changes that wait for a pause.
+    pauses: u64 = 0
+}
+
+/// What stays when the app closes.
+@derive(Eq, std.Json)
+pub struct DevelopPrefs {
+    pub open: Vec<Panel> = [.Histogram, .Basic, .Navigator, .Presets]
+    /// Opening one panel closes the others.
+    pub is_solo: bool = false
+    /// Changes go to every selected photo.
+    pub is_auto_sync: bool = false
+}
+
+pub enum DevelopMsg {
+    Slide { slider: Slider, event: bloodyui.SliderRowEvent }
+    /// Saves the change that waited for a pause, if nothing changed since.
+    Paused(u64)
+    TogglePanel(Panel)
+    SwitchPanel(Panel)
+    ResetPanel(Panel)
+    ToggleSolo
+    ToggleAutoSync
+    OpenMenu(DevelopMenu)
+    PickTool(Tool)
+    SetMonochrome(bool)
+    PickWhite(engine.WhiteMode)
+    PickProfile(engine.Profile)
+    PickUpright(engine.Upright)
+    PickVignetteStyle(engine.VignetteStyle)
+    PickBokeh(engine.Bokeh)
+    AutoTone
+    AutoOne(Slider)
+    ToggleSetting(Toggle)
+    PickMixerTab(u64)
+    PickGradingTab(u64)
+    /// Copies the settings of the photo that was active before.
+    UsePrevious
+}
+
+/// Settings that are on or off.
+@derive(Copy, Eq, Show)
+pub enum Toggle { LensProfile, ChromaticAberration, ConstrainCrop, LensBlur }
 
 pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    app.load_develop()?
+    match move msg {
+        .Slide { slider, event } => app.slide(slider, move event, mut cmds)?
+        .Paused(count) => if count == app.develop.pauses { app.save_develop()? }
+        .TogglePanel(panel) => { app.develop.prefs.toggle(panel); app.save_develop_prefs()? }
+        .SwitchPanel(panel) => {
+            let is_on = !panel.is_on(app.develop.work.now.panels)
+            app.edit(if is_on { "Turn on ${std.text.lower(panel.title())}" } else { "Turn off ${std.text.lower(panel.title())}" }, "", .Now, mut cmds) { mut s => panel.switch_to(mut s.panels, is_on) }?
+        }
+        .ResetPanel(panel) => {
+            // The first click of the two closed it.
+            if !app.develop.prefs.open.contains(panel) { app.develop.prefs.toggle(panel) }
+            let is_raw = app.develop.work.facts.is_raw
+            app.edit("Reset ${std.text.lower(panel.title())}", "", .Now, mut cmds) { mut s => panel.reset(mut s, is_raw) }?
+        }
+        .ToggleSolo => { app.develop.prefs.is_solo = !app.develop.prefs.is_solo; app.save_develop_prefs()? }
+        .ToggleAutoSync => { app.develop.prefs.is_auto_sync = !app.develop.prefs.is_auto_sync; app.save_develop_prefs()? }
+        .OpenMenu(menu) => app.develop.menu = if app.develop.menu == menu { .None } else { menu }
+        .PickTool(tool) => app.develop.tool = if app.develop.tool == tool { .None } else { tool }
+        .SetMonochrome(is_monochrome) => app.edit(if is_monochrome { "Black and white" } else { "Color" }, "", .Now, mut cmds) { mut s => s.is_monochrome = is_monochrome }?
+        .PickWhite(mode) => app.pick_white(mode, mut cmds, jobs)?
+        .PickProfile(profile) => {
+            app.develop.menu = .None
+            app.edit("Profile", profile_title(profile), .Now, mut cmds) { mut s => s.profile = profile }?
+        }
+        .PickUpright(upright) => app.edit("Upright", upright_title(upright), .Now, mut cmds) { mut s => s.transform.upright = upright }?
+        .PickVignetteStyle(style) => {
+            app.develop.menu = .None
+            app.edit("Vignette style", vignette_style_title(style), .Now, mut cmds) { mut s => s.effects.vignette_style = style }?
+        }
+        .PickBokeh(bokeh) => {
+            app.develop.menu = .None
+            app.edit("Bokeh", bokeh_title(bokeh), .Now, mut cmds) { mut s => s.lens_blur.bokeh = bokeh }?
+        }
+        .AutoTone => { app.develop.auto_only = .None; app.ask(.AutoTone, jobs) }
+        .AutoOne(slider) => {
+            app.develop.auto_only = .Some(slider)
+            app.ask(if slider is .Temperature | .Tint { .AutoWhite } else { .AutoTone }, jobs)
+        }
+        .ToggleSetting(toggle) => app.edit(toggle.title(), "", .Now, mut cmds) { mut s => toggle.flip(mut s) }?
+        .PickMixerTab(tab) => app.develop.mixer_tab = tab
+        .PickGradingTab(tab) => app.develop.grading_tab = tab
+        .UsePrevious => app.use_previous(mut cmds)?
+    }
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
-
-pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn develop_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    try { app.load_develop()? } catch { e => app.previews.error = e.message() }
+    let work = app.develop.work
+    if work.photo == 0 { return }
+    let path = app.catalog.photo_path(work.photo)
+    let longest = if app.catalog.photo(work.photo) is .Some(photo) { std.num.max(photo.metadata.width, photo.metadata.height) } else { 0 }
+    let options = engine.RenderOptions { width: 1200, height: 900, is_draft: work.is_live }
+    app.previews.request(jobs, .Fit, work.photo, path, work.now, options, longest)
+}
 
 /// The bar below the center.
 pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

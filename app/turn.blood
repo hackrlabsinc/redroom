@@ -26,10 +26,10 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
 priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     match move done {
         .Thumb { photo, revision, width, height, pixels } => app.thumbs.receive(mut window, photo, revision, width, height, pixels)
-        .Rendered { photo, slot, serial, picture } => { let _ = app.previews.receive(mut window, photo, slot, serial, move picture) }
-        .Opened { .. } => ()
+        .Rendered { photo, slot, serial, picture, width, height } => { let _ = app.previews.receive(mut window, photo, slot, serial, move picture, (width, height)) }
+        .Opened { photo, as_shot, has_lens_profile } => app.develop.receive_opened(photo, as_shot, has_lens_profile)
         .OpenFailed { photo, why } => if photo == app.browse.active { app.previews.error = move why; app.previews.is_working = false }
-        .Answered { .. } => ()
+        .Answered { photo, answer } => app.receive_answer(photo, move answer)
         .Task(event) => match move event {
             .Started { title } => app.activity = .Some(Activity { title: move title })
             .Progress { share, note } => if app.activity is .Some(running) { app.activity = .Some(Activity { title: running.title.clone(), share, note: move note }) }

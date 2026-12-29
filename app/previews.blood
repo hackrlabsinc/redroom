@@ -10,6 +10,9 @@ pub struct Preview {
     /// The size of the whole photo at the zoom that this was made for, and the part it has.
     pub width: u64 = 0
     pub height: u64 = 0
+    /// The size of the whole photo at full resolution, with the crop of these settings.
+    pub full_width: u64 = 0
+    pub full_height: u64 = 0
     pub area: engine.Region = engine.Region {}
     pub geometry: engine.Geometry = engine.Geometry {}
 }
@@ -40,26 +43,29 @@ priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
 }
 
 /// Asks for a render, unless the last one for the slot was the same.
-pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions) {
+pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions, longest: u64) {
     if p.sent.get_view(slot) is .Some(sent) && sent.photo == photo && sent.options == options && sent.settings == settings { return }
     p.serial += 1
-    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, slot, serial: p.serial }
+    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, longest, slot, serial: p.serial }
     if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
     if slot == .Fit { p.is_working = true }
     p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
 }
 
 /// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.
-pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, move picture: engine.Rendered) -> bool needs { ui.WindowHost } {
+pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
     let old = p.get(slot)
     if serial < old.serial { return false }
     let .Some(sent) = p.sent.get_view(slot) else { return false }
-    let whole = if serial == sent.serial { sent.options } else { engine.RenderOptions { width: picture.width, height: picture.height } }
     let is_last = serial == sent.serial
-    if !is_last && (slot == .Detail || slot == .BeforeDetail) { return false }
+    let has_area = slot == .Detail || slot == .BeforeDetail
+    // Only the last job says which part of the photo its picture is.
+    if !is_last && has_area { return false }
+    let whole = engine.Region { width: picture.width, height: picture.height }
+    let (width, height) = if has_area { (sent.options.width, sent.options.height) } else { (picture.width, picture.height) }
+    let area = if has_area { sent.options.area } else { whole }
     let image = window.replace_image(old.image, picture.pixels.view_of(), picture.width, picture.height)
-    let area = if whole.area.width == 0 { engine.Region { width: picture.width, height: picture.height } } else { whole.area }
-    p.set(slot, Preview { image, photo, serial, width: whole.width, height: whole.height, area, geometry: picture.geometry })
+    p.set(slot, Preview { image, photo, serial, width, height, full_width: full.0, full_height: full.1, area, geometry: picture.geometry })
     if slot == .Fit {
         p.error = ""
         if is_last { p.is_working = false }

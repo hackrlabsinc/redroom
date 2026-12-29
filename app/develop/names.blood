@@ -1,0 +1,104 @@
+/// What the choices of the engine are called, in the order of their menus.
+namespace redroom
+
+pub const RAW_WHITES: [engine.WhiteMode; 9] = [.AsShot, .Auto, .Daylight, .Cloudy, .Shade, .Tungsten, .Fluorescent, .Flash, .Custom]
+/// Files that aren't raw only have relative numbers, so light sources mean nothing there.
+pub const OTHER_WHITES: [engine.WhiteMode; 3] = [.AsShot, .Auto, .Custom]
+
+pub fn white_title(mode: engine.WhiteMode) -> str {
+    match mode {
+        .AsShot => "As shot"
+        .Auto => "Auto"
+        .Daylight => "Daylight"
+        .Cloudy => "Cloudy"
+        .Shade => "Shade"
+        .Tungsten => "Tungsten"
+        .Fluorescent => "Fluorescent"
+        .Flash => "Flash"
+        .Custom => "Custom"
+    }
+}
+
+pub const UPRIGHTS: [engine.Upright; 6] = [.Off, .Guided, .Auto, .Level, .Vertical, .Full]
+
+pub fn upright_title(upright: engine.Upright) -> str {
+    match upright { .Off => "Off", .Auto => "Auto", .Level => "Level", .Vertical => "Vertical", .Full => "Full", .Guided => "Guided" }
+}
+
+pub const VIGNETTE_STYLES: [engine.VignetteStyle; 3] = [.HighlightPriority, .ColorPriority, .PaintOverlay]
+
+pub fn vignette_style_title(style: engine.VignetteStyle) -> str {
+    match style { .HighlightPriority => "Highlight priority", .ColorPriority => "Color priority", .PaintOverlay => "Paint overlay" }
+}
+
+pub const BOKEHS: [engine.Bokeh; 5] = [.Circle, .Bubble, .Blade, .Ring, .CatEye]
+
+pub fn bokeh_title(bokeh: engine.Bokeh) -> str {
+    match bokeh { .Circle => "Circle", .Bubble => "Bubble", .Blade => "Blade", .Ring => "Ring", .CatEye => "Cat eye" }
+}
+
+pub const PROFILES: [engine.Profile; 23] = [
+    .Color, .Neutral, .Vivid, .Landscape, .Portrait, .Standard, .Monochrome,
+    .Artistic1, .Artistic2, .Artistic3, .Artistic4, .Modern1, .Modern2, .Modern3, .Modern4,
+    .Vintage1, .Vintage2, .Vintage3, .Vintage4, .Gray1, .Gray2, .Gray3, .Gray4,
+]
+
+pub fn profile_title(profile: engine.Profile) -> str {
+    match profile {
+        .Color => "Color"
+        .Neutral => "Neutral"
+        .Vivid => "Vivid"
+        .Landscape => "Landscape"
+        .Portrait => "Portrait"
+        .Standard => "Standard"
+        .Monochrome => "Monochrome"
+        .Artistic1 => "Artistic 1"
+        .Artistic2 => "Artistic 2"
+        .Artistic3 => "Artistic 3"
+        .Artistic4 => "Artistic 4"
+        .Modern1 => "Modern 1"
+        .Modern2 => "Modern 2"
+        .Modern3 => "Modern 3"
+        .Modern4 => "Modern 4"
+        .Vintage1 => "Vintage 1"
+        .Vintage2 => "Vintage 2"
+        .Vintage3 => "Vintage 3"
+        .Vintage4 => "Vintage 4"
+        .Gray1 => "Black and white 1"
+        .Gray2 => "Black and white 2"
+        .Gray3 => "Black and white 3"
+        .Gray4 => "Black and white 4"
+    }
+}
+
+/// Whether the profile is a creative look, whose amount can change.
+pub fn is_creative(profile: engine.Profile) -> bool {
+    !(profile is .Color | .Neutral | .Vivid | .Landscape | .Portrait | .Standard | .Monochrome)
+}
+
+fn Toggle.title(toggle: Toggle) -> str {
+    match toggle {
+        .LensProfile => "Lens profile"
+        .ChromaticAberration => "Remove chromatic aberration"
+        .ConstrainCrop => "Constrain crop"
+        .LensBlur => "Lens blur"
+    }
+}
+
+fn Toggle.is_on(toggle: Toggle, s: engine.Settings) -> bool {
+    match toggle {
+        .LensProfile => s.lens.uses_profile
+        .ChromaticAberration => s.lens.removes_chromatic_aberration
+        .ConstrainCrop => s.transform.constrains_crop
+        .LensBlur => s.lens_blur.is_on
+    }
+}
+
+fn Toggle.flip(toggle: Toggle, mut s: engine.Settings) {
+    match toggle {
+        .LensProfile => s.lens.uses_profile = !s.lens.uses_profile
+        .ChromaticAberration => s.lens.removes_chromatic_aberration = !s.lens.removes_chromatic_aberration
+        .ConstrainCrop => s.transform.constrains_crop = !s.transform.constrains_crop
+        .LensBlur => s.lens_blur.is_on = !s.lens_blur.is_on
+    }
+}

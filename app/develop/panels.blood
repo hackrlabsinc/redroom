@@ -1,0 +1,100 @@
+/// The panels of the module: what they are called, and which settings each one owns.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Panel {
+    Navigator, Presets, Snapshots, History
+    Histogram, Basic, Curve, Mixer, Grading, Detail, Lens, Transform, LensBlur, Effects, Calibration
+}
+
+pub fn Panel.title(panel: Panel) -> str {
+    match panel {
+        .Navigator => "Navigator"
+        .Presets => "Presets"
+        .Snapshots => "Snapshots"
+        .History => "History"
+        .Histogram => "Histogram"
+        .Basic => "Basic"
+        .Curve => "Tone curve"
+        .Mixer => "Color mixer"
+        .Grading => "Color grading"
+        .Detail => "Detail"
+        .Lens => "Lens corrections"
+        .Transform => "Transform"
+        .LensBlur => "Lens blur"
+        .Effects => "Effects"
+        .Calibration => "Calibration"
+    }
+}
+
+/// Whether the panel has settings, which can be switched off to compare.
+fn Panel.has_switch(panel: Panel) -> bool { !(panel is .Navigator | .Presets | .Snapshots | .History | .Histogram) }
+
+fn Panel.is_on(panel: Panel, on: engine.Panels) -> bool {
+    match panel {
+        .Basic => on.basic
+        .Curve => on.curve
+        .Mixer => on.mixer
+        .Grading => on.grading
+        .Detail => on.detail
+        .Lens => on.lens
+        .Transform => on.transform
+        .LensBlur => on.lens_blur
+        .Effects => on.effects
+        .Calibration => on.calibration
+        .Navigator | .Presets | .Snapshots | .History | .Histogram => true
+    }
+}
+
+fn Panel.switch_to(panel: Panel, mut on: engine.Panels, is_on: bool) {
+    match panel {
+        .Basic => on.basic = is_on
+        .Curve => on.curve = is_on
+        .Mixer => on.mixer = is_on
+        .Grading => on.grading = is_on
+        .Detail => on.detail = is_on
+        .Lens => on.lens = is_on
+        .Transform => on.transform = is_on
+        .LensBlur => on.lens_blur = is_on
+        .Effects => on.effects = is_on
+        .Calibration => on.calibration = is_on
+        .Navigator | .Presets | .Snapshots | .History | .Histogram => ()
+    }
+}
+
+/// Puts the settings of the panel back to what the photo started with.
+fn Panel.reset(panel: Panel, mut s: engine.Settings, is_raw: bool) {
+    let first = engine.Settings.initial(is_raw)
+    match panel {
+        .Basic => {
+            s.profile = first.profile
+            s.profile_amount = first.profile_amount
+            s.is_monochrome = first.is_monochrome
+            s.white = first.white
+            s.tone = first.tone
+            s.presence = first.presence
+        }
+        .Curve => s.curve = first.curve.clone()
+        .Mixer => { s.mixer = first.mixer; s.point_colors.clear() }
+        .Grading => s.grading = first.grading
+        .Detail => { s.sharpening = first.sharpening; s.noise = first.noise }
+        .Lens => s.lens = first.lens
+        .Transform => s.transform = first.transform.clone()
+        .LensBlur => s.lens_blur = first.lens_blur
+        .Effects => s.effects = first.effects
+        .Calibration => s.calibration = first.calibration
+        .Navigator | .Presets | .Snapshots | .History | .Histogram => ()
+    }
+}
+
+/// Whether the panel is on the left, where solo mode leaves the ones on the right alone.
+priv fn Panel.is_left(panel: Panel) -> bool { panel is .Navigator | .Presets | .Snapshots | .History }
+
+fn DevelopPrefs.toggle(mut p: DevelopPrefs, panel: Panel) {
+    if p.open.contains(panel) {
+        p.open.retain { open => open != panel }
+        return
+    }
+    if p.is_solo && panel != .Histogram && !panel.is_left() { p.open.retain { open => open == .Histogram || open.is_left() } }
+    p.open.push(panel)
+}

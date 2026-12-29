@@ -1,0 +1,156 @@
+/// How changes reach the photo on the screen and the catalog.
+namespace redroom
+
+/// How long a change by keys waits for the next one, so that both make one step.
+priv const PAUSE_MS: i64 = 700
+
+/// Has the working copy follow the active photo, and what else changed its settings.
+pub fn App.load_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if !app.develop.has_prefs { app.load_develop_prefs() }
+    let id = app.browse.active
+    let work = app.develop.work
+    let .Some(photo) = app.catalog.photo(id) else {
+        if work.photo != 0 { app.develop.work = Working {} }
+        return
+    }
+    let (revision, is_raw) = (photo.revision, photo.is_raw)
+    if work.photo == id && work.revision == revision { return }
+    if work.photo != id {
+        app.save_develop()?
+        app.develop.previous = app.develop.work.photo
+    }
+    let settings = app.catalog.settings(id)?
+    app.develop.work.load(id, revision, move settings, is_raw)
+}
+
+/// Changes the settings of the open photo, and of the selected ones with auto sync. The history
+/// shows `subject` with `value`, which may be empty.
+pub fn App.edit(
+    mut app: App, subject: str, value: str, timing: Timing, mut cmds: ui.Cmds<Msg>, change: (mut engine.Settings) -> (),
+) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if app.develop.work.is_about_other(subject) { app.save_develop()? }
+    app.develop.work.edit(subject, value, timing, change)
+    app.develop.pauses += 1
+    match timing {
+        .Live => ()
+        .Soon => cmds.after(std.time.millis(PAUSE_MS), .Develop(.Paused(app.develop.pauses)))
+        .Now => app.save_develop()?
+    }
+}
+
+/// Writes the change that isn't in the catalog yet. Everything that reads or changes settings
+/// there has to call it first.
+pub fn App.save_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(step) = app.develop.work.finish() else { return }
+    let id = app.develop.work.photo
+    let settings = app.develop.work.now.clone()
+    let changes: Vec<(u64, engine.Settings)> = []
+    if app.develop.prefs.is_auto_sync {
+        for other in app.browse.selection() {
+            if other != id { changes.push((other, step.parts.apply(settings, app.catalog.settings(other)?))) }
+        }
+    }
+    if changes.is_empty() { app.catalog.set_settings(id, settings, step.name)? } else {
+        changes.push((id, move settings))
+        app.catalog.set_settings_of(changes, step.name)?
+    }
+    if app.catalog.photo(id) is .Some(photo) { app.develop.work.revision = photo.revision }
+}
+
+/// What someone does to a slider.
+fn App.slide(mut app: App, slider: Slider, move event: bloodyui.SliderRowEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let is_step = event is .Set(_) | .Nudge { .. }
+    let .Some(change) = app.develop.sliders.update(move event, mut cmds) else { return }
+    app.set_slider(slider, change.value, if !change.is_final { .Live } else if is_step { .Soon } else { .Now }, mut cmds)?
+}
+
+pub fn App.set_slider(mut app: App, slider: Slider, value: f32, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let facts = app.develop.work.facts
+    app.edit(slider.step_title(), slider.spec(facts).format(value), timing, mut cmds) { mut s => slider.write(mut s, value, facts) }?
+}
+
+/// Asks a background task about the open photo.
+fn App.ask(app: App, question: Question, jobs: Jobs) {
+    let work = app.develop.work
+    if work.photo == 0 { return }
+    let _ = jobs.develop.try_send(.Ask { photo: work.photo, path: app.catalog.photo_path(work.photo), settings: work.now.clone(), question })
+}
+
+/// Applies what a background task found out. The person may have gone on to another photo.
+fn App.receive_answer(mut app: App, photo: u64, move answer: Answer) needs { std.sys.Clock, std.sys.Fs } {
+    if photo != app.develop.work.photo { return }
+    // Nothing here waits for a pause, so no command is lost.
+    let cmds = ui.Cmds.new<Msg>()
+    try { app.apply_answer(move answer, mut cmds)? } catch { e => app.previews.error = e.message() }
+}
+
+priv fn App.apply_answer(mut app: App, move answer: Answer, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let facts = app.develop.work.facts
+    match move answer {
+        .Settings(found) => if app.develop.auto_only is .Some(slider) {
+            app.set_slider(slider, slider.read(found, facts), .Now, mut cmds)?
+        } else {
+            app.edit("Auto settings", "", .Now, mut cmds) { mut s => s.tone = found.tone; s.presence = found.presence }?
+        }
+        .White(white) => if app.develop.auto_only is .Some(slider) {
+            app.set_slider(slider, if slider == .Tint { white.tint } else { white.temperature }, .Now, mut cmds)?
+        } else {
+            app.edit("White balance", "", .Now, mut cmds) { mut s => s.white = white }?
+        }
+        .Color { .. } | .Spot { .. } => ()
+    }
+}
+
+fn DevelopState.receive_opened(mut d: DevelopState, photo: u64, as_shot: engine.White, has_lens_profile: bool) {
+    if photo != d.work.photo { return }
+    d.work.facts.as_shot = as_shot
+    d.has_lens_profile = has_lens_profile
+}
+
+/// The whites of light sources that photographers name, for raw files.
+priv fn named_white(mode: engine.WhiteMode) -> (f32, f32) {
+    match mode {
+        .Daylight | .Flash => (5500.0, if mode == .Flash { 0.0 } else { 10.0 })
+        .Cloudy => (6500.0, 10.0)
+        .Shade => (7500.0, 10.0)
+        .Tungsten => (2850.0, 0.0)
+        .Fluorescent => (3800.0, 21.0)
+        .AsShot | .Auto | .Custom => (5500.0, 0.0)
+    }
+}
+
+fn App.pick_white(mut app: App, mode: engine.WhiteMode, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.develop.menu = .None
+    let shown = app.develop.work.facts.white(app.develop.work.now)
+    if mode == .Auto {
+        app.develop.auto_only = .None
+        app.ask(.AutoWhite, jobs)
+        return
+    }
+    let white = match mode {
+        .AsShot => engine.White {}
+        .Custom => engine.White { mode: .Custom, ..shown }
+        _ => { let (temperature, tint) = named_white(mode); engine.White { mode, temperature, tint } }
+    }
+    app.edit("White balance", white_title(mode), .Now, mut cmds) { mut s => s.white = white }?
+}
+
+/// Copies everything but the crop, spots and masks from the photo that was active before.
+fn App.use_previous(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if app.develop.previous == 0 || app.develop.previous == app.develop.work.photo { return }
+    let from = app.catalog.settings(app.develop.previous)?
+    let parts = catalog.SettingsParts {}
+    app.edit("Settings of previous photo", "", .Now, mut cmds) { mut s => s = parts.apply(from, s) }?
+}
+
+priv const PREFS_KEY: str = "develop"
+
+priv fn App.load_develop_prefs(mut app: App) {
+    app.develop.has_prefs = true
+    let .Some(text) = app.catalog.preference(PREFS_KEY) else { return }
+    app.develop.prefs = try { std.json.decode<DevelopPrefs>(text)? } catch { std.json.Bad { .. } => DevelopPrefs {} }
+}
+
+fn App.save_develop_prefs(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(PREFS_KEY, std.json.encode(app.develop.prefs))?
+}

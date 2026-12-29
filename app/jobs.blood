@@ -20,7 +20,10 @@ pub struct RenderJob {
     pub photo: u64
     pub path: str
     pub settings: engine.Settings
+    /// Without an area, the photo gets the largest size that fits in `width` by `height`.
     pub options: engine.RenderOptions
+    /// The longer side of the photo in its file, or 0 if it isn't known.
+    pub longest: u64
     pub slot: Slot
     /// Grows with each job, so that a late result can't replace a newer one.
     pub serial: u64
@@ -67,9 +70,9 @@ pub struct ThumbJob {
 
 /// Everything that background tasks send back.
 pub enum Done {
-    Rendered { photo: u64, slot: Slot, serial: u64, picture: engine.Rendered }
-    /// The full size of the open photo with its crop, and without.
-    Opened { photo: u64, width: u64, height: u64 }
+    /// `width` and `height` are those of the whole photo with its crop, at full resolution.
+    Rendered { photo: u64, slot: Slot, serial: u64, picture: engine.Rendered, width: u64, height: u64 }
+    Opened { photo: u64, as_shot: engine.White, has_lens_profile: bool }
     OpenFailed { photo: u64, why: str }
     Answered { photo: u64, answer: Answer }
     /// `pixels` is empty if the file can't be shown.

@@ -160,7 +160,7 @@ pub fn Slider.title(slider: Slider) -> str {
         .Saturation => "Saturation"
         .CurveLights => "Lights"
         .CurveDarks => "Darks"
-        .RefineSaturation => "Refine saturation"
+        .RefineSaturation => "Saturation"
         .Mixer { hue, .. } => engine.MIXER_HUES[hue]
         .Point { part, .. } => match part { .Hue => "Hue", .Saturation => "Saturation", .Luminance => "Luminance", .Variance => "Variance", .Range => "Range" }
         .Grade { part, .. } => match part { .Hue => "Hue", .Saturation => "Saturation", .Luminance => "Luminance" }
@@ -207,7 +207,7 @@ pub fn Slider.step_title(slider: Slider) -> str {
     let lower = std.text.lower(title)
     match slider {
         .ProfileAmount => "Profile amount"
-        .CurveHighlights | .CurveLights | .CurveDarks | .CurveShadows => "Curve $lower"
+        .CurveHighlights | .CurveLights | .CurveDarks | .CurveShadows | .RefineSaturation => "Curve $lower"
         .Mixer { part, .. } => "$title ${part.title()}"
         .Point { .. } => "Point color $lower"
         .Grade { tones, .. } => "${tones.title()} grading $lower"

@@ -1,0 +1,51 @@
+/// The colors behind sliders that change a color.
+namespace redroom
+
+/// The hues of `engine.MIXER_HUES`, in degrees.
+const HUE_DEGREES: [f32; 8] = [0.0, 30.0, 58.0, 120.0, 180.0, 225.0, 275.0, 315.0]
+
+/// A color from a hue in degrees, with saturation and lightness from 0 to 1.
+fn hsl(hue: f32, saturation: f32, lightness: f32) -> ui.Color {
+    let chroma = (1.0 - std.f32.abs(2.0 * lightness - 1.0)) * saturation
+    let base = lightness - chroma * 0.5
+    ui.Color.srgb(hsl_channel(hue, base, chroma), hsl_channel(hue + 240.0, base, chroma), hsl_channel(hue + 120.0, base, chroma), 1.0)
+}
+
+/// Red for `hue`, and the two others for a hue a third of the circle away.
+priv fn hsl_channel(hue: f32, base: f32, chroma: f32) -> u8 {
+    let sixth = (hue - std.f32.floor(hue / 360.0) * 360.0) / 60.0
+    let share = ui.clamp01(std.f32.abs(sixth - 3.0) - 1.0)
+    ((base + share * chroma) * 255.0 + 0.5).to_u8()
+}
+
+/// Muted, so that a panel full of them doesn't compete with the photo.
+priv const SOFT: f32 = 0.55
+
+/// The colors along the track of the slider, or none for a plain one.
+fn Slider.track(slider: Slider) -> Vec<ui.Color> {
+    match slider {
+        .Temperature | .Local { part: .Temperature, .. } => [hsl(215.0, SOFT, 0.5), hsl(48.0, SOFT, 0.55)]
+        .Tint | .ShadowTint | .Local { part: .Tint, .. } => [hsl(130.0, 0.4, 0.45), hsl(310.0, 0.45, 0.55)]
+        .Vibrance | .Saturation | .Local { part: .Saturation, .. } => [hsl(0.0, 0.0, 0.45), hsl(20.0, 0.35, 0.5), hsl(0.0, 0.65, 0.5)]
+        .Mixer { part, hue } => part.track(HUE_DEGREES[hue], HUE_DEGREES[(hue + 7) % 8], HUE_DEGREES[(hue + 1) % 8])
+        .Grade { part: .Hue, .. } | .Local { part: .ColorHue, .. } => rainbow()
+        .Grade { part: .Luminance, .. } | .Point { part: .Luminance, .. } => [hsl(0.0, 0.0, 0.08), hsl(0.0, 0.0, 0.9)]
+        .RedHue => [hsl(330.0, SOFT, 0.5), hsl(0.0, SOFT, 0.5), hsl(30.0, SOFT, 0.5)]
+        .GreenHue => [hsl(80.0, SOFT, 0.45), hsl(120.0, SOFT, 0.45), hsl(170.0, SOFT, 0.45)]
+        .BlueHue => [hsl(190.0, SOFT, 0.5), hsl(230.0, SOFT, 0.55), hsl(280.0, SOFT, 0.55)]
+        .RedSaturation => [hsl(0.0, 0.0, 0.45), hsl(0.0, 0.65, 0.5)]
+        .GreenSaturation => [hsl(0.0, 0.0, 0.45), hsl(120.0, SOFT, 0.45)]
+        .BlueSaturation => [hsl(0.0, 0.0, 0.45), hsl(230.0, 0.65, 0.55)]
+        _ => []
+    }
+}
+
+priv fn rainbow() -> Vec<ui.Color> { [hsl(step.to_f32() * 60.0, SOFT, 0.5) for step in 0..7] }
+
+priv fn MixerPart.track(part: MixerPart, hue: f32, before: f32, after: f32) -> Vec<ui.Color> {
+    match part {
+        .Hue => [hsl(before, SOFT, 0.5), hsl(hue, SOFT, 0.5), hsl(after, SOFT, 0.5)]
+        .Saturation => [hsl(hue, 0.0, 0.45), hsl(hue, 0.7, 0.5)]
+        .Luminance | .Gray => [hsl(hue, 0.5, 0.12), hsl(hue, 0.5, 0.75)]
+    }
+}

@@ -1,0 +1,218 @@
+/// The panels on the right, with the controls of every setting.
+namespace redroom
+
+priv const HEADING: bloodyui.Class = bloodyui.css("w-full h-6 items-center")
+priv const HEADING_LABEL: bloodyui.Class = bloodyui.css("w-full text-xs font-medium text-muted-foreground")
+priv const FIELD_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-center")
+priv const FIELD_LABEL: bloodyui.Class = bloodyui.css("w-[88px] text-xs text-foreground/80")
+priv const GROUP: bloodyui.Class = bloodyui.css("w-full")
+
+pub fn develop_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.develop.work.photo == 0 { return }
+    basic_panel(app, mut v, t)
+    curve_panel(app, mut v, t)
+    mixer_panel(app, mut v, t)
+    grading_panel(app, mut v, t)
+    detail_panel(app, mut v, t)
+    lens_panel(app, mut v, t)
+    transform_panel(app, mut v, t)
+    lens_blur_panel(app, mut v, t)
+    effects_panel(app, mut v, t)
+    calibration_panel(app, mut v, t)
+}
+
+/// A section for `panel`, with the eye that switches its settings off.
+fn panel_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, panel: Panel, body: (mut ui.View<Msg>) -> ()) {
+    let is_open = app.develop.prefs.open.contains(panel)
+    let title = panel.title()
+    let is_on = panel.is_on(app.develop.work.now.panels)
+    let actions = SectionActions { double_click: if panel.has_switch() { .Some(.Develop(.ResetPanel(panel))) } else { .None } }
+    section_with(mut v, t, title, title, is_open, .Develop(.TogglePanel(panel)), actions, { mut v =>
+        // The eye shows while it hides something, or while the pointer is near.
+        if panel.has_switch() && (!is_on || v.hover_within(v.scope_id())) {
+            let label = if is_on { "Turn off ${std.text.lower(title)}" } else { "Turn on ${std.text.lower(title)}" }
+            bloodyui.icon_button(mut v, t, "switch", label, if is_on { .Eye } else { .EyeOff }, SMALL_GHOST, .Develop(.SwitchPanel(panel)))
+        }
+    }, body)
+}
+
+const SMALL_GHOST: bloodyui.ButtonOptions = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+
+/// The name of a group of sliders in a panel.
+fn heading(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, actions: (mut ui.View<Msg>) -> ()) {
+    let frame = HEADING.frame(mut v, t)
+    v.row("heading $title", frame) { mut v =>
+        bloodyui.text(mut v, t, "title", title, HEADING_LABEL)
+        v.describe_heading()
+        actions(mut v)
+    }
+}
+
+/// The rows of `sliders`, close together.
+fn sliders(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, shown: [Slider]) {
+    let frame = GROUP.frame(mut v, t)
+    v.col(key, frame) { mut v => for slider in shown { slider_line(app, mut v, t, slider) } }
+}
+
+fn slider_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slider: Slider) {
+    let work = app.develop.work
+    let spec = slider.spec(work.facts)
+    let options = bloodyui.SliderRowOptions {
+        min: spec.min, max: spec.max, step: spec.step, decimals: spec.decimals, default_value: spec.default_value
+        origin: if spec.min < 0.0 { 0.0 } else { spec.min }, shows_plus: spec.min < 0.0, track: slider.track()
+    }
+    bloodyui.slider_row(mut v, t, "$slider", slider.title(), slider.read(work.now, work.facts), options, app.develop.sliders, { move event => .Develop(.Slide { slider, event: move event }) })
+}
+
+/// A menu with its label in the column of the sliders' labels.
+fn menu_line(
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, menu: DevelopMenu, label: str, options: [str], selected: u64, pick: (u64) -> Msg,
+) {
+    let frame = FIELD_ROW.frame(mut v, t)
+    v.row("menu $label", frame) { mut v =>
+        bloodyui.text(mut v, t, "label", label, FIELD_LABEL)
+        v.decorative()
+        bloodyui.select(mut v, t, "select", label, options, selected, app.develop.menu == menu, .Develop(.OpenMenu(menu)), pick)
+    }
+}
+
+fn toggle_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, toggle: Toggle) {
+    bloodyui.checkbox(
+        mut v, t, "$toggle", toggle.title(), bloodyui.CheckState.of(toggle.is_on(app.develop.work.now)), bloodyui.CheckboxOptions {}, .Develop(.ToggleSetting(toggle)),
+    )
+}
+
+/// The place of `wanted` in a list of choices, or 0.
+fn place_of<T: std.Eq>(all: [T], wanted: T) -> u64 {
+    for i in 0..all.len() { if all[i] == wanted { return i } }
+    0
+}
+
+priv fn basic_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.develop.work.now
+    panel_section(app, mut v, t, .Basic) { mut v =>
+        bloodyui.tabs(mut v, t, "treatment", ["Color", "Black and white"], if s.is_monochrome { 1 } else { 0 }, { index => .Develop(.SetMonochrome(index == 1)) })
+        let profiles = [profile_title(profile) for profile in PROFILES]
+        menu_line(app, mut v, t, .Profile, "Profile", profiles, place_of(PROFILES, s.profile), { index => .Develop(.PickProfile(PROFILES[index])) })
+        if is_creative(s.profile) { sliders(app, mut v, t, "profile", [.ProfileAmount]) }
+        let whites: Vec<engine.WhiteMode> = if app.develop.work.facts.is_raw { RAW_WHITES.to_vec() } else { OTHER_WHITES.to_vec() }
+        menu_line(app, mut v, t, .White, "White balance", [white_title(mode) for mode in whites], place_of(whites, s.white.mode), { index => .Develop(.PickWhite(whites[index])) })
+        sliders(app, mut v, t, "white", [.Temperature, .Tint])
+        heading(mut v, t, "Tone") { mut v =>
+            bloodyui.button(mut v, t, "auto", "Auto", SMALL_GHOST, .Develop(.AutoTone))
+        }
+        sliders(app, mut v, t, "tone", [.Exposure, .Contrast])
+        sliders(app, mut v, t, "range", [.Highlights, .Shadows, .Whites, .Blacks])
+        heading(mut v, t, "Presence", { mut _v => () })
+        sliders(app, mut v, t, "detail", [.Texture, .Clarity, .Dehaze])
+        if !s.is_monochrome { sliders(app, mut v, t, "color", [.Vibrance, .Saturation]) }
+    }
+}
+
+priv fn curve_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Curve) { mut v =>
+        sliders(app, mut v, t, "regions", [.CurveHighlights, .CurveLights, .CurveDarks, .CurveShadows])
+        sliders(app, mut v, t, "refine", [.RefineSaturation])
+    }
+}
+
+priv const MIXER_PARTS: [MixerPart; 3] = [.Hue, .Saturation, .Luminance]
+
+priv fn mixer_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Mixer) { mut v =>
+        if app.develop.work.now.is_monochrome {
+            hue_sliders(app, mut v, t, .Gray)
+            return
+        }
+        let tab = std.num.min(app.develop.mixer_tab, 2)
+        bloodyui.tabs(mut v, t, "part", ["Hue", "Saturation", "Luminance"], tab, { index => .Develop(.PickMixerTab(index)) })
+        hue_sliders(app, mut v, t, MIXER_PARTS[tab])
+    }
+}
+
+priv fn hue_sliders(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, part: MixerPart) {
+    let shown: Vec<Slider> = [Slider.Mixer { part, hue } for hue in 0..8]
+    sliders(app, mut v, t, "hues", shown)
+}
+
+priv const GRADES: [GradePart; 4] = [.Shadows, .Midtones, .Highlights, .Global]
+
+priv fn grading_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Grading) { mut v =>
+        let tab = std.num.min(app.develop.grading_tab, 3)
+        let tones = GRADES[tab]
+        bloodyui.tabs(mut v, t, "tones", ["Shadows", "Midtones", "Highlights", "Global"], tab, { index => .Develop(.PickGradingTab(index)) })
+        sliders(app, mut v, t, "wheel", [.Grade { tones, part: .Hue }, .Grade { tones, part: .Saturation }, .Grade { tones, part: .Luminance }])
+        sliders(app, mut v, t, "all", [.Blending, .Balance])
+    }
+}
+
+priv fn detail_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Detail) { mut v =>
+        heading(mut v, t, "Sharpening", { mut _v => () })
+        sliders(app, mut v, t, "sharpening", [.SharpenAmount, .SharpenRadius, .SharpenDetail, .SharpenMasking])
+        heading(mut v, t, "Noise reduction", { mut _v => () })
+        sliders(app, mut v, t, "noise", [.Noise, .NoiseDetail, .NoiseContrast])
+        sliders(app, mut v, t, "color noise", [.ColorNoise, .ColorNoiseDetail, .ColorNoiseSmoothness])
+    }
+}
+
+priv fn lens_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Lens) { mut v =>
+        toggle_line(app, mut v, t, .ChromaticAberration)
+        toggle_line(app, mut v, t, .LensProfile)
+        if app.develop.work.now.lens.uses_profile { sliders(app, mut v, t, "profile", [.ProfileDistortion, .ProfileVignetting]) }
+        heading(mut v, t, "Manual", { mut _v => () })
+        sliders(app, mut v, t, "manual", [.Distortion, .LensVignetting, .LensMidpoint])
+        heading(mut v, t, "Defringe purple", { mut _v => () })
+        sliders(app, mut v, t, "purple", [.PurpleAmount, .PurpleFrom, .PurpleTo])
+        heading(mut v, t, "Defringe green", { mut _v => () })
+        sliders(app, mut v, t, "green", [.GreenAmount, .GreenFrom, .GreenTo])
+    }
+}
+
+priv fn transform_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let upright = app.develop.work.now.transform.upright
+    panel_section(app, mut v, t, .Transform) { mut v =>
+        menu_line(app, mut v, t, .Upright, "Upright", [upright_title(mode) for mode in UPRIGHTS], place_of(UPRIGHTS, upright), { index => .Develop(.PickUpright(UPRIGHTS[index])) })
+        sliders(app, mut v, t, "transform", [.Vertical, .Horizontal, .Rotate, .Aspect, .Scale, .OffsetX, .OffsetY])
+        toggle_line(app, mut v, t, .ConstrainCrop)
+    }
+}
+
+priv fn lens_blur_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let blur = app.develop.work.now.lens_blur
+    panel_section(app, mut v, t, .LensBlur) { mut v =>
+        toggle_line(app, mut v, t, .LensBlur)
+        if !blur.is_on { return }
+        sliders(app, mut v, t, "amount", [.BlurAmount])
+        menu_line(app, mut v, t, .Bokeh, "Bokeh", [bokeh_title(shape) for shape in BOKEHS], place_of(BOKEHS, blur.bokeh), { index => .Develop(.PickBokeh(BOKEHS[index])) })
+        sliders(app, mut v, t, "focus", [.BlurHighlights, .BlurNear, .BlurFar])
+    }
+}
+
+priv fn effects_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let style = app.develop.work.now.effects.vignette_style
+    panel_section(app, mut v, t, .Effects) { mut v =>
+        heading(mut v, t, "Vignette", { mut _v => () })
+        menu_line(app, mut v, t, .VignetteStyle, "Style", [vignette_style_title(choice) for choice in VIGNETTE_STYLES], place_of(VIGNETTE_STYLES, style), { index => .Develop(.PickVignetteStyle(VIGNETTE_STYLES[index])) })
+        sliders(app, mut v, t, "vignette", [.Vignette, .VignetteMidpoint, .VignetteRoundness, .VignetteFeather])
+        // Paint covers highlights as well, so there is nothing to keep.
+        if style != .PaintOverlay { sliders(app, mut v, t, "highlights", [.VignetteHighlights]) }
+        heading(mut v, t, "Grain", { mut _v => () })
+        sliders(app, mut v, t, "grain", [.Grain, .GrainSize, .GrainRoughness])
+    }
+}
+
+priv fn calibration_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Calibration) { mut v =>
+        heading(mut v, t, "Shadows", { mut _v => () })
+        sliders(app, mut v, t, "shadows", [.ShadowTint])
+        heading(mut v, t, "Red primary", { mut _v => () })
+        sliders(app, mut v, t, "red", [.RedHue, .RedSaturation])
+        heading(mut v, t, "Green primary", { mut _v => () })
+        sliders(app, mut v, t, "green", [.GreenHue, .GreenSaturation])
+        heading(mut v, t, "Blue primary", { mut _v => () })
+        sliders(app, mut v, t, "blue", [.BlueHue, .BlueSaturation])
+    }
+}

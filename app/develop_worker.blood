@@ -45,8 +45,16 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
             let needs_full = longest > PREVIEW_SIDE
             if !open_photo(mut open, render.photo, render.path, needs_full, jobs) { return }
             let last = open.len() - 1
-            let picture = open[last].developer.render(render.settings, render.options)
-            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture })
+            let size = shown_size(open[last].developer, render.settings, render.options)
+            let options = render.options
+            if options.area.width == 0 {
+                let (width, height) = fit_size(size, options.width, options.height)
+                options.width = width
+                options.height = height
+            }
+            let picture = open[last].developer.render(render.settings, options)
+            let (width, height) = full_size(size, open[last].developer.source.photo, render.longest)
+            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture, width, height })
         }
         .Ask { photo, path, settings, question } => {
             if !open_photo(mut open, photo, path, false, jobs) { return }
@@ -55,6 +63,20 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
             let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
         }
     }
+}
+
+/// The size of what a render shows, in pixels of the open photo.
+priv fn shown_size(developer: engine.Developer, settings: engine.Settings, options: engine.RenderOptions) -> (u64, u64) {
+    if !options.ignores_crop { return developer.size(settings) }
+    let photo = developer.source.photo
+    if settings.crop.turns % 2 == 1 { (photo.height, photo.width) } else { (photo.width, photo.height) }
+}
+
+/// `size` in pixels of the file, whose longer side is `longest`. The open photo may be smaller.
+priv fn full_size(size: (u64, u64), photo: engine.Photo, longest: u64) -> (u64, u64) {
+    let open_longest = std.num.max(photo.width, photo.height)
+    if longest <= open_longest || open_longest == 0 { return size }
+    (size.0 * longest / open_longest, size.1 * longest / open_longest)
 }
 
 priv fn find_answer(mut developer: engine.Developer, settings: engine.Settings, question: Question) -> Answer needs { std.tasks.Tasks } {
@@ -84,6 +106,7 @@ priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: boo
         return false
     } }
     while open.len() >= OPEN_PHOTOS { let _ = try open.remove(0) }
+    let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
     open.push(Opened { photo, developer: engine.Developer.new(move source), is_full: needs_full })
     true
 }

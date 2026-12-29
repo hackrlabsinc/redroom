@@ -13,8 +13,9 @@ pub struct Working {
     /// What the catalog has, and since which revision.
     saved: engine.Settings = engine.Settings {}
     revision: u64 = 0
-    /// The name of the step that isn't in the catalog yet, or empty.
-    step: str = ""
+    /// What the change is about that isn't in the catalog yet, or empty, and its value as text.
+    subject: str = ""
+    value: str = ""
 }
 
 /// When a change goes to the catalog.
@@ -41,21 +42,24 @@ pub fn Working.load(mut w: Working, photo: u64, revision: u64, move settings: en
     w = Working { photo, now: settings.clone(), saved: move settings, facts: PhotoFacts { is_raw, as_shot }, revision }
 }
 
-pub fn Working.is_changed(w: Working) -> bool { !w.step.is_empty() }
+/// Whether an unsaved change isn't about `subject`, so that it needs a step of its own.
+fn Working.is_about_other(w: Working, subject: str) -> bool { !w.subject.is_empty() && w.subject != subject }
 
-/// Changes the settings as `change` says, for a step called `name`.
-pub fn Working.edit(mut w: Working, name: str, timing: Timing, change: (mut engine.Settings) -> ()) {
+/// Changes the settings as `change` says, for a step called `subject` and `value`.
+pub fn Working.edit(mut w: Working, subject: str, value: str, timing: Timing, change: (mut engine.Settings) -> ()) {
     if w.photo == 0 { return }
     change(mut w.now)
-    w.step = name.clone()
+    w.subject = subject.clone()
+    w.value = value.clone()
     w.is_live = timing == .Live
 }
 
 /// Ends the change. Returns its step, unless everything is as before.
 pub fn Working.finish(mut w: Working) -> Option<Step> {
-    let name = std.mem.replace(mut w.step, "")
+    let subject = std.mem.replace(mut w.subject, "")
     w.is_live = false
-    if name.is_empty() || w.now == w.saved { return .None }
+    if subject.is_empty() || w.now == w.saved { return .None }
+    let name = if w.value.is_empty() { subject } else { "$subject ${w.value}" }
     let parts = changed_parts(w.saved, w.now)
     w.saved = w.now.clone()
     .Some(Step { name: move name, parts })
