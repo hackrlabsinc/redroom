@@ -27,8 +27,8 @@ test "a clone is an exact copy, and nothing outside of the spot changes" {
                 let dy = y.to_f32() + 0.5 - 100.0
                 let distance = std.f32.sqrt(dx * dx + dy * dy)
                 let at = (y * 300 + x) * 3
-                if distance < 10.5 { assert std.f32.abs(after.pixels[at] - before.pixels[((y - 20) * 300 + x + 60) * 3]) < 0.0001 }
-                if distance > 12.0 { assert after.pixels[at] == before.pixels[at] }
+                assert distance >= 10.5 || std.f32.abs(after.pixels[at] - before.pixels[((y - 20) * 300 + x + 60) * 3]) < 0.0001
+                assert distance <= 12.0 || after.pixels[at] == before.pixels[at]
             }
         }
     }

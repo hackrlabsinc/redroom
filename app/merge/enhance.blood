@@ -32,12 +32,12 @@ pub enum EnhanceMsg {
     Start
 }
 
-pub fn App.update_enhance(mut app: App, move msg: EnhanceMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
+pub fn App.update_enhance(mut app: App, move msg: EnhanceMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     match move msg {
         .Open => {
             let photos: Vec<EnhancePhoto> = []
             for id in app.browse.selection() {
-                photos.push(EnhancePhoto { id, path: app.catalog.photo_path(id), metadata: app.catalog.export_metadata(id), settings: app.settings_of(id) })
+                photos.push(EnhancePhoto { id, path: app.catalog.photo_path(id), metadata: app.catalog.export_metadata(id), settings: app.catalog.settings(id)? })
             }
             if photos.is_empty() { return }
             app.enhance.photos = move photos

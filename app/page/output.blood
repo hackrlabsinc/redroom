@@ -121,8 +121,9 @@ priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failur
 
 priv fn encode_page(move canvas: Canvas, quality: u32, mut failures: Vec<ExportFailure>) -> Vec<u8> {
     let Canvas { width, height, pixels, .. } = move canvas
-    try { image.jpeg_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }, quality)? } catch {
-        _ => { failures.push(ExportFailure { path: "", why: "The page is too large" }); [] }
+    match try image.jpeg_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }, quality) {
+        .Ok(bytes) => move bytes
+        .Err(_) => { failures.push(ExportFailure { path: "", why: "The page is too large" }); [] }
     }
 }
 

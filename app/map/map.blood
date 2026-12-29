@@ -198,8 +198,8 @@ pub fn App.receive_map(mut app: App, mut window: ui.Window, move done: MapDone) 
     match move done {
         .Tile { tile, is_dark, width, height, pixels, is_fresh } => app.map.tiles.receive(mut window, tile, is_dark, width, height, pixels, is_fresh)
         // A place that can't be saved is only forgotten after a restart.
-        .Found { text, places } => try { app.receive_found(text, move places)? } catch { _ => () }
-        .Track { path, points } => try { app.receive_track(path, move points)? } catch { _ => () }
+        .Found { text, places } => { let _ = try app.receive_found(text, move places) }
+        .Track { path, points } => { let _ = try app.receive_track(path, move points) }
         .Fetched { tiles, failed } => app.map.tiles.receive_fetched(tiles, failed, std.sys.Clock.now())
     }
 }

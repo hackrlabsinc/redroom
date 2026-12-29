@@ -206,20 +206,20 @@ priv fn App.start_export(mut app: App, jobs: Jobs, mut cmds: ui.Cmds<Msg>) needs
     app.catalog.set_preference(EXPORT_SETTINGS, std.json.encode(app.export.settings))?
     app.catalog.set_preference(EXPORT_CHECKED, std.json.encode(app.export.checked.items_view().to_vec()))?
     app.export.failures = []
-    let job = app.export_job(app.targets(), app.export.batches())
+    let job = app.export_job(app.targets(), app.export.batches())?
     let _ = jobs.tasks.try_send(.Export(move job))
     app.close_export()
 }
 
 /// Gathers what the background task needs to know about `ids`.
-pub fn App.export_job(app: App, ids: [u64], move settings: Vec<ExportSettings>) -> ExportJob needs { std.sys.Fs } {
+pub fn App.export_job(app: App, ids: [u64], move settings: Vec<ExportSettings>) -> ExportJob needs { std.sys.Fs } fails { catalog.Error } {
     let photos: Vec<ExportPhoto> = []
     let private = private_places(app.catalog)
     for id in ids {
         let .Some(photo) = app.catalog.photo(id) else { continue }
         let sequence = photos.len()
         photos.push(ExportPhoto {
-            path: app.catalog.photo_path(id), settings: app.settings_of(id), metadata: hide_private(app.catalog.export_metadata(id), private)
+            path: app.catalog.photo_path(id), settings: app.catalog.settings(id)?, metadata: hide_private(app.catalog.export_metadata(id), private)
             names: [s.base_name(photo, sequence) for s in settings]
         })
     }

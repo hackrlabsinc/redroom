@@ -38,7 +38,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Undo => if app.catalog.undo()? is .Some(done) { app.tell(.Neutral, "Undid ${std.text.lower(done.name)}", mut cmds); app.refresh() }
         .Redo => if app.catalog.redo()? is .Some(done) { app.tell(.Neutral, "Redid ${std.text.lower(done.name)}", mut cmds); app.refresh() }
         .CopySettings => {
-            app.copied = .Some(app.settings_of(app.browse.active))
+            app.copied = .Some(app.catalog.settings(app.browse.active)?)
             app.tell(.Neutral, "Copied settings", mut cmds)
         }
         .PasteSettings => if app.copied is .Some(copied) { app.catalog.apply_settings(app.targets(), copied, app.copied_parts, "Paste settings")?; app.refresh() }
@@ -73,7 +73,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Import(msg) => app.update_import(move msg, mut cmds, jobs)?
         .Export(msg) => app.update_export(move msg, mut cmds, jobs)?
         .Merge(msg) => app.update_merge(move msg, mut cmds, jobs)
-        .Enhance(msg) => app.update_enhance(move msg, mut cmds, jobs)
+        .Enhance(msg) => app.update_enhance(move msg, mut cmds, jobs)?
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
         .Shell(msg) => {
             if app.module == .Map && msg is .Strip(event) { app.drag_from_strip(event)? }
@@ -98,7 +98,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
 priv fn rotate(mut app: App, is_clockwise: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let changes: Vec<(u64, engine.Settings)> = []
     for id in app.targets() {
-        let settings = app.settings_of(id)
+        let settings = app.catalog.settings(id)?
         settings.crop.turns = (settings.crop.turns + if is_clockwise { 1 } else { 3 }) % 4
         changes.push((id, move settings))
     }

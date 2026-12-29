@@ -148,9 +148,9 @@ pub fn App.update_web(mut app: App, move msg: WebMsg, mut cmds: ui.Cmds<Msg>, jo
             let s = app.web.settings
             if s.folder.trim().is_empty() { app.tell(.Destructive, "Choose a folder", mut cmds); return }
             let folder = expand_home(s.folder, std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/")
-            app.send_gallery(std.path.join(folder, s.export_name()), s.opens, jobs)
+            app.send_gallery(std.path.join(folder, s.export_name()), s.opens, jobs)?
         }
-        .OpenPreview => app.send_gallery("${app.thumbs.cache}/web", true, jobs)
+        .OpenPreview => app.send_gallery("${app.thumbs.cache}/web", true, jobs)?
     }
 }
 
@@ -221,7 +221,7 @@ priv fn App.gallery_photos(app: App, ids: [u64], first: u64, count: u64) -> Vec<
     photos
 }
 
-priv fn App.send_gallery(mut app: App, folder: str, opens: bool, jobs: Jobs) needs { std.sys.Fs } {
+priv fn App.send_gallery(mut app: App, folder: str, opens: bool, jobs: Jobs) needs { std.sys.Fs } fails { catalog.Error } {
     let s = app.web.settings.clone()
     let ids: Vec<u64> = [id for id in app.used_photos(s.uses) if app.catalog.photo(id) is .Some(_)]
     if ids.is_empty() { return }
@@ -230,7 +230,7 @@ priv fn App.send_gallery(mut app: App, folder: str, opens: bool, jobs: Jobs) nee
         sharpening: s.sharpening, sharpening_amount: s.sharpening_amount, metadata: s.metadata, removes_location: s.removes_location, watermark: s.watermark.clone()
     }
     let small = ExportSettings { quality: 80, edge: s.thumb_pixels(), metadata: .None, ..large.clone() }
-    let export = app.export_job(ids, [move large, move small])
+    let export = app.export_job(ids, [move large, move small])?
     for photo in mut export.photos { for name in mut photo.names { name = url_name(name, "photo") } }
     let photos = app.gallery_photos(ids, 0, ids.len())
     let _ = jobs.tasks.try_send(.Web(WebJob { title: "Exporting gallery", settings: move s, export: move export, photos: move photos, folder: folder.clone(), opens }))

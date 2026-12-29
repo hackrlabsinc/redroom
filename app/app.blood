@@ -110,7 +110,8 @@ pub fn App.refresh(mut app: App) needs { std.sys.Clock } {
     app.library.is_stale = true
 }
 
-/// The settings of a photo, or the default ones if the catalog can't be read.
+/// The settings of a photo to show it with, or the default ones if the catalog can't be read. What
+/// saves or exports them has to fail instead.
 pub fn App.settings_of(app: App, photo: u64) -> engine.Settings needs { std.sys.Fs } {
-    try { app.catalog.settings(photo)? } catch { _ => engine.Settings {} }
+    (try app.catalog.settings(photo)).ok() ?? engine.Settings {}
 }

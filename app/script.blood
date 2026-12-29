@@ -59,7 +59,7 @@ priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sc
         send(mut scene, mut app, jobs, .Tick { now_ns: std.perf.now_ns() })
         turns.draw_frame(mut window, mut scene, app, draw)
         if std.perf.now_ns() >= end { return }
-        try { std.tasks.sleep(std.time.millis(8))? } catch { _ => return }
+        if (try std.tasks.sleep(std.time.millis(8))).is_err() { return }
     }
 }
 

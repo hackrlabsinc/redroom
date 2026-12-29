@@ -34,15 +34,6 @@ pub struct MapPlace { pub latitude: f64 = 25.0, pub longitude: f64 = 10.0, pub z
 /// Points across the whole world at this zoom.
 pub fn MapPlace.world_size(m: MapPlace) -> f64 { TILE_SIZE * std.f64.pow(2.0, m.zoom) }
 
-/// Where a place is in a view of `width` by `height`. It takes the nearest copy of the world.
-pub fn MapPlace.to_view(m: MapPlace, latitude: f64, longitude: f64, width: f64, height: f64) -> (f64, f64) {
-    let middle = to_world(m.latitude, m.longitude)
-    let point = to_world(latitude, longitude)
-    let dx = point.x - middle.x
-    let nearest = dx - std.f64.round(dx)
-    (width * 0.5 + nearest * m.world_size(), height * 0.5 + (point.y - middle.y) * m.world_size())
-}
-
 /// The latitude and longitude at a point of the view.
 pub fn MapPlace.to_place(m: MapPlace, x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
     let middle = to_world(m.latitude, m.longitude)

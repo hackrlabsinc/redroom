@@ -54,7 +54,7 @@ priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs 
         let .Some(photo) = c.photo(id) else { continue }
         if t.is_current(id, photo.revision) { continue }
         if t.waiting >= MAX_WAITING { return }
-        let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some(try { c.settings(id)? } catch { _ => engine.Settings {} }) } else { .None }
+        let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some((try c.settings(id)).ok() ?? engine.Settings {}) } else { .None }
         let job = ThumbJob { photo: id, revision: photo.revision, path: c.photo_path(id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
         if jobs.thumbs.try_send(move job) is .Err(_) { return }
         t.waiting += 1

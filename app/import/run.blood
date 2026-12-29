@@ -66,7 +66,7 @@ priv fn import_file(job: ImportJob, file: ImportFile, sequence: u64) -> catalog.
         place(o.mode, file, folder, target_name(o, file, sequence))?
     }
     if file.needs_reading {
-        let metadata = try { codec.read_metadata(path)? } catch { _ => codec.Metadata {} }
+        let metadata = (try codec.read_metadata(path)).ok() ?? codec.Metadata {}
         return describe_new(job, ImportFile { metadata: move metadata, ..file.clone() }, path)?
     }
     describe_new(job, file, path)?
@@ -118,7 +118,7 @@ fn transfer(from: str, to: str, moves: bool) needs { std.sys.Fs } fails { std.sy
 
 /// Gives a copy the time of its original. A file system that can't still has the photo.
 priv fn keep_time(path: str, modified_ns: i64) needs { std.sys.Fs } {
-    try { std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: modified_ns } })? } catch { std.sys.IoError { .. } => () }
+    let _ = try std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: modified_ns } })
 }
 
 /// Copies the untouched file to a folder with today's date.
@@ -161,7 +161,8 @@ priv fn describe_new(job: ImportJob, file: ImportFile, path: str) -> catalog.New
 
 /// Reads the XMP file of the photo with this metadata, or nothing if it is damaged: the photo itself is still fine.
 pub fn read_sidecar(path: str, base: engine.Settings, photo: codec.Metadata) -> Option<codec.Xmp> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let text = read ?? return .None
     codec.parse_xmp_for(text, base, photo)
 }
 

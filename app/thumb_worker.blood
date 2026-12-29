@@ -4,7 +4,7 @@ namespace redroom
 pub fn run_thumbs(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let picture = try { load_thumb(job)? } catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+        let picture = (try load_thumb(job)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
         let image.Image { w, h, pixels } = move picture
         let _ = jobs.done.try_send(.Thumb { photo: job.photo, revision: job.revision, width: w.to_u64(), height: h.to_u64(), pixels: move pixels })
     }
@@ -25,20 +25,20 @@ priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, std.sys.F
 
 priv fn read_cached(path: str) -> Option<image.Image> needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
-    try { .Some(image.decode(bytes, image.Caps.default())?) } catch { _ => .None }
+    (try image.decode(bytes, image.Caps.default())).ok()
 }
 
 /// A picture that can't be kept is made again next time.
 priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
-    let bytes = try { image.jpeg_encode(picture, 88)? } catch { _ => return }
-    let folder = try { std.path.parent(path)? } catch { _ => return }
+    let bytes = (try image.jpeg_encode(picture, 88)).ok() ?? return
+    let folder = (try std.path.parent(path)).ok() ?? return
     try {
         std.sys.Fs.make_dir_all(folder)?
         // Renaming keeps a half-written file from being read.
         let partial = "$path.partial"
         std.sys.Fs.write(partial, bytes)?
         std.sys.Fs.rename(partial, path)?
-    } catch { std.sys.IoError { .. } => () }
+    } catch { std.sys.IoError { .. } => return }
 }
 
 /// The preview in a file, or the photo itself if there is none that can be used.

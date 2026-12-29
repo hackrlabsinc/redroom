@@ -336,11 +336,9 @@ priv fn fill_holes(mut photo: Photo, labels: [u8]) needs { std.tasks.Tasks } {
 priv fn light_corrections(p: FillPlane, map: FillMap) -> Vec<f32> {
     let count = p.width * p.height
     let corrections: Vec<f32> = Vec.filled(count * 3, 0.0)
-    let is_fixed: Vec<bool> = Vec.filled(count, true)
     let holes: Vec<u64> = []
     for at in 0..count {
         if p.certainty[at] < 1.0 {
-            is_fixed[at] = false
             holes.push(at)
         } else if map.from[at] != NOT_FILLED {
             for c in 0..3u64 { corrections[at * 3 + c] = p.colors[at * 3 + c] - p.colors[map.from[at].to_u64() * 3 + c] }

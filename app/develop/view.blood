@@ -162,7 +162,7 @@ priv fn App.set_compare(mut app: App, compare: Compare) {
 fn before_settings(now: engine.Settings, is_raw: bool) -> engine.Settings {
     let before = engine.Settings.initial(is_raw)
     before.crop = now.crop
-    before.lens = now.lens.clone()
+    before.lens = now.lens
     before.transform = now.transform.clone()
     before.panels.lens = now.panels.lens
     before.panels.transform = now.panels.transform

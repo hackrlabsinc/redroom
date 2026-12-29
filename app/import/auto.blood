@@ -59,7 +59,7 @@ pub fn run_watch(job: WatchJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, st
     let files: Vec<ImportFile> = []
     let first = new_in(job)
     if !first.is_empty() {
-        try { std.tasks.sleep(std.time.millis(SETTLE_MS))? } catch { _ => () }
+        let _ = try std.tasks.sleep(std.time.millis(SETTLE_MS))
         for file in new_in(job) { if first.contains(file) { files.push(read_found(file)) } }
     }
     let _ = jobs.done.try_send(.Side(.Watched { files: move files }))
@@ -67,7 +67,7 @@ pub fn run_watch(job: WatchJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, st
 
 priv fn new_in(job: WatchJob) -> Vec<catalog.Found> needs { std.sys.Fs } {
     // A folder on a drive that isn't there now may come back.
-    let all = try { catalog.scan_folder(job.folder, true)? } catch { _ => return [] }
+    let all = (try catalog.scan_folder(job.folder, true)).ok() ?? return []
     [file.clone() for file in all if (file.pair.is_empty() || codec.is_raw(file.path)) && !job.known.contains(file_thumb_id(file.path, file.size_bytes, file.modified_ns))]
 }
 

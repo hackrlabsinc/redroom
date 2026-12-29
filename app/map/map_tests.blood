@@ -1,5 +1,14 @@
 namespace redroom
 
+/// Where a place is in a view of `width` by `height`. It takes the nearest copy of the world.
+fn MapPlace.to_view(m: MapPlace, latitude: f64, longitude: f64, width: f64, height: f64) -> (f64, f64) {
+    let middle = to_world(m.latitude, m.longitude)
+    let point = to_world(latitude, longitude)
+    let dx = point.x - middle.x
+    let nearest = dx - std.f64.round(dx)
+    (width * 0.5 + nearest * m.world_size(), height * 0.5 + (point.y - middle.y) * m.world_size())
+}
+
 fn is_near(a: f64, b: f64, most: f64) -> bool { std.f64.abs(a - b) <= most }
 
 test "places survive the projection" {

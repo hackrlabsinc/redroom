@@ -105,7 +105,7 @@ priv fn PageCache.develop(mut c: PageCache, photo: PagePhoto, job: PageJob) need
     let .Some(source) = job.sources.get_view(photo.photo) else { return }
     let side = small_enough(photo, job.scale)
     if c.photos.get_view(photo.photo) is .Some(kept) && kept.revision == source.revision && kept.longest >= side { return }
-    let picture = try { develop_thumb(source.path, source.settings, side)? } catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+    let picture = (try develop_thumb(source.path, source.settings, side)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
     c.photos.insert(photo.photo, KeptPhoto { revision: source.revision, longest: side, used: c.turn, picture: move picture })
 }
 
@@ -138,7 +138,7 @@ priv fn PageCache.sized(mut c: PageCache, photo: PagePhoto, job: PageJob) -> ima
     let .Some(kept) = c.photos.get_view(photo.photo) else { return no_picture() }
     let (width, height) = photo.pixel_size(job.scale)
     if kept.picture.w == 0 { return no_picture() }
-    try { image.resample(kept.picture, width.to_u32(), height.to_u32(), .Hamming)? } catch { _ => no_picture() }
+    (try image.resample(kept.picture, width.to_u32(), height.to_u32(), .Hamming)).ok() ?? no_picture()
 }
 
 priv fn PageCache.logo(mut c: PageCache, mark: Watermark) -> image.Image needs { std.sys.Fs } {

@@ -76,7 +76,7 @@ pub fn App.receive_side(mut app: App, move done: SideDone, jobs: Jobs) needs { s
         .Trashed { photos, failed } => {
             if failed > 0 { app.library.dialog = .TrashFailed { count: failed } }
             // A photo that the catalog can't let go of shows up as missing.
-            try { app.catalog.remove_photos(photos)? } catch { _ => () }
+            let _ = try app.catalog.remove_photos(photos)
             app.refresh()
         }
     }

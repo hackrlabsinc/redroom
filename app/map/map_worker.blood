@@ -79,7 +79,7 @@ priv fn send_tile(tile: TileKey, folder: str, is_dark: bool, jobs: Jobs) needs {
 priv fn read_tile(path: str) -> image.Image needs { std.sys.Fs } {
     let nothing = image.Image { w: 0, h: 0, pixels: [] }
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return nothing }
-    try { image.decode(bytes, image.Caps.default())? } catch { _ => nothing }
+    (try image.decode(bytes, image.Caps.default())).ok() ?? nothing
 }
 
 /// Downloads `tiles`, and asks only whether those on disk have changed.
@@ -94,11 +94,8 @@ priv fn run_fetch(tiles: [TileKey], folder: str, url: str, is_dark: bool, jobs: 
         if !note.last_modified.is_empty() { std.sys.arg(mut command, "--header"); std.sys.arg(mut command, "If-Modified-Since: ${note.last_modified}") }
         for option in ["--create-dirs", "--output", "$path.partial", "--write-out", TILE_ANSWER, tiles[i].url(url)] { std.sys.arg(mut command, option) }
     }
-    let answers: Vec<str> = []
-    try {
-        let output = std.sys.Process.run_status(command)?
-        answers = [line.clone() for line in output.stdout.lines()]
-    } catch { std.sys.IoError { .. } => () }
+    // Without `curl` there are no answers, so every tile counts as failed.
+    let answers: Vec<str> = match try std.sys.Process.run_status(command) { .Ok(output) => [line.clone() for line in output.stdout.lines()], .Err(_) => [] }
     let failed: Vec<TileKey> = []
     for i in 0..tiles.len() {
         let is_kept = i < answers.len() && keep_tile(tiles[i].path(folder), answers[i])
