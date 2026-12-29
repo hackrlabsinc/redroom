@@ -1,0 +1,24 @@
+/// Changing how a photo looks.
+namespace redroom
+
+pub struct DevelopState {}
+
+pub enum DevelopMsg { Nothing }
+
+pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg { .Nothing => () }
+}
+
+/// Runs before each frame while the module is open: asks for pictures and uploads them.
+pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+
+pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn develop_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+/// The bar below the center.
+pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

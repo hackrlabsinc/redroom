@@ -35,6 +35,16 @@ pub enum Msg {
     ToggleTheme
     ToggleInfo
     CancelTask
+    /// Each module handles its own.
+    Library(LibraryMsg)
+    Develop(DevelopMsg)
+    Map(MapMsg)
+    Book(BookMsg)
+    Slideshow(SlideshowMsg)
+    Print(PrintMsg)
+    Web(WebMsg)
+    Import(ImportMsg)
+    Export(ExportMsg)
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
     Quit
@@ -51,6 +61,15 @@ pub struct App {
     pub scale: f32 = 1.0
     pub copied: Option<engine.Settings> = .None
     pub copied_parts: catalog.SettingsParts = catalog.SettingsParts {}
+    pub library: LibraryState = LibraryState {}
+    pub develop: DevelopState = DevelopState {}
+    pub map: MapState = MapState {}
+    pub book: BookState = BookState {}
+    pub slideshow: SlideshowState = SlideshowState {}
+    pub print: PrintState = PrintState {}
+    pub web: WebState = WebState {}
+    pub import: ImportState = ImportState {}
+    pub export: ExportState = ExportState {}
     pub activity: Option<Activity> = .None
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
     pub command: bloodyui.CommandState = bloodyui.CommandState {}

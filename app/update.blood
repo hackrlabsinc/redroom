@@ -62,6 +62,15 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .ToggleTheme => app.is_dark = !app.is_dark
         .ToggleInfo => ()
         .CancelTask => jobs.is_cancelled.store(true, .Release)
+        .Library(msg) => app.update_library(move msg, mut cmds, jobs)?
+        .Develop(msg) => app.update_develop(move msg, mut cmds, jobs)?
+        .Map(msg) => app.update_map(move msg, mut cmds, jobs)?
+        .Book(msg) => app.update_book(move msg, mut cmds, jobs)?
+        .Slideshow(msg) => app.update_slideshow(move msg, mut cmds, jobs)?
+        .Print(msg) => app.update_print(move msg, mut cmds, jobs)?
+        .Web(msg) => app.update_web(move msg, mut cmds, jobs)?
+        .Import(msg) => app.update_import(move msg, mut cmds, jobs)?
+        .Export(msg) => app.update_export(move msg, mut cmds, jobs)?
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
         .Command(_) => ()
         .Quit => cmds.quit()

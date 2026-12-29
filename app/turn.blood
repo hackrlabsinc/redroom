@@ -8,6 +8,17 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
         receive(mut app, mut window, move done)
         has_changed = true
     }
+    match app.module {
+        .Library => app.prepare_library(mut window, jobs)
+        .Develop => app.prepare_develop(mut window, jobs)
+        .Map => app.prepare_map(mut window, jobs)
+        .Book => app.prepare_book(mut window, jobs)
+        .Slideshow => app.prepare_slideshow(mut window, jobs)
+        .Print => app.prepare_print(mut window, jobs)
+        .Web => app.prepare_web(mut window, jobs)
+    }
+    if app.import.is_open { app.prepare_import(mut window, jobs) }
+    if app.export.is_open { app.prepare_export(mut window, jobs) }
     app.thumbs.request(app.catalog, jobs)
     has_changed
 }

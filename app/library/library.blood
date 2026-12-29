@@ -1,0 +1,24 @@
+/// The grid, the loupe, comparing, and everything that organizes photos.
+namespace redroom
+
+pub struct LibraryState {}
+
+pub enum LibraryMsg { Nothing }
+
+pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg { .Nothing => () }
+}
+
+/// Runs before each frame while the module is open: asks for pictures and uploads them.
+pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+
+pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+/// The bar below the center.
+pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

@@ -1,0 +1,27 @@
+/// Writing photos as new files.
+namespace redroom
+
+pub struct ExportState { pub is_open: bool = false }
+
+pub enum ExportMsg { Open, Close }
+
+/// What the background task needs, without the catalog.
+pub struct ExportJob {}
+
+pub fn App.update_export(mut app: App, move msg: ExportMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg {
+        .Open => app.export.is_open = true
+        .Close => app.export.is_open = false
+    }
+}
+
+/// Runs before each frame while the dialog is open.
+pub fn App.prepare_export(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+
+/// Draws over the whole window while it is open.
+pub fn export_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+/// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
+pub fn run_export(job: ExportJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {}

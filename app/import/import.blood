@@ -1,0 +1,27 @@
+/// Bringing photos into the catalog.
+namespace redroom
+
+pub struct ImportState { pub is_open: bool = false }
+
+pub enum ImportMsg { Open, Close }
+
+/// What the background task needs, without the catalog.
+pub struct ImportJob {}
+
+pub fn App.update_import(mut app: App, move msg: ImportMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg {
+        .Open => app.import.is_open = true
+        .Close => app.import.is_open = false
+    }
+}
+
+/// Runs before each frame while the dialog is open.
+pub fn App.prepare_import(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+
+/// Draws over the whole window while it is open.
+pub fn import_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+
+/// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
+pub fn run_import(job: ImportJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {}

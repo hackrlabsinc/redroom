@@ -2,7 +2,8 @@
 namespace redroom
 
 pub enum TaskJob {
-    Nothing
+    Import(ImportJob)
+    Export(ExportJob)
 }
 
 pub enum TaskEvent {
@@ -13,10 +14,13 @@ pub enum TaskEvent {
     Failed { why: str }
 }
 
-pub fn run_tasks(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_tasks(jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         jobs.is_cancelled.store(false, .Release)
-        match move job { .Nothing => () }
+        match move job {
+            .Import(import) => run_import(import, jobs)
+            .Export(export) => run_export(export, jobs)
+        }
     }
 }
