@@ -1,0 +1,202 @@
+namespace engine
+
+/// How a test camera is held.
+@derive(Copy)
+struct Shot { yaw: f64, pitch: f64, roll: f64 = 0.0, gain: f32 = 1.0 }
+
+const SHOT_WIDTH: u64 = 720
+const SHOT_HEIGHT: u64 = 540
+const SHOT_FOCAL: f64 = 700.0
+
+/// Leads from directions of a camera to those of the scene.
+fn Shot.turn(s: Shot) -> Homography {
+    rotation_about([0.0, s.yaw, 0.0]).after(rotation_about([s.pitch, 0.0, 0.0])).after(rotation_about([0.0, 0.0, s.roll]))
+}
+
+/// The light from a direction of a made-up scene that surrounds the camera.
+priv fn light_from(d: [f64; 3]) -> [f32; 3] {
+    let (u, v) = surface_place(.Spherical, d) ?? (0.0, 0.0)
+    let light = scene_light((u + 10.0) * 800.0, v * 800.0 + 3000.0)
+    [0.5 * light[0], 0.5 * light[1], 0.5 * light[2]]
+}
+
+/// A photo of the scene, with a lens that darkens and bends as `lens` says.
+priv fn take_shot(s: Shot, lens: LensModel, seed: u64) -> Source needs { std.tasks.Tasks } {
+    let turn = s.turn()
+    let camera = PanoramaCamera { width: SHOT_WIDTH, height: SHOT_HEIGHT, focal: SHOT_FOCAL, turn: transposed(turn), bend: 0.0, lens: .Some(lens) }
+    let pixels: Vec<f32> = Vec.filled(SHOT_WIDTH * SHOT_HEIGHT * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), SHOT_WIDTH * 3) { row, mut out =>
+        for x in 0..SHOT_WIDTH {
+            let falloff = camera.falloff_at(x.to_f64(), row.to_f64())
+            for part in 0..4u64 {
+                let u = x.to_f64() - 0.25 + 0.5 * (part % 2).to_f64()
+                let v = row.to_f64() - 0.25 + 0.5 * (part / 2).to_f64()
+                let light = light_from(camera.direction_at(u, v))
+                for c in 0..3u64 { out[x * 3 + c] += 0.25 * light[c] * s.gain * falloff }
+            }
+        }
+    }
+    let photo = Photo { width: SHOT_WIDTH, height: SHOT_HEIGHT, pixels: move pixels }
+    add_noise(mut photo, 0.00005, 0.0005, seed)
+    Source { photo: move photo }
+}
+
+priv fn take_shots(shots: [Shot]) -> Vec<Source> needs { std.tasks.Tasks } {
+    [take_shot(shots[i], LensModel {}, i + 1) for i in 0..shots.len()]
+}
+
+/// The mean relative error of a merged photo against the scene, after the best common gain, and the
+/// largest median error of any square of 16 pixels, which a visible seam would raise.
+priv fn panorama_error(merged: Photo, cameras: [PanoramaCamera], shots: [Shot], projection: Projection) -> (f32, f32) {
+    let view = fit_view(cameras, projection)
+    assert merged.width == view.width && merged.height == view.height
+    let to_scene = shots[0].turn().after(cameras[0].turn)
+    let differences: Vec<f32> = []
+    let squares: Vec<Vec<f32>> = []
+    for y in 0..merged.height / 16 {
+        for x in 0..merged.width / 16 {
+            let some: Vec<f32> = []
+            for i in 0..16u64 {
+                let px = x * 16 + i % 4 * 4 + 2
+                let py = y * 16 + i / 4 * 4 + 2
+                let got = merged.pixels[(py * merged.width + px) * 3 + 1]
+                if got <= 0.0 { continue }
+                let want = light_from(turned(to_scene, view.direction_at(px.to_f64(), py.to_f64())))
+                let difference = std.f32.ln(got / want[1])
+                some.push(difference)
+                differences.push(difference)
+            }
+            if some.len() == 16 { squares.push(move some) }
+        }
+    }
+    let common = median_of(mut differences)
+    let total = 0.0f32
+    for d in differences { total += distance(d, common) }
+    let worst = 0.0f32
+    for some in squares {
+        let ordered = some.clone()
+        worst = std.f32.maximum(worst, distance(median_of(mut ordered), common))
+    }
+    (total / differences.len().to_f32(), worst)
+}
+
+test "shuffled photos with different exposures become one without seams" {
+    provide { std.tasks.PoolTasks } {
+        let shots: Vec<Shot> = [
+            Shot { yaw: 0.55, pitch: 0.03, roll: 0.02, gain: 0.8 },
+            Shot { yaw: -0.5, pitch: -0.02, roll: -0.03, gain: 1.4 },
+            Shot { yaw: 0.02, pitch: 0.05, roll: 0.01 },
+            Shot { yaw: 1.05, pitch: -0.04, gain: 1.2 },
+        ]
+        let sources = take_shots(shots)
+        let cameras = find_cameras(sources, [], link_photos(sources))?
+        for c in cameras {
+            dbg((c.focal, c.bend))
+            assert c.focal > 0.99 * SHOT_FOCAL && c.focal < 1.01 * SHOT_FOCAL
+        }
+        for projection in [Projection.Spherical, .Cylindrical, .Perspective] {
+            let merged = merge_panorama(sources, [], PanoramaOptions { projection, auto_crop: false })?
+            let (mean, worst) = panorama_error(merged.photo, cameras, shots, projection)
+            dbg((merged.photo.width, merged.photo.height, mean, worst))
+            assert mean < 0.02 && worst < 0.05
+        }
+    }
+}
+
+test "crop, warp and fill leave no empty pixels" {
+    provide { std.tasks.PoolTasks } {
+        let shots: Vec<Shot> = [
+            Shot { yaw: 0.0, pitch: 0.06, roll: 0.05 }, Shot { yaw: 0.5, pitch: -0.05 }, Shot { yaw: 1.0, pitch: 0.04, roll: -0.04 },
+        ]
+        let sources = take_shots(shots)
+        let focal: Vec<f32> = [700.0, 700.0, 700.0]
+        for o in [
+            PanoramaOptions {},
+            PanoramaOptions { boundary_warp: 100.0, auto_crop: false },
+            PanoramaOptions { fills_edges: true },
+        ] {
+            let merged = merge_panorama(sources, focal, o)?
+            let empty: u64 = 0
+            for i in 0..merged.photo.width * merged.photo.height { if brightest(color_at(merged.photo.pixels, i)) <= 0.001 { empty += 1 } }
+            let share = empty.to_f32() / (merged.photo.width * merged.photo.height).to_f32()
+            dbg((merged.photo.width, merged.photo.height, share))
+            assert share < 0.0005
+            assert merged.photo.width > 1200 && merged.photo.height > 420
+        }
+    }
+}
+
+test "photos all around close to a full turn" {
+    provide { std.tasks.PoolTasks } {
+        let shots: Vec<Shot> = [Shot { yaw: i.to_f64() * 0.62831853, pitch: 0.02 * (i % 3).to_f64() } for i in 0..10]
+        let sources = take_shots(shots)
+        let cameras = find_cameras(sources, [], link_photos(sources))?
+        dbg(cameras[0].focal)
+        assert cameras[0].focal > 0.998 * SHOT_FOCAL && cameras[0].focal < 1.002 * SHOT_FOCAL
+        let merged = merge_panorama(sources, [], PanoramaOptions { auto_crop: false })?
+        let around = 6.2831853 * SHOT_FOCAL
+        assert merged.photo.width.to_f64() > 0.99 * around && merged.photo.width.to_f64() < 1.01 * around
+        let (mean, worst) = panorama_error(merged.photo, cameras, shots, .Spherical)
+        assert dbg(mean) < 0.03 && dbg(worst) < 0.08
+    }
+}
+
+test "a column of photos stays upright" {
+    provide { std.tasks.PoolTasks } {
+        let shots: Vec<Shot> = [Shot { yaw: 0.0, pitch: -0.4, roll: 0.01 }, Shot { yaw: 0.005, pitch: 0.0 }, Shot { yaw: 0.0, pitch: 0.4, roll: -0.01 }]
+        let sources = take_shots(shots)
+        let merged = merge_panorama(sources, [], PanoramaOptions {})?
+        dbg((merged.photo.width, merged.photo.height))
+        assert merged.photo.height > 950 && merged.photo.width > 600
+    }
+}
+
+test "distortion is removed, whether the lens is known or not" {
+    provide { std.tasks.PoolTasks } {
+        let lens = LensModel { distortion: [0.0, -0.03, 0.0, 0.0], vignetting: [-0.2, 0.0, 0.0] }
+        let shots: Vec<Shot> = [Shot { yaw: 0.0, pitch: 0.0 }, Shot { yaw: 0.4, pitch: 0.05 }, Shot { yaw: 0.8, pitch: -0.05 }]
+        let sources = [take_shot(shots[i], lens, i + 1) for i in 0..3]
+        for is_known in [false, true] {
+            for s in mut sources { s.lens = if is_known { .Some(lens) } else { .None } }
+            let cameras = find_cameras(sources, [700.0, 700.0, 700.0], link_photos(sources))?
+            let merged = merge_panorama(sources, [700.0, 700.0, 700.0], PanoramaOptions { auto_crop: false })?
+            let (mean, worst) = panorama_error(merged.photo, cameras, shots, .Spherical)
+            dbg((cameras[0].focal, cameras[0].bend, mean, worst))
+            // Without a profile the darker corners stay, but the shapes have to be right.
+            assert cameras[0].focal > 0.995 * SHOT_FOCAL && cameras[0].focal < 1.005 * SHOT_FOCAL
+            if is_known { assert mean < 0.02 && worst < 0.05 } else { assert cameras[0].bend > 0.045 && cameras[0].bend < 0.07 }
+        }
+    }
+}
+
+test "a photo of something else is named" {
+    provide { std.tasks.PoolTasks } {
+        let sources = take_shots([Shot { yaw: 0.0, pitch: 0.0 }, Shot { yaw: 2.5, pitch: 0.0 }, Shot { yaw: 0.4, pitch: 0.0 }])
+        assert (try merge_panorama(sources, [], PanoramaOptions {})).err() == .Some(.NoOverlap { index: 1 })
+        assert (try merge_panorama([], [], PanoramaOptions {})).err() == .Some(.TooFew)
+    }
+}
+
+test "the largest rectangle avoids every gap" {
+    let covered: Vec<bool> = Vec.filled(48, true)
+    covered[0] = false
+    covered[13] = false
+    covered[47] = false
+    assert largest_rectangle(covered, 8, 6) == Region { x: 0, y: 2, width: 7, height: 4 }
+}
+
+test "a cut goes around what differs" {
+    // Cheap places form a detour from the top to the bottom of a costly field.
+    let price: Vec<f32> = Vec.filled(100, 50.0)
+    for y in 0..10u64 {
+        let x: u64 = if y < 5 { 2 } else { 6 }
+        price[y * 10 + x] = 1.0
+        price[y * 10 + x + 1] = 1.0
+    }
+    for x in 2..8u64 { price[4 * 10 + x] = 1.0; price[5 * 10 + x] = 1.0 }
+    let ties: Vec<i32> = Vec.filled(100, 0)
+    for y in 0..10u64 { ties[y * 10] = FIXED; ties[y * 10 + 9] = -FIXED }
+    let keeps = min_cut(Vec.filled(100, true), price, move ties, 10, 10)
+    assert keeps[2] && !keeps[3]
+    assert keeps[96] && !keeps[97]
+}

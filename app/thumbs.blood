@@ -26,6 +26,9 @@ pub struct Thumbs {
     turn: u64 = 0
 }
 
+/// Whether no picture could be made of the photo.
+pub fn Thumb.has_failed(t: Thumb) -> bool { t.has_failed }
+
 pub fn Thumbs.get(t: Thumbs, photo: u64) -> Option<view Thumb> { t.by_photo.get_view(photo) }
 
 /// Asks for the pictures of `photos`, which are in view in this frame. The first ones come first.

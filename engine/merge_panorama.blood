@@ -1,0 +1,917 @@
+/// Joins photos that were taken from one place in different directions.
+///
+/// Matches between the photos give the direction and focal length of each. The photos are then
+/// drawn onto one surface, cut where they agree (`merge_seams.blood`) and blended.
+namespace engine
+
+/// The surface to draw a panorama on.
+@derive(Copy, Eq, Show)
+pub enum Projection {
+    /// Like a globe from the inside. Fits any width and height.
+    Spherical
+    /// Keeps vertical lines straight. Fits wide panoramas that aren't tall.
+    Cylindrical
+    /// Keeps all lines straight. Fits up to about 120 degrees.
+    Perspective
+}
+
+@derive(Copy, Eq, Show)
+pub struct PanoramaOptions {
+    pub projection: Projection = .Spherical
+    /// How far to bend the uneven edges outwards to a rectangle, from 0 to 100.
+    pub boundary_warp: f32 = 0.0
+    pub auto_crop: bool = true
+    /// Continues the photo into the corners that no source covers. There is nothing to crop then.
+    pub fills_edges: bool = false
+}
+
+/// Where a photo of a panorama was pointed, and how it maps directions to pixels.
+struct PanoramaCamera {
+    width: u64
+    height: u64
+    /// In pixels.
+    focal: f64
+    /// Turns directions of the panorama into those of the camera: x to the right, y down, z ahead.
+    turn: Homography
+    /// What is left of the lens's distortion. A pixel at the radius `r`, which is 1 at half of the
+    /// longer side, belongs at `r * (1 + bend * r^2)`.
+    bend: f64
+    lens: Option<LensModel>
+}
+
+priv fn turned(m: Homography, v: [f64; 3]) -> [f64; 3] {
+    [
+        m.m[0] * v[0] + m.m[1] * v[1] + m.m[2] * v[2],
+        m.m[3] * v[0] + m.m[4] * v[1] + m.m[5] * v[2],
+        m.m[6] * v[0] + m.m[7] * v[1] + m.m[8] * v[2],
+    ]
+}
+
+priv fn transposed(m: Homography) -> Homography {
+    Homography { m: [m.m[0], m.m[3], m.m[6], m.m[1], m.m[4], m.m[7], m.m[2], m.m[5], m.m[8]] }
+}
+
+/// The turn around `axis` by its length in radians.
+priv fn rotation_about(axis: [f64; 3]) -> Homography {
+    let angle = std.f64.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+    let a = if angle < 1e-9 { 1.0 } else { std.f64.sin(angle) / angle }
+    let b = if angle < 1e-9 { 0.5 } else { (1.0 - std.f64.cos(angle)) / (angle * angle) }
+    let x = axis[0]
+    let y = axis[1]
+    let z = axis[2]
+    Homography { m: [
+        1.0 - b * (y * y + z * z), b * x * y - a * z, b * x * z + a * y,
+        b * x * y + a * z, 1.0 - b * (x * x + z * z), b * y * z - a * x,
+        b * x * z - a * y, b * y * z + a * x, 1.0 - b * (x * x + y * y),
+    ] }
+}
+
+/// The rotation closest to a matrix.
+priv fn nearest_rotation(m: Homography) -> Homography {
+    let current = m.clone()
+    for _ in 0..60u64 {
+        let inverse = current.inverse() ?? Homography.identity()
+        let other = transposed(inverse)
+        // Evening out the sizes first makes this converge fast.
+        let size = 0.0f64
+        let other_size = 0.0f64
+        for i in 0..9u64 {
+            size += current.m[i] * current.m[i]
+            other_size += other.m[i] * other.m[i]
+        }
+        let scale = std.f64.sqrt(std.f64.sqrt(other_size / std.f64.maximum(size, 1e-30)))
+        let change = 0.0f64
+        for i in 0..9u64 {
+            let next = 0.5 * (scale * current.m[i] + other.m[i] / scale)
+            change += (next - current.m[i]) * (next - current.m[i])
+            current.m[i] = next
+        }
+        if change < 1e-24 { break }
+    }
+    move current
+}
+
+/// How much farther from the middle a lens puts light that belongs at `(x, y)` pixels from it.
+priv fn lens_stretch(lens: LensModel, x: f64, y: f64, half_short: f64) -> f64 {
+    let r = std.f64.sqrt(x * x + y * y) / half_short
+    let d = lens.distortion
+    1.0 + r * (d[0].to_f64() + r * (d[1].to_f64() + r * (d[2].to_f64() + r * d[3].to_f64())))
+}
+
+/// Where the light of a pixel belongs without the lens's known distortion, from the middle.
+fn PanoramaCamera.straightened(c: PanoramaCamera, x: f64, y: f64) -> (f64, f64) {
+    let dx = x - 0.5 * (c.width - 1).to_f64()
+    let dy = y - 0.5 * (c.height - 1).to_f64()
+    let .Some(lens) = c.lens else { return (dx, dy) }
+    let half_short = 0.5 * std.num.min(c.width, c.height).to_f64()
+    let sx = dx
+    let sy = dy
+    for _ in 0..10u64 {
+        let stretch = lens_stretch(lens, sx, sy, half_short)
+        sx = dx / stretch
+        sy = dy / stretch
+    }
+    (sx, sy)
+}
+
+/// The pixel that shows a direction of the panorama. It may be outside of the photo. None if the
+/// camera can't see that far to the side.
+fn PanoramaCamera.pixel_at(c: PanoramaCamera, direction: [f64; 3]) -> Option<(f64, f64)> {
+    let d = turned(c.turn, direction)
+    if d[2] <= 0.02 { return .None }
+    let ideal_x = c.focal * d[0] / d[2]
+    let ideal_y = c.focal * d[1] / d[2]
+    let half_long = 0.5 * std.num.max(c.width, c.height).to_f64()
+    let half_short = 0.5 * std.num.min(c.width, c.height).to_f64()
+    // Far outside, the formulas of lenses turn back and would show the photo again.
+    let far = ideal_x * ideal_x + ideal_y * ideal_y
+    if far > 2.0 * (half_long * half_long + half_short * half_short) { return .None }
+    let x = ideal_x
+    let y = ideal_y
+    if c.bend != 0.0 {
+        for _ in 0..6u64 {
+            let stretch = 1.0 + c.bend * (x * x + y * y) / (half_long * half_long)
+            x = ideal_x / stretch
+            y = ideal_y / stretch
+        }
+    }
+    if c.lens is .Some(lens) {
+        let stretch = lens_stretch(lens, x, y, half_short)
+        x *= stretch
+        y *= stretch
+    }
+    .Some((x + 0.5 * (c.width - 1).to_f64(), y + 0.5 * (c.height - 1).to_f64()))
+}
+
+/// The direction of the panorama that a pixel shows.
+fn PanoramaCamera.direction_at(c: PanoramaCamera, x: f64, y: f64) -> [f64; 3] {
+    let (sx, sy) = c.straightened(x, y)
+    let half_long = 0.5 * std.num.max(c.width, c.height).to_f64()
+    let stretch = 1.0 + c.bend * (sx * sx + sy * sy) / (half_long * half_long)
+    let d = turned(transposed(c.turn), [sx * stretch / c.focal, sy * stretch / c.focal, 1.0])
+    let length = std.f64.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    [d[0] / length, d[1] / length, d[2] / length]
+}
+
+/// Two photos that overlap, and points that they share, in pixels.
+struct PanoramaLink {
+    a: u64
+    b: u64
+    pairs: Vec<PointPair>
+    /// Leads from pixels of `a` to those of `b`.
+    map: Homography
+}
+
+/// The longest side of the planes that points are searched in, and that they are placed in.
+const SEARCH_SIZE: u64 = 1600
+const REFINE_SIZE: u64 = 3200
+
+/// Compares every photo with every other one.
+priv fn link_photos(sources: [Source]) -> Vec<PanoramaLink> needs { std.tasks.Tasks } {
+    let features: Vec<Features> = []
+    let steps: Vec<f64> = []
+    let planes: Vec<Plane> = []
+    let plane_steps: Vec<f64> = []
+    for s in sources {
+        let (gray, step) = gray_plane(s.photo, SEARCH_SIZE)
+        features.push(find_features(gray, 3000))
+        steps.push(step)
+        let (plane, plane_step) = gray_plane(s.photo, REFINE_SIZE)
+        planes.push(move plane)
+        plane_steps.push(plane_step)
+    }
+    let links: Vec<PanoramaLink> = []
+    for a in 0..sources.len() {
+        for b in a + 1..sources.len() {
+            let matches = match_features(features[a], features[b])
+            let .Some(rough) = find_homography(matches, 3.0, 0.0) else { continue }
+            // Brown and Lowe's test of whether that many agree by chance.
+            if rough.inliers.len().to_f64() < 10.0 + 0.25 * matches.len().to_f64() { continue }
+            let near = at_full_size(rough.inliers, steps[a] / plane_steps[a], steps[b] / plane_steps[b])
+            let .Some(fit) = find_homography(near, 6.0, 0.0) else { continue }
+            let refined = refine_pairs(planes[a], planes[b], fit.map, near)
+            let exact: Option<HomographyFit> = if refined.len() > 20 { find_homography(refined, 4.0, 0.0) } else { .None }
+            let pairs = if exact is .Some(e) { e.inliers.clone() } else { near.clone() }
+            let full = at_full_size(pairs, plane_steps[a], plane_steps[b])
+            let .Some(map) = fit_homography(full, 0.0) else { continue }
+            links.push(PanoramaLink { a, b, pairs: move full, map: move map })
+        }
+    }
+    move links
+}
+
+/// The focal lengths that a map between two photos of the same camera implies, if it was only
+/// turned (Szeliski and Shum). Coordinates start at the middle of the photos.
+priv fn focal_from_map(map: Homography, a: Source, b: Source) -> Option<f64> {
+    let to_a = Homography.translation(0.5 * (a.photo.width - 1).to_f64(), 0.5 * (a.photo.height - 1).to_f64())
+    let from_b = Homography.translation(-0.5 * (b.photo.width - 1).to_f64(), -0.5 * (b.photo.height - 1).to_f64())
+    let h = from_b.after(map.after(to_a)).m
+    let one = focal_choice(
+        -(h[0] * h[1] + h[3] * h[4]), h[6] * h[7],
+        h[0] * h[0] + h[3] * h[3] - h[1] * h[1] - h[4] * h[4], (h[7] - h[6]) * (h[7] + h[6]),
+    )?
+    let other = focal_choice(
+        -h[2] * h[5], h[0] * h[3] + h[1] * h[4],
+        h[5] * h[5] - h[2] * h[2], h[0] * h[0] + h[1] * h[1] - h[3] * h[3] - h[4] * h[4],
+    )?
+    .Some(std.f64.sqrt(one * other))
+}
+
+/// The root of the quotient with the larger divisor, of those that are above 0.
+priv fn focal_choice(over_a: f64, under_a: f64, over_b: f64, under_b: f64) -> Option<f64> {
+    let a = if under_a == 0.0 { -1.0 } else { over_a / under_a }
+    let b = if under_b == 0.0 { -1.0 } else { over_b / under_b }
+    if a > 0.0 && (b <= 0.0 || under_a * under_a > under_b * under_b) { return .Some(std.f64.sqrt(a)) }
+    if b > 0.0 { return .Some(std.f64.sqrt(b)) }
+    .None
+}
+
+/// The photos in the order to place them: each after the first is linked to one before it, the
+/// best link first. Fails if some can't be reached.
+priv fn placing_order(links: [PanoramaLink], count: u64) -> Vec<(u64, Option<u64>)> fails { MergeError } {
+    let weight: Vec<u64> = Vec.filled(count, 0)
+    for l in links {
+        weight[l.a] += l.pairs.len()
+        weight[l.b] += l.pairs.len()
+    }
+    let best: Vec<(u64, Option<u64>)> = []
+    // Start in the group with the most photos.
+    let tried: Vec<bool> = Vec.filled(count, false)
+    for _ in 0..count {
+        let start: Option<u64> = .None
+        for i in 0..count {
+            if tried[i] { continue }
+            if !(start is .Some(s)) || weight[i] > weight[s] { start = .Some(i) }
+        }
+        let .Some(first) = start else { break }
+        tried[first] = true
+        let order: Vec<(u64, Option<u64>)> = [(first, .None)]
+        let placed: Vec<bool> = Vec.filled(count, false)
+        placed[first] = true
+        while true {
+            let next: Option<u64> = .None
+            for i in 0..links.len() {
+                if placed[links[i].a] == placed[links[i].b] { continue }
+                if !(next is .Some(n)) || links[i].pairs.len() > links[n].pairs.len() { next = .Some(i) }
+            }
+            let .Some(link) = next else { break }
+            let added = if placed[links[link].a] { links[link].b } else { links[link].a }
+            placed[added] = true
+            tried[added] = true
+            order.push((added, .Some(link)))
+        }
+        if order.len() > best.len() { best = move order }
+    }
+    if best.len() < count {
+        let placed: Vec<bool> = Vec.filled(count, false)
+        for (i, _) in best { placed[i] = true }
+        for i in 0..count { if !placed[i] { fail .NoOverlap { index: i } } }
+    }
+    move best
+}
+
+/// A shared point without known distortion, from the middle of each photo.
+@derive(Copy)
+struct BundlePoint { ax: f64, ay: f64, bx: f64, by: f64 }
+
+/// The unknowns of a camera: a small turn, and the logarithm of its focal length. Two more belong
+/// to all cameras: another part of that logarithm, and the bend.
+const CAMERA_UNKNOWNS: u64 = 4
+
+/// How far apart the two photos of a link put a point, in pixels of the search size.
+@inline
+priv fn bundle_error(a: PanoramaCamera, b: PanoramaCamera, p: BundlePoint) -> (f64, f64) {
+    let half = 0.5 * std.num.max(a.width, a.height).to_f64()
+    let other_half = 0.5 * std.num.max(b.width, b.height).to_f64()
+    let stretch = 1.0 + a.bend * (p.ax * p.ax + p.ay * p.ay) / (half * half)
+    let other_stretch = 1.0 + b.bend * (p.bx * p.bx + p.by * p.by) / (other_half * other_half)
+    let x = p.ax * stretch / a.focal
+    let y = p.ay * stretch / a.focal
+    let m = a.turn.m
+    let d = turned(b.turn, [m[0] * x + m[3] * y + m[6], m[1] * x + m[4] * y + m[7], m[2] * x + m[5] * y + m[8]])
+    let depth = std.f64.maximum(d[2], 1e-3)
+    let scale = 0.5 * SEARCH_SIZE.to_f64() / other_half
+    (scale * (b.focal * d[0] / depth - p.bx * other_stretch), scale * (b.focal * d[1] / depth - p.by * other_stretch))
+}
+
+/// `camera` with one of its unknowns moved by `step`.
+priv fn nudged(camera: PanoramaCamera, unknown: u64, step: f64) -> PanoramaCamera {
+    let c = camera.clone()
+    if unknown < 3 {
+        let axis = [0.0f64; 3]
+        axis[unknown] = step
+        c.turn = rotation_about(axis).after(c.turn)
+    } else if unknown == 5 {
+        c.bend += step
+    } else {
+        c.focal *= std.f64.exp(step)
+    }
+    move c
+}
+
+/// Errors beyond this many pixels count less and less.
+const HUBER: f64 = 1.0
+
+/// What the points of one link say about the 10 unknowns that they depend on: 4 of each camera, then
+/// the two shared ones. The last number is the sum of the errors.
+priv fn link_equations(a: PanoramaCamera, b: PanoramaCamera, points: [BundlePoint]) -> ([f64; 100], [f64; 10], f64) {
+    let normal = [0.0f64; 100]
+    let right = [0.0f64; 10]
+    let cost = 0.0f64
+    let step = 1e-6f64
+    let moved_a: Vec<PanoramaCamera> = [nudged(a, i, step) for i in 0..6]
+    let moved_b: Vec<PanoramaCamera> = [nudged(b, i, step) for i in 0..6]
+    for p in points {
+        let (ex, ey) = bundle_error(a, b, p)
+        let size = std.f64.sqrt(ex * ex + ey * ey)
+        let weight = if size < HUBER { 1.0 } else { HUBER / size }
+        cost += if size < HUBER { size * size } else { 2.0 * HUBER * size - HUBER * HUBER }
+        let slope_x = [0.0f64; 10]
+        let slope_y = [0.0f64; 10]
+        for i in 0..10u64 {
+            let (nx, ny) = if i < 4 {
+                bundle_error(moved_a[i], b, p)
+            } else if i < 8 {
+                bundle_error(a, moved_b[i - 4], p)
+            } else {
+                bundle_error(moved_a[i - 4], moved_b[i - 4], p)
+            }
+            slope_x[i] = (nx - ex) / step
+            slope_y[i] = (ny - ey) / step
+        }
+        for i in 0..10u64 {
+            for k in 0..10u64 { normal[i * 10 + k] += weight * (slope_x[i] * slope_x[k] + slope_y[i] * slope_y[k]) }
+            right[i] -= weight * (slope_x[i] * ex + slope_y[i] * ey)
+        }
+    }
+    (normal, right, cost)
+}
+
+priv fn link_cost(a: PanoramaCamera, b: PanoramaCamera, points: [BundlePoint]) -> f64 {
+    let cost = 0.0f64
+    for p in points {
+        let (ex, ey) = bundle_error(a, b, p)
+        let size = std.f64.sqrt(ex * ex + ey * ey)
+        cost += if size < HUBER { size * size } else { 2.0 * HUBER * size - HUBER * HUBER }
+    }
+    cost
+}
+
+/// How sure the starting values are, as the inverse of the square of their usual error.
+@derive(Copy)
+struct BundleTrust { shared_focal: f64, own_focal: f64, bend: f64 }
+
+priv fn drift_cost(drift: [f64], trust: BundleTrust) -> f64 {
+    let shared = drift.len() - 2
+    let sum = trust.shared_focal * drift[shared] * drift[shared] + trust.bend * drift[shared + 1] * drift[shared + 1]
+    for i in 0..shared / CAMERA_UNKNOWNS {
+        let own = drift[i * CAMERA_UNKNOWNS + 3]
+        sum += trust.own_focal * own * own
+    }
+    sum
+}
+
+/// Finds the cameras that put shared points closest together (Levenberg and Marquardt's method).
+priv fn adjust_cameras(mut cameras: Vec<PanoramaCamera>, links: [PanoramaLink], points: [Vec<BundlePoint>], trust: BundleTrust) needs { std.tasks.Tasks } {
+    let count = cameras.len()
+    let size = count * CAMERA_UNKNOWNS + 2
+    let shared = count * CAMERA_UNKNOWNS
+    let order = [i for i in 0..links.len()]
+    let damping = 1e-3f64
+    // How far the unknowns with a trusted start are from it.
+    let drift: Vec<f64> = Vec.filled(size, 0.0)
+    for _ in 0..40u64 {
+        let parts = std.tasks.par_map(order) { i => link_equations(cameras[links[i].a], cameras[links[i].b], points[i]) }
+        let normal: Vec<f64> = Vec.filled(size * size, 0.0)
+        let right: Vec<f64> = Vec.filled(size, 0.0)
+        let cost = drift_cost(drift, trust)
+        for i in 0..links.len() {
+            let (part, part_right, part_cost) = parts[i]
+            cost += part_cost
+            for row in 0..10u64 {
+                let r = unknown_at(links[i], row, shared)
+                right[r] += part_right[row]
+                for column in 0..10u64 { normal[r * size + unknown_at(links[i], column, shared)] += part[row * 10 + column] }
+            }
+        }
+        for i in 0..size {
+            let weight = if i == shared { trust.shared_focal } else if i == shared + 1 { trust.bend } else if i % 4 == 3 { trust.own_focal } else { 0.0 }
+            normal[i * size + i] += weight
+            right[i] -= weight * drift[i]
+        }
+        let improved = false
+        let gain = 0.0f64
+        for _ in 0..8u64 {
+            let a = normal.clone()
+            let step = right.clone()
+            for i in 0..size { a[i * size + i] += damping * normal[i * size + i] + 1e-6 }
+            if !solve_equations(mut a.view_of_mut(), mut step.view_of_mut(), size) { damping *= 10.0; continue }
+            let candidate: Vec<PanoramaCamera> = []
+            for i in 0..count {
+                let c = cameras[i].clone()
+                c.turn = rotation_about([step[i * 4], step[i * 4 + 1], step[i * 4 + 2]]).after(c.turn)
+                c.focal *= std.f64.exp(step[i * 4 + 3] + step[shared])
+                c.bend += step[shared + 1]
+                candidate.push(move c)
+            }
+            let next_drift = [drift[i] + step[i] for i in 0..size]
+            let costs = std.tasks.par_map(order) { i => link_cost(candidate[links[i].a], candidate[links[i].b], points[i]) }
+            let next = drift_cost(next_drift, trust)
+            for c in costs { next += c }
+            if next < cost {
+                gain = (cost - next) / std.f64.maximum(cost, 1e-12)
+                cameras = move candidate
+                drift = move next_drift
+                damping = std.f64.maximum(damping * 0.2, 1e-9)
+                improved = true
+                break
+            }
+            damping *= 6.0
+        }
+        if !improved || gain < 1e-7 { break }
+    }
+}
+
+priv fn unknown_at(link: PanoramaLink, i: u64, shared: u64) -> u64 {
+    if i < 4 { link.a * 4 + i } else if i < 8 { link.b * 4 + i - 4 } else { shared + i - 8 }
+}
+
+/// The turn from the directions of `a` to those of `b` that fits the points of a link best.
+priv fn turn_between(a: PanoramaCamera, b: PanoramaCamera, points: [BundlePoint], is_from_a: bool) -> Homography {
+    let sum = [0.0f64; 9]
+    for p in points {
+        let one = unit_vector([p.ax / a.focal, p.ay / a.focal, 1.0])
+        let two = unit_vector([p.bx / b.focal, p.by / b.focal, 1.0])
+        for row in 0..3u64 {
+            for column in 0..3u64 {
+                sum[row * 3 + column] += (if is_from_a { two[row] * one[column] } else { one[row] * two[column] }) / points.len().to_f64()
+            }
+        }
+    }
+    nearest_rotation(Homography { m: sum })
+}
+
+priv fn unit_vector(v: [f64; 3]) -> [f64; 3] {
+    let length = std.f64.maximum(std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1e-12)
+    [v[0] / length, v[1] / length, v[2] / length]
+}
+
+priv fn crossed(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+priv fn dotted(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// Finds the direction and focal length of each photo.
+priv fn find_cameras(sources: [Source], focal: [f32], links: [PanoramaLink]) -> Vec<PanoramaCamera> needs { std.tasks.Tasks } fails { MergeError } {
+    let order = placing_order(links, sources.len())?
+    let known: Vec<f64> = [if i < focal.len() { focal[i].to_f64() } else { 0.0 } for i in 0..sources.len()]
+    let is_known = true
+    for f in known { if f <= 0.0 { is_known = false } }
+    let cameras: Vec<PanoramaCamera> = [PanoramaCamera {
+        width: s.photo.width, height: s.photo.height, focal: 0.0, turn: Homography.identity(), bend: 0.0, lens: s.lens,
+    } for s in sources]
+    // Focal lengths relative to the longer side, so photos of different sizes compare.
+    let guesses: Vec<f32> = []
+    for l in links {
+        let long_a = std.num.max(sources[l.a].photo.width, sources[l.a].photo.height).to_f64()
+        if focal_from_map(l.map, sources[l.a], sources[l.b]) is .Some(f) {
+            if f > 0.4 * long_a && f < 12.0 * long_a { guesses.push((f / long_a).to_f32()) }
+        }
+    }
+    // About a 40 mm lens on a full-frame camera.
+    let guess: f64 = if guesses.is_empty() { 1.1 } else { median_of(mut guesses).to_f64() }
+    for i in 0..cameras.len() {
+        let long_side = std.num.max(cameras[i].width, cameras[i].height).to_f64()
+        cameras[i].focal = if known[i] > 0.0 { known[i] } else { guess * long_side }
+    }
+    let points: Vec<Vec<BundlePoint>> = []
+    for l in links {
+        let some: Vec<BundlePoint> = []
+        for p in l.pairs {
+            let (ax, ay) = cameras[l.a].straightened(p.ax, p.ay)
+            let (bx, by) = cameras[l.b].straightened(p.bx, p.by)
+            some.push(BundlePoint { ax, ay, bx, by })
+        }
+        points.push(move some)
+    }
+    for (index, link) in order {
+        let .Some(l) = link else { continue }
+        let from = if links[l].a == index { links[l].b } else { links[l].a }
+        let step = turn_between(cameras[links[l].a], cameras[links[l].b], points[l], links[l].a == from)
+        cameras[index].turn = step.after(cameras[from].turn)
+    }
+    let trust = BundleTrust { shared_focal: if is_known { 1.0 / (0.05 * 0.05) } else { 1.0 }, own_focal: 1.0 / (0.003 * 0.003), bend: 1.0 / (0.01 * 0.01) }
+    adjust_cameras(mut cameras, links, points, trust)
+    // What still doesn't fit is a wrong match or something that moved.
+    for i in 0..points.len() {
+        let a = cameras[links[i].a].clone()
+        let b = cameras[links[i].b].clone()
+        let kept = [p for p in points[i] if { let (x, y) = bundle_error(a, b, p); x * x + y * y < 9.0 }]
+        if kept.len() >= 10 { points[i] = move kept }
+    }
+    adjust_cameras(mut cameras, links, points, trust)
+    straighten_horizon(mut cameras)
+    move cameras
+}
+
+/// Turns the panorama so that its horizon is level, and its middle is straight ahead.
+priv fn straighten_horizon(mut cameras: Vec<PanoramaCamera>) {
+    // People turn around a vertical axis, so no camera's side points up or down (Brown and Lowe).
+    let sides = [0.0f64; 9]
+    let up = [0.0f64; 3]
+    for c in cameras {
+        let m = c.turn.m
+        for row in 0..3u64 {
+            up[row] += m[3 + row]
+            for column in 0..3u64 { sides[row * 3 + column] += m[row] * m[column] }
+        }
+    }
+    up = unit_vector(up)
+    let count = cameras.len().to_f64()
+    let main = [cameras[0].turn.m[0], cameras[0].turn.m[1], cameras[0].turn.m[2]]
+    let level_sides = sides
+    for i in 0..3u64 { level_sides[i * 4] += 0.001 * count }
+    let down = up
+    for _ in 0..50u64 {
+        main = unit_vector(turned(Homography { m: sides }, main))
+        let copy = level_sides
+        let next = down
+        if !solve_equations(mut copy, mut next, 3) { break }
+        down = unit_vector(next)
+    }
+    if dotted(down, up) < 0.0 { down = [-down[0], -down[1], -down[2]] }
+    // Sides that all point the same way say nothing about down, as in a column of photos. Then the
+    // cameras' own down has to do.
+    let spread = 1.0 - dotted(main, turned(Homography { m: sides }, main)) / count
+    let share = std.f64.minimum(std.f64.maximum((spread - 0.002) / 0.004, 0.0), 1.0)
+    for i in 0..3u64 { down[i] = share * down[i] + (1.0 - share) * up[i] }
+    down = unit_vector(down)
+    let ahead = [0.0f64; 3]
+    for c in cameras { for i in 0..3u64 { ahead[i] += c.turn.m[6 + i] } }
+    let along = dotted(ahead, down)
+    let level = [ahead[0] - along * down[0], ahead[1] - along * down[1], ahead[2] - along * down[2]]
+    if dotted(level, level) < 1e-6 {
+        // All around, or straight up: any direction is as good.
+        level = crossed(down, [down[1], down[2], down[0]])
+    }
+    let z = unit_vector(level)
+    let x = crossed(down, z)
+    let to_level = Homography { m: [x[0], x[1], x[2], down[0], down[1], down[2], z[0], z[1], z[2]] }
+    let back = transposed(to_level)
+    for c in mut cameras { c.turn = c.turn.after(back) }
+}
+
+/// The surface that a panorama is drawn on, in pixels of the result before it is cropped.
+struct PanoramaView {
+    projection: Projection
+    /// Turns the directions of the view into those of the panorama.
+    tilt: Homography
+    /// Pixels for each unit of the surface: a radian, or the distance to a flat one.
+    scale: f64
+    left: f64
+    top: f64
+    width: u64
+    height: u64
+    warp: Option<BoundaryWarp>
+}
+
+/// The direction that a place on the surface shows. It isn't of length 1.
+priv fn surface_direction(projection: Projection, u: f64, v: f64) -> [f64; 3] {
+    match projection {
+        .Spherical => {
+            let (sin_u, cos_u) = std.f64.sin_cos(u)
+            let (sin_v, cos_v) = std.f64.sin_cos(v)
+            [sin_u * cos_v, sin_v, cos_u * cos_v]
+        }
+        .Cylindrical => {
+            let (sin_u, cos_u) = std.f64.sin_cos(u)
+            [sin_u, v, cos_u]
+        }
+        .Perspective => [u, v, 1.0]
+    }
+}
+
+/// The largest angle from the middle that flat surfaces show, as its tangent.
+const WIDEST: f64 = 2.2
+
+/// Where a direction is on the surface. None if it is too far from the middle for a flat one.
+priv fn surface_place(projection: Projection, d: [f64; 3]) -> Option<(f64, f64)> {
+    let along = std.f64.sqrt(d[0] * d[0] + d[2] * d[2])
+    match projection {
+        .Spherical => .Some((std.f64.atan2(d[0], d[2]), std.f64.atan2(d[1], along)))
+        .Cylindrical => {
+            let v = d[1] / std.f64.maximum(along, 1e-9)
+            if v * v > WIDEST * WIDEST { return .None }
+            .Some((std.f64.atan2(d[0], d[2]), v))
+        }
+        .Perspective => {
+            if d[2] < 0.1 { return .None }
+            let u = d[0] / d[2]
+            let v = d[1] / d[2]
+            if u * u > WIDEST * WIDEST || v * v > WIDEST * WIDEST { return .None }
+            .Some((u, v))
+        }
+    }
+}
+
+/// The direction of the panorama that a pixel of the result shows.
+fn PanoramaView.direction_at(view: PanoramaView, x: f64, y: f64) -> [f64; 3] {
+    let (px, py) = if view.warp is .Some(warp) { warp.origin_of(x, y, view.width, view.height) } else { (x, y) }
+    let d = surface_direction(view.projection, view.left + px / view.scale, view.top + py / view.scale)
+    turned(view.tilt, d)
+}
+
+/// The longest result, and the most pixels in it. Larger ones would need too much memory.
+const LARGEST_SIDE: f64 = 60000.0
+const MOST_PIXELS: f64 = 150000000.0
+
+/// A view that is just large enough for all photos, with as many pixels as they have.
+priv fn fit_view(cameras: [PanoramaCamera], projection: Projection) -> PanoramaView {
+    let tilt = Homography.identity()
+    if projection == .Perspective {
+        // Looking far up or down, a flat surface has to turn along to stay useful.
+        let ahead = [0.0f64; 3]
+        for c in cameras { for i in 0..3u64 { ahead[i] += c.turn.m[6 + i] } }
+        let pitch = std.f64.atan2(ahead[1], std.f64.hypot(ahead[0], ahead[2]))
+        if pitch * pitch > 0.12 { tilt = rotation_about([-pitch, 0.0, 0.0]) }
+    }
+    let back = transposed(tilt)
+    let left = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let top = std.f64.INFINITY
+    let bottom = -std.f64.INFINITY
+    let focal: Vec<f32> = []
+    for c in cameras {
+        focal.push(c.focal.to_f32())
+        for row in 0..33u64 {
+            for column in 0..33u64 {
+                let x = column.to_f64() / 32.0 * (c.width - 1).to_f64()
+                let y = row.to_f64() / 32.0 * (c.height - 1).to_f64()
+                if surface_place(projection, turned(back, c.direction_at(x, y))) is .Some((u, v)) {
+                    left = std.f64.minimum(left, u)
+                    right = std.f64.maximum(right, u)
+                    top = std.f64.minimum(top, v)
+                    bottom = std.f64.maximum(bottom, v)
+                }
+            }
+        }
+    }
+    let scale = median_of(mut focal).to_f64()
+    let wide = std.f64.maximum(right - left, 1e-3)
+    let high = std.f64.maximum(bottom - top, 1e-3)
+    scale = std.f64.minimum(scale, std.f64.minimum(LARGEST_SIDE / wide, LARGEST_SIDE / high))
+    scale = std.f64.minimum(scale, std.f64.sqrt(MOST_PIXELS / (wide * high)))
+    PanoramaView {
+        projection, tilt: move tilt, scale, left, top,
+        width: std.num.max((wide * scale).to_u64(), 8), height: std.num.max((high * scale).to_u64(), 8), warp: .None,
+    }
+}
+
+/// Bends the area that photos cover to fill a rectangle: a Coons patch between its four edges.
+struct BoundaryWarp {
+    /// From 0 to 1.
+    strength: f64
+    /// Places along each edge of the area, as `x, y` pairs in pixels.
+    top: Vec<f64>
+    bottom: Vec<f64>
+    left: Vec<f64>
+    right: Vec<f64>
+}
+
+priv fn edge_place(edge: [f64], t: f64) -> (f64, f64) {
+    let last = edge.len() / 2 - 1
+    let at = std.f64.minimum(std.f64.maximum(t, 0.0), 1.0) * last.to_f64()
+    let i = std.num.min(at.to_u64(), last - 1)
+    let f = at - i.to_f64()
+    (edge[i * 2] * (1.0 - f) + edge[i * 2 + 2] * f, edge[i * 2 + 1] * (1.0 - f) + edge[i * 2 + 3] * f)
+}
+
+/// Where a pixel was before the warp.
+fn BoundaryWarp.origin_of(w: BoundaryWarp, x: f64, y: f64, width: u64, height: u64) -> (f64, f64) {
+    let u = x / (width - 1).to_f64()
+    let v = y / (height - 1).to_f64()
+    let (tx, ty) = edge_place(w.top, u)
+    let (bx, by) = edge_place(w.bottom, u)
+    let (lx, ly) = edge_place(w.left, v)
+    let (rx, ry) = edge_place(w.right, v)
+    let (ax, ay) = edge_place(w.top, 0.0)
+    let (cx, cy) = edge_place(w.top, 1.0)
+    let (dx, dy) = edge_place(w.bottom, 0.0)
+    let (ex, ey) = edge_place(w.bottom, 1.0)
+    let corners_x = (1.0 - v) * ((1.0 - u) * ax + u * cx) + v * ((1.0 - u) * dx + u * ex)
+    let corners_y = (1.0 - v) * ((1.0 - u) * ay + u * cy) + v * ((1.0 - u) * dy + u * ey)
+    let sx = (1.0 - v) * tx + v * bx + (1.0 - u) * lx + u * rx - corners_x
+    let sy = (1.0 - v) * ty + v * by + (1.0 - u) * ly + u * ry - corners_y
+    (x + w.strength * (sx - x), y + w.strength * (sy - y))
+}
+
+/// Traces the edges of the covered area of a small view, whose pixels are `step` pixels of the full
+/// one. None if the area is too odd to bend.
+priv fn trace_boundary(covered: [bool], width: u64, height: u64, step: f64, strength: f64) -> Option<BoundaryWarp> {
+    // The corners are the covered places nearest to those of the rectangle.
+    let corners = [(0u64, 0u64); 4]
+    let nearest = [std.f64.INFINITY; 4]
+    for y in 0..height {
+        for x in 0..width {
+            if !covered[y * width + x] { continue }
+            let u = x.to_f64() / (width - 1).to_f64()
+            let v = y.to_f64() / (height - 1).to_f64()
+            let far = [u + v, 1.0 - u + v, u + 1.0 - v, 2.0 - u - v]
+            for i in 0..4u64 {
+                if far[i] < nearest[i] {
+                    nearest[i] = far[i]
+                    corners[i] = (x, y)
+                }
+            }
+        }
+    }
+    let (ax, ay) = corners[0]
+    let (bx, by) = corners[1]
+    let (cx, cy) = corners[2]
+    let (dx, dy) = corners[3]
+    if bx < ax + 8 || dx < cx + 8 || cy < ay + 8 || dy < by + 8 { return .None }
+    let top = trace_edge(covered, width, height, corners[0], corners[1], false, false, step)
+    let bottom = trace_edge(covered, width, height, corners[2], corners[3], false, true, step)
+    let left = trace_edge(covered, width, height, corners[0], corners[2], true, false, step)
+    let right = trace_edge(covered, width, height, corners[1], corners[3], true, true, step)
+    // Each edge was moved in on its own, so shorten them to where they meet.
+    let (left_top, right_top) = (left[0], right[0])
+    let (left_bottom, right_bottom) = (left[left.len() - 2], right[right.len() - 2])
+    let (top_left, top_right) = (top[1], top[top.len() - 1])
+    let (bottom_left, bottom_right) = (bottom[1], bottom[bottom.len() - 1])
+    fit_ends(mut top, 0, left_top, right_top)
+    fit_ends(mut bottom, 0, left_bottom, right_bottom)
+    fit_ends(mut left, 1, top_left, bottom_left)
+    fit_ends(mut right, 1, top_right, bottom_right)
+    .Some(BoundaryWarp { strength, top: move top, bottom: move bottom, left: move left, right: move right })
+}
+
+/// Stretches an edge so that one of its two coordinates goes from `start` to `end`.
+priv fn fit_ends(mut edge: Vec<f64>, coordinate: u64, start: f64, end: f64) {
+    let count = edge.len() / 2
+    let first = edge[coordinate]
+    let last = edge[(count - 1) * 2 + coordinate]
+    for i in 0..count {
+        let at = i * 2 + coordinate
+        edge[at] = start + (edge[at] - first) / (last - first) * (end - start)
+    }
+}
+
+/// The edge from one corner to another, smooth and inside of the covered area. It is seen from the
+/// top or bottom, or, if it `is_upright`, from the left or right. `is_far` picks the second.
+priv fn trace_edge(covered: [bool], width: u64, height: u64, from: (u64, u64), to: (u64, u64), is_upright: bool, is_far: bool, step: f64) -> Vec<f64> {
+    let (x0, y0) = from
+    let (x1, y1) = to
+    let start = if is_upright { y0 } else { x0 }
+    let count = (if is_upright { y1 } else { x1 }) - start + 1
+    let depth_limit = if is_upright { width } else { height }
+    let depths: Vec<f64> = []
+    for i in 0..count {
+        let found: u64 = 0
+        for d in 0..depth_limit {
+            let depth = if is_far { depth_limit - 1 - d } else { d }
+            let at = if is_upright { (start + i) * width + depth } else { depth * width + start + i }
+            if covered[at] { found = depth; break }
+        }
+        depths.push(found.to_f64())
+    }
+    let radius = std.num.max(count / 24, 2)
+    let smooth = depths.clone()
+    for _ in 0..3u64 { smooth = box_smoothed(smooth, radius) }
+    // Smoothing cuts bumps and fills dents. Move the edge in until it only cuts, but not so far that
+    // one deep dent costs much of the photo.
+    let shift = 0.0f64
+    for i in 0..count {
+        let outside = if is_far { smooth[i] - depths[i] } else { depths[i] - smooth[i] }
+        shift = std.f64.maximum(shift, outside)
+    }
+    shift = std.f64.minimum(shift + 1.0, 0.12 * depth_limit.to_f64())
+    let edge: Vec<f64> = []
+    for i in 0..count {
+        let depth = if is_far { smooth[i] - shift } else { smooth[i] + shift }
+        depth = std.f64.minimum(std.f64.maximum(depth, 0.0), (depth_limit - 1).to_f64())
+        let along = (start + i).to_f64()
+        edge.push((if is_upright { depth } else { along }) * step)
+        edge.push((if is_upright { along } else { depth }) * step)
+    }
+    move edge
+}
+
+/// The mean of `2 * radius + 1` values around each. The slope at the ends continues outwards.
+priv fn box_smoothed(values: [f64], radius: u64) -> Vec<f64> {
+    let last = values.len() - 1
+    let out: Vec<f64> = []
+    for i in 0..values.len() {
+        let sum = 0.0f64
+        for k in 0..2 * radius + 1 {
+            let at = i + k
+            sum += if at < radius {
+                2.0 * values[0] - values[std.num.min(radius - at, last)]
+            } else if at - radius > last {
+                2.0 * values[last] - values[last - std.num.min(at - radius - last, last)]
+            } else { values[at - radius] }
+        }
+        out.push(sum / (2 * radius + 1).to_f64())
+    }
+    move out
+}
+
+/// The largest rectangle that `covered` fills.
+priv fn largest_rectangle(covered: [bool], width: u64, height: u64) -> Region {
+    let heights: Vec<u64> = Vec.filled(width + 1, 0)
+    let best = Region {}
+    for y in 0..height {
+        for x in 0..width { heights[x] = if covered[y * width + x] { heights[x] + 1 } else { 0 } }
+        // Columns that may still grow to the right, from low to high.
+        let open: Vec<u64> = []
+        for x in 0..width + 1 {
+            while open.len() > 0 && heights[open[open.len() - 1]] >= heights[x] {
+                let high = heights[open[open.len() - 1]]
+                open.truncate(open.len() - 1)
+                let left = if open.is_empty() { 0 } else { open[open.len() - 1] + 1 }
+                if high * (x - left) > best.width * best.height {
+                    best = Region { x: left, y: y + 1 - high, width: x - left, height: high }
+                }
+            }
+            open.push(x)
+        }
+    }
+    best
+}
+
+/// The longest side of the small view in which seams are found.
+const SEAM_SIZE: u64 = 1000
+
+/// Joins photos that were taken from one place in different directions, in any order.
+///
+/// `focal` are focal lengths in pixels if known, or 0. Then they are found from the photos.
+pub fn merge_panorama(sources: [Source], focal: [f32], o: PanoramaOptions) -> Source needs { std.tasks.Tasks } fails { MergeError } {
+    if sources.len() < 2 { fail .TooFew }
+    let links = link_photos(sources)
+    let cameras = find_cameras(sources, focal, links)?
+    let view = fit_view(cameras, o.projection)
+    let step = std.f64.maximum(std.num.max(view.width, view.height).to_f64() / SEAM_SIZE.to_f64(), 1.0)
+    let small_width = std.num.max((view.width.to_f64() / step).to_u64(), 4)
+    let small_height = std.num.max((view.height.to_f64() / step).to_u64(), 4)
+    if o.boundary_warp > 0.0 {
+        let covered = covered_places(cameras, view, small_width, small_height, step)
+        view.warp = trace_boundary(covered, small_width, small_height, step, std.f32.minimum(o.boundary_warp / 100.0, 1.0).to_f64())
+    }
+    let layers = small_layers(sources, cameras, view, small_width, small_height, step)
+    let gains = even_exposures(layers)
+    let labels = cut_seams(mut layers, gains, small_width, small_height)
+    let area = Region { x: 0, y: 0, width: view.width, height: view.height }
+    if o.auto_crop && !o.fills_edges {
+        let covered = covered_places(cameras, view, small_width, small_height, step)
+        area = full_size_area(largest_rectangle(inner_places(covered, small_width, small_height), small_width, small_height), step, view)
+    }
+    let small = SmallLabels { width: small_width, height: small_height, step, labels: move labels }
+    let photo = blend_photos(sources, cameras, view, area, small, gains, o.fills_edges)
+    Source { photo: move photo, is_raw: sources[0].is_raw, as_shot: sources[0].as_shot }
+}
+
+/// Which places of a small view any photo covers.
+priv fn covered_places(cameras: [PanoramaCamera], view: PanoramaView, width: u64, height: u64, step: f64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let covered: Vec<bool> = Vec.filled(width * height, false)
+    std.tasks.par_for_chunks_mut(mut covered.view_of_mut(), width) { row, mut out =>
+        for x in 0..width {
+            let d = view.direction_at((x.to_f64() + 0.5) * step - 0.5, (row.to_f64() + 0.5) * step - 0.5)
+            for c in cameras {
+                if c.sees(d) { out[x] = true; break }
+            }
+        }
+    }
+    move covered
+}
+
+fn PanoramaCamera.sees(c: PanoramaCamera, direction: [f64; 3]) -> bool {
+    let .Some((x, y)) = c.pixel_at(direction) else { return false }
+    x >= 0.0 && y >= 0.0 && x <= (c.width - 1).to_f64() && y <= (c.height - 1).to_f64()
+}
+
+/// The places whose 8 neighbors are covered too, so that no pixel within them is empty.
+priv fn inner_places(covered: [bool], width: u64, height: u64) -> Vec<bool> {
+    let inner: Vec<bool> = Vec.filled(width * height, false)
+    for y in 0..height {
+        for x in 0..width {
+            let is_inner = true
+            for row in std.num.max(y, 1) - 1..std.num.min(y + 2, height) {
+                for column in std.num.max(x, 1) - 1..std.num.min(x + 2, width) {
+                    if !covered[row * width + column] { is_inner = false }
+                }
+            }
+            inner[y * width + x] = is_inner
+        }
+    }
+    move inner
+}
+
+priv fn full_size_area(small: Region, step: f64, view: PanoramaView) -> Region {
+    let x = std.f64.ceil(small.x.to_f64() * step).to_u64()
+    let y = std.f64.ceil(small.y.to_f64() * step).to_u64()
+    let right = std.num.min(((small.x + small.width).to_f64() * step).to_u64(), view.width)
+    let bottom = std.num.min(((small.y + small.height).to_f64() * step).to_u64(), view.height)
+    if right <= x || bottom <= y { return Region { x: 0, y: 0, width: view.width, height: view.height } }
+    Region { x, y, width: right - x, height: bottom - y }
+}

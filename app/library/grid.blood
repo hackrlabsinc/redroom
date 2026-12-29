@@ -1,0 +1,169 @@
+/// The photos of the open source, as cells with what matters about each.
+namespace redroom
+
+priv const CELL: bloodyui.Class = bloodyui.css("w-full h-full rounded-md bg-card overflow-hidden")
+priv const CELL_BAR: bloodyui.Class = bloodyui.css("w-full h-[22px] px-1.5 gap-1 items-center")
+priv const CELL_PICTURE: bloodyui.Class = bloodyui.css("w-full items-center justify-center")
+priv const CELL_TEXT: bloodyui.Class = bloodyui.css("w-full text-[11px] text-muted-foreground")
+priv const CELL_NUMBER: bloodyui.Class = bloodyui.css("text-[11px] text-muted-foreground")
+priv const CELL_BUTTON: bloodyui.Class = bloodyui.css("w-[16px] h-[18px] items-center justify-center")
+priv const STACK_COUNT: bloodyui.Class = bloodyui.css("w-fit h-4 px-1 items-center justify-center rounded-sm bg-foreground/15")
+priv const EMPTY: bloodyui.Class = bloodyui.css("w-full h-full items-center justify-center gap-3")
+priv const EMPTY_TEXT: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
+priv const CELL_BAR_HEIGHT: f32 = 22.0
+
+pub fn App.grid_options(app: App) -> bloodyui.PhotoGridOptions {
+    bloodyui.PhotoGridOptions { cell: app.library.prefs.cell, gap: 6.0, pad: 12.0 }
+}
+
+pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent) {
+    let has_changed = app.library.grid.update(event, app.browse.photos.len(), app.grid_options())
+    if has_changed {
+        app.browse.selected = Set.new()
+        for i in app.library.grid.selected() { if i < app.browse.photos.len() { let _ = app.browse.selected.insert(app.browse.photos[i]) } }
+        app.browse.active = if app.library.grid.active is .Some(i) && i < app.browse.photos.len() { app.browse.photos[i] } else { 0 }
+        app.browse.anchor = app.browse.active
+    }
+    if event is .Open(_) { app.show_library_view(.Loupe) }
+}
+
+/// Has the grid show the shared selection, and asks for the pictures in view.
+pub fn App.prepare_grid(mut app: App) {
+    let active = app.browse.index_of(app.browse.active)
+    let selected: Vec<u64> = [i for i in 0..app.browse.photos.len() if app.browse.selected.contains(app.browse.photos[i])]
+    let has_moved = app.library.grid.active != active
+    app.library.grid.select(selected, active)
+    if has_moved && active is .Some(index) { app.library.grid.scroll_to(index) }
+    let (first, end) = app.library.grid.visible()
+    let last = std.num.min(end, app.browse.photos.len())
+    app.thumbs.want([app.browse.photos[i] for i in std.num.min(first, last)..last])
+}
+
+pub fn draw_grid(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.browse.photos.is_empty() { draw_empty(app, mut v, t); return }
+    bloodyui.photo_grid(mut v, t, "photos", app.browse.photos.len(), app.grid_options(), app.library.grid, { mut v, move cell =>
+        if app.catalog.photo(app.browse.photos[cell.index]) is .Some(photo) { draw_cell(app, mut v, t, photo, cell) }
+    }) { event => .Library(.Grid(event)) }
+}
+
+priv fn draw_empty(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let empty = EMPTY.frame(mut v, t)
+    v.col("empty", empty) { mut v =>
+        if app.browse.is_filtering && app.browse.filter != (catalog.Filter {}) {
+            bloodyui.text(mut v, t, "text", "No photos match the filter", EMPTY_TEXT)
+            bloodyui.button(mut v, t, "clear", "Clear filter", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Library(.ClearFilter))
+        } else {
+            bloodyui.text(mut v, t, "text", "No photos", EMPTY_TEXT)
+            bloodyui.button(mut v, t, "import", "Import photos", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Import(.Open))
+        }
+    }
+}
+
+/// What a screen reader says about a photo.
+fn photo_label(p: catalog.Photo) -> str {
+    let parts: Vec<str> = [p.file_name.clone()]
+    if !p.copy_name.is_empty() { parts.push(p.copy_name.clone()) }
+    if p.metadata.rating > 0 { parts.push(if p.metadata.rating == 1 { "1 star" } else { "${p.metadata.rating} stars" }) }
+    if p.flag != .None { parts.push(p.flag.title()) }
+    if p.label != .None { parts.push("${p.label.title()} label") }
+    if p.is_missing { parts.push("Missing") }
+    std.text.join(parts, ", ")
+}
+
+priv fn draw_cell(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, cell: bloodyui.PhotoCell) {
+    v.describe_label(photo_label(photo))
+    let is_expanded = app.library.prefs.is_expanded
+    let base = CELL.style(t)
+    let background: Option<ui.Color> = if photo.label == .None { base.bg } else { .Some(ui.Color.mix_srgb(t.card, label_color(photo.label), if t.is_dark { 0.32 } else { 0.4 })) }
+    let frame = CELL.frame_with(mut v, ui.Style { bg: background, opacity: if photo.flag == .Reject { 0.45 } else { 1.0 }, ..base })
+    let bar = CELL_BAR.frame(mut v, t)
+    let picture = CELL_PICTURE.frame(mut v, t)
+    let bars: f32 = if is_expanded { 3.0 } else { 2.0 }
+    let room = std.num.max(cell.size - bars * CELL_BAR_HEIGHT, 1.0)
+    v.col("cell", frame) { mut v =>
+        v.row("top", bar) { mut v =>
+            draw_flag(mut v, t, photo, cell.is_hovered)
+            if is_expanded {
+                bloodyui.text(mut v, t, "number", "${cell.index + 1}", CELL_NUMBER)
+                v.space()
+                bloodyui.text(mut v, t, "size", Fact.Dimensions.read(app.catalog, photo), CELL_NUMBER)
+            } else { v.space() }
+            if photo.stack != 0 && photo.stack_order == 0 && app.browse.collapses_stacks {
+                let count = STACK_COUNT.frame(mut v, t)
+                v.row("stack", count) { mut v => bloodyui.text(mut v, t, "count", "${app.stack_size(photo.stack)}", CELL_NUMBER) }
+            }
+        }
+        if is_expanded {
+            v.row("name", bar) { mut v => bloodyui.fading_text(mut v, t, "text", photo.file_name, CELL_TEXT, false) }
+        }
+        v.row("picture", ui.Box { h: .Fixed { pt: room }, ..picture }) { mut v => draw_picture(app, mut v, t, photo, cell.size - 12.0, room) }
+        v.row("bottom", bar) { mut v =>
+            draw_stars(mut v, t, photo, cell.is_hovered)
+            v.space()
+            draw_badges(app, mut v, t, photo)
+        }
+    }
+}
+
+priv fn draw_picture(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, width: f32, height: f32) {
+    let .Some(thumb) = app.thumbs.get(photo.id) else { return }
+    if thumb.image.is_none() {
+        if thumb.has_failed() { bloodyui.icon(mut v, "failed", .ImageOff, 20.0, t.muted_foreground) }
+        return
+    }
+    let (w, h) = fit_shape(thumb.width.to_f32() / std.num.max(thumb.height, 1).to_f32(), width, height)
+    v.image("image", ui.Size { w, h }, thumb.image)
+    v.decorative()
+}
+
+/// The flag, which shows on hover to be set where there is none.
+priv fn draw_flag(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
+    if photo.flag == .None && !is_hovered { return }
+    let button = CELL_BUTTON.frame(mut v, t)
+    let next: catalog.Flag = if photo.flag == .None { .Pick } else { .None }
+    v.row("flag", button) { mut v =>
+        v.on_click(.Library(.FlagPhoto { photo: photo.id, flag: next }))
+        v.describe_label(if photo.flag == .None { "Flag" } else { "Unflag" })
+        bloodyui.icon(mut v, "icon", if photo.flag == .Reject { .FlagOff } else { .Flag }, 13.0, if photo.flag == .None { t.muted_foreground } else { t.foreground })
+    }
+}
+
+priv fn draw_stars(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_hovered: bool) {
+    let rating = photo.metadata.rating
+    let button = CELL_BUTTON.frame(mut v, t)
+    for star in 1..=5 {
+        let value = star.to_u32()
+        if value > rating && !is_hovered { break }
+        v.row_ix(star, button) { mut v =>
+            v.on_click(.Library(.RatePhoto { photo: photo.id, rating: if value == rating { 0 } else { value } }))
+            v.describe_label(if star == 1 { "1 star" } else { "$star stars" })
+            bloodyui.icon(mut v, "icon", .Star, 12.0, if value <= rating { t.foreground } else { t.muted_foreground.scale_alpha(0.5) })
+        }
+    }
+}
+
+/// Small signs for what else a photo has.
+priv fn draw_badges(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo) {
+    let color = t.muted_foreground
+    if photo.is_missing { bloodyui.icon(mut v, "missing", .FileQuestionMark, 12.0, t.destructive_text) }
+    if photo.master != 0 { bloodyui.icon(mut v, "copy", .Copy, 12.0, color) }
+    if !photo.keywords.is_empty() { bloodyui.icon(mut v, "keywords", .Tag, 12.0, color) }
+    if photo.metadata.has_location { bloodyui.icon(mut v, "location", .MapPin, 12.0, color) }
+    if app.is_collected(photo.id) { bloodyui.icon(mut v, "collected", .Images, 12.0, color) }
+    if photo.is_cropped { bloodyui.icon(mut v, "cropped", .Crop, 12.0, color) }
+    if photo.is_edited { bloodyui.icon(mut v, "edited", .SlidersHorizontal, 12.0, color) }
+}
+
+/// Whether the photo is in a collection that a person made.
+priv fn App.is_collected(app: App, photo: u64) -> bool {
+    for collection in app.catalog.collections {
+        if collection.id != catalog.PREVIOUS_IMPORT && collection.kind == .Manual && collection.photos.contains(photo) { return true }
+    }
+    false
+}
+
+priv fn App.stack_size(app: App, stack: u64) -> u64 {
+    let count: u64 = 0
+    for photo in app.catalog.photos { if photo.stack == stack { count += 1 } }
+    count
+}
