@@ -1,0 +1,146 @@
+/// All keywords of the catalog as a tree.
+namespace redroom
+
+pub enum KeywordListMsg {
+    Tree(bloodyui.TreeEvent)
+    Search(str)
+    /// Makes a keyword in the selected one, or at the top.
+    New { parent: u64 }
+    /// Puts the selected keyword on the selected photos, or takes it off if all have it.
+    ToggleOnPhotos
+    ShowPhotos
+    Rename
+    ToggleExported
+    Delete
+}
+
+/// The keywords whose path has `text` in it, with the ones above them. `applied` are those that
+/// all selected photos have.
+pub fn keyword_items(c: catalog.Catalog, text: str, applied: Set<u64>) -> Vec<bloodyui.TreeItem> {
+    let shown: Set<u64> = Set.new()
+    let wanted = std.text.lower(text.trim())
+    for keyword in c.keywords {
+        if !wanted.is_empty() && !std.text.lower(keyword.name).contains(wanted) { continue }
+        let at = keyword.id
+        while at != 0 && shown.insert(at) { at = if c.keyword(at) is .Some(found) { found.parent } else { 0 } }
+    }
+    let items: Vec<bloodyui.TreeItem> = []
+    add_keyword_items(c.keywords, shown, applied, 0, 0, mut items)
+    items
+}
+
+priv fn add_keyword_items(keywords: [catalog.Keyword], shown: Set<u64>, applied: Set<u64>, parent: u64, depth: u64, mut items: Vec<bloodyui.TreeItem>) {
+    let here: Vec<u64> = [i for i in 0..keywords.len() if keywords[i].parent == parent && shown.contains(keywords[i].id)]
+    here.sort_by { a, b => std.text.cmp(std.text.lower(keywords[a].name), std.text.lower(keywords[b].name)) }
+    for i in here {
+        let one = keywords[i]
+        let has_children = false
+        for other in keywords { if other.parent == one.id && shown.contains(other.id) { has_children = true } }
+        items.push(bloodyui.TreeItem {
+            id: one.id, label: one.name.clone(), depth, icon: .Some(if applied.contains(one.id) { .Check } else { .Tag }), count: .Some(one.count)
+            has_children, can_rename: true, can_drag: true, can_drop: true
+        })
+        add_keyword_items(keywords, shown, applied, one.id, depth + 1, mut items)
+    }
+}
+
+fn App.keyword_tree_items(app: App) -> Vec<bloodyui.TreeItem> {
+    let photos = app.browse.selection()
+    let counts = keyword_counts(app.catalog, photos)
+    let applied: Set<u64> = Set.new()
+    for keyword in app.catalog.keywords {
+        if !photos.is_empty() && (counts.get(keyword.id) ?? 0) == photos.len() { let _ = applied.insert(keyword.id) }
+    }
+    keyword_items(app.catalog, app.library.keyword_search, applied)
+}
+
+pub fn App.update_keyword_list(mut app: App, move msg: KeywordListMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let chosen = app.library.keyword_tree.selected ?? 0
+    match move msg {
+        .Tree(event) => {
+            let items = app.keyword_tree_items()
+            match event {
+                .Open(id) => app.toggle_keyword(id)?
+                .Renamed { id, name } => app.rename_or_merge(id, name)?
+                .Dropped { id, into } => { app.catalog.move_keyword(id, into)?; app.refresh() }
+                .Menu { x, y, .. } => { app.library.popup_kind = .Keyword; app.library.popup.open_at(x, y) }
+                _ => ()
+            }
+            app.library.keyword_tree.update(move event, items, app.library.keyword_tree_id.get(), mut cmds)
+        }
+        .Search(text) => app.library.keyword_search = move text
+        .New { parent } => {
+            app.library.keyword_search = ""
+            let above = if parent == 0 { "" } else { "${app.catalog.keyword_path(parent)}|" }
+            let name: str = "New keyword"
+            let number: u64 = 2
+            while app.keyword_at("$above$name") != 0 { name = "New keyword $number"; number += 1 }
+            let id = app.catalog.add_keyword("$above$name")?
+            app.library.keyword_tree.start_rename(app.keyword_tree_items(), id, app.library.keyword_tree_id.get(), mut cmds)
+        }
+        .ToggleOnPhotos => app.toggle_keyword(chosen)?
+        .ShowPhotos => if chosen != 0 {
+            app.browse.source = .All
+            app.library.prefs.shows_filter = true
+            app.library.prefs.facets[0] = .Keyword
+            app.browse.filter = catalog.Filter { columns: [catalog.MetadataFilter { by: .Keyword, values: [app.catalog.keyword_path(chosen)] }] }
+            app.browse.is_filtering = true
+            app.refresh()
+            app.count_facets()
+            app.save_library()?
+        }
+        .Rename => app.library.keyword_tree.start_rename(app.keyword_tree_items(), chosen, app.library.keyword_tree_id.get(), mut cmds)
+        .ToggleExported => if app.catalog.keyword(chosen) is .Some(keyword) {
+            let is_exported = keyword.is_exported
+            app.catalog.set_keyword_exported(chosen, !is_exported)?
+        }
+        .Delete => if chosen != 0 { app.catalog.delete_keyword(chosen)?; app.library.keyword_tree.selected = .None; app.refresh() }
+    }
+}
+
+priv fn App.toggle_keyword(mut app: App, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if id == 0 { return }
+    app.toggle_path(app.catalog.keyword_path(id))?
+}
+
+/// Gives a keyword another name. With the name of one next to it, both become one.
+priv fn App.rename_or_merge(mut app: App, id: u64, name: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let wanted = std.text.lower(name.trim())
+    let .Some(keyword) = app.catalog.keyword(id) else { return }
+    if wanted.is_empty() { return }
+    let parent = keyword.parent
+    let twin: u64 = 0
+    for other in app.catalog.keywords { if other.parent == parent && other.id != id && std.text.lower(other.name) == wanted { twin = other.id } }
+    if twin == 0 { app.catalog.rename_keyword(id, name.trim())?; return }
+    let photos: Vec<u64> = [photo.id for photo in app.catalog.photos if photo.keywords.contains(id)]
+    let children: Vec<u64> = [other.id for other in app.catalog.keywords if other.parent == id]
+    if !photos.is_empty() { app.catalog.tag(photos, twin)? }
+    for child in children { app.catalog.move_keyword(child, twin)? }
+    app.catalog.delete_keyword(id)?
+    app.library.keyword_tree.selected = .Some(twin)
+    app.refresh()
+}
+
+fn keyword_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let .Some(keyword) = app.catalog.keyword(app.library.keyword_tree.selected ?? 0) else { return [] }
+    let photos = app.browse.selection()
+    let has_all = !photos.is_empty() && (keyword_counts(app.catalog, photos).get(keyword.id) ?? 0) == photos.len()
+    [
+        menu_choice(if has_all { "Remove from selected photos" } else { "Add to selected photos" }, .Library(.KeywordList(.ToggleOnPhotos)), photos.is_empty())
+        menu_choice("Show photos with this keyword", .Library(.KeywordList(.ShowPhotos)), keyword.count == 0)
+        menu_break()
+        menu_choice("New keyword inside", .Library(.KeywordList(.New { parent: keyword.id })), false)
+        menu_choice("Rename", .Library(.KeywordList(.Rename)), false)
+        bloodyui.MenuItem { label: "Include on export", msg: .Some(.Library(.KeywordList(.ToggleExported))), is_checked: keyword.is_exported }
+        menu_break()
+        menu_choice("Delete", .Library(.KeywordList(.Delete)), false)
+    ]
+}
+
+pub fn keyword_list_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.search_input(mut v, t, "search", bloodyui.Field { placeholder: "Filter keywords", value: app.library.keyword_search.clone() }) { move text => .Library(.KeywordList(.Search(move text))) }
+    app.library.keyword_tree_id.set(v.scope_id().child("tree"))
+    bloodyui.tree(mut v, t, "tree", app.keyword_tree_items(), bloodyui.TreeOptions { label: "Keywords", fits: true }, app.library.keyword_tree) { move event =>
+        .Library(.KeywordList(.Tree(move event)))
+    }
+}

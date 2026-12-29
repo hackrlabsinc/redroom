@@ -105,7 +105,7 @@ fn histogram_top(h: engine.Histogram) -> f32 {
     std.num.max(std.num.min(most, sum / 756.0 * 5.0), 1.0)
 }
 
-priv fn draw_histogram(app: App, mut v: ui.View<Msg>, width: f32) {
+fn draw_histogram(app: App, mut v: ui.View<Msg>, width: f32) {
     let h = app.previews.histogram
     if width <= 0.0 || h.red.len() < 256 || h.green.len() < 256 || h.blue.len() < 256 { return }
     let top = histogram_top(h)

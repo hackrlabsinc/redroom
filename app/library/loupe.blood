@@ -5,7 +5,7 @@ namespace redroom
 pub struct LoupePhoto {
     pub photo: u64 = 0
     revision: u64 = 0
-    settings: engine.Settings = engine.Settings {}
+    pub settings: engine.Settings = engine.Settings {}
     pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
 }
 

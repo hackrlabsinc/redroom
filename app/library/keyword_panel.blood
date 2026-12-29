@@ -43,7 +43,7 @@ priv fn App.tag_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs 
     app.refresh()
 }
 
-priv fn App.toggle_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+fn App.toggle_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let photos = app.browse.selection()
     let id = app.keyword_at(path)
     if id != 0 && !photos.is_empty() && (keyword_counts(app.catalog, photos).get(id) ?? 0) == photos.len() {
@@ -53,7 +53,7 @@ priv fn App.toggle_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.
 }
 
 /// The keyword with this path, or 0.
-priv fn App.keyword_at(app: App, path: str) -> u64 {
+fn App.keyword_at(app: App, path: str) -> u64 {
     let wanted = std.text.lower(path)
     for keyword in app.catalog.keywords { if std.text.lower(app.catalog.keyword_path(keyword.id)) == wanted { return keyword.id } }
     0

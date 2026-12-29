@@ -1,0 +1,27 @@
+namespace redroom
+
+test "quick develop stays within the sliders" {
+    let s = engine.Settings {}
+    add_tone(mut s, .Exposure, 4.0)
+    add_tone(mut s, .Exposure, 4.0)
+    add_tone(mut s, .Shadows, -20.0)
+    assert s.tone.exposure == 5.0
+    assert s.tone.shadows == -20.0
+}
+
+test "a keyword filter keeps the ones above a match" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-list")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("k.catalog")?)?
+        defer c.close()
+        let heron = c.add_keyword("Birds|Heron")?
+        let _ = c.add_keyword("Trees|Oak")?
+        let applied: Set<u64> = Set.new()
+        let _ = applied.insert(heron)
+        let items = keyword_items(c, "her", applied)
+        assert [item.label.clone() for item in items] == ["Birds", "Heron"]
+        assert items[1].depth == 1 && items[1].icon == .Some(.Check)
+        assert keyword_items(c, "", applied).len() == 4
+    }
+}

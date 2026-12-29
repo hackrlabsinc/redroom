@@ -5,13 +5,15 @@ priv const TOOLBAR_TOGGLE: bloodyui.Class = bloodyui.css("w-[24px] h-[26px] item
 priv const TOOL_TEXT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
 priv const TOOLBAR_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-[18px] bg-border")
 priv const TOOL_DOT: bloodyui.Class = bloodyui.css("w-[11px] h-[11px] rounded-full")
-priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[176px] pl-2")
+priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[132px]")
 
 pub fn cell_slider() -> bloodyui.SliderRowOptions {
-    bloodyui.SliderRowOptions { min: CELL_SIZES.0, max: CELL_SIZES.1, origin: CELL_SIZES.0, default_value: 180.0, step: 4.0, label_width: 34.0 }
+    bloodyui.SliderRowOptions { min: CELL_SIZES.0, max: CELL_SIZES.1, origin: CELL_SIZES.0, default_value: 180.0, step: 4.0, label_width: 0.0 }
 }
 
 priv const TOOL_GROUP: bloodyui.Class = bloodyui.css("w-fit items-center")
+/// How wide the center has to be for all tools.
+priv const LABELS_ROOM: f32 = 860.0
 priv const LIBRARY_VIEWS: [LibraryView; 4] = [.Grid, .Loupe, .Compare, .Survey]
 
 priv fn view_segments() -> Vec<bloodyui.Segment> {
@@ -51,20 +53,24 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         toolbar_toggle(mut v, t, "reject", "Reject", .FlagOff, flag == .Reject, .SetFlag(if flag == .Reject { .None } else { .Reject }))
     }
     v.rect("line3", line)
-    v.row("labels", group) { mut v =>
-        for label in catalog.LABELS {
-            if label == .None { continue }
-            let button = TOOLBAR_TOGGLE.frame(mut v, t)
-            v.row("label-${label.title()}", button) { mut v =>
-                v.on_click(.SetLabel(label))
-                v.describe_label("${label.title()} label")
-                let dot = TOOL_DOT.frame_with(mut v, ui.Style { bg: .Some(label_color(label)), ..TOOL_DOT.style(t) })
-                v.rect("dot", dot)
-                v.decorative()
+    // The keys 6 to 9 and the Photo menu still set labels in a narrow window.
+    let room = v.width() - (if app.shell.left.is_collapsed { 0.0 } else { app.shell.left.size }) - (if app.shell.right.is_collapsed { 0.0 } else { app.shell.right.size })
+    if room >= LABELS_ROOM {
+        v.row("labels", group) { mut v =>
+            for label in catalog.LABELS {
+                if label == .None { continue }
+                let button = TOOLBAR_TOGGLE.frame(mut v, t)
+                v.row("label-${label.title()}", button) { mut v =>
+                    v.on_click(.SetLabel(label))
+                    v.describe_label("${label.title()} label")
+                    let dot = TOOL_DOT.frame_with(mut v, ui.Style { bg: .Some(label_color(label)), ..TOOL_DOT.style(t) })
+                    v.rect("dot", dot)
+                    v.decorative()
+                }
             }
         }
+        v.rect("line4", line)
     }
-    v.rect("line4", line)
     if view == .Loupe || view == .Compare {
         let zooms: Vec<bloodyui.Segment> = [bloodyui.Segment { label: "Fit" }, bloodyui.Segment { label: "Fill" }, bloodyui.Segment { label: "100%" }, bloodyui.Segment { label: "200%" }]
         bloodyui.segmented(mut v, t, "zoom", "Zoom", zooms, zoom_place(app.library.loupe.viewer.zoom), bloodyui.SegmentedOptions {}) { index => .Library(.Loupe(.Zoom(LOUPE_ZOOMS[index]))) }
@@ -81,8 +87,8 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.space()
     let selected = app.browse.selected.len()
     let count = app.browse.photos.len()
-    let photos: str = if count == 1 { "1 photo" } else { "$count photos" }
-    bloodyui.text(mut v, t, "count", if selected > 1 { "$selected of $photos" } else { photos }, TOOL_TEXT)
+    let photos: str = if selected > 1 { "$selected of $count" } else if count == 1 { "1 photo" } else { "$count photos" }
+    bloodyui.text(mut v, t, "count", photos, TOOL_TEXT)
     if app.library.view == .Grid {
         let slider = TOOL_SLIDER.frame(mut v, t)
         v.col("size", slider) { mut v =>

@@ -1,0 +1,178 @@
+/// Changes to how the selected photos look, without opening them one by one.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum QuickTone { Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Clarity, Vibrance, Saturation }
+
+priv const QUICK_TONES: [QuickTone; 9] = [.Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Clarity, .Vibrance, .Saturation]
+
+pub enum QuickMsg {
+    /// Adds to what each photo has.
+    Add { tone: QuickTone, amount: f32 }
+    White(engine.WhiteMode)
+    Preset(u64)
+    OpenPresets(ui.Rect)
+    OpenWhites(ui.Rect)
+}
+
+fn QuickTone.title(tone: QuickTone) -> str {
+    match tone {
+        .Exposure => "Exposure"
+        .Contrast => "Contrast"
+        .Highlights => "Highlights"
+        .Shadows => "Shadows"
+        .Whites => "Whites"
+        .Blacks => "Blacks"
+        .Clarity => "Clarity"
+        .Vibrance => "Vibrance"
+        .Saturation => "Saturation"
+    }
+}
+
+/// What the small and the large buttons add.
+fn QuickTone.steps(tone: QuickTone) -> (f32, f32) { if tone == .Exposure { (1.0 / 3.0, 1.0) } else { (5.0, 20.0) } }
+
+/// Adds `amount` within the range of the slider.
+fn add_tone(mut s: engine.Settings, tone: QuickTone, amount: f32) {
+    let most: f32 = if tone == .Exposure { 5.0 } else { 100.0 }
+    match tone {
+        .Exposure => s.tone.exposure = std.num.clamp(s.tone.exposure + amount, -most, most)
+        .Contrast => s.tone.contrast = std.num.clamp(s.tone.contrast + amount, -most, most)
+        .Highlights => s.tone.highlights = std.num.clamp(s.tone.highlights + amount, -most, most)
+        .Shadows => s.tone.shadows = std.num.clamp(s.tone.shadows + amount, -most, most)
+        .Whites => s.tone.whites = std.num.clamp(s.tone.whites + amount, -most, most)
+        .Blacks => s.tone.blacks = std.num.clamp(s.tone.blacks + amount, -most, most)
+        .Clarity => s.presence.clarity = std.num.clamp(s.presence.clarity + amount, -most, most)
+        .Vibrance => s.presence.vibrance = std.num.clamp(s.presence.vibrance + amount, -most, most)
+        .Saturation => s.presence.saturation = std.num.clamp(s.presence.saturation + amount, -most, most)
+    }
+}
+
+pub fn App.update_quick(mut app: App, msg: QuickMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match msg {
+        .Add { tone, amount } => {
+            let changes: Vec<(u64, engine.Settings)> = []
+            for id in app.targets() {
+                let settings = app.catalog.settings(id)?
+                add_tone(mut settings, tone, amount)
+                changes.push((id, move settings))
+            }
+            app.catalog.set_settings_of(changes, tone.title())?
+        }
+        .White(mode) => {
+            let changes: Vec<(u64, engine.Settings)> = []
+            for id in app.targets() {
+                let is_raw = if app.catalog.photo(id) is .Some(photo) { photo.is_raw } else { false }
+                if !is_raw && place_of(OTHER_WHITES, mode) == 0 && mode != .AsShot { continue }
+                let settings = app.catalog.settings(id)?
+                settings.white.mode = mode
+                changes.push((id, move settings))
+            }
+            app.catalog.set_settings_of(changes, "White balance: ${white_title(mode)}")?
+        }
+        .Preset(id) => {
+            let .Some(preset) = app.catalog.preset(id) else { return }
+            let (settings, parts, name) = (preset.settings.clone(), preset.parts, preset.name.clone())
+            app.catalog.apply_settings(app.targets(), settings, parts, "Preset: $name")?
+        }
+        .OpenPresets(button) => { app.library.popup_kind = .Preset; app.library.popup.open_under(button); return }
+        .OpenWhites(button) => { app.library.popup_kind = .White; app.library.popup.open_under(button); return }
+    }
+    app.refresh()
+}
+
+/// The presets by group, each group with a menu of its own.
+fn preset_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let groups: Vec<str> = []
+    for preset in app.catalog.presets { if groups.find_index({ other => other == preset.group }) is .None { groups.push(preset.group.clone()) } }
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    for group in groups {
+        let inside: Vec<bloodyui.MenuItem<Msg>> = [
+            bloodyui.MenuItem { label: preset.name.clone(), msg: .Some(.Library(.Quick(.Preset(preset.id)))) } for preset in app.catalog.presets if preset.group == group
+        ]
+        items.push(bloodyui.MenuItem { label: group.clone(), items: move inside })
+    }
+    items
+}
+
+fn white_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let is_raw = if app.catalog.photo(app.browse.active) is .Some(photo) { photo.is_raw } else { false }
+    let current = app.library.loupe.settings.white.mode
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    for mode in RAW_WHITES {
+        // Custom has nothing to choose here.
+        if mode == .Custom || !is_raw && mode != .AsShot && mode != .Auto { continue }
+        items.push(bloodyui.MenuItem { label: white_title(mode), msg: .Some(.Library(.Quick(.White(mode)))), is_checked: mode == current })
+    }
+    items
+}
+
+priv const QUICK_LINE: bloodyui.Class = bloodyui.css("w-full h-7 items-center gap-1")
+priv const QUICK_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-foreground/80")
+priv const QUICK_BUTTON: bloodyui.Class = bloodyui.css("w-[30px] h-[24px] items-center justify-center rounded-sm border hover:bg-accent")
+priv const QUICK_LIST: bloodyui.Class = bloodyui.css("w-full")
+priv const LIBRARY_HISTOGRAM: bloodyui.Class = bloodyui.css("w-full h-[96px] rounded-md bg-background overflow-hidden")
+priv const LIBRARY_FACTS: bloodyui.Class = bloodyui.css("w-full h-5 items-center justify-between")
+priv const LIBRARY_FACT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+
+pub fn quick_develop_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.browse.active == 0 { return }
+    let line = QUICK_LINE.frame(mut v, t)
+    let button = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+    let list = QUICK_LIST.frame(mut v, t)
+    v.col("list", list) { mut v =>
+        v.row("preset", line) { mut v =>
+            bloodyui.text(mut v, t, "name", "Preset", QUICK_NAME)
+            bloodyui.menu_button(mut v, t, "pick", "Choose", button) { rect => .Library(.Quick(.OpenPresets(rect))) }
+        }
+        v.row("white", line) { mut v =>
+            bloodyui.text(mut v, t, "name", "White balance", QUICK_NAME)
+            let current = if app.library.loupe.photo == app.browse.active { white_title(app.library.loupe.settings.white.mode) } else { white_title(.AsShot) }
+            bloodyui.menu_button(mut v, t, "pick", current, button) { rect => .Library(.Quick(.OpenWhites(rect))) }
+        }
+        for tone in QUICK_TONES {
+            let (small, large) = tone.steps()
+            v.row(tone.title(), line) { mut v =>
+                bloodyui.text(mut v, t, "name", tone.title(), QUICK_NAME)
+                quick_button(mut v, t, tone, -large, "less", .ChevronsLeft)
+                quick_button(mut v, t, tone, -small, "bit less", .ChevronLeft)
+                quick_button(mut v, t, tone, small, "bit more", .ChevronRight)
+                quick_button(mut v, t, tone, large, "more", .ChevronsRight)
+            }
+        }
+        v.row("reset", line) { mut v =>
+            v.space()
+            bloodyui.button(mut v, t, "reset", "Reset all", button, .ResetSettings)
+        }
+    }
+}
+
+priv fn quick_button(mut v: ui.View<Msg>, t: bloodyui.Theme, tone: QuickTone, amount: f32, key: str, name: bloodyui.Icon) {
+    let button = QUICK_BUTTON.frame(mut v, t)
+    let size = if tone == .Exposure { std.text.fmt_f32_fixed(std.f32.abs(amount), 2) } else { "${std.f32.abs(amount).to_u64()}" }
+    v.row(key, button) { mut v =>
+        v.on_click(.Library(.Quick(.Add { tone, amount })))
+        v.describe_label("${tone.title()} ${if amount < 0.0 { "down" } else { "up" }} by $size")
+        bloodyui.icon(mut v, "icon", name, 13.0, t.muted_foreground)
+    }
+}
+
+/// The colors of the active photo, and how it was taken.
+pub fn library_histogram(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let .Some(photo) = app.catalog.photo(app.browse.active) else { return }
+    let frame = LIBRARY_HISTOGRAM.frame(mut v, t)
+    v.stack("histogram", frame) { mut v =>
+        draw_histogram(app, mut v, app.shell.right.size - 32.0)
+        v.describe_label("Histogram")
+    }
+    let m = photo.metadata
+    let facts: Vec<str> = []
+    if m.iso > 0 { facts.push("ISO ${m.iso}") }
+    if m.focal_length > 0.0 { facts.push("${std.f32.round(m.focal_length).to_u64()} mm") }
+    if m.aperture > 0.0 { facts.push(catalog.aperture_text(m.aperture)) }
+    if m.exposure_time > 0.0 { facts.push(catalog.shutter_text(m.exposure_time)) }
+    let row = LIBRARY_FACTS.frame(mut v, t)
+    v.row("facts", row) { mut v =>
+        for i in 0..facts.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => bloodyui.text(mut v, t, "fact", facts[i], LIBRARY_FACT) } }
+    }
+}
