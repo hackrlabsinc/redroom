@@ -31,7 +31,7 @@ pub fn Options.from_args(args: [str]) -> Option<Options> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, codec.Native } {
+    provide { std.sys.Host, ui.WindowHost, bloodyui.NativeHost, std.tasks.PoolTasks, codec.Native, lettering.Native } {
         let .Some(options) = Options.from_args(std.os.args()) else {
             std.sys.Stdio.eprintln("Usage: redroom [--catalog FILE]")
             return 2
@@ -41,7 +41,8 @@ pub fn main() -> u8 {
 }
 
 fn run(options: Options) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, codec.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, codec.Native
+    lettering.Native
 } fails { catalog.Error } {
     let path = if options.catalog.is_empty() { default_catalog() } else { options.catalog.clone() }
     let open = catalog.Catalog.open(path)?

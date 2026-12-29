@@ -1,0 +1,51 @@
+namespace redroom
+
+fn sample_export(paths: [str], settings: [ExportSettings]) -> ExportJob {
+    let batches: Vec<ExportBatch> = []
+    for s in settings { batches.push(ExportBatch { settings: s.clone() }) }
+    let photos: Vec<ExportPhoto> = []
+    for path in paths {
+        photos.push(ExportPhoto {
+            path: path.clone(), settings: engine.Settings {}, metadata: codec.Metadata { width: 100, height: 100, ..codec.Metadata {} }
+            names: Vec.filled(settings.len(), "photo")
+        })
+    }
+    ExportJob { title: "Export", batches: move batches, photos: move photos }
+}
+
+test "photos with one name get different files, in every batch" {
+    provide { std.sys.MemFs } {
+        let to_folder = ExportSettings { folder: "/out" }
+        let targets = plan_export(sample_export(["/a/1.jpg", "/a/2.jpg"], [to_folder.clone(), to_folder]))
+        assert [target.path.clone() for target in targets] == ["/out/photo.jpg", "/out/photo-2.jpg", "/out/photo-3.jpg", "/out/photo-4.jpg"]
+    }
+}
+
+test "originals keep their bytes, and a missing one is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-export")?
+        defer std.r#test.TempDir.close(move dir)?
+        let from = dir.join("a.jpg")?
+        std.sys.Fs.write(from, std.bytes.of_str("photo"))?
+        let out = dir.join("out")?
+        let job = sample_export([from, dir.join("missing.jpg")?], [ExportSettings { format: .Original, folder: out.clone(), adds_to_catalog: true }])
+        let jobs = Jobs.new()
+        defer Jobs.release(move jobs)
+        run_export(job, jobs)
+        assert std.sys.Fs.read_text("$out/photo.jpg")? == "photo"
+        let failed: u64 = 0
+        let added: u64 = 0
+        while jobs.done.try_recv() is .Ok(done) {
+            if done is .Task(.Export(.Done { failures, .. })) { failed = failures.len() }
+            if done is .Task(.Export(.Exported { files })) { added = files.len() }
+        }
+        assert failed == 1
+        assert added == 1
+    }
+}
+
+test "people leave the keywords when asked" {
+    let m = codec.Metadata { keywords: ["People|Ada", "Sea", "people"], ..codec.Metadata {} }
+    assert ExportSettings { removes_people: true }.exported_metadata(m).keywords == ["Sea"]
+    assert ExportSettings {}.exported_metadata(m) == m
+}

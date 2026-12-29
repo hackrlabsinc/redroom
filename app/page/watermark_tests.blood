@@ -1,0 +1,26 @@
+namespace redroom
+
+test "a text watermark has the width it asks for, at its corner" {
+    provide { lettering.Native } {
+        let w = Watermark { name: "a", text: "Redroom", shadow: Shadow {}, size: 50.0, inset_x: 0.0, inset_y: 0.0 }
+        let .Some(stamp) = w.stamp(.None, 1000, 800) else { assert false; return }
+        assert stamp.width > 490 && stamp.width < 512
+        let (x, y) = w.place(stamp, 1000, 800)
+        assert (x, y) == (1000 - stamp.width.to_i64(), 800 - stamp.height.to_i64())
+        let turned = Watermark { turns: 1, anchor: Anchor { column: 0, row: 0 }, ..w.clone() }
+        let .Some(tall) = turned.stamp(.None, 1000, 800) else { assert false; return }
+        assert tall.height > tall.width
+        assert turned.place(tall, 1000, 800) == (0, 0)
+    }
+}
+
+test "a logo fits or fills the photo" {
+    provide { lettering.Native } {
+        let logo = image.Image { w: 10, h: 10, pixels: Vec.filled(400, 200) }
+        let w = Watermark { name: "a", kind: .Picture, sizing: .Fit }
+        let .Some(fits) = w.stamp(.Some(logo), 300, 200) else { assert false; return }
+        assert (fits.width, fits.height) == (200, 200)
+        let .Some(fills) = Watermark { sizing: .Fill, ..w }.stamp(.Some(image.Image { w: 10, h: 10, pixels: Vec.filled(400, 200) }), 300, 200) else { assert false; return }
+        assert (fills.width, fills.height) == (300, 300)
+    }
+}

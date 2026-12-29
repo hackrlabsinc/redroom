@@ -1,0 +1,267 @@
+/// Develops photos and writes them as new files, in the background.
+namespace redroom
+
+/// What the background task needs, without the catalog.
+pub struct ExportJob {
+    pub title: str
+    pub batches: Vec<ExportBatch>
+    pub photos: Vec<ExportPhoto>
+}
+
+/// One preset. A photo goes through all batches while it is open.
+pub struct ExportBatch {
+    pub settings: ExportSettings
+    pub watermark: Option<Watermark> = .None
+}
+
+pub struct ExportPhoto {
+    pub path: str
+    pub settings: engine.Settings
+    /// With its keywords, rating and label.
+    pub metadata: codec.Metadata
+    /// The name for each batch, without an extension.
+    pub names: Vec<str>
+}
+
+pub struct ExportFailure { pub path: str, pub why: str }
+
+pub enum ExportEvent {
+    /// New files for the catalog.
+    Exported { files: Vec<catalog.NewFile> }
+    Done { count: u64, failures: Vec<ExportFailure> }
+}
+
+/// Where one photo goes in one batch.
+struct ExportTarget { photo: u64, batch: u64, path: str }
+
+/// What the workers collect.
+priv struct ExportTally {
+    done: u64 = 0
+    written: Vec<ExportTarget> = []
+    failures: Vec<ExportFailure> = []
+}
+
+priv const MAX_OPEN_PHOTOS: u64 = 3
+/// Developing a photo takes about this many bytes for each of its pixels.
+priv const BYTES_PER_PIXEL: u64 = 80
+
+/// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
+pub fn run_export(job: ExportJob, jobs: Jobs) needs {
+    codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let _ = jobs.done.try_send(.Task(.Started { title: job.title.clone() }))
+    let targets = plan_export(job)
+    let pictures: Vec<Option<image.Image>> = []
+    for batch in job.batches { pictures.push(if batch.watermark is .Some(w) { w.load_picture() } else { .None }) }
+    let count = job.photos.len()
+    let tally = std.sync.Mutex.new(ExportTally {})
+    std.tasks.for_n_unordered(count, open_photo_limit(job)) { index =>
+        if !jobs.is_cancelled.load(.Acquire) {
+            let own: Vec<ExportTarget> = [ExportTarget { path: target.path.clone(), ..target } for target in targets if target.photo == index]
+            let result = export_photo(job, index, own, pictures)
+            let done = tally.with { mut tally =>
+                tally.done += 1
+                for failure in move result.failures { tally.failures.push(move failure) }
+                for target in move result.written { tally.written.push(move target) }
+                tally.done
+            }
+            let note = std.path.file_name(job.photos[index].path) ?? ""
+            let _ = jobs.done.try_send(.Task(.Progress { share: done.to_f32() / count.to_f32(), note }))
+        }
+    }
+    let ExportTally { written, failures, .. } = std.sync.Mutex.into_inner(move tally)
+    let new_files = describe_exports(job, written)
+    if !new_files.is_empty() { let _ = jobs.done.try_send(.Task(.Export(.Exported { files: move new_files }))) }
+    let written_count = written.len()
+    if !jobs.is_cancelled.load(.Acquire) { finish_batches(job, written, mut failures) }
+    let _ = jobs.done.try_send(.Task(.Export(.Done { count: written_count, failures: move failures })))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// Chooses all paths before anything is written, so that no two files get the same one.
+fn plan_export(job: ExportJob) -> Vec<ExportTarget> needs { std.sys.Fs } {
+    let taken: Set<str> = Set.new()
+    for photo in job.photos { let _ = taken.insert(photo.path.clone()) }
+    let targets: Vec<ExportTarget> = []
+    for batch in 0..job.batches.len() {
+        let settings = job.batches[batch].settings
+        for photo in 0..job.photos.len() {
+            let source = job.photos[photo].path
+            let name = settings.file_name(job.photos[photo].names[batch], source)
+            let path = choose_path(settings.folder_for(source), name, settings.existing, mut taken, { path => std.sys.Fs.exists(path) ?? false })
+            if path is .Some(path) { targets.push(ExportTarget { photo, batch, path: path.clone() }) }
+        }
+    }
+    targets
+}
+
+/// How many photos to work on at once: as many as fit in half of the free memory.
+priv fn open_photo_limit(job: ExportJob) -> u64 needs { std.sys.Fs } {
+    let largest: u64 = 1
+    for photo in job.photos { largest = std.num.max(largest, photo.metadata.width * photo.metadata.height) }
+    std.num.clamp(free_memory() / 2 / (largest * BYTES_PER_PIXEL), 1, MAX_OPEN_PHOTOS)
+}
+
+/// In bytes. Assumes 8 GB where the system doesn't say.
+priv fn free_memory() -> u64 needs { std.sys.Fs } {
+    let unknown: u64 = 8_000_000_000
+    let text = try { std.sys.Fs.read_text("/proc/meminfo")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return unknown }
+    for line in text.lines() {
+        if !line.starts_with("MemAvailable:") { continue }
+        for word in line.split(" ") {
+            let kilobytes = std.num.parse_u64(word) ?? 0
+            if kilobytes > 0 { return kilobytes * 1024 }
+        }
+    }
+    unknown
+}
+
+priv struct PhotoResult { written: Vec<ExportTarget> = [], failures: Vec<ExportFailure> = [] }
+
+/// Writes all files of one photo. The photo is opened at most once.
+priv fn export_photo(job: ExportJob, index: u64, move targets: Vec<ExportTarget>, pictures: [Option<image.Image>]) -> PhotoResult needs {
+    codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks
+} {
+    let photo = job.photos[index]
+    let result = PhotoResult {}
+    // Empty until the first batch that needs the pixels.
+    let open: Vec<engine.Developer> = []
+    for target in move targets {
+        let batch = job.batches[target.batch]
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(target.path) ?? "/")?
+            if batch.settings.format == .Original { copy_original(photo, batch.settings, target.path)? } else {
+                if open.is_empty() { open.push(engine.Developer.new(codec.open(photo.path, 0)?)) }
+                let bytes = encode_photo(photo, mut open[0], batch, pictures[target.batch])?
+                std.sys.Fs.write_atomic(target.path, bytes)?
+                if batch.settings.format == .Dng { write_sidecar(photo, batch.settings, target.path)? }
+            }
+            result.written.push(move target)
+        } catch {
+            std.sys.IoError { path, kind } => result.failures.push(ExportFailure { path, why: kind.message() })
+            codec.Error.Unreadable { path, why } => result.failures.push(ExportFailure { path: or_else(path, photo.path), why })
+            codec.Error.Unsupported { path } => result.failures.push(ExportFailure { path: or_else(path, photo.path), why: "This format isn't supported" })
+            codec.Error.Damaged { path } => result.failures.push(ExportFailure { path: or_else(path, photo.path), why: "The file is damaged" })
+        }
+    }
+    result
+}
+
+priv fn or_else(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+/// Renders, watermarks and encodes an open photo.
+fn encode_photo(photo: ExportPhoto, mut developer: engine.Developer, batch: ExportBatch, picture: Option<image.Image>) -> Vec<u8> needs {
+    codec.Native, lettering.Native, std.tasks.Tasks
+} fails { codec.Error } {
+    let s = batch.settings
+    let metadata = s.exported_metadata(photo.metadata)
+    if s.format == .Dng { return codec.encode_dng(developer.source, metadata)? }
+    let (width, height) = s.output_size(developer.size(photo.settings))
+    let options = engine.RenderOptions { width, height, space: s.space, sharpening: s.sharpening, sharpening_amount: s.sharpening_amount }
+    let picture = if s.format.has_depth() && s.is_16_bit {
+        let engine.Rendered16 { pixels, .. } = developer.render_16(photo.settings, options)
+        if batch.watermark is .Some(w) { w.draw_onto_16(picture, mut pixels, width, height) }
+        codec.Picture { width, height, pixels_16: move pixels }
+    } else {
+        let engine.Rendered { pixels, .. } = developer.render(photo.settings, options)
+        if batch.watermark is .Some(w) { w.draw_onto(picture, mut pixels, width, height) }
+        codec.Picture { width, height, pixels: move pixels }
+    }
+    codec.encode(picture, s.encode_options(move metadata))?
+}
+
+fn ExportSettings.encode_options(s: ExportSettings, move metadata: codec.Metadata) -> codec.EncodeOptions {
+    codec.EncodeOptions {
+        format: s.format.codec_format(), quality: s.quality
+        max_bytes: if s.format == .Jpeg && s.limits_size { s.max_kilobytes * 1000 } else { 0 }
+        is_16_bit: s.format.has_depth() && s.is_16_bit, space: s.space, resolution: s.resolution
+        metadata: move metadata, choice: s.metadata, removes_location: s.removes_location
+    }
+}
+
+/// `m` without the keywords of people, if the settings say so.
+pub fn ExportSettings.exported_metadata(s: ExportSettings, m: codec.Metadata) -> codec.Metadata {
+    if !s.removes_people { return m.clone() }
+    codec.Metadata { keywords: [keyword.clone() for keyword in m.keywords if !is_person(keyword)], ..m.clone() }
+}
+
+/// Whether a keyword is in a group called People, as in `People|Ada`.
+priv fn is_person(keyword: str) -> bool {
+    let top = std.text.lower(keyword.split("|")[0])
+    top == "people" || top == "person"
+}
+
+/// Copies the file as it is, with its settings and metadata next to it for other apps.
+priv fn copy_original(photo: ExportPhoto, s: ExportSettings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(photo.path, path)?
+    if codec.is_raw(photo.path) { write_sidecar(photo, s, path)? }
+}
+
+priv fn write_sidecar(photo: ExportPhoto, s: ExportSettings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_raw = codec.is_raw(photo.path)
+    let text = codec.write_xmp(codec.Xmp { metadata: s.exported_metadata(photo.metadata), settings: .Some(photo.settings.clone()) }, is_raw)
+    if text.is_empty() { return }
+    let extension = codec.extension(path)
+    std.sys.Fs.write_atomic("${path[0..path.len() - extension.len()]}xmp", std.bytes.of_str(text))?
+}
+
+/// Records of the new files that go into the catalog.
+priv fn describe_exports(job: ExportJob, written: [ExportTarget]) -> Vec<catalog.NewFile> needs { std.sys.Fs } {
+    let files: Vec<catalog.NewFile> = []
+    for target in written {
+        let settings = job.batches[target.batch].settings
+        if !settings.adds_to_catalog { continue }
+        let photo = job.photos[target.photo]
+        let stat = try { std.sys.Fs.stat(target.path)? } catch { std.sys.IoError { .. } => continue }
+        files.push(catalog.NewFile {
+            path: target.path.clone(), size_bytes: stat.len, modified_ns: stat.modified.ns
+            metadata: settings.exported_metadata(photo.metadata)
+            settings: if settings.format.is_developed() { .None } else { .Some(photo.settings.clone()) }
+        })
+    }
+    files
+}
+
+/// Opens the new files or their folder, as each batch says.
+priv fn finish_batches(job: ExportJob, written: [ExportTarget], mut failures: Vec<ExportFailure>) needs { std.sys.Process } {
+    let shown: Set<str> = Set.new()
+    for index in 0..job.batches.len() {
+        let settings = job.batches[index].settings
+        let paths: Vec<str> = [target.path.clone() for target in written if target.batch == index]
+        if paths.is_empty() { continue }
+        match settings.after {
+            .Nothing => ()
+            .ShowFolder => {
+                let folder = std.path.parent(paths[0]) ?? "/"
+                if shown.insert(folder.clone()) { start_program(opener(), [folder], mut failures) }
+            }
+            .OpenFiles => if settings.command.trim().is_empty() { start_program(opener(), [paths[0].clone()], mut failures) } else {
+                let words: Vec<str> = [word.clone() for word in settings.command.trim().split(" ") if !word.is_empty()]
+                let arguments = words.slice(1, words.len())
+                for path in move paths { arguments.push(move path) }
+                start_program(words[0], arguments, mut failures)
+            }
+        }
+    }
+}
+
+/// The program that opens files and folders in the app for them.
+pub fn opener() -> str { match std.os.target_os() { 1 => "open", 2 => "explorer", _ => "xdg-open" } }
+
+/// Starts a program that keeps running without Redroom.
+pub fn start_program(program: str, arguments: [str], mut failures: Vec<ExportFailure>) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for argument in arguments { command.args.push(argument.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        // Windows may refuse, and then the program still runs until Redroom quits.
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => ()
+            .Err(refused) => {
+                let std.sys.IoDetachError { child, .. } = move refused
+                let _ = std.sys.IoChild.wait(move child)?
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => failures.push(ExportFailure { path: program.clone(), why: kind.message() }) }
+}

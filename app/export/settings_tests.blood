@@ -1,0 +1,36 @@
+namespace redroom
+
+const PHOTO: (u64, u64) = (6000, 4000)
+
+test "sizes a photo" {
+    assert ExportSettings {}.output_size(PHOTO) == PHOTO
+    assert ExportSettings { resize: .LongEdge, edge: 3000.0 }.output_size(PHOTO) == (3000, 2000)
+    assert ExportSettings { resize: .ShortEdge, edge: 1000.0 }.output_size(PHOTO) == (1500, 1000)
+    assert ExportSettings { resize: .WidthHeight, width: 1200.0, height: 400.0 }.output_size(PHOTO) == (600, 400)
+    assert ExportSettings { resize: .Percent, percent: 25.0 }.output_size(PHOTO) == (1500, 1000)
+    assert ExportSettings { resize: .Megapixels, megapixels: 6.0 }.output_size(PHOTO) == (3000, 2000)
+}
+
+test "dimensions fit either way up" {
+    let s = ExportSettings { resize: .Dimensions, width: 1500.0, height: 1000.0 }
+    assert s.output_size((6000, 4000)) == (1500, 1000)
+    assert s.output_size((4000, 6000)) == (1000, 1500)
+}
+
+test "only enlarges when asked to" {
+    let s = ExportSettings { resize: .LongEdge, edge: 9000.0 }
+    assert s.output_size(PHOTO) == PHOTO
+    assert ExportSettings { enlarges: true, ..s }.output_size(PHOTO) == (9000, 6000)
+}
+
+test "inches use the resolution" {
+    let s = ExportSettings { resize: .LongEdge, edge: 10.0, unit: .Inches, resolution: 300.0 }
+    assert s.output_size(PHOTO) == (3000, 2000)
+}
+
+test "settings survive JSON, and old ones get defaults" {
+    for preset in built_in_export_presets("/p") {
+        assert std.json.decode<ExportPreset>(std.json.encode(preset))? == preset
+    }
+    assert std.json.decode<ExportSettings>("{}")? == ExportSettings {}
+}

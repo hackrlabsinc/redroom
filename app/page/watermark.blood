@@ -1,0 +1,128 @@
+/// Text or a logo over a photo.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WatermarkKind { Text, Picture }
+
+/// `Proportional` uses `Watermark.size`. The others make it as large as fits, or as covers the photo.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WatermarkSizing { Proportional, Fit, Fill }
+
+pub const WATERMARK_SIZINGS: [WatermarkSizing; 3] = [.Proportional, .Fit, .Fill]
+
+pub fn WatermarkSizing.title(s: WatermarkSizing) -> str { match s { .Proportional => "Proportional", .Fit => "Fit", .Fill => "Fill" } }
+
+/// One of nine places: a column and a row from 0 to 2.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Anchor { pub column: u32 = 2, pub row: u32 = 2 }
+
+pub fn Anchor.title(a: Anchor) -> str {
+    let rows = ["Top", "Middle", "Bottom"]
+    let columns = ["left", "center", "right"]
+    "${rows[a.row.to_u64()]} ${columns[a.column.to_u64()]}"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Watermark {
+    pub name: str
+    pub kind: WatermarkKind = .Text
+    /// May have several lines.
+    pub text: str = "© Your name"
+    pub face: lettering.Face = lettering.Face {}
+    pub align: lettering.Align = .Left
+    pub ink: Ink = WHITE
+    pub shadow: Shadow = Shadow { is_on: true }
+    /// The path of a PNG or JPEG.
+    pub picture: str = ""
+    pub opacity: f32 = 60.0
+    pub sizing: WatermarkSizing = .Proportional
+    /// Percent of the width of the photo.
+    pub size: f32 = 20.0
+    /// Percent of the shorter side of the photo.
+    pub inset_x: f32 = 3.0
+    pub inset_y: f32 = 3.0
+    pub anchor: Anchor = Anchor {}
+    /// Quarter turns clockwise.
+    pub turns: u32 = 0
+}
+
+/// The size in pixels at which text is measured before it is scaled.
+priv const PROBE_SIZE: f32 = 100.0
+
+/// The size for something of `size` on a photo of `width` by `height`, as a scale.
+priv fn Watermark.scale(w: Watermark, size: (f32, f32), width: f32, height: f32) -> f32 {
+    let (own_width, own_height) = if w.turns % 2 == 1 { (size.1, size.0) } else { size }
+    if own_width <= 0.0 || own_height <= 0.0 { return 0.0 }
+    let (across, down) = (width / own_width, height / own_height)
+    match w.sizing {
+        .Proportional => across * w.size * 0.01
+        .Fit => std.num.min(across, down)
+        .Fill => std.num.max(across, down)
+    }
+}
+
+/// The watermark for a photo of `width` by `height`, already turned. `picture` is the decoded logo.
+pub fn Watermark.stamp(w: Watermark, picture: Option<image.Image>, width: u64, height: u64) -> Option<Stamp> needs { lettering.Native } {
+    match w.kind {
+        .Text => {
+            if w.text.trim().is_empty() { return .None }
+            let probe = lettering.Type { face: w.face.clone(), size: PROBE_SIZE, align: w.align }
+            let lines = lettering.wrap(w.text, probe, 0.0)
+            let widest: f32 = 1.0
+            for line in lines { widest = std.num.max(widest, lettering.measure(line, probe).width) }
+            let tall = PROBE_SIZE * probe.leading * lines.len().to_f32()
+            let size = PROBE_SIZE * w.scale((widest, tall), width.to_f32(), height.to_f32())
+            if size < 1.0 { return .None }
+            let pad = if w.shadow.is_on { std.f32.ceil(size * (w.shadow.offset + w.shadow.radius * 1.5) * 0.01).to_u64() + 1 } else { 1 }
+            let coverage = lettering.draw(lines, lettering.Type { size, ..probe }, pad)
+            .Some(Stamp.with_shadow(coverage, w.ink, w.shadow, size).turned(w.turns))
+        }
+        .Picture => {
+            let .Some(logo) = picture else { return .None }
+            let scale = w.scale((logo.w.to_f32(), logo.h.to_f32()), width.to_f32(), height.to_f32())
+            let (to_width, to_height) = (std.f32.round(logo.w.to_f32() * scale).to_u32(), std.f32.round(logo.h.to_f32() * scale).to_u32())
+            if to_width == 0 || to_height == 0 { return .None }
+            let resized = try { image.resample(logo, to_width, to_height, .Lanczos)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+            let image.Image { w: stamp_width, h: stamp_height, pixels } = move resized
+            .Some(Stamp { width: stamp_width.to_u64(), height: stamp_height.to_u64(), pixels: move pixels }.turned(w.turns))
+        }
+    }
+}
+
+/// Where the corner of a stamp goes on a photo of `width` by `height`.
+pub fn Watermark.place(w: Watermark, stamp: Stamp, width: u64, height: u64) -> (i64, i64) {
+    let unit = std.num.min(width, height).to_f32() * 0.01
+    let x = along(w.anchor.column, width.to_f32() - stamp.width.to_f32(), w.inset_x * unit)
+    (x, along(w.anchor.row, height.to_f32() - stamp.height.to_f32(), w.inset_y * unit))
+}
+
+/// Something in the middle has no inset.
+priv fn along(anchor: u32, room: f32, inset: f32) -> i64 {
+    std.f32.round(match anchor { 0 => inset, 1 => room * 0.5, _ => room - inset }).to_i64()
+}
+
+/// Decodes the logo of a watermark, or `None` if it has none or it can't be read.
+pub fn Watermark.load_picture(w: Watermark) -> Option<image.Image> needs { std.sys.Fs } {
+    if w.kind != .Picture || w.picture.is_empty() { return .None }
+    read_picture(w.picture)
+}
+
+/// Reads a PNG, JPEG, WebP or another plain picture as RGBA.
+pub fn read_picture(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    try { .Some(image.decode(bytes, image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+/// Draws the watermark onto RGBA pixels.
+pub fn Watermark.draw_onto(w: Watermark, picture: Option<image.Image>, mut pixels: Vec<u8>, width: u64, height: u64) needs { lettering.Native } {
+    let .Some(stamp) = w.stamp(picture, width, height) else { return }
+    let (x, y) = w.place(stamp, width, height)
+    stamp.draw_onto(mut pixels, width, height, x, y, w.opacity * 0.01)
+}
+
+/// Draws the watermark onto RGB pixels with 16 bits per channel.
+pub fn Watermark.draw_onto_16(w: Watermark, picture: Option<image.Image>, mut pixels: Vec<u16>, width: u64, height: u64) needs { lettering.Native } {
+    let .Some(stamp) = w.stamp(picture, width, height) else { return }
+    let (x, y) = w.place(stamp, width, height)
+    stamp.draw_onto_16(mut pixels, width, height, x, y, w.opacity * 0.01)
+}
