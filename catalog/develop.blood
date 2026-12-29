@@ -23,7 +23,9 @@ fn SavedSettings.new(settings: engine.Settings, is_raw: bool) -> SavedSettings {
 pub fn Catalog.settings(c: Catalog, id: u64) -> engine.Settings needs { std.sys.Fs } fails { Error } {
     let photo = c.photo(id) ?? fail .NotFound { id }
     let rows = c.query("SELECT settings FROM settings WHERE photo = ?", [integer(id)])?.rows
-    if rows.is_empty() { engine.Settings.initial(photo.is_raw) } else { json_at(rows[0], 0, engine.Settings.initial(photo.is_raw)) }
+    if rows.is_empty() { return engine.Settings.initial(photo.is_raw) }
+    // Defaults in place of what someone did would get saved over it.
+    std.json.decode<engine.Settings>(text_at(rows[0], 0)) ?? fail .Damaged { path: c.path.clone() }
 }
 
 fn Catalog.saved_settings(c: Catalog, photo: Photo) -> SavedSettings needs { std.sys.Fs } fails { Error } {
