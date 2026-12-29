@@ -49,3 +49,9 @@ test "people leave the keywords when asked" {
     assert ExportSettings { removes_people: true }.exported_metadata(m).keywords == ["Sea"]
     assert ExportSettings {}.exported_metadata(m) == m
 }
+
+test "the sidecar of a DNG turns its upright pixels only as far as the settings do" {
+    let photo = ExportPhoto { path: "/a.nef", settings: engine.Settings {}, metadata: codec.Metadata { width: 200, height: 300, orientation: 6 }, names: [] }
+    assert sidecar_text(photo, ExportSettings { format: .Dng }).contains("tiff:Orientation=\"1\"")
+    assert sidecar_text(photo, ExportSettings { format: .Original }).contains("tiff:Orientation=\"6\"")
+}
