@@ -1,0 +1,109 @@
+/// Dates, file names, scanning, presets and parts of settings.
+namespace catalog
+
+test "dates" {
+    for day in -200_000..200_000i64 {
+        if day % 37 != 0 { continue }
+        assert day_of_date(date_of_day(day)) == day
+    }
+    assert date_text(1_709_210_096, "YYYY-MM-DD HH:mm:ss") == "2024-02-29 12:34:56"
+    assert date_text(-1, "YYYYMMDDHHmmss") == "19691231235959"
+    assert date_text(0, "MMMM D, YY MMM") == "January D, 70 Jan"
+    assert parse_day("2024-02-29") == .Some(19782) && parse_day("2023-02-29") is .None && parse_day("soon") is .None
+}
+
+test "facts" {
+    assert camera_name(codec.Metadata { make: "NIKON CORPORATION", model: "NIKON Z 6" }) == "NIKON Z 6"
+    assert camera_name(codec.Metadata { make: "SONY", model: "ILCE-1" }) == "SONY ILCE-1"
+    assert camera_name(codec.Metadata {}) == ""
+    assert aperture_text(4.0) == "f/4" && aperture_text(0.0) == ""
+    assert shutter_text(0.0003125) == "1/3200 s" && shutter_text(30.0) == "30 s" && shutter_text(0.5) == "0.5 s"
+    assert focal_length_text(23.4) == "23.4 mm"
+}
+
+test "file names from templates" {
+    let photo = Photo {
+        id: 1
+        folder: 1
+        file_name: "DSC_0042.ARW"
+        original_name: "ABC_7.ARW"
+        metadata: codec.Metadata { captured: 1_709_210_096, make: "SONY", model: "ILCE-1", lens: "FE 24-70mm F2.8", iso: 800, exposure_time: 0.004, aperture: 2.8, title: "What? A/B: \"test\"", creator: "Åse", rating: 3 }
+    }
+    assert expand_name("{name}", photo, 1, "") == "DSC_0042.ARW"
+    assert expand_name("{date:YYYY-MM-DD} {seq:0001}", photo, 12, "") == "2024-02-29 0012.ARW"
+    assert expand_name("{date}_{time}_{seq}", photo, 12345, "") == "2024-02-29_123456_12345.ARW"
+    assert expand_name("{original}-{number}.{ext}", photo, 1, "") == "ABC_7-0042.arw"
+    assert expand_name("{camera} {lens} {iso} {aperture} {shutter}", photo, 1, "") == "SONY ILCE-1 FE 24-70mm F2.8 800 f2.8 1-250s.ARW"
+    assert expand_name("{title} {creator} {rating} {custom}", photo, 1, "a\\b") == "What- A-B- -test- Åse 3 a-b.ARW"
+    assert expand_name("{nope} {", photo, 1, "") == "{nope} {.ARW"
+    assert expand_name("  {custom} ", photo, 1, "") == "Untitled.ARW" && expand_name("con", photo, 1, "") == "_con.ARW"
+    assert expand_name("../{custom}", photo, 1, "x") == "-x.ARW"
+    assert expand_name("{custom}", photo, 1, "ø".repeat(300)).len() <= 255
+    for token in NAME_TOKENS { assert !expand_name(token.token, photo, 1, "x").contains("{") }
+}
+
+test "scanning and syncing a folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-scan")?
+        defer (move dir).close()?
+        let root = dir.join("photos")?
+        std.sys.Fs.make_dir_all("$root/sub/.hidden")?
+        for name in ["a.arw", "A.JPG", "b.jpg", "notes.txt", ".c.jpg", "sub/d.cr3", "sub/.hidden/e.jpg"] { std.sys.write_text("$root/$name", "photo $name")? }
+        std.sys.Fs.symlink("$root/nowhere.jpg", "$root/broken.jpg")?
+        std.sys.Fs.symlink(root, "$root/sub/loop")?
+
+        assert scan_folder(root, false)?.len() == 3
+        let found = scan_folder(root, true)?
+        assert [file.path[root.len()..file.path.len()].clone() for file in found] == ["/A.JPG", "/a.arw", "/b.jpg", "/sub/d.cr3"]
+        assert found[0].pair == found[1].path && found[1].pair == found[0].path && found[2].pair == ""
+        assert found[2].size_bytes == 11 && found[2].modified_ns > 0
+        assert (try scan_folder("$root/missing", true)).is_err()
+
+        let c = Catalog.open(dir.join("library.redroom")?)?
+        let ids = c.add_photos([NewFile { path: found[2].path.clone() }, NewFile { path: found[3].path.clone() }])?
+        std.sys.Fs.remove("$root/b.jpg")?
+        let changes = sync_folder(c, c.folder_at(root))?
+        assert [file.path.clone() for file in changes.new] == [found[0].path.clone(), found[1].path.clone()]
+        assert changes.missing == [ids[0]] && changes.returned.is_empty()
+        c.set_missing(changes.missing, true)?
+        std.sys.write_text("$root/b.jpg", "back")?
+        assert sync_folder(c, c.folder_at(root))?.returned == [ids[0]]
+        c.close()
+    }
+}
+
+test "built-in presets" {
+    let presets = built_in_presets()
+    assert presets.len() >= 60
+    let ids = Set.new<u64>()
+    let names = Set.new<str>()
+    for preset in presets {
+        assert ids.insert(preset.id) && names.insert("${preset.group}/${preset.name}")
+        assert preset.is_built_in && preset.parts != SettingsParts.none() && !preset.parts.crop && !preset.parts.white
+        // What a preset sets is in its parts.
+        let applied = preset.parts.apply(preset.settings, engine.Settings {})
+        std.r#test.assert_eq(preset.name, std.json.encode(applied), std.json.encode(preset.settings))
+    }
+}
+
+test "parts of settings" {
+    let from = engine.Settings {
+        is_monochrome: true
+        white: engine.White { temperature: 4000.0 }
+        tone: engine.Tone { exposure: 1.0, contrast: 2.0 }
+        lens: engine.LensCorrections { uses_profile: true, distortion: 5.0, removes_chromatic_aberration: true }
+        crop: engine.Crop { left: 0.2 }
+        effects: engine.Effects { vignette: -9.0, grain: 9.0 }
+        spots: [engine.Spot { points: [engine.Dab { x: 0.5, y: 0.5 }], size: 0.1 }]
+        panels: engine.Panels { effects: false, basic: false }
+    }
+    let to = engine.Settings { tone: engine.Tone { highlights: 3.0 }, effects: engine.Effects { grain: 1.0 } }
+    assert SettingsParts.all().apply(from, to) == from
+    assert SettingsParts.none().apply(from, to) == to
+    let some = SettingsParts {}.apply(from, to)
+    assert some.crop == to.crop && some.spots.is_empty() && some.tone == from.tone && some.is_monochrome
+    let vignette = SettingsParts { vignette: true, ..SettingsParts.none() }.apply(from, to)
+    assert vignette.effects.vignette == -9.0 && vignette.effects.grain == 1.0 && !vignette.panels.effects && vignette.panels.basic
+    let manual = SettingsParts { lens_manual: true, ..SettingsParts.none() }.apply(from, to)
+    assert manual.lens.distortion == 5.0 && !manual.lens.uses_profile && !manual.lens.removes_chromatic_aberration
+}

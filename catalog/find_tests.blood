@@ -1,0 +1,247 @@
+/// Filters, sorting, facets and smart collections.
+namespace catalog
+
+fn file(name: str, metadata: codec.Metadata) -> NewFile {
+    NewFile { path: "/p/$name", size_bytes: 10, modified_ns: 1_000_000_000, metadata: metadata.clone() }
+}
+
+/// Seconds since 1970 for a day.
+fn on_day(text: str) -> i64 { (parse_day(text) ?? 0) * DAY + 43_200 }
+
+fn gallery(path: str) -> Catalog needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let c = Catalog.open(path)?
+    let sony = codec.Metadata { make: "SONY", model: "ILCE-7M4", lens: "FE 35mm F1.4 GM", iso: 100, aperture: 2.8, exposure_time: 0.004, focal_length: 35.0, width: 6000, height: 4000 }
+    let canon = codec.Metadata { make: "Canon", model: "Canon EOS R5", lens: "RF50mm F1.2 L USM", iso: 1600, aperture: 11.0, exposure_time: 2.5, focal_length: 50.0, width: 4000, height: 6000 }
+    let _ = c.add_photos([
+        file("IMG_10.arw", codec.Metadata { captured: on_day("2024-05-01"), title: "Harbor at dawn", rating: 5, keywords: ["Places|Coast"], ..sony.clone() }),
+        file("IMG_9.arw", codec.Metadata { captured: on_day("2024-05-01") + 1, caption: "Fishing boats, Copenhagen", rating: 3, city: "Copenhagen", ..sony.clone() }),
+        file("img_100.jpg", codec.Metadata { captured: on_day("2023-12-31"), creator: "Åse Ørsted", label: "Blue", has_location: true, ..canon.clone() }),
+        file("pano.dng", codec.Metadata { width: 9000, height: 3000, rating: 1 }),
+    ])?
+    c
+}
+
+fn names(c: Catalog, ids: [u64]) -> str {
+    std.text.join([photo_of(c, id).file_name.clone() for id in ids], " ")
+}
+
+fn found(c: Catalog, filter: Filter) -> str needs { std.sys.Clock } { names(c, c.find(.All, filter, Sort { by: .FileName }, false)) }
+
+fn sorted(c: Catalog, by: SortKey, is_descending: bool) -> str needs { std.sys.Clock } {
+    names(c, c.find(.All, Filter {}, Sort { by, is_descending }, false))
+}
+
+fn matching(c: Catalog, field: RuleField, op: RuleOp, value: str, value2: str = "") -> str needs { std.sys.Clock } {
+    let rules = RuleSet { rules: [Rule { field, op, value: value.clone(), value2: value2.clone() }] }
+    std.text.join([photo.file_name.clone() for photo in c.photos if rules.matches(c, photo.id)], " ")
+}
+
+test "filters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-find")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        assert found(c, Filter {}) == "IMG_9.arw IMG_10.arw img_100.jpg pano.dng"
+        assert found(c, Filter { min_rating: 3 }) == "IMG_9.arw IMG_10.arw"
+        assert found(c, Filter { min_rating: 3, rating_rule: .AtMost }) == "IMG_9.arw img_100.jpg pano.dng"
+        assert found(c, Filter { min_rating: 1, rating_rule: .Is }) == "pano.dng"
+        assert found(c, Filter { labels: [.Blue, .Red] }) == "img_100.jpg"
+        assert found(c, Filter { is_raw: .Some(false) }) == "img_100.jpg"
+        assert found(c, Filter { text: "DAWN harbor" }) == "IMG_10.arw"
+        assert found(c, Filter { text: "dawn boats", text_rule: .Contains }) == "IMG_9.arw IMG_10.arw"
+        assert found(c, Filter { text: "sony", text_rule: .DoesNotContain }) == "img_100.jpg pano.dng"
+        assert found(c, Filter { text: "ørsted" }) == "img_100.jpg"
+        assert found(c, Filter { text: "ørsted", text_field: .Title }) == ""
+        assert found(c, Filter { text: "places", text_field: .Keywords }) == "IMG_10.arw"
+        assert found(c, Filter { text: "img_1", text_field: .FileName, text_rule: .StartsWith }) == "IMG_10.arw img_100.jpg"
+        assert found(c, Filter { text: ".jpg", text_field: .FileName, text_rule: .EndsWith }) == "img_100.jpg"
+        assert found(c, Filter { columns: [MetadataFilter { by: .Camera, values: ["SONY ILCE-7M4"] }, MetadataFilter { by: .City, values: [""] }] }) == "IMG_10.arw"
+        assert found(c, Filter { columns: [MetadataFilter { by: .Keyword, values: ["Places|Coast"] }, MetadataFilter { by: .Lens }] }) == "IMG_10.arw"
+        c.close()
+    }
+}
+
+test "facets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-facets")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let ids = [photo.id for photo in c.photos]
+        assert c.facets(ids, .Year) == [("2023", 1), ("2024", 2), ("", 1)]
+        assert c.facets(ids, .Date) == [("2023-12-31", 1), ("2024-05-01", 2), ("", 1)]
+        assert c.facets(ids, .Aperture) == [("f/2.8", 2), ("f/11", 1), ("", 1)]
+        assert c.facets(ids, .ShutterSpeed) == [("1/250 s", 2), ("2.5 s", 1), ("", 1)]
+        assert c.facets(ids, .Iso) == [("100", 2), ("1600", 1), ("", 1)]
+        assert c.facets(ids, .Camera) == [("Canon EOS R5", 1), ("SONY ILCE-7M4", 2), ("", 1)]
+        assert c.facets(ids, .FileType) == [("DNG", 1), ("JPEG", 1), ("Raw", 2)]
+        assert c.facets(ids, .Aspect) == [("Landscape", 2), ("Panorama", 1), ("Portrait", 1)]
+        assert c.facets(ids[0..1], .Keyword) == [("Places|Coast", 1)]
+        for facet in FACETS {
+            let total: u64 = 0
+            for value in c.facets(ids, facet) {
+                total += value.1
+                let filter = Filter { columns: [MetadataFilter { by: facet, values: [value.0.clone()] }] }
+                assert c.find(.All, filter, Sort {}, false).len() == value.1
+            }
+            assert total == 4
+        }
+        c.close()
+    }
+}
+
+test "sorting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-sort")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let ids = [photo.id for photo in c.photos]
+        assert sorted(c, .Captured, false) == "pano.dng img_100.jpg IMG_10.arw IMG_9.arw"
+        assert sorted(c, .Captured, true) == "IMG_9.arw IMG_10.arw img_100.jpg pano.dng"
+        assert sorted(c, .Rating, true) == "IMG_10.arw IMG_9.arw pano.dng img_100.jpg"
+        assert sorted(c, .FileType, false) == "IMG_10.arw IMG_9.arw pano.dng img_100.jpg"
+        assert sorted(c, .AspectRatio, false) == "img_100.jpg IMG_10.arw IMG_9.arw pano.dng"
+        assert sorted(c, .Label, true) == "img_100.jpg IMG_9.arw IMG_10.arw pano.dng"
+        c.set_flag([ids[3]], .Pick)?
+        c.set_flag([ids[1]], .Reject)?
+        assert sorted(c, .Pick, false) == "IMG_9.arw img_100.jpg IMG_10.arw pano.dng"
+        assert names(c, c.find(.Rejected, Filter {}, Sort {}, false)) == "IMG_9.arw"
+        c.set_settings(ids[2], engine.Settings { is_monochrome: true }, "Gray")?
+        c.set_settings(ids[0], engine.Settings { is_monochrome: true }, "Gray")?
+        assert names(c, c.find(.All, Filter { is_edited: .Some(true) }, Sort { by: .Edited }, false)) == "img_100.jpg IMG_10.arw"
+        let best = c.add_collection("Best", 0, .Manual, RuleSet {})?
+        c.add_to_collection(best, [ids[1], ids[3], ids[0]])?
+        assert names(c, c.find(.Collection(best), Filter {}, Sort { by: .Custom }, false)) == "IMG_9.arw pano.dng IMG_10.arw"
+        c.close()
+    }
+}
+
+test "stacks stay together or show their top" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-stacks")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let ids = [photo.id for photo in c.photos]
+        let _ = c.stack([ids[1], ids[3]])?
+        assert names(c, c.find(.All, Filter {}, Sort {}, false)) == "img_100.jpg IMG_10.arw IMG_9.arw pano.dng"
+        assert names(c, c.find(.All, Filter {}, Sort {}, true)) == "img_100.jpg IMG_10.arw IMG_9.arw"
+        assert names(c, c.find(.All, Filter { text: "pano" }, Sort {}, true)) == "pano.dng"
+        // A photo that leaves for another stack, or the catalog, dissolves a stack of two.
+        let _ = c.stack([ids[3], ids[0], ids[2]])?
+        assert photo_of(c, ids[1]).stack == 0
+        c.remove_photos([ids[3]])?
+        assert photo_of(c, ids[0]).stack_order == 0 && photo_of(c, ids[2]).stack_order == 1
+        c.remove_photos([ids[0]])?
+        assert photo_of(c, ids[2]).stack == 0
+        let _ = c.undo()?
+        assert photo_of(c, ids[2]).stack_order == 1
+        c.close()
+    }
+}
+
+test "folders and sets show what is below them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-sources")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let trip = c.folder_at("/photos/trip")
+        assert names(c, c.find(.Folder { id: trip, includes_subfolders: false }, Filter {}, Sort {}, false)) == "a.arw b.jpg"
+        assert names(c, c.find(.Folder { id: trip, includes_subfolders: true }, Filter {}, Sort {}, false)) == "a.arw b.jpg c.arw"
+        let set = c.add_collection("Set", 0, .Set, RuleSet {})?
+        let manual = c.add_collection("Manual", set, .Manual, RuleSet {})?
+        c.add_to_collection(manual, [c.photos[3].id])?
+        let _ = c.add_collection("Smart", set, .Smart, RuleSet { rules: [Rule { field: .Rating, op: .AtLeast, value: "4" }] })?
+        assert names(c, c.find(.Collection(set), Filter {}, Sort {}, false)) == "a.arw d.jpg"
+        assert c.collection_count(set) == 2 && c.collection_count(manual) == 1
+        c.close()
+    }
+}
+
+test "rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-rules")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let ids = [photo.id for photo in c.photos]
+        assert matching(c, .Rating, .AtLeast, "3") == "IMG_10.arw IMG_9.arw"
+        assert matching(c, .Rating, .AtMost, "0") == "img_100.jpg"
+        assert matching(c, .Rating, .IsNot, "5") == "IMG_9.arw img_100.jpg pano.dng"
+        assert matching(c, .Rating, .Between, "4", "1") == "IMG_9.arw pano.dng"
+        assert matching(c, .Label, .Is, "Blue") == "img_100.jpg"
+        assert matching(c, .Flag, .Is, "Unflagged") == "IMG_10.arw IMG_9.arw img_100.jpg pano.dng"
+        assert matching(c, .Title, .IsEmpty, "") == "IMG_9.arw img_100.jpg pano.dng"
+        assert matching(c, .City, .Is, "copenhagen") == "IMG_9.arw"
+        assert matching(c, .Camera, .Contains, "canon nikon") == "img_100.jpg"
+        assert matching(c, .Keywords, .Is, "coast") == "IMG_10.arw"
+        assert matching(c, .Keywords, .IsNotEmpty, "") == "IMG_10.arw"
+        assert matching(c, .Aperture, .Is, "2.8") == "IMG_10.arw IMG_9.arw"
+        assert matching(c, .ShutterSpeed, .AtMost, "1/250") == "IMG_10.arw IMG_9.arw"
+        assert matching(c, .Iso, .AtLeast, "800") == "img_100.jpg"
+        assert matching(c, .FileType, .IsNot, "Raw") == "img_100.jpg pano.dng"
+        assert matching(c, .Aspect, .Is, "Panorama") == "pano.dng"
+        assert matching(c, .Megapixels, .AtLeast, "25") == "pano.dng"
+        assert matching(c, .HasLocation, .IsTrue, "") == "img_100.jpg"
+        assert matching(c, .IsRaw, .IsFalse, "") == "img_100.jpg"
+        assert matching(c, .Folder, .Is, "${c.folders[0].id}") == "IMG_10.arw IMG_9.arw img_100.jpg pano.dng"
+
+        assert matching(c, .Captured, .IsOn, "2024-05-01") == "IMG_10.arw IMG_9.arw"
+        assert matching(c, .Captured, .Before, "2024-01-01") == "img_100.jpg pano.dng"
+        assert matching(c, .Captured, .After, "2023-12-30") == "IMG_10.arw IMG_9.arw img_100.jpg"
+        assert matching(c, .Captured, .BetweenDates, "2023-12-31", "2024-04-30") == "img_100.jpg"
+        assert matching(c, .Added, .InLastDays, "1") == "IMG_10.arw IMG_9.arw img_100.jpg pano.dng"
+        assert matching(c, .Added, .NotInLastDays, "1") == ""
+        c.shift_time([ids[2]], local_now() - on_day("2023-12-31") - 3 * DAY)?
+        assert matching(c, .Captured, .InLastDays, "4") == "img_100.jpg"
+        assert matching(c, .Captured, .InLastDays, "3") == ""
+
+        // Rules that aren't finished are skipped.
+        assert matching(c, .Rating, .AtLeast, "") == "" && matching(c, .Captured, .IsOn, "2024-13-01") == ""
+        let half_done = RuleSet { rules: [Rule { field: .Title, op: .Contains }, Rule { field: .Rating, op: .Is, value: "5" }] }
+        assert half_done.matches(c, ids[0]) && !half_done.matches(c, ids[1])
+        let any = RuleSet { match_all: false, rules: [Rule { field: .Rating, op: .Is, value: "5" }, Rule { field: .IsRaw, op: .IsFalse }] }
+        assert [any.matches(c, id) for id in ids] == [true, false, true, false]
+        c.close()
+    }
+}
+
+test "smart collections can use each other, even in a circle" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-circle")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let rated = c.add_collection("Rated", 0, .Smart, RuleSet { rules: [Rule { field: .Rating, op: .AtLeast, value: "3" }] })?
+        let both = c.add_collection("Both", 0, .Smart, RuleSet { rules: [
+            Rule { field: .Collection, op: .Is, value: "$rated" },
+            Rule { field: .Title, op: .IsNotEmpty },
+        ] })?
+        assert names(c, c.find(.Collection(both), Filter {}, Sort {}, false)) == "IMG_10.arw"
+        c.set_rules(rated, RuleSet { match_all: false, rules: [
+            Rule { field: .Collection, op: .Is, value: "$both" },
+            Rule { field: .IsRaw, op: .IsFalse },
+        ] })?
+        assert names(c, c.find(.Collection(rated), Filter {}, Sort {}, false)) == "img_100.jpg"
+        assert c.collection_count(both) == 0
+        c.set_rules(rated, RuleSet { rules: [Rule { field: .Collection, op: .Is, value: "$rated" }] })?
+        assert c.collection_count(rated) == 0
+        c.close()
+    }
+}
+
+test "each field of a rule has operators, a kind of value, and a default" {
+    for field in RULE_FIELDS {
+        assert !field.title().is_empty()
+        for op in field.ops() {
+            assert !op.title().is_empty()
+            assert (field.value_kind(op) == .Choice) == (!field.choices().is_empty() && (op == .Is || op == .IsNot))
+        }
+        let rule = field.default_rule()
+        assert field.ops().contains(rule.op)
+        assert std.json.decode<Rule>(std.json.encode(rule))? == rule
+    }
+}
+
+test "names sort by their numbers" {
+    let sorted = ["img_9", "IMG_10", "IMG_010b", "IMG_2024", "img", "a100", "b"]
+    let list = sorted.to_vec()
+    list.sort_by { a, b => compare_names(a, b) }
+    assert list == ["a100", "b", "img", "img_9", "IMG_10", "IMG_010b", "IMG_2024"]
+}
