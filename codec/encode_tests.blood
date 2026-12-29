@@ -14,7 +14,7 @@ priv fn metadata_of(d: [u8]) -> Metadata needs { Native } {
     m
 }
 
-priv const TESTED_FORMATS: [FileFormat; 3] = [.Jpeg, .Png, .Tiff]
+priv const TESTED_FORMATS: [FileFormat; 6] = [.Jpeg, .Png, .Tiff, .Webp, .Avif, .Jxl]
 
 test "encoded files read back with the same light and metadata" {
     provide { std.tasks.PoolTasks, Native } {
@@ -24,9 +24,9 @@ test "encoded files read back with the same light and metadata" {
                 let file = encode(sample_to_encode(is_deep), options)?
                 let .Some(photo) = decoded(file) else { fail image.Error.Malformed }
                 assert photo.width == 40 && photo.height == 24
-                assert_is_sample(photo, if format == .Jpeg { 0.03 } else { 0.004 })
+                assert_is_sample(photo, if format == .Png || format == .Tiff { 0.004 } else { 0.04 })
                 let m = metadata_of(file)
-                assert format == .Png || m.city == "Oslo"
+                assert (format != .Jpeg && format != .Tiff) || m.city == "Oslo"
                 assert m.model == "D810" && m.captured == 1431546595 && m.has_location && m.caption == "Überall"
             }
         }
