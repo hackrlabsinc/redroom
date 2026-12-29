@@ -2,7 +2,9 @@
 ///
 /// A script has one step per line:
 /// - `click KEYS` and `double KEYS` click the middle of a node, from its keys: `root/top/develop`
+/// - `press LABEL` clicks the front node with that label
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
+/// - `scroll X Y DY` turns the wheel there
 /// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
 /// - `type TEXT` types into the focused field
 /// - `wait` lets the background tasks finish, and `wait MS` waits that long
@@ -79,11 +81,24 @@ priv fn act(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], re
                 send(mut scene, mut app, jobs, .Up { x, y })
             }
         }
+        "press" => {
+            let .Some((x, y)) = labeled(scene, rest) else { return false }
+            send(mut scene, mut app, jobs, .Move { x, y })
+            send(mut scene, mut app, jobs, .Down { x, y })
+            send(mut scene, mut app, jobs, .Up { x, y })
+        }
         "down" | "move" | "up" => {
             if words.len() != 3 { return false }
             let x = (std.num.parse_f64(words[1]) ?? return false).to_f32()
             let y = (std.num.parse_f64(words[2]) ?? return false).to_f32()
             send(mut scene, mut app, jobs, match words[0] { "down" => .Down { x, y }, "up" => .Up { x, y }, _ => .Move { x, y } })
+        }
+        "scroll" => {
+            if words.len() != 4 { return false }
+            let x = (std.num.parse_f64(words[1]) ?? return false).to_f32()
+            let y = (std.num.parse_f64(words[2]) ?? return false).to_f32()
+            let dy = (std.num.parse_f64(words[3]) ?? return false).to_f32()
+            send(mut scene, mut app, jobs, .Wheel { x, y, dx: 0.0, dy })
         }
         "type" => send(mut scene, mut app, jobs, .Commit { text: rest.clone() })
         "key" => {
@@ -93,6 +108,23 @@ priv fn act(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], re
         _ => return false
     }
     true
+}
+
+/// The middle of the last node with this label, which is the one in front.
+priv fn labeled(scene: ui.Scene<Msg>, label: str) -> Option<(f32, f32)> {
+    let decl = scene.slab.v.decl
+    let found: Option<(f32, f32)> = .None
+    for i in 0..decl.id.len() {
+        let .Some(node) = scene.a11y.node(decl.id[i]) else { continue }
+        let .Some(rect) = scene.rect_of(decl.id[i]) else { continue }
+        if label_of(scene, node) == label { found = .Some((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)) }
+    }
+    found
+}
+
+priv fn label_of(scene: ui.Scene<Msg>, node: ui.engine.Sem) -> str {
+    let from = node.label_at.to_u64()
+    std.text.from_utf8_lossy(scene.a11y.curr.name_bytes()[from..from + node.label_len.to_u64()])
 }
 
 priv fn middle_of(scene: ui.Scene<Msg>, path: str) -> Option<(f32, f32)> {
@@ -124,7 +156,7 @@ priv fn print_nodes(scene: ui.Scene<Msg>, wanted: str) needs { std.sys.Stdio } {
     for i in 0..decl.id.len() {
         let .Some(node) = scene.a11y.node(decl.id[i]) else { continue }
         let .Some(rect) = scene.rect_of(decl.id[i]) else { continue }
-        let label = "${node.label}"
+        let label = label_of(scene, node)
         if !wanted.is_empty() && !std.text.lower(label).contains(std.text.lower(wanted)) { continue }
         std.sys.Stdio.eprintln("${node.role} \"$label\" at ${rect.x.to_i64()} ${rect.y.to_i64()} ${rect.w.to_i64()} ${rect.h.to_i64()}")
     }
