@@ -42,7 +42,8 @@ pub struct Source {
 @derive(Copy, Eq, Show, std.Json)
 pub enum ColorSpace { Srgb, DisplayP3, AdobeRgb, ProPhoto, Rec2020 }
 
-/// Counts of 256 levels of the result, for each channel and for its luminance.
+/// Counts of 256 levels for each channel and for the luminance, in the space that the photo is
+/// developed in, or in the one of the proof. The curve is that of sRGB.
 @derive(Eq)
 pub struct Histogram {
     pub red: Vec<u32> = []

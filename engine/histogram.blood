@@ -1,27 +1,31 @@
 /// Counts of levels, for the histogram.
 namespace engine
 
-priv const HISTOGRAM_BAND: u64 = 65536
+/// How often each level is there, for red, green, blue and the luminance in turn.
+struct LevelCounts { counts: Vec<u32> }
 
-/// Counts straight RGBA pixels. The luminance is that of the encoded channels.
-pub fn Histogram.of(pixels: [u8]) -> Histogram needs { std.tasks.Tasks } {
-    let count = pixels.len() / 4
-    let bands = [i for i in 0..(count + HISTOGRAM_BAND - 1) / HISTOGRAM_BAND]
-    let parts = std.tasks.par_map<u64, Vec<u32>>(bands) { band =>
-        let counts: Vec<u32> = Vec.filled(1024, 0)
-        let end = std.num.min((band + 1) * HISTOGRAM_BAND, count)
-        for i in band * HISTOGRAM_BAND..end {
-            let red = pixels[i * 4].to_u64()
-            let green = pixels[i * 4 + 1].to_u64()
-            let blue = pixels[i * 4 + 2].to_u64()
-            counts[red] += 1
-            counts[256 + green] += 1
-            counts[512 + blue] += 1
-            counts[768 + (red * 54 + green * 183 + blue * 19) / 256] += 1
-        }
-        counts
+fn LevelCounts.new() -> LevelCounts { LevelCounts { counts: Vec.filled(1024, 0) } }
+
+/// Counts the first `count` pixels where `is_photo` isn't 0. The luminance is that of the encoded
+/// channels.
+@inline(always)
+fn LevelCounts.count8(mut c: LevelCounts, levels: Levels8, is_photo: simd<u32, 8>, count: u64) {
+    let red = std.simd.u32x8.to_array(levels.r)
+    let green = std.simd.u32x8.to_array(levels.g)
+    let blue = std.simd.u32x8.to_array(levels.b)
+    let counted = std.simd.u32x8.to_array(is_photo)
+    for k in 0..count {
+        let one = counted[k]
+        c.counts[red[k].to_u64()] += one
+        c.counts[256 + green[k].to_u64()] += one
+        c.counts[512 + blue[k].to_u64()] += one
+        c.counts[768 + ((red[k] * 54 + green[k] * 183 + blue[k] * 19) / 256).to_u64()] += one
     }
-    let total: Vec<u32> = Vec.filled(1024, 0)
-    for part in parts { for i in 0..1024u64 { total[i] += part[i] } }
-    Histogram { red: total.slice(0, 256), green: total.slice(256, 512), blue: total.slice(512, 768), luminance: total.slice(768, 1024) }
+}
+
+fn LevelCounts.add(mut c: LevelCounts, other: LevelCounts) { for i in 0..c.counts.len() { c.counts[i] += other.counts[i] } }
+
+fn LevelCounts.histogram(c: LevelCounts) -> Histogram {
+    let all = c.counts
+    Histogram { red: all.slice(0, 256), green: all.slice(256, 512), blue: all.slice(512, 768), luminance: all.slice(768, 1024) }
 }

@@ -7,6 +7,9 @@ priv const BRIGHT: u8 = 254
 priv const DARK: u8 = 253
 priv const OUT_OF_GAMUT: u8 = 252
 
+/// Around a turned photo while someone crops it, so that the edges of the photo stand out. Results have white there.
+priv const DARK_OUTSIDE: f32 = 0.06
+
 /// Everything about the last step that is the same for all pixels.
 pub struct Encoder {
     /// Whether the pixels are encoded, for sharpening.
@@ -20,6 +23,8 @@ pub struct Encoder {
     proof: Option<Proof>
     to_proof: [f32; 9]
     from_proof: [f32; 9]
+    /// The gray level of what is outside the photo, encoded.
+    outside: f32
     warns_about_shadows: bool
     warns_about_highlights: bool
 }
@@ -37,6 +42,7 @@ pub fn Encoder.new(s: Settings, o: RenderOptions, g: Geometry, scale: f32, is_en
         to_space: o.space.from_photo()
         transfer: if o.space is .Srgb | .DisplayP3 { .None } else { .Some(Table.new({ x => o.space.encode(lower(x, 1.0)) })) }
         proof: o.proof, to_proof, from_proof: inverse(to_proof)
+        outside: if o.ignores_crop { DARK_OUTSIDE } else { 1.0 }
         warns_about_shadows: o.warns_about_shadows, warns_about_highlights: o.warns_about_highlights
     }
 }
@@ -56,6 +62,36 @@ priv fn fit_gamut8(c: Colors8, light: simd<f32, 8>) -> Colors8 {
     c.spread(gray, share + (one - share) * all8(0.4)).clamped(0.0, 1.0)
 }
 
+/// Levels from 0 to 255 in the space where clipping counts: the one that the photo is developed in,
+/// or the one of the proof. A smaller space of the screen clips more, which says nothing about the
+/// photo. The histogram counts these levels and the warnings mark their ends, so both agree.
+@derive(Copy)
+struct Levels8 { r: simd<u32, 8>, g: simd<u32, 8>, b: simd<u32, 8> }
+
+@inline(always)
+priv fn Levels8.of(c: Colors8) -> Levels8 {
+    let kept = c.clamped(0.0, 1.0)
+    let most = all8(255.0)
+    Levels8 { r: whole8(encode_srgb8(kept.r) * most, 255), g: whole8(encode_srgb8(kept.g) * most, 255), b: whole8(encode_srgb8(kept.b) * most, 255) }
+}
+
+/// Whether any channel is at its end, as there is detail missing then.
+@inline(always)
+priv fn Levels8.are_bright(l: Levels8) -> simd<bool, 8> {
+    let end = std.simd.u32x8.splat(255)
+    (l.r == end) | (l.g == end) | (l.b == end)
+}
+
+@inline(always)
+priv fn Levels8.are_dark(l: Levels8) -> simd<bool, 8> {
+    let end = std.simd.u32x8.splat(0)
+    (l.r == end) | (l.g == end) | (l.b == end)
+}
+
+/// Finished colors, encoded from 0 to 1, with their marks. `is_photo` is 0 outside of the photo.
+@derive(Copy)
+priv struct Encoded8 { color: Colors8, marks: simd<u32, 8>, levels: Levels8, is_photo: simd<u32, 8> }
+
 /// How a print looks: its white isn't as bright as a screen, nor its black as dark.
 @inline(always)
 priv fn on_paper8(c: Colors8) -> Colors8 {
@@ -63,10 +99,10 @@ priv fn on_paper8(c: Colors8) -> Colors8 {
     Colors8 { r: ink + c.r * all8(0.884), g: ink + c.g * all8(0.874), b: ink + c.b * all8(0.844) }
 }
 
-/// Finished colors, encoded from 0 to 1, and their marks. `x` and `y` go from 0 to 1 across the
+/// `x` and `y` go from 0 to 1 across the
 /// result.
 @inline(always)
-priv fn Encoder.finish8(e: Encoder, color: Colors8, x: simd<f32, 8>, y: simd<f32, 8>, more_grain: simd<f32, 8>) -> (Colors8, simd<u32, 8>) {
+priv fn Encoder.finish8(e: Encoder, color: Colors8, x: simd<f32, 8>, y: simd<f32, 8>, more_grain: simd<f32, 8>) -> Encoded8 {
     let c = color
     if e.is_encoded { c = Colors8 { r: decode_srgb8(c.r), g: decode_srgb8(c.g), b: decode_srgb8(c.b) } }
     if e.vignette is .Some(vignette) { c = vignette.apply8(c, x * all8(2.0) - all8(1.0), y * all8(2.0) - all8(1.0)) }
@@ -75,10 +111,11 @@ priv fn Encoder.finish8(e: Encoder, color: Colors8, x: simd<f32, 8>, y: simd<f32
         c = grain.apply8(c, sx * all8(e.geometry.source_width), sy * all8(e.geometry.source_height), more_grain)
     }
     let marks = std.simd.u32x8.splat(OPAQUE.to_u32())
-    if e.warns_about_highlights { marks = std.simd.u32x8.select(c.highest() >= all8(0.9985), std.simd.u32x8.splat(BRIGHT.to_u32()), marks) }
-    if e.warns_about_shadows { marks = std.simd.u32x8.select(c.highest() <= all8(0.00016), std.simd.u32x8.splat(DARK.to_u32()), marks) }
+    let shown = if e.proof is .Some(_) { c.transformed(e.to_proof) } else { c }
+    let levels = Levels8.of(shown)
+    if e.warns_about_highlights { marks = std.simd.u32x8.select(levels.are_bright(), std.simd.u32x8.splat(BRIGHT.to_u32()), marks) }
+    if e.warns_about_shadows { marks = std.simd.u32x8.select(levels.are_dark(), std.simd.u32x8.splat(DARK.to_u32()), marks) }
     if e.proof is .Some(proof) {
-        let shown = c.transformed(e.to_proof)
         if proof.warns_about_gamut {
             let is_outside = (shown.lowest() < all8(-0.002)) | (shown.highest() > all8(1.004))
             marks = std.simd.u32x8.select(is_outside, std.simd.u32x8.splat(OUT_OF_GAMUT.to_u32()), marks)
@@ -92,12 +129,14 @@ priv fn Encoder.finish8(e: Encoder, color: Colors8, x: simd<f32, 8>, y: simd<f32
     } else {
         Colors8 { r: encode_srgb8(c.r), g: encode_srgb8(c.g), b: encode_srgb8(c.b) }
     }
+    let is_photo = std.simd.u32x8.splat(1)
     if e.geometry.has_outside {
         let covered = e.geometry.coverage8(x, y)
-        encoded = encoded.spread(all8(1.0), covered)
+        encoded = encoded.spread(all8(e.outside), covered)
         marks = std.simd.u32x8.select(covered < all8(0.5), std.simd.u32x8.splat(OPAQUE.to_u32()), marks)
+        is_photo = std.simd.u32x8.select(covered < all8(0.5), std.simd.u32x8.splat(0), is_photo)
     }
-    (encoded, marks)
+    Encoded8 { color: encoded, marks, levels, is_photo }
 }
 
 /// How much of each pixel shows the source, from 0 to 1. The rest is empty.
@@ -114,9 +153,9 @@ priv fn Geometry.coverage8(g: Geometry, x: simd<f32, 8>, y: simd<f32, 8>) -> sim
 /// `grain` is what masks add to it for each pixel of `photo`.
 pub struct Finished { photo: view Photo, has: Region, area: Region, width: u64, height: u64, grain: [f32] }
 
-/// The colors of `count` pixels of `area`, encoded from 0 to 1, and their marks.
+/// `count` pixels of `area`.
 @inline(always)
-priv fn Encoder.block(e: Encoder, f: Finished, row: u64, column: u64, count: u64) -> (Colors8, simd<u32, 8>) {
+priv fn Encoder.block(e: Encoder, f: Finished, row: u64, column: u64, count: u64) -> Encoded8 {
     let first = (f.area.y - f.has.y + row) * f.photo.width + (f.area.x - f.has.x)
     let x = count8((f.area.x + column).to_f32() + 0.5) * all8(1.0 / f.width.to_f32())
     let y = all8(((f.area.y + row).to_f32() + 0.5) / f.height.to_f32())
@@ -124,26 +163,39 @@ priv fn Encoder.block(e: Encoder, f: Finished, row: u64, column: u64, count: u64
     e.finish8(load_colors(line, column, count), x, y, local8(f.grain, first + column, count))
 }
 
-pub fn Encoder.to_8_bits(e: Encoder, f: Finished) -> Vec<u8> needs { std.tasks.Tasks } {
+/// The pixels with their marks, and the histogram of the levels where clipping counts.
+pub fn Encoder.to_8_bits(e: Encoder, f: Finished) -> (Vec<u8>, Histogram) needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.filled(f.area.width * f.area.height * 4, 0)
-    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), f.area.width * 4) { row, mut line =>
-        let i: u64 = 0
-        while i < f.area.width {
-            let count = std.num.min(f.area.width - i, LANES)
-            let (c, marks) = e.block(f, row, i, count)
-            let red = whole8(c.r * all8(255.0), 255)
-            let green = whole8(c.g * all8(255.0), 255) << std.simd.u32x8.splat(8)
-            let blue = whole8(c.b * all8(255.0), 255) << std.simd.u32x8.splat(16)
-            let pixels = red | green | blue | (marks << std.simd.u32x8.splat(24))
-            if count == LANES { std.simd.u32x8.store(pixels, mut line, i * 4) } else {
-                let rest: [u8; 32] = [0; 32]
-                std.simd.u32x8.store(pixels, mut rest, 0)
-                for k in 0..count * 4 { line[i * 4 + k] = rest[k] }
-            }
-            i += LANES
-        }
+    let total = std.sync.Mutex.new(LevelCounts.new())
+    let stride = f.area.width * 4
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), stride * ROWS_PER_COUNT) { band, mut lines =>
+        let counts = LevelCounts.new()
+        for k in 0..lines.len() / stride { e.encode_row(f, band * ROWS_PER_COUNT + k, mut lines[k * stride..(k + 1) * stride], mut counts) }
+        total.with { mut total => total.add(counts) }
     }
-    out
+    (move out, std.sync.Mutex.into_inner(move total).histogram())
+}
+
+/// So many rows share their counts, because adding those up takes time too.
+priv const ROWS_PER_COUNT: u64 = 16
+
+priv fn Encoder.encode_row(e: Encoder, f: Finished, row: u64, mut line: [u8], mut counts: LevelCounts) {
+    let i: u64 = 0
+    while i < f.area.width {
+        let count = std.num.min(f.area.width - i, LANES)
+        let Encoded8 { color: c, marks, levels, is_photo } = e.block(f, row, i, count)
+        counts.count8(levels, is_photo, count)
+        let red = whole8(c.r * all8(255.0), 255)
+        let green = whole8(c.g * all8(255.0), 255) << std.simd.u32x8.splat(8)
+        let blue = whole8(c.b * all8(255.0), 255) << std.simd.u32x8.splat(16)
+        let pixels = red | green | blue | (marks << std.simd.u32x8.splat(24))
+        if count == LANES { std.simd.u32x8.store(pixels, mut line, i * 4) } else {
+            let rest: [u8; 32] = [0; 32]
+            std.simd.u32x8.store(pixels, mut rest, 0)
+            for k in 0..count * 4 { line[i * 4 + k] = rest[k] }
+        }
+        i += LANES
+    }
 }
 
 pub fn Encoder.to_16_bits(e: Encoder, f: Finished) -> Vec<u16> needs { std.tasks.Tasks } {
@@ -152,7 +204,7 @@ pub fn Encoder.to_16_bits(e: Encoder, f: Finished) -> Vec<u16> needs { std.tasks
         let i: u64 = 0
         while i < f.area.width {
             let count = std.num.min(f.area.width - i, LANES)
-            let (c, _) = e.block(f, row, i, count)
+            let Encoded8 { color: c, .. } = e.block(f, row, i, count)
             let red = std.simd.u32x8.to_array(whole8(c.r * all8(65535.0), 65535))
             let green = std.simd.u32x8.to_array(whole8(c.g * all8(65535.0), 65535))
             let blue = std.simd.u32x8.to_array(whole8(c.b * all8(65535.0), 65535))

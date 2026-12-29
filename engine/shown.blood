@@ -55,15 +55,23 @@ priv fn gray_pixels(plane: Plane, has: Region, area: Region) -> Vec<u8> needs { 
     out
 }
 
-/// Colors the photo red where `plane` covers it.
-priv fn lay_mask_over(mut pixels: [u8], plane: Plane, has: Region, area: Region) needs { std.tasks.Tasks } {
-    let red: [f32; 3] = [235.0, 30.0, 40.0]
+/// Shows where `plane` covers the photo.
+priv fn lay_mask_over(mut pixels: [u8], plane: Plane, has: Region, area: Region, o: Overlay) needs { std.tasks.Tasks } {
+    let color: [f32; 3] = [(o.color >> 16 & 255).to_f32(), (o.color >> 8 & 255).to_f32(), (o.color & 255).to_f32()]
+    let opacity = std.f32.clamp(o.opacity, 0.0, 100.0) / 100.0
     std.tasks.par_for_chunks_mut(mut pixels, area.width * 4) { row, mut line =>
         for i in 0..area.width {
-            let share = std.f32.clamp(plane.values[index_in(has, area, row, i)], 0.0, 1.0) * 0.55
+            let share = std.f32.clamp(plane.values[index_in(has, area, row, i)], 0.0, 1.0)
+            let old: [f32; 3] = [line[i * 4].to_f32(), line[i * 4 + 1].to_f32(), line[i * 4 + 2].to_f32()]
+            let gray = old[0] * 0.2126 + old[1] * 0.7152 + old[2] * 0.0722
             for k in 0..3u64 {
-                let old = line[i * 4 + k].to_f32()
-                line[i * 4 + k] = (old + (red[k] - old) * share + 0.5).to_u8()
+                let level = match o.style {
+                    .Color => old[k] + (color[k] - old[k]) * share * opacity
+                    .ColorOnGray => gray + (color[k] - gray) * share * opacity
+                    .PhotoOnBlack => old[k] * share
+                    .PhotoOnWhite => 255.0 + (old[k] - 255.0) * share
+                }
+                line[i * 4 + k] = (level + 0.5).to_u8()
             }
         }
     }
