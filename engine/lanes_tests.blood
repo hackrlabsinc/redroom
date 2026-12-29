@@ -22,6 +22,7 @@ test "logarithms, powers and the curve of sRGB for eight numbers" {
         }
     }
     assert std.simd.f32x8.to_array(power8(all8(0.0), 2.4))[0] == 0.0 && std.simd.f32x8.to_array(power8(all8(-1.0), 2.4))[0] == 0.0
+    assert std.simd.f32x8.to_array(decode_srgb8(all8(-0.02)))[0] == 0.0
 }
 
 test "a table gives eight numbers the same as one" {
