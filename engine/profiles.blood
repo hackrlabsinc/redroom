@@ -1,0 +1,158 @@
+/// The starting looks: what each profile adds before any slider.
+namespace engine
+
+/// What a profile does. Every number is for an amount of 100, in the units of the sliders.
+@derive(Copy)
+pub struct Style {
+    pub contrast: f32 = 0.0
+    /// Lifts black, as faded prints do.
+    pub fade: f32 = 0.0
+    /// Lowers white, as faded prints do.
+    pub dim: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub hue: Band = Band {}
+    pub saturations: Band = Band {}
+    pub luminance: Band = Band {}
+    pub shadows: GradeWheel = GradeWheel {}
+    pub midtones: GradeWheel = GradeWheel {}
+    pub highlights: GradeWheel = GradeWheel {}
+    pub is_gray: bool = false
+    pub gray: Band = Band {}
+}
+
+pub fn Style.bends_tone(s: Style) -> bool { s.contrast != 0.0 || s.fade != 0.0 || s.dim != 0.0 }
+
+/// The style's curve, on encoded values.
+pub fn Style.bend_tone(s: Style, v: f32) -> f32 {
+    if !s.bends_tone() { return v }
+    let bent = bend_contrast(v, s.contrast / 100.0)
+    let black = s.fade / 100.0 * 0.25
+    let white = 1.0 - s.dim / 100.0 * 0.25
+    black + bent * (white - black)
+}
+
+pub fn GradeWheel.scaled(w: GradeWheel, by: f32) -> GradeWheel {
+    GradeWheel { hue: w.hue, saturation: w.saturation * by, luminance: w.luminance * by }
+}
+
+/// `a` with `by` times `b` added.
+pub fn Band.combined(a: Band, b: Band, by: f32) -> Band {
+    let sums = a.to_array()
+    let others = b.to_array()
+    for i in 0..8u64 { sums[i] += others[i] * by }
+    Band.from_array(sums)
+}
+
+/// The style of a profile, with `amount` from 0 to 200.
+pub fn Profile.style(p: Profile, amount: f32, is_raw: bool) -> Style {
+    let s = p.full_style(is_raw)
+    let by = std.f32.clamp(amount / 100.0, 0.0, 2.0)
+    if by == 1.0 || !p.is_creative() { return s }
+    Style {
+        contrast: s.contrast * by, fade: s.fade * by, dim: s.dim * by, saturation: std.f32.max(s.saturation * by, -100.0), vibrance: s.vibrance * by
+        hue: Band {}.combined(s.hue, by), saturations: Band {}.combined(s.saturations, by), luminance: Band {}.combined(s.luminance, by)
+        shadows: s.shadows.scaled(by), midtones: s.midtones.scaled(by), highlights: s.highlights.scaled(by)
+        is_gray: s.is_gray && by > 0.0, gray: Band {}.combined(s.gray, by)
+    }
+}
+
+/// Whether `Settings.profile_amount` applies to it.
+pub fn Profile.is_creative(p: Profile) -> bool { !(p is .Color | .Neutral | .Vivid | .Landscape | .Portrait | .Standard | .Monochrome) }
+
+priv fn Profile.full_style(p: Profile, is_raw: bool) -> Style {
+    match p {
+        // Photos that aren't raw already have a look.
+        .Color => if is_raw { Style { saturation: 6.0, vibrance: 8.0 } } else { Style {} }
+        .Standard => if is_raw { Style {} } else { Style { contrast: -4.0 } }
+        .Neutral => Style { contrast: -28.0, saturation: -12.0 }
+        .Vivid => Style { contrast: 18.0, saturation: 14.0, vibrance: 28.0 }
+        .Landscape => Style {
+            contrast: 10.0, saturation: 6.0, vibrance: 22.0
+            hue: Band { yellow: 12.0, aqua: 10.0 }
+            saturations: Band { green: 14.0, blue: 18.0, aqua: 10.0 }
+            luminance: Band { blue: -14.0, green: -4.0 }
+        }
+        .Portrait => Style {
+            contrast: -10.0, vibrance: 4.0
+            hue: Band { red: 8.0 }
+            saturations: Band { red: -10.0, orange: -8.0 }
+            luminance: Band { orange: 8.0, red: 4.0 }
+        }
+        .Monochrome => Style { is_gray: true }
+        // Warm light and teal shadows.
+        .Artistic1 => Style {
+            contrast: 14.0, saturation: -6.0
+            hue: Band { yellow: -22.0, green: 18.0, blue: -26.0, aqua: 10.0 }
+            shadows: GradeWheel { hue: 190.0, saturation: 26.0 }, highlights: GradeWheel { hue: 40.0, saturation: 22.0 }
+        }
+        // Deep reds with quiet greens.
+        .Artistic2 => Style {
+            contrast: 22.0, fade: 12.0
+            saturations: Band { green: -55.0, yellow: -25.0, aqua: -35.0, red: 12.0 }
+            luminance: Band { green: -18.0, blue: -16.0 }
+            shadows: GradeWheel { hue: 345.0, saturation: 16.0 }
+        }
+        // Violet dusk.
+        .Artistic3 => Style {
+            contrast: 8.0, fade: 18.0, saturation: -10.0
+            hue: Band { blue: 22.0, aqua: 30.0, green: 20.0 }
+            shadows: GradeWheel { hue: 262.0, saturation: 32.0 }, highlights: GradeWheel { hue: 18.0, saturation: 14.0 }
+        }
+        // Bleached and hard.
+        .Artistic4 => Style { contrast: 46.0, saturation: -48.0, shadows: GradeWheel { hue: 215.0, saturation: 10.0 } }
+        // Clean and airy.
+        .Modern1 => Style {
+            contrast: -8.0, fade: 8.0, vibrance: 10.0
+            luminance: Band { orange: 12.0, yellow: 10.0, blue: 10.0, green: 8.0 }
+            highlights: GradeWheel { hue: 205.0, saturation: 6.0 }
+        }
+        // Crisp and cool.
+        .Modern2 => Style {
+            contrast: 20.0, saturation: -10.0
+            saturations: Band { yellow: -30.0, green: -20.0 }
+            midtones: GradeWheel { hue: 212.0, saturation: 11.0 }, shadows: GradeWheel { hue: 222.0, saturation: 16.0 }
+        }
+        // Honey tones.
+        .Modern3 => Style {
+            contrast: 6.0, vibrance: 14.0
+            hue: Band { green: -34.0, yellow: -14.0 }
+            midtones: GradeWheel { hue: 36.0, saturation: 12.0 }, highlights: GradeWheel { hue: 44.0, saturation: 16.0 }
+        }
+        // Soft pastels.
+        .Modern4 => Style {
+            contrast: -24.0, fade: 20.0, saturation: -22.0
+            luminance: Band { red: 14.0, orange: 14.0, blue: 16.0, magenta: 12.0 }
+            shadows: GradeWheel { hue: 240.0, saturation: 10.0 }, highlights: GradeWheel { hue: 340.0, saturation: 7.0 }
+        }
+        // A faded print.
+        .Vintage1 => Style {
+            contrast: 4.0, fade: 38.0, dim: 18.0, saturation: -20.0
+            shadows: GradeWheel { hue: 215.0, saturation: 14.0 }, highlights: GradeWheel { hue: 48.0, saturation: 26.0 }
+        }
+        // Slide film, crossed over.
+        .Vintage2 => Style {
+            contrast: 26.0, fade: 10.0, vibrance: 12.0
+            shadows: GradeWheel { hue: 160.0, saturation: 24.0 }, highlights: GradeWheel { hue: 56.0, saturation: 26.0 }
+        }
+        // Brown and yellowed.
+        .Vintage3 => Style {
+            contrast: -6.0, fade: 26.0, dim: 24.0, saturation: -46.0
+            midtones: GradeWheel { hue: 34.0, saturation: 26.0 }, shadows: GradeWheel { hue: 22.0, saturation: 18.0 }
+        }
+        // Magenta shadows of an old color negative.
+        .Vintage4 => Style {
+            contrast: 6.0, fade: 30.0, dim: 10.0, saturation: -14.0
+            hue: Band { green: 24.0, blue: -18.0 }
+            shadows: GradeWheel { hue: 312.0, saturation: 22.0 }, highlights: GradeWheel { hue: 66.0, saturation: 14.0 }
+        }
+        // Neutral gray with bright skin.
+        .Gray1 => Style { is_gray: true, contrast: 10.0, gray: Band { red: 12.0, orange: 18.0, yellow: 10.0, blue: -10.0 } }
+        // A red filter: black skies.
+        .Gray2 => Style { is_gray: true, contrast: 24.0, gray: Band { red: 34.0, orange: 26.0, yellow: 12.0, aqua: -42.0, blue: -60.0, purple: -20.0 } }
+        // Soft and matte.
+        .Gray3 => Style { is_gray: true, contrast: -18.0, fade: 34.0, dim: 10.0, gray: Band { green: 14.0, yellow: 12.0 } }
+        // Warm toned and strong.
+        .Gray4 => Style { is_gray: true, contrast: 36.0, fade: 6.0, shadows: GradeWheel { hue: 28.0, saturation: 18.0 }, midtones: GradeWheel { hue: 36.0, saturation: 12.0 } }
+    }
+}

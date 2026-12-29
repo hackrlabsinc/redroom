@@ -1,0 +1,115 @@
+/// Exposure and the tone sliders, from the light of the scene to the light of the result.
+namespace engine
+
+/// Below this, light stays as it is when the exposure pushes the brightest parts over 1.
+priv const SHOULDER_START: f32 = 0.5
+
+/// How a raw file's light becomes a picture: more contrast, a brighter middle and soft highlights.
+/// Pairs of linear light.
+priv const RAW_LOOK: [(f32, f32); 13] = [
+    (0.0, 0.0), (0.002, 0.0014), (0.008, 0.0066), (0.0156, 0.0147), (0.03, 0.0335), (0.06, 0.08), (0.125, 0.193), (0.18, 0.285), (0.25, 0.392),
+    (0.5, 0.68), (0.75, 0.865), (1.0, 0.975), (1.5, 1.0),
+]
+
+/// Brings light from 0 to `brightest` into 0 to 1. It changes nothing if `brightest` is 1.
+@inline(always)
+priv fn shoulder(x: f32, brightest: f32) -> f32 {
+    if x <= SHOULDER_START || brightest <= 1.0 { return x }
+    let room = 1.0 - SHOULDER_START
+    let t = (std.f32.min(x, brightest) - SHOULDER_START) / room
+    let end = (brightest - SHOULDER_START) / room
+    SHOULDER_START + room * t * (1.0 + t / (end * end)) / (1.0 + t)
+}
+
+/// Contrast, from -1 to 1 or a little more, on values as a screen encodes them. It keeps black,
+/// white and the middle.
+priv fn bend_contrast(v: f32, amount: f32) -> f32 {
+    let pivot: f32 = 0.46
+    if v <= 0.0 { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    let steepness = std.f32.exp2(amount * 0.65)
+    if v < pivot { pivot * std.f32.pow(v / pivot, steepness) } else { 1.0 - (1.0 - pivot) * std.f32.pow((1.0 - v) / (1.0 - pivot), steepness) }
+}
+
+/// The whites and blacks sliders, from -1 to 1, on encoded values.
+@inline(always)
+priv fn bend_ends(v: f32, whites: f32, blacks: f32) -> f32 {
+    let t = std.f32.clamp((v - 0.25) / 0.75, 0.0, 1.0)
+    let bright = v * (1.0 + whites * (if whites > 0.0 { 0.22 } else { 0.16 }) * t * t * (3.0 - 2.0 * t))
+    if blacks < 0.0 {
+        let rest = std.f32.clamp(1.0 - bright, 0.0, 1.0)
+        let rest3 = rest * rest * rest
+        return std.f32.max(bright + blacks * 0.1 * rest3 * rest3, 0.0)
+    }
+    let rest = std.f32.clamp(1.0 - bright * 1.6, 0.0, 1.0)
+    bright + blacks * 0.9 * bright * rest * rest * rest
+}
+
+/// Everything about tone that is the same for the whole photo.
+pub struct ToneStage {
+    /// From the light of the scene, after its exposure, to the light of the result.
+    table: Table
+    /// How bright the brightest parts of the source get.
+    exposure: f32
+    /// Where middle gray is, in stops from a raw file's usual one.
+    is_raw: bool
+    highlights: f32
+    shadows: f32
+    /// Whether the shoulder is in `table`, or depends on the pixel.
+    has_own_shoulder: bool
+}
+
+/// `style` bends the curve for a profile. With `has_local_exposure`, the shoulder waits for the
+/// exposure of each pixel.
+pub fn ToneStage.new(t: Tone, is_raw: bool, style: Style, has_local_exposure: bool) -> ToneStage {
+    let look = Spline.new([CurvePoint { x: encode_srgb(p.0), y: encode_srgb(p.1) } for p in RAW_LOOK])
+    let contrast = std.f32.clamp(t.contrast / 100.0, -1.0, 1.0)
+    let whites = std.f32.clamp(t.whites / 100.0, -1.0, 1.0)
+    let blacks = std.f32.clamp(t.blacks / 100.0, -1.0, 1.0)
+    let bends = contrast != 0.0 || whites != 0.0 || blacks != 0.0
+    let brightest = if has_local_exposure { 1.0 } else { std.f32.exp2(t.exposure) }
+    let table = Table.new({ x =>
+        let light = shoulder(x, brightest)
+        if !is_raw && !bends && !style.bends_tone() { return std.f32.min(light, 1.0) }
+        let v = if is_raw { look.at(encode_srgb(light)) } else { encode_srgb(std.f32.min(light, 1.0)) }
+        v = style.bend_tone(v)
+        if contrast != 0.0 { v = bend_contrast(v, contrast) }
+        decode_srgb(std.f32.min(bend_ends(v, whites, blacks), 1.0))
+    })
+    ToneStage {
+        table: move table, exposure: t.exposure, is_raw, highlights: std.f32.clamp(t.highlights / 100.0, -1.0, 1.0)
+        shadows: std.f32.clamp(t.shadows / 100.0, -1.0, 1.0), has_own_shoulder: !has_local_exposure
+    }
+}
+
+/// Rises smoothly from 0 at `from` to 1 at `to`.
+@inline(always)
+priv fn rise(from: f32, to: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How many stops highlights and shadows add where the surroundings have `tone`, the logarithm of
+/// their light after the exposure.
+@inline(always)
+priv fn region_stops(tone: f32, highlights: f32, shadows: f32) -> f32 {
+    let bright = rise(-2.8, 0.2, tone)
+    let stops = highlights * bright * (if highlights < 0.0 { 1.35 } else { 0.9 })
+    // Light above white has more to recover.
+    if highlights < 0.0 && tone > 0.0 { stops += highlights * std.f32.min(tone, 3.0) * 0.5 }
+    let dark = (1.0 - rise(-5.5, -1.7, tone)) * (0.45 + 0.55 * rise(-11.0, -6.5, tone))
+    stops + shadows * dark * (if shadows > 0.0 { 2.0 } else { 1.7 })
+}
+
+/// The curve keeps the hue: it bends the highest and the lowest channel, and the one between them
+/// stays at the same share of the way.
+@inline(always)
+priv fn bend_color(table: Table, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let high = std.f32.max(r, std.f32.max(g, b))
+    let low = std.f32.min(r, std.f32.min(g, b))
+    let new_low = table.at(low)
+    let spread = high - low
+    if spread <= high * 0.000001 { return [new_low, new_low, new_low] }
+    let slope = (table.at(high) - new_low) / spread
+    [new_low + (r - low) * slope, new_low + (g - low) * slope, new_low + (b - low) * slope]
+}

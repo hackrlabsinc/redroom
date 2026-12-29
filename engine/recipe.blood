@@ -1,0 +1,186 @@
+/// The steps that need nothing but the pixel itself, in one pass: white balance, calibration and
+/// exposure, then tone, curves and color.
+namespace engine
+
+priv const CONTRAST_ROWS: u64 = 17
+priv const CONTRAST_COLUMNS: u64 = 256
+
+/// Tables for tone sliders that differ from pixel to pixel.
+priv struct LocalTone {
+    encode: Table
+    decode: Table
+    /// `bend_contrast` for amounts from -2 to 2, a row for each.
+    contrast: Vec<f32>
+}
+
+priv fn LocalTone.new() -> LocalTone {
+    let contrast: Vec<f32> = []
+    for row in 0..CONTRAST_ROWS {
+        let amount = (row.to_f32() - 8.0) / 4.0
+        for column in 0..=CONTRAST_COLUMNS { contrast.push(bend_contrast(column.to_f32() / CONTRAST_COLUMNS.to_f32(), amount)) }
+    }
+    LocalTone { encode: Table.new({ x => encode_srgb(x) }), decode: Table.new({ x => decode_srgb(x) }), contrast: move contrast }
+}
+
+/// Applies contrast, whites and blacks, from -2 to 2, to a linear value.
+@inline
+priv fn LocalTone.bend(t: LocalTone, x: f32, contrast: f32, whites: f32, blacks: f32) -> f32 {
+    let v = t.encode.at(x)
+    if contrast != 0.0 {
+        let row = (std.f32.clamp(contrast, -1.999, 1.999) + 2.0) * 4.0
+        let column = std.f32.clamp(v, 0.0, 0.9999) * CONTRAST_COLUMNS.to_f32()
+        let at = row.to_u64() * (CONTRAST_COLUMNS + 1) + column.to_u64()
+        let part = column - column.to_u64().to_f32()
+        let weaker = t.contrast[at] + (t.contrast[at + 1] - t.contrast[at]) * part
+        let next = at + CONTRAST_COLUMNS + 1
+        let stronger = t.contrast[next] + (t.contrast[next + 1] - t.contrast[next]) * part
+        v = weaker + (stronger - weaker) * (row - row.to_u64().to_f32())
+    }
+    t.decode.at(std.f32.min(bend_ends(v, whites, blacks), 1.0))
+}
+
+/// Everything that turns the light of the scene into the picture, for one photo.
+pub struct Recipe {
+    /// White balance, calibration and exposure.
+    matrix: [f32; 9]
+    tone: ToneStage
+    curve: Option<CurveStage>
+    color: Option<ColorStage>
+    local_tone: Option<LocalTone>
+    /// What `tones` needs to become the logarithm of light as a finished photo has it.
+    tone_offset: f32
+    changes_regions: bool
+}
+
+/// `white` is in the units of the sliders. `locals` are what the masks add, if there are any.
+pub fn Recipe.new(source: Source, s: Settings, white: White, locals: Option<view LocalPlanes>) -> Recipe {
+    let tone = if s.panels.basic { s.tone } else { Tone {} }
+    let style = s.profile.style(s.profile_amount, source.is_raw)
+    let calibration = if s.panels.calibration { calibration_matrix(s.calibration) } else { IDENTITY }
+    let balance = if s.panels.basic { white_matrix(source, white) } else { IDENTITY }
+    let matrix = if calibration == IDENTITY { balance } else { multiply(calibration, balance) }
+    let gain = std.f32.exp2(tone.exposure)
+    if gain != 1.0 { for i in 0..9u64 { matrix[i] *= gain } }
+    let has_local_exposure = false
+    let has_local_tone = false
+    let has_local_color = false
+    let has_local_regions = false
+    if locals is .Some(l) {
+        has_local_exposure = !l.exposure.is_empty()
+        has_local_tone = !l.contrast.is_empty() || !l.whites.is_empty() || !l.blacks.is_empty()
+        has_local_color = l.changes_color()
+        has_local_regions = !l.highlights.is_empty() || !l.shadows.is_empty()
+    }
+    Recipe {
+        matrix
+        tone: ToneStage.new(tone, source.is_raw, style, has_local_exposure)
+        curve: if s.panels.curve { CurveStage.new(s.curve) } else { .None }
+        color: ColorStage.new(s, style, has_local_color)
+        local_tone: if has_local_tone { .Some(LocalTone.new()) } else { .None }
+        tone_offset: tone.exposure + if source.is_raw { 0.6 } else { 0.0 }
+        changes_regions: tone.highlights != 0.0 || tone.shadows != 0.0 || has_local_regions
+    }
+}
+
+/// The first part, up to the light that `local_contrast` works on. `tones` has the surroundings of
+/// each pixel if the recipe changes highlights or shadows. `first` is the index of the row's first
+/// pixel in `locals`.
+pub fn Recipe.expose_row(r: Recipe, from: [f32], tones: [f32], locals: Option<view LocalPlanes>, first: u64, mut out: [f32]) {
+    if locals is .Some(l) {
+        if l.changes_light() { return r.expose_row_locally(from, tones, l, first, mut out) }
+    }
+    let m = r.matrix
+    let count = out.len() / 3
+    for i in 0..count {
+        let at = i * 3
+        let red = from[at]
+        let green = from[at + 1]
+        let blue = from[at + 2]
+        let gain: f32 = 1.0
+        if r.changes_regions { gain = fast_exp2(region_stops(tones[i] + r.tone_offset, r.tone.highlights, r.tone.shadows)) }
+        out[at] = std.f32.max((m[0] * red + m[1] * green + m[2] * blue) * gain, 0.0)
+        out[at + 1] = std.f32.max((m[3] * red + m[4] * green + m[5] * blue) * gain, 0.0)
+        out[at + 2] = std.f32.max((m[6] * red + m[7] * green + m[8] * blue) * gain, 0.0)
+    }
+}
+
+pub fn LocalPlanes.changes_light(l: LocalPlanes) -> bool {
+    !l.temperature.is_empty() || !l.tint.is_empty() || !l.exposure.is_empty() || !l.highlights.is_empty() || !l.shadows.is_empty()
+}
+
+priv fn Recipe.expose_row_locally(r: Recipe, from: [f32], tones: [f32], l: LocalPlanes, first: u64, mut out: [f32]) {
+    let m = r.matrix
+    for i in 0..out.len() / 3 {
+        let at = i * 3
+        let index = first + i
+        let stops = local_at(l.exposure, index)
+        if r.changes_regions {
+            let highlights = r.tone.highlights + local_at(l.highlights, index) * 0.01
+            let shadows = r.tone.shadows + local_at(l.shadows, index) * 0.01
+            stops += region_stops(tones[i] + r.tone_offset + stops, std.f32.clamp(highlights, -2.0, 2.0), std.f32.clamp(shadows, -2.0, 2.0))
+        }
+        // Both keep the luminance of gray.
+        let warmth = local_at(l.temperature, index) * 0.01
+        let tint = local_at(l.tint, index) * 0.01
+        let red_gain = fast_exp2(stops + warmth * 0.38 + tint * 0.20)
+        let green_gain = fast_exp2(stops - warmth * 0.08 - tint * 0.11)
+        let blue_gain = fast_exp2(stops - warmth * 0.95 + tint * 0.28)
+        let red = from[at]
+        let green = from[at + 1]
+        let blue = from[at + 2]
+        out[at] = std.f32.max((m[0] * red + m[1] * green + m[2] * blue) * red_gain, 0.0)
+        out[at + 1] = std.f32.max((m[3] * red + m[4] * green + m[5] * blue) * green_gain, 0.0)
+        out[at + 2] = std.f32.max((m[6] * red + m[7] * green + m[8] * blue) * blue_gain, 0.0)
+    }
+}
+
+/// The second part: from the light of the scene to the finished colors, linear from 0 to 1.
+pub fn Recipe.finish_row(r: Recipe, mut row: [f32], locals: Option<view LocalPlanes>, first: u64) {
+    if r.tone.has_own_shoulder && r.local_tone is .None {
+        for i in 0..row.len() / 3 {
+            let at = i * 3
+            let c = bend_color(r.tone.table, row[at], row[at + 1], row[at + 2])
+            row[at] = c[0]
+            row[at + 1] = c[1]
+            row[at + 2] = c[2]
+        }
+    } else if locals is .Some(l) { r.bend_row_locally(mut row, l, first) }
+    if r.curve is .Some(curve) { curve.apply_row(mut row) }
+    if r.color is .Some(color) { color.apply_row(mut row, locals, first) }
+}
+
+priv fn Recipe.bend_row_locally(r: Recipe, mut row: [f32], l: LocalPlanes, first: u64) {
+    for i in 0..row.len() / 3 {
+        let at = i * 3
+        let index = first + i
+        let c = [row[at], row[at + 1], row[at + 2]]
+        if !r.tone.has_own_shoulder {
+            let brightest = fast_exp2(std.f32.max(r.tone.exposure + local_at(l.exposure, index), 0.0))
+            let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+            if high > SHOULDER_START && brightest > 1.0 {
+                let scale = shoulder(high, brightest) / high
+                for k in 0..3u64 { c[k] *= scale }
+            }
+        }
+        c = bend_color(r.tone.table, c[0], c[1], c[2])
+        if r.local_tone is .Some(t) {
+            let contrast = local_at(l.contrast, index) * 0.01
+            let whites = local_at(l.whites, index) * 0.01
+            let blacks = local_at(l.blacks, index) * 0.01
+            if contrast != 0.0 || whites != 0.0 || blacks != 0.0 {
+                let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+                let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+                let new_low = t.bend(low, contrast, whites, blacks)
+                let slope = if high > low * 1.000001 { (t.bend(high, contrast, whites, blacks) - new_low) / (high - low) } else { 0.0 }
+                for k in 0..3u64 { c[k] = new_low + (c[k] - low) * slope }
+            }
+        }
+        row[at] = c[0]
+        row[at + 1] = c[1]
+        row[at + 2] = c[2]
+    }
+}
+
+/// The photo that color picking and range masks go by: after the curves, and before the colors
+/// change.
+pub fn Recipe.without_color(move r: Recipe) -> Recipe { Recipe { color: .None, ..r } }

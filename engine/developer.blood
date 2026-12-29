@@ -1,4 +1,4 @@
-/// Turns a source and its settings into pixels.
+/// Turns a source and its settings into pixels. The order of the steps is in docs/architecture.md.
 namespace engine
 
 /// A rectangle in pixels of the whole cropped result.
@@ -74,46 +74,137 @@ pub struct Rendered16 {
 
 /// One open photo. It keeps the results of slow steps, so the next render with other settings
 /// only repeats what changed.
-pub struct Developer { pub source: Source }
+pub struct Developer {
+    pub source: Source
+    /// The source at a half, a quarter and so on, as far as something needed it.
+    levels: Vec<Photo> = []
+    repairs: Repairs = Repairs {}
+    tone_fit: Option<EdgeFit> = .None
+    /// The color of the light and of haze, from 0 up, and how far away things are.
+    light: Option<[f32; 3]> = .None
+    airlight: Option<[f32; 3]> = .None
+    depth: Option<Plane> = .None
+    upright: Option<KnownUpright> = .None
+    base: Base = Base {}
+    look: Look = Look {}
+    selections: SelectionCache
+    planes: Vec<KnownPlane> = []
+    locals: Locals = Locals {}
+    /// `base`, after what masks do to noise and fringes.
+    touched: Touched = Touched {}
+    scene: Scene = Scene {}
+    /// The photo that a render works on. It stays for its memory.
+    work: Photo = Photo { width: 0, height: 0, pixels: [] }
+}
 
-pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source } }
+pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source, selections: SelectionCache.new() } }
 
 /// The size of the cropped photo at full resolution, in pixels.
-pub fn Developer.size(d: Developer, _s: Settings) -> (u64, u64) { (d.source.photo.width, d.source.photo.height) }
+pub fn Developer.size(d: Developer, s: Settings) -> (u64, u64) {
+    let (width, height) = d.uncropped_size(s)
+    let crop = if s.panels.transform && s.transform.constrains_crop { d.constrained_crop(s) } else { s.crop }
+    let share_x = std.f32.clamp(crop.right - crop.left, 0.0, 1.0)
+    let share_y = std.f32.clamp(crop.bottom - crop.top, 0.0, 1.0)
+    (std.num.max(std.f32.round(width.to_f32() * share_x).to_u64(), 1), std.num.max(std.f32.round(height.to_f32() * share_y).to_u64(), 1))
+}
 
-pub fn Developer.render(mut d: Developer, _s: Settings, o: RenderOptions) -> Rendered needs { std.tasks.Tasks } {
-    let area = if o.area.width == 0 { Region { x: 0, y: 0, width: o.width, height: o.height } } else { o.area }
-    let pixels: Vec<u8> = Vec.filled(area.width * area.height * 4, 255)
-    let photo = d.source.photo
-    std.tasks.par_for_chunks_mut<u8>(mut pixels.view_of_mut(), area.width * 4) { row, mut out =>
-        let y = (row + area.y) * photo.height / o.height
-        for x in 0..area.width {
-            let at = (y * photo.width + (x + area.x) * photo.width / o.width) * 3
-            for c in 0..3u64 { out[x * 4 + c] = (std.f32.sqrt(ui_clamp(photo.pixels[at + c])) * 255.0).to_u8() }
-        }
+/// The size of the whole photo at full resolution after quarter turns, for `ignores_crop`.
+pub fn Developer.uncropped_size(d: Developer, s: Settings) -> (u64, u64) { turned_size(d.source.photo.width, d.source.photo.height, s.crop) }
+
+/// `s.crop`, made smaller around its middle until it shows nothing outside the photo. Upright
+/// counts from the first render with it on.
+pub fn Developer.constrained_crop(d: Developer, s: Settings) -> Crop {
+    let upright = if d.upright is .Some(known) { if known.fits(s.transform) { known.matrix } else { IDENTITY } } else { IDENTITY }
+    constrained_crop(d.source.photo.width, d.source.photo.height, s, d.source.lens, upright)
+}
+
+/// The temperature and tint that `s` gives this photo, in the units of the sliders.
+pub fn Developer.white(mut d: Developer, s: Settings) -> White needs { std.tasks.Tasks } {
+    let auto = if s.white.mode is .Auto { d.auto_white(s) } else { White {} }
+    shown_white(d.source, s.white, auto)
+}
+
+pub fn Developer.render(mut d: Developer, s: Settings, o: RenderOptions) -> Rendered needs { std.tasks.Tasks } {
+    let area = o.shown_area()
+    let frame = d.develop(s, o)
+    let mask = d.mask_to_show(s, o, frame)
+    let plane = d.plane_to_show(s, o, frame)
+    let pixels = if plane is .Some(gray) { gray_pixels(gray, frame.area, area) } else {
+        let locals = d.locals.planes.grain.view_of()
+        let grain: [f32] = if d.locals.is_active { locals } else { [] }
+        let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
+        Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_8_bits(finished)
     }
-    Rendered { width: area.width, height: area.height, pixels: move pixels, histogram: Histogram {}, geometry: Geometry {} }
+    let has_warnings = plane is .None && (o.warns_about_shadows || o.warns_about_highlights || o.proof is .Some(_))
+    let histogram = Histogram.of(pixels)
+    if has_warnings { paint_warnings(mut pixels.view_of_mut(), area.width) }
+    if mask is .Some(index) { lay_mask_over(mut pixels.view_of_mut(), d.planes[index].plane, frame.area, area) }
+    Rendered { width: area.width, height: area.height, pixels: move pixels, histogram: move histogram, geometry: frame.geometry }
 }
 
-priv fn ui_clamp(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
-
-pub fn Developer.render_16(mut _d: Developer, _s: Settings, o: RenderOptions) -> Rendered16 needs { std.tasks.Tasks } {
-    Rendered16 { width: o.width, height: o.height, pixels: Vec.filled(o.width * o.height * 3, 0) }
+pub fn Developer.render_16(mut d: Developer, s: Settings, o: RenderOptions) -> Rendered16 needs { std.tasks.Tasks } {
+    let area = o.shown_area()
+    let frame = d.develop(s, RenderOptions { shown: .Photo, ..o })
+    let locals = d.locals.planes.grain.view_of()
+    let grain: [f32] = if d.locals.is_active { locals } else { [] }
+    let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
+    let pixels = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_16_bits(finished)
+    Rendered16 { width: area.width, height: area.height, pixels: move pixels }
 }
-
-/// `s` with the tone, vibrance and saturation that suit the photo.
-pub fn Developer.auto_tone(mut _d: Developer, s: Settings) -> Settings needs { std.tasks.Tasks } { s.clone() }
 
 /// The white that makes the photo look neutral.
-pub fn Developer.auto_white(mut _d: Developer, s: Settings) -> White needs { std.tasks.Tasks } { s.white }
+pub fn Developer.auto_white(mut d: Developer, _s: Settings) -> White needs { std.tasks.Tasks } {
+    if d.light is .None {
+        let index = d.small_level(400)
+        d.light = .Some(estimate_light(d.level(index)))
+    }
+    White { mode: .Auto, ..neutralizing_white(d.source, d.light ?? [1.0, 1.0, 1.0]) }
+}
 
 /// The white that makes the color at a point of the source neutral.
-pub fn Developer.white_at(mut _d: Developer, s: Settings, _x: f32, _y: f32) -> White { s.white }
+pub fn Developer.white_at(mut d: Developer, _s: Settings, x: f32, y: f32) -> White { neutralizing_white(d.source, d.source.photo.color_near(x, y)) }
 
-/// The developed color at a point of the source, for `PointColor` and `MaskShape.ColorRange`.
-pub fn Developer.color_at(mut _d: Developer, _s: Settings, _x: f32, _y: f32) -> ColorSample {
-    ColorSample { hue: 0.0, saturation: 0.0, luminance: 0.5 }
+/// The developed color at a point of the source, for `PointColor` and `MaskShape.ColorRange`: after
+/// tone and curves, and before the color mixer and masks.
+pub fn Developer.color_at(mut d: Developer, s: Settings, x: f32, y: f32) -> ColorSample {
+    let auto = if d.light is .Some(light) { neutralizing_white(d.source, light) } else { White {} }
+    let recipe = Recipe.new(d.source, s, shown_white(d.source, s.white, auto), .None).without_color()
+    let c = d.source.photo.color_near(x, y)
+    let own = log_light(c[0], c[1], c[2])
+    let tone = if d.tone_fit is .Some(fit) { bilinear(fit.slope, x, y) * own + bilinear(fit.offset, x, y) } else { own }
+    let row: [f32; 3] = [0.0; 3]
+    recipe.expose_row(c, [tone], .None, 0, mut row)
+    recipe.finish_row(mut row, .None, 0)
+    ColorSample.from_linear(row[0], row[1], row[2])
+}
+
+/// The mean color of a few pixels around a point from 0 to 1.
+priv fn Photo.color_near(p: Photo, x: f32, y: f32) -> [f32; 3] {
+    let reach = std.num.max(std.num.max(p.width, p.height) / 1000, 1).to_i64()
+    let middle_x = (x * p.width.to_f32()).to_i64()
+    let middle_y = (y * p.height.to_f32()).to_i64()
+    let sums: [f32; 3] = [0.0; 3]
+    for dy in -reach..=reach {
+        let row = photo_row(p, std.num.clamp(middle_y + dy, 0, p.height.to_i64() - 1).to_u64())
+        for dx in -reach..=reach {
+            let at = std.num.clamp(middle_x + dx, 0, p.width.to_i64() - 1).to_u64() * 3
+            for c in 0..3u64 { sums[c] += std.f32.max(row[at + c], 0.0) }
+        }
+    }
+    let count = ((2 * reach + 1) * (2 * reach + 1)).to_f32()
+    [sums[0] / count, sums[1] / count, sums[2] / count]
 }
 
 /// `spot` with the source that hides it best.
-pub fn Developer.find_source(mut _d: Developer, _s: Settings, spot: Spot) -> Spot needs { std.tasks.Tasks } { spot.clone() }
+pub fn Developer.find_source(mut d: Developer, _s: Settings, spot: Spot) -> Spot needs { std.tasks.Tasks } {
+    d.undo_repairs()
+    let index = d.small_level(2000)
+    find_spot_source(d.level(index), spot)
+}
+
+fn RenderOptions.shown_area(o: RenderOptions) -> Region {
+    if o.area.width == 0 || o.area.height == 0 { return Region { x: 0, y: 0, width: o.width, height: o.height } }
+    let x = std.num.min(o.area.x, o.width - 1)
+    let y = std.num.min(o.area.y, o.height - 1)
+    Region { x, y, width: std.num.min(o.area.width, o.width - x), height: std.num.min(o.area.height, o.height - y) }
+}

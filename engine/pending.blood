@@ -9,30 +9,31 @@ pub fn retouch(mut _photo: Photo, _spots: [Spot], _eyes: [RedEye]) needs { std.t
 
 pub fn find_spot_source(_photo: Photo, spot: Spot) -> Spot needs { std.tasks.Tasks } { spot.clone() }
 
-pub fn reduce_noise(mut _photo: Photo, _n: NoiseReduction, _scale: f32) needs { std.tasks.Tasks } {}
-
-pub fn sharpen(mut _photo: Photo, _s: Sharpening, _local: Option<view Plane>, _scale: f32) needs { std.tasks.Tasks } {}
-
-pub fn sharpening_mask(photo: Photo, _s: Sharpening, _scale: f32) -> Plane needs { std.tasks.Tasks } { plane_like(photo, 1.0) }
-
-pub fn local_contrast(
-    mut _photo: Photo, _texture: f32, _clarity: f32, _dehaze: f32, _local: Option<view LocalPlanes>, _scale: f32,
-) needs { std.tasks.Tasks } {}
-
+/// A straight fade for `Linear`, for the tests of what masks do. Everything else covers it all.
 pub fn mask_plane(
-    _mask: Mask, _g: Geometry, _width: u64, _height: u64, area: Region, _look: Photo, mut _cache: SelectionCache,
+    mask: Mask, g: Geometry, width: u64, height: u64, area: Region, _look: Photo, mut _cache: SelectionCache,
 ) -> Plane needs { std.tasks.Tasks } {
-    Plane { width: area.width, height: area.height, values: Vec.filled(area.width * area.height, 1.0) }
+    let ends: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let is_linear = false
+    if !mask.parts.is_empty() && mask.parts[0].shape is .Linear { x0, y0, x1, y1 } {
+        ends = [x0, y0, x1, y1]
+        is_linear = true
+    }
+    plane_by_rows(area.width, area.height) { row, mut out =>
+        for i in 0..out.len() {
+            let (x, y) = g.to_source(((i + area.x).to_f32() + 0.5) / width.to_f32(), ((row + area.y).to_f32() + 0.5) / height.to_f32())
+            let dx = ends[2] - ends[0]
+            let dy = ends[3] - ends[1]
+            let along = if is_linear { ((x - ends[0]) * dx + (y - ends[1]) * dy) / (dx * dx + dy * dy) } else { 0.0 }
+            out[i] = 1.0 - std.f32.clamp(along, 0.0, 1.0)
+        }
+    }
 }
 
 pub fn lens_blur(mut _photo: Photo, _b: LensBlur, _depth: Plane) needs { std.tasks.Tasks } {}
 
-pub fn estimate_depth(photo: Photo) -> Plane needs { std.tasks.Tasks } { plane_like(photo, 0.5) }
-
-pub fn upright_matrix(_luminance: Plane, _mode: Upright, _guides: [Guide]) -> [f32; 9] needs { std.tasks.Tasks } {
-    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+pub fn estimate_depth(photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    Plane { width: photo.width, height: photo.height, values: Vec.filled(photo.width * photo.height, 0.5) }
 }
 
-priv fn plane_like(photo: Photo, value: f32) -> Plane {
-    Plane { width: photo.width, height: photo.height, values: Vec.filled(photo.width * photo.height, value) }
-}
+pub fn upright_matrix(_luminance: Plane, _mode: Upright, _guides: [Guide]) -> [f32; 9] needs { std.tasks.Tasks } { IDENTITY }

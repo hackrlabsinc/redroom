@@ -1,0 +1,125 @@
+/// Tone curves: smooth lines through points, and the four sliders for regions.
+namespace engine
+
+/// A curve through points that never overshoots them, after Fritsch and Carlson.
+pub struct Spline { points: Vec<CurvePoint>, slopes: Vec<f32> }
+
+/// `points` are sorted by `x`. Without at least two, the curve is a straight line.
+pub fn Spline.new(points: [CurvePoint]) -> Spline {
+    let kept: Vec<CurvePoint> = []
+    for point in points { if kept.is_empty() || point.x > kept[kept.len() - 1].x + 0.0001 { kept.push(point) } }
+    if kept.len() < 2 { return Spline { points: [], slopes: [] } }
+    let last = kept.len() - 1
+    let steps = [(kept[i + 1].y - kept[i].y) / (kept[i + 1].x - kept[i].x) for i in 0..last]
+    let slopes: Vec<f32> = [steps[0]]
+    for i in 1..last {
+        let before = steps[i - 1]
+        let after = steps[i]
+        slopes.push(if before * after <= 0.0 { 0.0 } else {
+            let near = kept[i].x - kept[i - 1].x
+            let far = kept[i + 1].x - kept[i].x
+            3.0 * (near + far) / ((2.0 * far + near) / before + (far + 2.0 * near) / after)
+        })
+    }
+    slopes.push(steps[last - 1])
+    Spline { points: move kept, slopes: move slopes }
+}
+
+pub fn Spline.at(s: Spline, x: f32) -> f32 {
+    if s.points.is_empty() { return x }
+    let last = s.points.len() - 1
+    if x <= s.points[0].x { return s.points[0].y }
+    if x >= s.points[last].x { return s.points[last].y }
+    let i: u64 = 0
+    while x >= s.points[i + 1].x { i += 1 }
+    let a = s.points[i]
+    let b = s.points[i + 1]
+    let width = b.x - a.x
+    let t = (x - a.x) / width
+    let u = 1.0 - t
+    a.y * (1.0 + 2.0 * t) * u * u + s.slopes[i] * width * t * u * u + b.y * t * t * (3.0 - 2.0 * t) - s.slopes[i + 1] * width * t * t * u
+}
+
+/// Rises from 0 at `from` to 1 at `peak`, and falls to 0 at `to`.
+priv fn hill(x: f32, from: f32, peak: f32, to: f32) -> f32 {
+    if x <= from || x >= to { return 0.0 }
+    let t = if x < peak { (x - from) / (peak - from) } else { (to - x) / (to - peak) }
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much the sliders of the regions add at `x`, from 0 to 1.
+priv fn Curve.region_change(c: Curve, x: f32) -> f32 {
+    let dark = std.f32.clamp(c.shadow_split / 100.0, 0.05, 0.85)
+    let middle = std.f32.clamp(c.midtone_split / 100.0, dark + 0.05, 0.9)
+    let light = std.f32.clamp(c.highlight_split / 100.0, middle + 0.05, 0.95)
+    let shadows = hill(x, 0.0, dark * 0.6, middle) * std.f32.min(dark * 0.6, 0.16)
+    let darks = hill(x, 0.0, (dark + middle) * 0.5, light) * 0.13
+    let lights = hill(x, dark, (middle + light) * 0.5, 1.0) * 0.13
+    let highlights = hill(x, middle, 1.0 - (1.0 - light) * 0.6, 1.0) * std.f32.min((1.0 - light) * 0.6, 0.16)
+    (c.shadows * shadows + c.darks * darks + c.lights * lights + c.highlights * highlights) / 100.0
+}
+
+priv fn has_shape(points: [CurvePoint]) -> bool {
+    for point in points { if std.f32.abs(point.x - point.y) > 0.01 { return true } }
+    points.len() == 1 || (points.len() >= 2 && (points[0].x > 0.01 || points[points.len() - 1].x < 254.99))
+}
+
+/// A curve of the panel for linear light.
+priv fn linear_table(points: [CurvePoint], regions: Option<view Curve>) -> Table {
+    let spline = Spline.new(points)
+    Table.new({ x =>
+        let encoded = encode_srgb(std.f32.min(x, 1.0))
+        let moved = if regions is .Some(c) { encoded + c.region_change(encoded) } else { encoded }
+        decode_srgb(std.f32.clamp(spline.at(moved * 255.0) / 255.0, 0.0, 1.0))
+    })
+}
+
+/// The curve panel, ready for pixels.
+pub struct CurveStage {
+    all: Option<Table>
+    /// Red, green and blue, or empty.
+    channels: Vec<Table>
+    saturation: f32
+}
+
+/// `None` if the panel changes nothing.
+pub fn CurveStage.new(c: Curve) -> Option<CurveStage> {
+    let has_regions = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0
+    let has_channels = has_shape(c.red) || has_shape(c.green) || has_shape(c.blue)
+    let has_all = has_regions || has_shape(c.rgb)
+    if !has_all && !has_channels { return .None }
+    .Some(CurveStage {
+        all: if has_all { .Some(linear_table(c.rgb, .Some(c))) } else { .None }
+        channels: if has_channels { [linear_table(c.red, .None), linear_table(c.green, .None), linear_table(c.blue, .None)] } else { [] }
+        saturation: std.f32.clamp(c.refine_saturation / 100.0, 0.0, 1.0)
+    })
+}
+
+@inline(always)
+priv fn CurveStage.apply(s: CurveStage, color: [f32; 3]) -> [f32; 3] {
+    let c = color
+    if s.all is .Some(table) {
+        let bent = [table.at(c[0]), table.at(c[1]), table.at(c[2])]
+        if s.saturation < 1.0 {
+            // The same change of brightness for all channels keeps the saturation.
+            let before = luminance(c[0], c[1], c[2])
+            let gain = if before > 0.00001 { table.at(before) / before } else { 1.0 }
+            for i in 0..3u64 { bent[i] = c[i] * gain + (bent[i] - c[i] * gain) * s.saturation }
+        }
+        c = bent
+    }
+    if !s.channels.is_empty() {
+        for i in 0..3u64 { c[i] = s.channels[i].at(c[i]) }
+    }
+    c
+}
+
+pub fn CurveStage.apply_row(s: CurveStage, mut row: [f32]) {
+    for i in 0..row.len() / 3 {
+        let at = i * 3
+        let c = s.apply([row[at], row[at + 1], row[at + 2]])
+        row[at] = c[0]
+        row[at + 1] = c[1]
+        row[at + 2] = c[2]
+    }
+}

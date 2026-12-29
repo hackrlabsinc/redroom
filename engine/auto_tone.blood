@@ -1,0 +1,78 @@
+/// Finds tone settings that suit a photo, from how its light is spread.
+namespace engine
+
+/// Sorted values, for shares of the photo.
+priv struct Spread { values: Vec<f32> }
+
+/// The value that `share` of the photo is below.
+priv fn Spread.at(s: Spread, share: f32) -> f32 { s.values[std.num.min((share * s.values.len().to_f32()).to_u64(), s.values.len() - 1)] }
+
+priv fn Spread.new(move values: Vec<f32>) -> Spread {
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Spread { values: move values }
+}
+
+/// How bright the pixels of `small` get with `s`, as a screen encodes them.
+priv fn Developer.tones_with(d: Developer, s: Settings, small: Photo, white: White) -> Spread {
+    let recipe = Recipe.new(d.source, s, white, .None).without_color()
+    let row = small.pixels.clone()
+    let tones = [log_light(small.pixels[i * 3], small.pixels[i * 3 + 1], small.pixels[i * 3 + 2]) for i in 0..small.width * small.height]
+    recipe.expose_row(small.pixels, tones, .None, 0, mut row.view_of_mut())
+    recipe.finish_row(mut row.view_of_mut(), .None, 0)
+    Spread.new([encode_srgb(std.f32.clamp(luminance(row[i * 3], row[i * 3 + 1], row[i * 3 + 2]), 0.0, 1.0)) for i in 0..small.width * small.height])
+}
+
+priv fn rounded(x: f32, low: f32, high: f32) -> f32 { std.f32.round(std.f32.clamp(x, low, high)) }
+
+/// `s` with the tone, vibrance and saturation that suit the photo.
+pub fn Developer.auto_tone(mut d: Developer, s: Settings) -> Settings needs { std.tasks.Tasks } {
+    let white = d.white(s)
+    let index = d.small_level(360)
+    let small = d.level(index)
+    let result = s.clone()
+    result.tone = Tone {}
+    result.panels.basic = true
+    let plain = s.clone()
+    plain.curve = Curve {}
+    plain.tone = Tone {}
+    plain.panels.basic = true
+
+    // The middle of the photo goes most of the way to a middle gray, unless the lights would clip.
+    let before = d.tones_with(plain, small, white)
+    let middle = before.at(0.5) * 0.6 + (before.at(0.25) + before.at(0.75)) * 0.2
+    let wanted = (fast_log2(std.f32.max(decode_srgb(0.47), 0.001)) - fast_log2(std.f32.max(decode_srgb(middle), 0.0005))) * 0.62
+    let bright = std.f32.max(decode_srgb(before.at(0.97)), 0.001)
+    let room = std.f32.max(1.1 - fast_log2(bright) * 0.6 - 0.6, 0.15)
+    plain.tone.exposure = std.f32.round(std.f32.clamp(wanted, -2.5, std.f32.min(room, 3.0)) * 20.0) / 20.0
+
+    // Highlights come down and shadows up as far as the photo has too many of them.
+    let exposed = d.tones_with(plain, small, white)
+    plain.tone.highlights = rounded(-(exposed.at(0.95) - 0.70) * 230.0, -85.0, 0.0)
+    plain.tone.shadows = rounded((0.26 - exposed.at(0.15)) * 210.0, 0.0, 65.0)
+
+    // White and black go to the ends of the range.
+    let evened = d.tones_with(plain, small, white)
+    plain.tone.whites = rounded((0.965 / std.f32.max(evened.at(0.995), 0.3) - 1.0) * 200.0, -35.0, 40.0)
+    plain.tone.blacks = rounded((0.03 - evened.at(0.005)) * 380.0, -35.0, 25.0)
+    let stretched = d.tones_with(plain, small, white)
+    let spread = stretched.at(0.85) - stretched.at(0.15)
+    plain.tone.contrast = rounded((0.5 - spread) * 45.0, -10.0, 18.0)
+    result.tone = plain.tone
+
+    let color = mean_saturation(small)
+    result.presence.vibrance = rounded(28.0 - color * 60.0, 5.0, 25.0)
+    result.presence.saturation = rounded(5.0 - color * 10.0, 0.0, 4.0)
+    result
+}
+
+/// How far the channels are apart, from 0 to 1.
+priv fn mean_saturation(small: Photo) -> f32 {
+    let sum: f32 = 0.0
+    let count = small.width * small.height
+    for i in 0..count {
+        let high = std.f32.max(small.pixels[i * 3], std.f32.max(small.pixels[i * 3 + 1], small.pixels[i * 3 + 2]))
+        let low = std.f32.min(small.pixels[i * 3], std.f32.min(small.pixels[i * 3 + 1], small.pixels[i * 3 + 2]))
+        if high > 0.002 { sum += (high - low) / high }
+    }
+    sum / count.to_f32()
+}
