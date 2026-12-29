@@ -1,7 +1,7 @@
 /// The tasks that make small pictures for the grid and the filmstrip, and keep them on disk.
 namespace redroom
 
-pub fn run_thumbs(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_thumbs(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let picture = (try load_thumb(job)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
@@ -15,7 +15,7 @@ fn thumb_path(cache: str, photo: u64, revision: u64, longest: u64) -> str {
     "$cache/${photo % 256}/$photo-$revision-$longest.jpg"
 }
 
-priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
     if read_cached(path) is .Some(kept) { return kept }
     let made = if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
@@ -42,15 +42,17 @@ priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
 }
 
 /// The preview in a file, or the photo itself if there is none that can be used.
-priv fn preview_of(path: str, longest: u64) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+priv fn preview_of(path: str, longest: u64) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     try { codec.thumbnail(path, longest)? } catch { _ => develop_thumb(path, engine.Settings.initial(codec.is_raw(path)), longest)? }
 }
 
 /// The photo with its settings, so that its longest side is `longest`.
-fn develop_thumb(path: str, settings: engine.Settings, longest: u64) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+fn develop_thumb(path: str, settings: engine.Settings, longest: u64) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     let developer = engine.Developer.new(codec.open(path, longest * 2)?)
     let (width, height) = fit_size(developer.size(settings), longest, longest)
-    let picture = developer.render(settings, engine.RenderOptions { width, height })
+    let options = engine.RenderOptions { width, height }
+    vision.supply(mut developer, settings, options)
+    let picture = developer.render(settings, options)
     let engine.Rendered { pixels, .. } = move picture
     image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
 }

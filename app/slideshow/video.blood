@@ -57,7 +57,7 @@ pub fn SlideshowSettings.video_frame(s: SlideshowSettings, index: u64, count: u6
     VideoFrame { slide, elapsed, next: 0.0 }
 }
 
-pub fn run_video(job: VideoJob, jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn run_video(job: VideoJob, jobs: Jobs) needs { codec.Native, vision.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let _ = jobs.done.try_send(.Task(.Started { title: "Writing video" }))
     let failures: Vec<ExportFailure> = []
     let path = "${unused_base(job.path, ".mp4")}.mp4"
@@ -72,7 +72,7 @@ pub fn run_video(job: VideoJob, jobs: Jobs) needs { codec.Native, lettering.Nati
 
 /// Returns whether the whole video is there.
 priv fn write_video(job: VideoJob, path: str, jobs: Jobs, mut failures: Vec<ExportFailure>) -> bool needs {
-    codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    codec.Native, vision.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let s = job.settings
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
@@ -126,7 +126,7 @@ priv fn encoder_command(job: VideoJob, path: str) -> std.sys.Command {
     command
 }
 
-priv fn ready_slide(job: VideoJob, index: u64, mut failures: Vec<ExportFailure>) -> ReadySlide needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+priv fn ready_slide(job: VideoJob, index: u64, mut failures: Vec<ExportFailure>) -> ReadySlide needs { codec.Native, vision.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
     let slide = job.slides[index]
     let resolution = job.height.to_f32() / SLIDE_HEIGHT * POINTS_PER_INCH
     let mount = draw_slide_picture(slide.page, resolution, job, mut failures)
@@ -135,7 +135,7 @@ priv fn ready_slide(job: VideoJob, index: u64, mut failures: Vec<ExportFailure>)
     ReadySlide { mount: move mount, photo: move photo, motion: slide.motion }
 }
 
-priv fn draw_slide_picture(page: Page, resolution: f32, job: VideoJob, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+priv fn draw_slide_picture(page: Page, resolution: f32, job: VideoJob, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, vision.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
     let output = PageOutput { title: "", pages: [], sources: job.sources.clone(), target: .Jpegs(""), resolution, sharpening: .Screen }
     let Canvas { width, height, pixels, .. } = draw_full_page(page, output, mut failures)
     image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
