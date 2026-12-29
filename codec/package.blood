@@ -1,0 +1,15 @@
+/// Reads and writes photo files and their metadata.
+Package {
+    name: "codec"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["redroom_*"]
+        common: Link { c_sources: ["native/raw.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=raw", "optional=heif", "optional=lensfun"] }
+        macos: Link { libs: ["raw", "heif", "lensfun"] }
+    } }
+}

@@ -1,0 +1,6 @@
+/// Develops photos: every adjustment, from a linear image to pixels for a screen or file.
+Package {
+    name: "engine"
+    version: "0.1.0"
+    caps: []
+}
