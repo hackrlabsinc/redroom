@@ -426,7 +426,7 @@ priv fn shape_marks(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace,
             let far = space.size.w + space.size.h
             let (dx, dy) = (-std.f32.sin(angle) * far, std.f32.cos(angle) * far)
             for (at, alpha) in [(a, 0.9f32), (middle, 0.5), (b, 0.9)] {
-                shape_line(mut c, at.translate(-dx, -dy), at.translate(dx, dy), if is_on { alpha } else { alpha * 0.4 })
+                with_edge(mut c, if is_on { alpha } else { alpha * 0.4 }) { mut c, line => c.line(at.translate(-dx, -dy), at.translate(dx, dy), line) }
             }
             mark_dot(mut c, a, false)
             mark_dot(mut c, b, false)
@@ -457,24 +457,28 @@ priv fn shape_marks(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace,
     }
 }
 
-/// A white line with a dark edge, which a white photo needs.
-priv fn shape_line(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, alpha: f32) {
-    c.line(a, b, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x000000, alpha * 0.4), width: 3.0 })
-    c.line(a, b, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, alpha), width: 1.25 })
+/// Draws a white line with a dark edge, which a white photo needs. `draw` runs once for each.
+priv fn with_edge(mut c: ui.canvas.Ctx, alpha: f32, draw: (mut ui.canvas.Ctx, ui.canvas.StrokeStyle) -> ()) {
+    draw(mut c, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x000000, alpha * 0.4), width: 3.0 })
+    draw(mut c, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, alpha), width: 1.25 })
 }
 
 /// An ellipse on the source. Lens corrections and transforms can bend it on the screen.
 priv fn ellipse(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, middle: (f32, f32), radius_x: f32, radius_y: f32, angle: f32, alpha: f32) {
     let sides = app.sides()
-    let steps: u64 = 72
-    let start = from_axes(middle, radius_x, 0.0, angle, sides)
-    let last = app.on_screen(space, start.0, start.1)
-    for i in 1..=steps {
-        let turn = i.to_f32() / steps.to_f32() * 2.0 * std.f32.PI
+    // Few curves, as a canvas drops what goes beyond its limit.
+    let steps: u64 = 16
+    let points: Vec<ui.canvas.Pt> = []
+    for i in 0..=steps * 2 {
+        let turn = i.to_f32() / steps.to_f32() * std.f32.PI
         let p = from_axes(middle, radius_x * std.f32.cos(turn), radius_y * std.f32.sin(turn), angle, sides)
-        let next = app.on_screen(space, p.0, p.1)
-        shape_line(mut c, last, next, alpha)
-        last = next
+        points.push(app.on_screen(space, p.0, p.1))
+    }
+    with_edge(mut c, alpha) { mut c, line =>
+        for i in 0..steps {
+            let (a, on_curve, b) = (points[i * 2], points[i * 2 + 1], points[i * 2 + 2])
+            c.quad_bezier(a, ui.canvas.Pt.new(on_curve.x * 2.0 - (a.x + b.x) * 0.5, on_curve.y * 2.0 - (a.y + b.y) * 0.5), b, line)
+        }
     }
 }
 

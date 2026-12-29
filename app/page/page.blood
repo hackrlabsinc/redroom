@@ -171,8 +171,19 @@ pub fn App.aspect_of(app: App, id: u64) -> f32 needs { std.sys.Fs } {
     cropped_aspect(photo.metadata.width, photo.metadata.height, crop)
 }
 
-/// The sources of `photos`, for a background task.
-pub fn App.sources_of(app: App, photos: [u64]) -> Map<u64, PhotoSource> needs { std.sys.Fs } {
+/// The sources of `photos`, to print or save them. It fails if the settings of one can't be read, as
+/// the photo would come out unedited.
+pub fn App.sources_of(app: App, photos: [u64]) -> Map<u64, PhotoSource> needs { std.sys.Fs } fails { catalog.Error } {
+    let sources: Map<u64, PhotoSource> = Map.new()
+    for id in photos {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        sources.insert(id, PhotoSource { path: app.catalog.photo_path(id), settings: app.catalog.settings(id)?, revision: photo.revision })
+    }
+    sources
+}
+
+/// The same for the screen, where a photo without its settings is better than none.
+fn App.preview_sources(app: App, photos: [u64]) -> Map<u64, PhotoSource> needs { std.sys.Fs } {
     let sources: Map<u64, PhotoSource> = Map.new()
     for id in photos {
         let .Some(photo) = app.catalog.photo(id) else { continue }

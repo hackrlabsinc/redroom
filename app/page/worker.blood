@@ -213,7 +213,7 @@ pub fn App.show_page(mut app: App, jobs: Jobs, key: PageKey, move page: Page, sc
     }
     app.pages.serial += 1
     let serial = app.pages.serial
-    let sources = app.sources_of(page.photos())
+    let sources = app.preview_sources(page.photos())
     let job = PageJob { key, serial, page: page.clone(), scale, sources: move sources, cache: app.thumbs.cache.clone() }
     let _ = jobs.pages.try_send(move job)
     app.pages.sent.insert(key, SentPage { page: move page, scale, revisions: move revisions, serial, turn, preview, shown })

@@ -140,7 +140,7 @@ pub fn App.update_print(mut app: App, move msg: PrintMsg, mut cmds: ui.Cmds<Msg>
                 app.print.settings.printer = app.pages.printers[0].clone()
             }
             app.save_print()?
-            let _ = jobs.tasks.try_send(.Pages(app.print_output(app.print.settings, photos)))
+            let _ = jobs.tasks.try_send(.Pages(app.print_output(app.print.settings, photos)?))
         }
     }
 }

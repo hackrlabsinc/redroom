@@ -135,13 +135,13 @@ pub fn PageItem.moved(item: PageItem, x: f32, y: f32) -> PageItem {
 }
 
 /// What the save button sends to the background. The cover is the first page.
-pub fn App.book_output(app: App, b: BookSettings) -> PageOutput needs { std.sys.Fs } {
+pub fn App.book_output(app: App, b: BookSettings) -> PageOutput needs { std.sys.Fs } fails { catalog.Error } {
     let pages: Vec<Page> = []
     if b.cover != .None { pages.push(app.book_cover(b)) }
     for i in FIRST_PAGE..b.pages.len() { pages.push(app.book_page(b, i)) }
     let path = std.path.join(expand_home(b.folder, app.export.home), "Book")
     PageOutput {
-        title: if b.is_jpeg { "Writing JPEGs" } else { "Writing PDF" }, pages: move pages, sources: app.sources_of(b.photos())
+        title: if b.is_jpeg { "Writing JPEGs" } else { "Writing PDF" }, pages: move pages, sources: app.sources_of(b.photos())?
         target: if b.is_jpeg { PageTarget.Jpegs(move path) } else { PageTarget.Pdf(move path) }
         resolution: b.resolution, sharpening: b.sharpening, sharpening_amount: b.sharpening_amount, quality: b.quality, opens: true
     }

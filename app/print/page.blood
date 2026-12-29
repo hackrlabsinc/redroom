@@ -82,7 +82,7 @@ priv fn add_crop_marks(mut page: Page, frame: Frame, ink: Ink) {
 }
 
 /// What `Print` sends to the background.
-pub fn App.print_output(app: App, s: PrintSettings, photos: [u64]) -> PageOutput needs { std.sys.Fs } {
+pub fn App.print_output(app: App, s: PrintSettings, photos: [u64]) -> PageOutput needs { std.sys.Fs } fails { catalog.Error } {
     let pages = [app.print_page(s, i, photos) for i in 0..s.page_count(photos.len())]
     let (width, height) = s.size()
     let name = std.path.join(expand_home(s.folder, app.export.home), "Print")
@@ -96,7 +96,7 @@ pub fn App.print_output(app: App, s: PrintSettings, photos: [u64]) -> PageOutput
     }
     PageOutput {
         title: match s.output { .Printer => "Printing", .Pdf => "Writing PDF", .Jpeg => "Writing JPEGs" }
-        pages: move pages, sources: app.sources_of(photos), target: move target, resolution: s.resolution
+        pages: move pages, sources: app.sources_of(photos)?, target: move target, resolution: s.resolution
         sharpening: if s.is_draft { .None } else { s.sharpening }, sharpening_amount: s.sharpening_amount
         quality: s.quality, largest: if s.is_draft { 1024 } else { 0 }, opens: s.output != .Printer
     }

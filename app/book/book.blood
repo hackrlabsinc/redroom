@@ -121,7 +121,7 @@ pub fn App.update_book(mut app: App, move msg: BookMsg, mut cmds: ui.Cmds<Msg>, 
         .Clear => { app.book.settings.clear(); app.pick_book_page(app.book.settings.first_shown()); app.save_book()? }
         .Save => {
             app.save_book()?
-            let _ = jobs.tasks.try_send(.Pages(app.book_output(app.book.settings)))
+            let _ = jobs.tasks.try_send(.Pages(app.book_output(app.book.settings)?))
         }
     }
 }
