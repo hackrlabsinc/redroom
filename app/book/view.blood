@@ -1,0 +1,67 @@
+/// Where the pages of a book are in the center: all of them, one spread or one page.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum BookView { Pages, Spread, Single }
+
+pub const BOOK_VIEWS: [BookView; 3] = [.Pages, .Spread, .Single]
+
+pub fn BookView.title(v: BookView) -> str { match v { .Pages => "Multi-page", .Spread => "Spread", .Single => "Single page" } }
+
+/// Stands for the spine among the indices of pages.
+pub const SPINE: u64 = 1_000_000
+
+/// A page and its corner, in points of the picture that the viewer shows.
+@derive(Copy, Eq, Show)
+pub struct BookPlace { pub page: u64, pub frame: Frame }
+
+pub struct BookSheet { pub places: Vec<BookPlace>, pub width: f32, pub height: f32 }
+
+/// Spreads next to each other in the view of all pages.
+priv const SPREADS_ACROSS: u64 = 3
+
+pub fn BookSettings.sheet(b: BookSettings, view: BookView, page: u64) -> BookSheet {
+    let (width, height) = b.size.size()
+    if view == .Single { return BookSheet { places: [BookPlace { page, frame: Frame { width, height } }], width, height } }
+    let spreads = b.spreads()
+    if view == .Spread {
+        let sheet = BookSheet { places: [], width: b.spread_width(page), height }
+        for spread in spreads { if spread.left == .Some(page) || spread.right == .Some(page) { b.place_spread(mut sheet, spread, 0.0, 0.0) } }
+        return sheet
+    }
+    let columns = std.num.min(spreads.len(), SPREADS_ACROSS)
+    let gap = width * 0.16
+    // The cover is the widest one.
+    let across = b.spread_width(FRONT_COVER) + gap
+    let down = height + gap
+    let rows = (spreads.len() + columns - 1) / columns
+    let sheet = BookSheet { places: [], width: across * columns.to_f32() - gap, height: down * rows.to_f32() - gap }
+    for i in 0..spreads.len() { b.place_spread(mut sheet, spreads[i], across * (i % columns).to_f32(), down * (i / columns).to_f32()) }
+    sheet
+}
+
+priv fn BookSettings.spread_width(b: BookSettings, page: u64) -> f32 {
+    let (width, _) = b.size.size()
+    width * 2.0 + (if page < FIRST_PAGE && b.cover != .None { b.spine_width() } else { 0.0 })
+}
+
+priv fn BookSettings.place_spread(b: BookSettings, mut sheet: BookSheet, spread: BookSpread, x: f32, y: f32) {
+    let (width, height) = b.size.size()
+    let right = x + width + (if spread.left == .Some(BACK_COVER) { b.spine_width() } else { 0.0 })
+    if spread.left is .Some(page) { sheet.places.push(BookPlace { page, frame: Frame { x, y, width, height } }) }
+    if right > x + width { sheet.places.push(BookPlace { page: SPINE, frame: Frame { x: x + width, y, width: right - x - width, height } }) }
+    if spread.right is .Some(page) { sheet.places.push(BookPlace { page, frame: Frame { x: right, y, width, height } }) }
+}
+
+/// The page at a point of the sheet, and the point on that page.
+pub fn BookSheet.page_at(s: BookSheet, x: f32, y: f32) -> Option<(u64, f32, f32)> {
+    for place in s.places { if place.page != SPINE && place.frame.has(x, y) { return .Some((place.page, x - place.frame.x, y - place.frame.y)) } }
+    .None
+}
+
+/// The cell at a point of a page.
+pub fn BookSettings.cell_at(b: BookSettings, page: u64, x: f32, y: f32) -> Option<u64> {
+    let layout = book_layout(b.pages[page].layout)
+    for i in 0..layout.cells.len() { if b.cell_frame(layout, i).has(x, y) { return .Some(i) } }
+    .None
+}

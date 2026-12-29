@@ -1,0 +1,148 @@
+/// Draws the pages of a book.
+namespace redroom
+
+/// Page numbers are this far from the edges, in points.
+priv const NUMBER_INSET: f32 = 24.0
+/// Captions over a photo are this far from its edge, in points.
+priv const CAPTION_INSET: f32 = 8.0
+
+/// How far text should stay from the edge of the paper, in points.
+pub const SAFE_INSET: f32 = 18.0
+
+/// A cell on its page in points, without the padding.
+pub fn BookSettings.cell_frame(b: BookSettings, layout: BookLayout, cell: u64) -> Frame {
+    let (width, height) = b.size.size()
+    let f = layout.cells[cell]
+    Frame { x: f.x * width, y: f.y * height, width: f.width * width, height: f.height * height }.inset(b.padding)
+}
+
+pub fn BookSettings.text_frame(b: BookSettings, layout: BookLayout) -> Frame {
+    let (width, height) = b.size.size()
+    // Pages without room for text have it along the bottom.
+    let f = if layout.texts.is_empty() { Frame { x: 0.08, y: 0.86, width: 0.84, height: 0.1 } } else { layout.texts[0] }
+    Frame { x: f.x * width, y: f.y * height, width: f.width * width, height: f.height * height }
+}
+
+/// The photo in a cell, which has `frame` on the page.
+pub fn BookCell.on_page(c: BookCell, frame: Frame, aspect: f32) -> PagePhoto {
+    PagePhoto { photo: c.photo, aspect, frame, covers: c.covers, zoom: c.zoom * 0.01, pan_x: c.pan_x, pan_y: c.pan_y }
+}
+
+pub fn BookType.on_page(style: BookType, frame: Frame, text: str, vertical: VerticalAlign) -> PageText {
+    PageText { frame, text: text.clone(), face: style.face.clone(), size: style.size, ink: style.ink, align: style.align, vertical, leading: style.leading }
+}
+
+/// What a cell has room for when its photo has a caption.
+@derive(Copy)
+struct CaptionedCell { photo: Frame, text: Frame, vertical: VerticalAlign }
+
+/// Photos can go up to the edge of the paper, but text there would be cut off.
+fn BookSettings.place_caption(b: BookSettings, frame: Frame, lines: u64) -> CaptionedCell {
+    let (width, height) = b.size.size()
+    let numbers = if b.has_numbers { NUMBER_INSET + b.number_line() } else { SAFE_INSET }
+    let (top, bottom) = if b.number_place == .TopCorner { (numbers, SAFE_INSET) } else { (SAFE_INSET, numbers) }
+    let safe = Frame { width, height }.inset_by(SAFE_INSET, top, SAFE_INSET, bottom)
+    if b.caption_place == .Over { return CaptionedCell { photo: frame, text: frame.inset(CAPTION_INSET).overlap(safe), vertical: .Bottom } }
+    let is_above = b.caption_place == .Above
+    let margin = std.num.max(if is_above { safe.y - frame.y } else { frame.bottom() - safe.bottom() }, 0.0)
+    let text = b.caption_type.size * b.caption_type.leading * std.num.max(lines, 1).to_f32()
+    let room = std.num.min(text + CAPTION_INSET + margin, frame.height * 0.5)
+    let left = std.num.max(frame.x, safe.x)
+    let area = Frame { x: left, y: frame.y + margin, width: std.num.min(frame.right(), safe.right()) - left, height: room - margin - CAPTION_INSET * 0.5 }
+    if is_above { return CaptionedCell { photo: frame.inset_by(0.0, room, 0.0, 0.0), text: area, vertical: .Bottom } }
+    CaptionedCell { photo: frame.inset_by(0.0, 0.0, 0.0, room), text: Frame { y: frame.bottom() - room + CAPTION_INSET * 0.5, ..area }, vertical: .Top }
+}
+
+/// The page at `index` of `b.pages`.
+pub fn App.book_page(app: App, b: BookSettings, index: u64) -> Page needs { std.sys.Fs } {
+    let (width, height) = b.size.size()
+    let page = b.pages[index]
+    let background = page.background ?? b.background
+    let drawn = Page { width, height, background: background.ink }
+    if background.photo != 0 {
+        drawn.items.push(.Photo(PagePhoto { photo: background.photo, aspect: app.aspect_of(background.photo), frame: drawn.frame(), covers: true, opacity: background.opacity * 0.01 }))
+    }
+    let layout = book_layout(page.layout)
+    for i in 0..layout.cells.len() {
+        let cell = b.cell(index, i)
+        let .Some(photo) = app.catalog.photo(cell.photo) else { continue }
+        let caption = if cell.caption is .Some(own) { own.clone() } else if b.has_captions { expand_caption(b.caption, photo, i + 1, layout.cells.len()) } else { "" }
+        let frame = b.cell_frame(layout, i)
+        if caption.is_empty() { drawn.items.push(.Photo(cell.on_page(frame, app.aspect_of(cell.photo)))); continue }
+        let place = b.place_caption(frame, caption.lines().len())
+        drawn.items.push(.Photo(cell.on_page(place.photo, app.aspect_of(cell.photo))))
+        // Once is enough for a photo across two pages.
+        if layout.id == SPREAD_RIGHT { continue }
+        drawn.items.push(.Text(b.caption_type.on_page(place.text, caption, place.vertical)))
+    }
+    if !page.text.is_empty() {
+        let vertical: VerticalAlign = if page.layout == "text-title" { .Middle } else { .Top }
+        drawn.items.push(.Text(b.page_type.on_page(b.text_frame(layout), page.text, vertical)))
+    }
+    if b.has_numbers && index >= FIRST_PAGE { drawn.items.push(.Text(b.page_number(index))) }
+    drawn
+}
+
+priv fn BookSettings.number_line(b: BookSettings) -> f32 { b.caption_type.size * 1.4 }
+
+priv fn BookSettings.page_number(b: BookSettings, index: u64) -> PageText {
+    let (width, height) = b.size.size()
+    let line = b.number_line()
+    let top = if b.number_place == .TopCorner { NUMBER_INSET } else { height - NUMBER_INSET - line }
+    let align: lettering.Align = if b.number_place == .BottomCenter { .Center } else if is_left_page(index) { .Left } else { .Right }
+    PageText {
+        frame: Frame { x: NUMBER_INSET, y: top, width: width - 2.0 * NUMBER_INSET, height: line }, text: "${index + 1 - FIRST_PAGE}"
+        face: b.caption_type.face.clone(), size: b.caption_type.size, ink: b.caption_type.ink, align
+    }
+}
+
+/// The back of the book, with its title from top to bottom.
+pub fn BookSettings.spine_page(b: BookSettings) -> Page {
+    let (_, height) = b.size.size()
+    let ink = (b.pages[FRONT_COVER].background ?? b.background).ink
+    let page = Page { width: b.spine_width(), height, background: ink }
+    if b.spine.trim().is_empty() { return page }
+    let mark = Watermark { name: "Spine", text: b.spine.clone(), face: b.page_type.face.clone(), ink: b.page_type.ink, opacity: 100.0, shadow: Shadow {}, sizing: .Fit, inset_x: 0.0, inset_y: 0.0, anchor: Anchor { column: 1, row: 1 }, turns: 1 }
+    page.items.push(.Mark { mark: move mark, frame: page.frame().inset_by(b.spine_width() * 0.25, 36.0, b.spine_width() * 0.25, 36.0) })
+    page
+}
+
+/// The whole paper of the cover: the back, the spine and the front, with what goes around the edges.
+pub fn App.book_cover(app: App, b: BookSettings) -> Page needs { std.sys.Fs } {
+    let (width, height) = b.size.size()
+    let (spine, flap) = (b.spine_width(), b.cover.flap())
+    // Flaps are on the sides only, and an image wrap goes around all edges.
+    let edge = if b.cover == .ImageWrap { flap } else { 0.0 }
+    let sheet = Page { width: width * 2.0 + spine + flap * 2.0, height: height + edge * 2.0, background: (b.pages[FRONT_COVER].background ?? b.background).ink }
+    let left = flap
+    for page in [app.book_page(b, BACK_COVER), b.spine_page(), app.book_page(b, FRONT_COVER)] {
+        let frame = Frame { x: left, y: edge, width: page.width, height: page.height }
+        sheet.items.push(.Fill(PageFill { frame, ink: page.background }))
+        for item in page.items { sheet.items.push(item.moved(left, edge)) }
+        left += page.width
+    }
+    sheet
+}
+
+/// The item somewhere else, in points.
+pub fn PageItem.moved(item: PageItem, x: f32, y: f32) -> PageItem {
+    match item {
+        .Fill(fill) => PageItem.Fill(PageFill { frame: fill.frame.moved(x, y), ..fill })
+        .Photo(photo) => PageItem.Photo(PagePhoto { frame: photo.frame.moved(x, y), ..photo })
+        .Text(text) => PageItem.Text(PageText { frame: text.frame.moved(x, y), ..text.clone() })
+        .Mark { mark, frame } => PageItem.Mark { mark: mark.clone(), frame: frame.moved(x, y) }
+    }
+}
+
+/// What the save button sends to the background. The cover is the first page.
+pub fn App.book_output(app: App, b: BookSettings) -> PageOutput needs { std.sys.Fs } {
+    let pages: Vec<Page> = []
+    if b.cover != .None { pages.push(app.book_cover(b)) }
+    for i in FIRST_PAGE..b.pages.len() { pages.push(app.book_page(b, i)) }
+    let path = std.path.join(expand_home(b.folder, app.export.home), "Book")
+    PageOutput {
+        title: if b.is_jpeg { "Writing JPEGs" } else { "Writing PDF" }, pages: move pages, sources: app.sources_of(b.photos())
+        target: if b.is_jpeg { PageTarget.Jpegs(move path) } else { PageTarget.Pdf(move path) }
+        resolution: b.resolution, sharpening: b.sharpening, sharpening_amount: b.sharpening_amount, quality: b.quality, opens: true
+    }
+}

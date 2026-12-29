@@ -45,7 +45,7 @@ pub enum ShellMsg {
     Strip(bloodyui.PhotoGridEvent)
 }
 
-pub fn App.update_shell(mut app: App, move msg: ShellMsg, mut cmds: ui.Cmds<Msg>) {
+pub fn App.update_shell(mut app: App, move msg: ShellMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } fails { catalog.Error } {
     match move msg {
         .Left(event) => app.shell.left.update(event)
         .Right(event) => app.shell.right.update(event)
@@ -64,7 +64,7 @@ pub fn App.update_shell(mut app: App, move msg: ShellMsg, mut cmds: ui.Cmds<Msg>
             if app.shell.is_full && app.module == .Library && app.library.view == .Grid { app.library.view = .Loupe }
             cmds.fullscreen()
         }
-        .Strip(event) => app.follow_strip(event)
+        .Strip(event) => app.follow_strip(event)?
     }
 }
 

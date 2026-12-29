@@ -49,6 +49,8 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
     menus.push(ActionMenu { title: "Library", actions: move actions })
     if app.module == .Map { menus.push(ActionMenu { title: "Map", actions: map_actions(app) }) }
+    if app.module == .Book { menus.push(ActionMenu { title: "Book", actions: book_actions(app) }) }
+    if app.module == .Print { menus.push(ActionMenu { title: "Print", actions: print_actions(app) }) }
     if app.module == .Slideshow { menus.push(ActionMenu { title: "Slideshow", actions: slideshow_actions(app) }) }
     menus
 }

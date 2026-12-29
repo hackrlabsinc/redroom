@@ -1,0 +1,78 @@
+/// The templates for the pages of a book.
+namespace redroom
+
+/// Where photos and text go. Frames are parts of the page, from 0 to 1.
+pub struct BookLayout {
+    pub id: str
+    /// How many photos there are, which the picker groups by. 0 is for text.
+    pub cells: Vec<Frame>
+    pub texts: Vec<Frame> = []
+}
+
+/// The two halves of a photo across both pages of a spread.
+pub const SPREAD_LEFT: str = "spread-left"
+pub const SPREAD_RIGHT: str = "spread-right"
+pub const FULL_PAGE: str = "1-full"
+pub const EMPTY_PAGE: str = "empty"
+
+priv const GAP: f32 = 0.02
+
+/// Rows of cells of the same height, with as many columns as `rows` says.
+priv fn row_layout(id: str, margin: f32, rows: [u64]) -> BookLayout {
+    let cells: Vec<Frame> = []
+    let height = (1.0 - 2.0 * margin - GAP * (rows.len() - 1).to_f32()) / rows.len().to_f32()
+    for r in 0..rows.len() {
+        let width = (1.0 - 2.0 * margin - GAP * (rows[r] - 1).to_f32()) / rows[r].to_f32()
+        for c in 0..rows[r] { cells.push(Frame { x: margin + (width + GAP) * c.to_f32(), y: margin + (height + GAP) * r.to_f32(), width, height }) }
+    }
+    BookLayout { id: id.clone(), cells: move cells }
+}
+
+priv fn frame_layout(id: str, cells: [Frame], texts: [Frame]) -> BookLayout { BookLayout { id: id.clone(), cells: cells.to_vec(), texts: texts.to_vec() } }
+
+priv fn part(x: f32, y: f32, width: f32, height: f32) -> Frame { Frame { x, y, width, height } }
+
+/// All templates that the picker offers, by their number of photos.
+pub fn book_layouts() -> Vec<BookLayout> {
+    [
+        frame_layout(EMPTY_PAGE, [], [])
+        frame_layout("text-title", [], [part(0.12, 0.38, 0.76, 0.24)])
+        frame_layout("text-page", [], [part(0.12, 0.12, 0.76, 0.76)])
+        frame_layout("text-low", [], [part(0.12, 0.62, 0.76, 0.26)])
+        row_layout(FULL_PAGE, 0.0, [1])
+        row_layout("1-small-margin", 0.05, [1])
+        row_layout("1-wide-margin", 0.14, [1])
+        frame_layout("1-middle", [part(0.05, 0.25, 0.9, 0.5)], [])
+        frame_layout("1-text-below", [part(0.08, 0.08, 0.84, 0.66)], [part(0.08, 0.78, 0.84, 0.14)])
+        frame_layout("1-text-right", [part(0.0, 0.0, 0.62, 1.0)], [part(0.67, 0.1, 0.27, 0.8)])
+        frame_layout("1-text-left", [part(0.38, 0.0, 0.62, 1.0)], [part(0.06, 0.1, 0.27, 0.8)])
+        frame_layout(SPREAD_LEFT, [part(0.0, 0.0, 2.0, 1.0)], [])
+        row_layout("2-rows", 0.06, [1, 1])
+        row_layout("2-columns", 0.06, [2])
+        row_layout("2-full-rows", 0.0, [1, 1])
+        frame_layout("2-large-small", [part(0.06, 0.06, 0.88, 0.58), part(0.06, 0.66, 0.43, 0.28)], [part(0.53, 0.68, 0.41, 0.24)])
+        row_layout("3-rows", 0.06, [1, 1, 1])
+        row_layout("3-columns", 0.06, [3])
+        row_layout("3-one-two", 0.06, [1, 2])
+        row_layout("3-two-one", 0.06, [2, 1])
+        frame_layout("3-large-left", [part(0.06, 0.06, 0.57, 0.88), part(0.65, 0.06, 0.29, 0.43), part(0.65, 0.51, 0.29, 0.43)], [])
+        row_layout("4-grid", 0.06, [2, 2])
+        row_layout("4-full-grid", 0.0, [2, 2])
+        row_layout("4-one-three", 0.06, [1, 3])
+        row_layout("4-rows", 0.06, [1, 1, 1, 1])
+        row_layout("5-two-three", 0.06, [2, 3])
+        row_layout("6-grid", 0.06, [2, 2, 2])
+        row_layout("6-wide-grid", 0.06, [3, 3])
+        row_layout("8-grid", 0.06, [2, 2, 2, 2])
+        row_layout("9-grid", 0.06, [3, 3, 3])
+        row_layout("12-grid", 0.06, [3, 3, 3, 3])
+        row_layout("16-grid", 0.06, [4, 4, 4, 4])
+    ]
+}
+
+/// The template called `id`, or an empty page.
+pub fn book_layout(id: str) -> BookLayout {
+    if id == SPREAD_RIGHT { return frame_layout(SPREAD_RIGHT, [part(-1.0, 0.0, 2.0, 1.0)], []) }
+    for layout in book_layouts() { if layout.id == id { return layout.clone() } }
+    frame_layout(EMPTY_PAGE, [], [])
+}

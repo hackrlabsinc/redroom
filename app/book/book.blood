@@ -1,24 +1,309 @@
 /// Photos laid out on the pages of a book.
 namespace redroom
 
-pub struct BookState {}
-
-pub enum BookMsg { Nothing }
-
-pub fn App.update_book(mut app: App, move msg: BookMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs
-} fails { catalog.Error } {
-    match move msg { .Nothing => () }
+pub struct BookState {
+    pub settings: BookSettings = BookSettings {}
+    pub view: BookView = .Spread
+    /// The index of the picked page in `BookSettings.pages`.
+    pub page: u64 = FRONT_COVER
+    /// The picked cell of that page.
+    pub cell: Option<u64> = .None
+    pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub menu: str = ""
+    pub folded: Set<str> = Set.new()
+    /// Which of the two type styles the panel shows.
+    pub edits_captions: bool = false
+    pub page_text: bloodyui.TextAreaState = bloodyui.TextAreaState {}
+    pub photo_text: bloodyui.TextAreaState = bloodyui.TextAreaState {}
+    pub books: Vec<Saved<BookSettings>> = []
+    pub book_list: SavedList = SavedList {}
+    grip: Option<BookGrip> = .None
+    is_loaded: bool = false
 }
 
+/// The photo that the pointer moves, and where both were.
+@derive(Copy)
+priv struct BookGrip { x: f32, y: f32, page: u64, cell: u64, pan_x: f32, pan_y: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum BookNumber { Padding, Zoom, BackgroundOpacity, TypeSize, Leading, Quality, Resolution }
+
+pub enum BookMsg {
+    Change(BookSettings)
+    Slide { number: BookNumber, event: bloodyui.SliderRowEvent }
+    /// `is_page` tells the text of the page from that of the picked photo.
+    Text { is_page: bool, field: ui.Id, event: bloodyui.TextAreaEvent }
+    Menu(str)
+    Fold(str)
+    SavedBook(SavedMsg)
+    SetView(BookView)
+    EditCaptions(bool)
+    /// Goes this many spreads or pages on.
+    Turn(i64)
+    View(bloodyui.ViewerEvent)
+    SetLayout(str)
+    AddPage(str)
+    RemovePage
+    MovePage(i64)
+    /// Puts the active photo in the picked cell.
+    FillCell
+    ClearCell
+    AutoLayout
+    Clear
+    Save
+}
+
+priv const BOOK_SETTINGS: str = "book.settings"
+priv const BOOK_SAVED: str = "book.saved"
+
+pub fn App.update_book(mut app: App, move msg: BookMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Change(settings) => {
+            let had_cover = app.book.settings.cover != .None
+            app.book.settings = move settings
+            app.book.menu = ""
+            if had_cover != (app.book.settings.cover != .None) { app.pick_book_page(if had_cover { FIRST_PAGE } else { FRONT_COVER }) }
+            app.save_book()?
+        }
+        .Slide { number, event } => if app.book.sliders.update(move event, mut cmds) is .Some(change) {
+            app.book.set_number(number, change.value)
+            if change.is_final { app.save_book()? }
+        }
+        .Text { is_page, field, event } => {
+            if is_page {
+                app.book.page_text.update(move event, field, mut cmds)
+                app.book.settings.pages[app.book.page].text = app.book.page_text.value.clone()
+            } else if app.book.cell is .Some(cell) {
+                app.book.photo_text.update(move event, field, mut cmds)
+                let old = app.book.settings.cell(app.book.page, cell)
+                app.book.settings.set_cell(app.book.page, cell, BookCell { caption: .Some(app.book.photo_text.value.clone()), ..move old })
+            }
+            app.save_book()?
+        }
+        .Menu(key) => app.book.menu = if app.book.menu == key { "" } else { move key }
+        .Fold(key) => toggle_in(mut app.book.folded, key)
+        .SavedBook(change) => match update_saved(mut app.book.book_list, mut app.book.books, move change, app.book.settings, []) {
+            .None => ()
+            .Load => {
+                for saved in app.book.books { if saved.name == app.book.book_list.picked { app.book.settings = saved.settings.clone() } }
+                app.pick_book_page(app.book.settings.first_shown())
+                app.save_book()?
+            }
+            .Store => app.catalog.set_preference(BOOK_SAVED, std.json.encode(app.book.books))?
+        }
+        .SetView(view) => app.show_book_view(view)
+        .EditCaptions(is_on) => app.book.edits_captions = is_on
+        .Turn(by) => app.turn_book(by)
+        .View(event) => {
+            app.book.viewer.update(event, app.book_view_options())
+            if event is .Pointer(pointer) { app.point_at_book(pointer)? }
+        }
+        .SetLayout(id) => { app.book.settings.set_layout(app.book.page, id); app.book.cell = .None; app.save_book()? }
+        .AddPage(id) => { app.pick_book_page(app.book.settings.add_page(app.book.page, id)); app.save_book()? }
+        .RemovePage => {
+            app.book.settings.remove_page(app.book.page)
+            app.pick_book_page(std.num.min(app.book.page, app.book.settings.pages.len() - 1))
+            app.save_book()?
+        }
+        .MovePage(by) => { app.pick_book_page(app.book.settings.move_page(app.book.page, by)); app.save_book()? }
+        .FillCell => if app.book.cell is .Some(cell) {
+            app.book.settings.set_cell(app.book.page, cell, BookCell { photo: app.browse.active })
+            app.save_book()?
+        }
+        .ClearCell => if app.book.cell is .Some(cell) { app.book.settings.set_cell(app.book.page, cell, BookCell {}); app.save_book()? }
+        .AutoLayout => {
+            let presets = book_presets()
+            app.book.settings.fill(presets[std.num.min(app.book.settings.auto, presets.len() - 1)].layouts, app.used_photos(app.book.settings.uses))
+            app.show_book_view(.Pages)
+            app.save_book()?
+        }
+        .Clear => { app.book.settings.clear(); app.pick_book_page(app.book.settings.first_shown()); app.save_book()? }
+        .Save => {
+            app.save_book()?
+            let _ = jobs.tasks.try_send(.Pages(app.book_output(app.book.settings)))
+        }
+    }
+}
+
+priv fn App.save_book(mut app: App) needs { std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(BOOK_SETTINGS, std.json.encode(app.book.settings))?
+}
+
+priv fn App.pick_book_page(mut app: App, page: u64) {
+    app.book.page = page
+    app.book.cell = .None
+}
+
+/// The first page that the book shows, which is its cover if it has one.
+fn BookSettings.first_shown(b: BookSettings) -> u64 { if b.cover == .None { FIRST_PAGE } else { FRONT_COVER } }
+
+/// Few pages fit all at once, and more fill the width and scroll.
+priv const MOST_SPREADS_AT_ONCE: u64 = 9
+
+priv fn App.show_book_view(mut app: App, view: BookView) {
+    app.book.view = view
+    let scrolls = view == .Pages && app.book.settings.spreads().len() > MOST_SPREADS_AT_ONCE
+    app.book.viewer = bloodyui.ImageViewerState {}
+    app.book.viewer.set_zoom(if scrolls { .Fill } else { .Fit })
+    if scrolls { app.book.viewer.show(0.0, 0.0) }
+}
+
+/// The pages in the order in which people read them.
+fn BookSettings.reading_order(b: BookSettings) -> Vec<u64> {
+    let order: Vec<u64> = if b.cover == .None { [] } else { [FRONT_COVER] }
+    for page in FIRST_PAGE..b.pages.len() { order.push(page) }
+    if b.cover != .None { order.push(BACK_COVER) }
+    order
+}
+
+priv fn App.turn_book(mut app: App, by: i64) {
+    let b = app.book.settings
+    if app.book.view == .Spread {
+        let spreads = b.spreads()
+        let to = std.num.clamp(spread_index(spreads, app.book.page).to_i64() + by, 0, spreads.len().to_i64() - 1).to_u64()
+        app.pick_book_page(spreads[to].right ?? spreads[to].left ?? FIRST_PAGE)
+        return
+    }
+    let order = b.reading_order()
+    let to = std.num.clamp(index_in(order, app.book.page).to_i64() + by, 0, order.len().to_i64() - 1).to_u64()
+    app.pick_book_page(order[to])
+}
+
+pub fn spread_index(spreads: [BookSpread], page: u64) -> u64 {
+    for i in 0..spreads.len() { if spreads[i].left == .Some(page) || spreads[i].right == .Some(page) { return i } }
+    0
+}
+
+fn BookState.number(s: BookState, number: BookNumber) -> f32 {
+    let b = s.settings
+    match number {
+        .Padding => b.padding
+        .Zoom => b.cell(s.page, s.cell ?? 0).zoom
+        .BackgroundOpacity => s.background().opacity
+        .TypeSize => s.edited_type().size
+        .Leading => s.edited_type().leading
+        .Quality => b.quality.to_f32()
+        .Resolution => b.resolution
+    }
+}
+
+fn BookState.set_number(mut s: BookState, number: BookNumber, value: f32) {
+    match number {
+        .Padding => s.settings.padding = value
+        .Zoom => if s.cell is .Some(cell) { s.settings.set_cell(s.page, cell, BookCell { zoom: value, ..s.settings.cell(s.page, cell) }) }
+        .BackgroundOpacity => s.set_background(BookBackground { opacity: value, ..s.background() })
+        .TypeSize => s.set_edited_type(BookType { size: value, ..s.edited_type().clone() })
+        .Leading => s.set_edited_type(BookType { leading: value, ..s.edited_type().clone() })
+        .Quality => s.settings.quality = value.to_u32()
+        .Resolution => s.settings.resolution = value
+    }
+}
+
+pub fn BookState.edited_type(s: BookState) -> BookType { if s.edits_captions { s.settings.caption_type.clone() } else { s.settings.page_type.clone() } }
+
+fn BookState.set_edited_type(mut s: BookState, style: BookType) {
+    if s.edits_captions { s.settings.caption_type = style.clone() } else { s.settings.page_type = style.clone() }
+}
+
+/// The background of the picked page: its own, or that of the book.
+pub fn BookState.background(s: BookState) -> BookBackground { s.settings.pages[s.page].background ?? s.settings.background }
+
+fn BookState.set_background(mut s: BookState, background: BookBackground) {
+    if s.settings.pages[s.page].background is .Some(_) { s.settings.pages[s.page].background = .Some(background) } else { s.settings.background = background }
+}
+
+fn App.book_view_options(app: App) -> bloodyui.ViewerOptions {
+    let sheet = app.book.settings.sheet(app.book.view, app.book.page)
+    bloodyui.ViewerOptions { label: "Book", picture: ui.Size { w: sheet.width, h: sheet.height }, device_scale: app.scale, pad: 36.0, has_tool: true, wheel_pans: app.book.view == .Pages, max_ratio: 8.0 }
+}
+
+/// Picks pages and cells, moves a photo in its cell, and swaps photos between cells.
+priv fn App.point_at_book(mut app: App, pointer: bloodyui.ViewerPointer) needs { std.sys.Fs } fails { catalog.Error } {
+    let sheet = app.book.settings.sheet(app.book.view, app.book.page)
+    let under = sheet.page_at(pointer.x, pointer.y)
+    match pointer.kind {
+        .Down { clicks } => {
+            app.book.grip = .None
+            let .Some((page, x, y)) = under else { app.book.cell = .None; return }
+            app.pick_book_page(page)
+            if clicks == 2 && app.book.view == .Pages { app.show_book_view(.Spread); return }
+            let .Some(cell) = app.book.settings.cell_at(page, x, y) else { return }
+            app.book.cell = .Some(cell)
+            let now = app.book.settings.cell(page, cell)
+            if now.photo != 0 { app.book.grip = .Some(BookGrip { x: pointer.x, y: pointer.y, page, cell, pan_x: now.pan_x, pan_y: now.pan_y }) }
+        }
+        .Move => if app.book.grip is .Some(grip) {
+            let b = app.book.settings
+            let cell = b.cell(grip.page, grip.cell)
+            let frame = b.cell_frame(book_layout(b.pages[grip.page].layout), grip.cell)
+            let start = BookCell { pan_x: grip.pan_x, pan_y: grip.pan_y, ..cell.clone() }.on_page(frame, app.aspect_of(cell.photo))
+            let (pan_x, pan_y) = start.dragged(pointer.x - grip.x, pointer.y - grip.y)
+            app.book.settings.set_cell(grip.page, grip.cell, BookCell { pan_x, pan_y, ..move cell })
+        }
+        .Up => if app.book.grip is .Some(grip) {
+            app.book.grip = .None
+            if under is .Some((page, x, y)) && app.book.settings.cell_at(page, x, y) is .Some(cell) && (page != grip.page || cell != grip.cell) && !app.book.settings.is_same_photo(grip.page, page) {
+                let old = app.book.settings.cell(grip.page, grip.cell)
+                app.book.settings.set_cell(grip.page, grip.cell, BookCell { pan_x: grip.pan_x, pan_y: grip.pan_y, ..move old })
+                app.book.settings.swap_cells((grip.page, grip.cell), (page, cell))
+                app.book.page = page
+                app.book.cell = .Some(cell)
+            }
+            app.save_book()?
+        }
+        .Cancel => app.book.grip = .None
+        _ => ()
+    }
+}
+
+/// Whether both pages show halves of one photo.
+fn BookSettings.is_same_photo(b: BookSettings, one: u64, other: u64) -> bool { b.facing(one) == .Some(other) && (b.pages[one].layout == SPREAD_LEFT || b.pages[one].layout == SPREAD_RIGHT) }
+
+/// Puts the selected photos in the cell at a point of the window, and in those after it.
+pub fn App.drop_on_book(mut app: App, x: f32, y: f32) needs { std.sys.Fs } fails { catalog.Error } {
+    let rect = app.book.viewer.screen_rect()
+    let sheet = app.book.settings.sheet(app.book.view, app.book.page)
+    if rect.w <= 0.0 { return }
+    let scale = sheet.width / rect.w
+    let .Some((page, px, py)) = sheet.page_at((x - rect.x) * scale, (y - rect.y) * scale) else { return }
+    let .Some(first) = app.book.settings.cell_at(page, px, py) else { return }
+    let count = book_layout(app.book.settings.pages[page].layout).cells.len()
+    let photos = app.browse.selection()
+    for i in 0..std.num.min(photos.len(), count - first) { app.book.settings.set_cell(page, first + i, BookCell { photo: photos[i] }) }
+    app.pick_book_page(page)
+    app.book.cell = .Some(first)
+    app.save_book()?
+}
+
+/// The most pages with pictures at once. The window has room for 256 images, and thumbnails use most.
+priv const MOST_PAGES: u64 = 30
+
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_book(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
-
-pub fn book_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn book_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn book_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-/// The bar below the center.
-pub fn book_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn App.prepare_book(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Fs } {
+    if !app.book.is_loaded {
+        app.book.settings = app.saved(BOOK_SETTINGS, BookSettings {})
+        app.book.books = app.saved(BOOK_SAVED, [])
+        app.book.page = app.book.settings.first_shown()
+        app.book.is_loaded = true
+    }
+    // The fields follow the picked page and photo.
+    let page_text = app.book.settings.pages[app.book.page].text.clone()
+    if app.book.page_text.value != page_text { app.book.page_text = bloodyui.TextAreaState.of(page_text) }
+    let photo_text = app.book.settings.cell(app.book.page, app.book.cell ?? 0).caption ?? ""
+    if app.book.photo_text.value != photo_text { app.book.photo_text = bloodyui.TextAreaState.of(photo_text) }
+    let sheet = app.book.settings.sheet(app.book.view, app.book.page)
+    let seen = app.book.viewer.visible_part()
+    let shown = Frame { x: seen.x, y: seen.y, width: seen.w, height: seen.h }
+    let ratio = app.book.viewer.ratio()
+    let count: u64 = 0
+    for place in sheet.places {
+        let part = place.frame.overlap(shown)
+        // The viewer doesn't know what shows in the first frame.
+        if seen.w > 0.0 && (part.width <= 0.0 || part.height <= 0.0) { continue }
+        if count == MOST_PAGES { break }
+        count += 1
+        let page = if place.page == SPINE { app.book.settings.spine_page() } else { app.book_page(app.book.settings, place.page) }
+        app.show_page(jobs, PageKey { view: .Book, index: place.page }, move page, preview_scale(ratio, (place.frame.width, place.frame.height)))
+    }
+}

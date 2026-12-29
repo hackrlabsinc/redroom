@@ -1,0 +1,13 @@
+/// The commands of the Print module.
+namespace redroom
+
+pub fn print_actions(app: App) -> Vec<Action> {
+    let s = app.print.settings
+    let photos = app.printed_photos()
+    let is_last = app.print.page + 1 >= s.page_count(photos.len())
+    [
+        Action { label: s.output.command(), msg: .Print(.Print), keys: letter('p', CTRL), is_disabled: photos.is_empty() }
+        Action { label: "Previous page", msg: .Print(.Turn(-1)), is_disabled: app.print.page == 0, starts_group: true }
+        Action { label: "Next page", msg: .Print(.Turn(1)), is_disabled: is_last }
+    ]
+}
