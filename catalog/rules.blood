@@ -1,0 +1,203 @@
+/// The rules of smart collections, and what an editor for them needs.
+namespace catalog
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleField {
+    Rating, Flag, Label
+    Text, FileName, CopyName, Title, Caption, Keywords, Creator, Copyright, Location, Country, State, City, Folder
+    Captured, Added, Edited
+    Camera, Lens, Iso, Aperture, FocalLength, ShutterSpeed, FiredFlash
+    FileType, Aspect, LongSide, Megapixels
+    Collection
+    IsEdited, IsCropped, HasLocation, HasKeywords, IsCopy, IsStacked, IsRaw, IsMissing
+}
+
+/// In the order of an editor's menu.
+pub const RULE_FIELDS: [RuleField; 39] = [
+    .Rating, .Flag, .Label,
+    .Text, .FileName, .CopyName, .Title, .Caption, .Keywords, .Creator, .Copyright, .Location, .Country, .State, .City, .Folder,
+    .Captured, .Added, .Edited,
+    .Camera, .Lens, .Iso, .Aperture, .FocalLength, .ShutterSpeed, .FiredFlash,
+    .FileType, .Aspect, .LongSide, .Megapixels,
+    .Collection,
+    .IsEdited, .IsCropped, .HasLocation, .HasKeywords, .IsCopy, .IsStacked, .IsRaw, .IsMissing,
+]
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleOp {
+    Is, IsNot, AtLeast, AtMost, Between
+    ContainsAll, Contains, DoesNotContain, StartsWith, EndsWith, IsEmpty, IsNotEmpty
+    IsOn, Before, After, BetweenDates, InLastDays, NotInLastDays
+    IsTrue, IsFalse
+}
+
+/// What a rule's `value` holds, and so which control edits it. `Between` and `BetweenDates` have a
+/// `value2` of the same kind.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ValueKind {
+    /// The rule needs no value.
+    None
+    Text
+    /// Decimal digits, such as `2.8`. For shutter speeds also a fraction, such as `1/250`.
+    Number
+    /// A whole number of days.
+    Days
+    /// `YYYY-MM-DD`.
+    Date
+    /// One of `ValueKind.choices`.
+    Choice
+    /// The id of a collection.
+    Collection
+    /// The id of a folder. The rule includes the folders below it.
+    Folder
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Rule {
+    pub field: RuleField
+    pub op: RuleOp
+    pub value: str = ""
+    pub value2: str = ""
+}
+
+/// A set without rules matches nothing, so that a new smart collection starts empty.
+@derive(Eq, Show, std.Json)
+pub struct RuleSet {
+    /// Whether a photo must match all rules or any of them.
+    pub match_all: bool = true
+    pub rules: Vec<Rule> = []
+}
+
+pub fn RuleField.title(field: RuleField) -> str {
+    match field {
+        .Rating => "Rating"
+        .Flag => "Flag"
+        .Label => "Label"
+        .Text => "Any searchable text"
+        .FileName => "File name"
+        .CopyName => "Copy name"
+        .Title => "Title"
+        .Caption => "Caption"
+        .Keywords => "Keywords"
+        .Creator => "Creator"
+        .Copyright => "Copyright"
+        .Location => "Location"
+        .Country => "Country"
+        .State => "State or province"
+        .City => "City"
+        .Folder => "Folder"
+        .Captured => "Capture date"
+        .Added => "Import date"
+        .Edited => "Edit date"
+        .Camera => "Camera"
+        .Lens => "Lens"
+        .Iso => "ISO"
+        .Aperture => "Aperture"
+        .FocalLength => "Focal length"
+        .ShutterSpeed => "Shutter speed"
+        .FiredFlash => "Flash fired"
+        .FileType => "File type"
+        .Aspect => "Aspect ratio"
+        .LongSide => "Long side in pixels"
+        .Megapixels => "Megapixels"
+        .Collection => "Collection"
+        .IsEdited => "Has adjustments"
+        .IsCropped => "Is cropped"
+        .HasLocation => "Has a location"
+        .HasKeywords => "Has keywords"
+        .IsCopy => "Is a virtual copy"
+        .IsStacked => "Is in a stack"
+        .IsRaw => "Is raw"
+        .IsMissing => "Is missing"
+    }
+}
+
+/// The kinds of fields, which decide their operators.
+@derive(Copy, Eq)
+priv enum FieldKind { Text, Number, Date, Choice, Reference, YesNo }
+
+priv fn RuleField.kind(field: RuleField) -> FieldKind {
+    match field {
+        .Text | .FileName | .CopyName | .Title | .Caption | .Keywords | .Creator | .Copyright => .Text
+        .Location | .Country | .State | .City | .Camera | .Lens => .Text
+        .Rating | .Iso | .Aperture | .FocalLength | .ShutterSpeed | .LongSide | .Megapixels => .Number
+        .Captured | .Added | .Edited => .Date
+        .Flag | .Label | .FileType | .Aspect => .Choice
+        .Folder | .Collection => .Reference
+        .FiredFlash | .IsEdited | .IsCropped | .HasLocation | .HasKeywords | .IsCopy | .IsStacked | .IsRaw | .IsMissing => .YesNo
+    }
+}
+
+/// The operators that make sense for `field`. The first is a good default.
+pub fn RuleField.ops(field: RuleField) -> Vec<RuleOp> {
+    match field.kind() {
+        .Text => [.ContainsAll, .Contains, .DoesNotContain, .Is, .IsNot, .StartsWith, .EndsWith, .IsEmpty, .IsNotEmpty]
+        .Number => [.AtLeast, .AtMost, .Is, .IsNot, .Between]
+        .Date => [.InLastDays, .NotInLastDays, .IsOn, .Before, .After, .BetweenDates]
+        .Choice | .Reference => [.Is, .IsNot]
+        .YesNo => [.IsTrue, .IsFalse]
+    }
+}
+
+pub fn RuleOp.title(op: RuleOp) -> str {
+    match op {
+        .Is => "is"
+        .IsNot => "isn't"
+        .AtLeast => "is at least"
+        .AtMost => "is at most"
+        .Between | .BetweenDates => "is between"
+        .ContainsAll => "contains all"
+        .Contains => "contains"
+        .DoesNotContain => "doesn't contain"
+        .StartsWith => "starts with"
+        .EndsWith => "ends with"
+        .IsEmpty => "is empty"
+        .IsNotEmpty => "isn't empty"
+        .IsOn => "is on"
+        .Before => "is before"
+        .After => "is after"
+        .InLastDays => "is in the last days"
+        .NotInLastDays => "isn't in the last days"
+        .IsTrue => "is true"
+        .IsFalse => "is false"
+    }
+}
+
+pub fn RuleField.value_kind(field: RuleField, op: RuleOp) -> ValueKind {
+    match op {
+        .IsEmpty | .IsNotEmpty | .IsTrue | .IsFalse => { return .None }
+        .InLastDays | .NotInLastDays => { return .Days }
+        _ => {}
+    }
+    match field.kind() {
+        .Text => .Text
+        .Number => .Number
+        .Date => .Date
+        .Choice => .Choice
+        .Reference => if field == .Folder { .Folder } else { .Collection }
+        .YesNo => .None
+    }
+}
+
+/// The values that a `Choice` can have, which are also their titles.
+pub fn RuleField.choices(field: RuleField) -> Vec<str> {
+    match field {
+        .Flag => [flag.title() for flag in FLAGS]
+        .Label => [label.title() for label in LABELS]
+        .FileType => FILE_TYPES.to_vec()
+        .Aspect => ASPECTS.to_vec()
+        _ => []
+    }
+}
+
+/// A rule to start with when someone picks `field` in an editor.
+pub fn RuleField.default_rule(field: RuleField) -> Rule {
+    let op = field.ops()[0]
+    let value: str = match field.value_kind(op) {
+        .Number => "1"
+        .Days => "30"
+        .Choice => field.choices()[0].clone()
+        _ => ""
+    }
+    Rule { field, op, value }
+}

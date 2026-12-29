@@ -1,3 +1,41 @@
+/// The library: photos, folders, collections, keywords, presets, settings and history, in one
+/// SQLite file. Everything that the grid needs is also in memory. Read the public lists of
+/// `Catalog`, but change them only through its functions, which save each change at once.
 namespace catalog
 
-pub fn answer() -> u64 { 42 }
+/// Always there, and can't be renamed, moved or deleted.
+pub const QUICK_COLLECTION: u64 = 1
+pub const PREVIOUS_IMPORT: u64 = 2
+
+pub struct Catalog {
+    pub photos: Vec<Photo> = []
+    pub folders: Vec<Folder> = []
+    pub collections: Vec<Collection> = []
+    pub keywords: Vec<Keyword> = []
+    /// The built-in presets, then the person's.
+    pub presets: Vec<Preset> = []
+    pub path: str
+}
+
+/// Where a photo was taken, in degrees and meters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Location { pub latitude: f64, pub longitude: f64, pub altitude: f64 = 0.0 }
+
+/// A photo file in a folder on disk.
+@derive(Eq, Show)
+pub struct Found {
+    pub path: str
+    pub size_bytes: u64
+    pub modified_ns: i64
+    /// The JPEG with the same name next to a raw file, or empty. Its own `Found` has the raw file.
+    pub pair: str = ""
+}
+
+/// How a folder on disk differs from the catalog.
+@derive(Eq, Show)
+pub struct FolderChanges {
+    /// Photos on disk that the catalog doesn't have.
+    pub new: Vec<Found> = []
+    /// Ids of photos whose files are gone.
+    pub missing: Vec<u64> = []
+}

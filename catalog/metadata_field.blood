@@ -1,0 +1,114 @@
+/// The text of a photo's metadata that a person can edit.
+namespace catalog
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetadataField {
+    Title, Caption, Headline, Copyright, UsageTerms
+    Creator, CreatorTitle, CreatorEmail, CreatorPhone, CreatorWebsite
+    CreatorAddress, CreatorCity, CreatorState, CreatorPostalCode, CreatorCountry
+    Credit, Source, Instructions, Job
+    Sublocation, City, State, Country, CountryCode
+}
+
+/// In the order of a metadata panel.
+pub const METADATA_FIELDS: [MetadataField; 24] = [
+    .Title, .Caption, .Headline, .Copyright, .UsageTerms,
+    .Creator, .CreatorTitle, .CreatorEmail, .CreatorPhone, .CreatorWebsite,
+    .CreatorAddress, .CreatorCity, .CreatorState, .CreatorPostalCode, .CreatorCountry,
+    .Credit, .Source, .Instructions, .Job,
+    .Sublocation, .City, .State, .Country, .CountryCode,
+]
+
+@derive(Eq, Show, std.Json)
+pub struct MetadataChange {
+    pub field: MetadataField
+    pub value: str
+}
+
+pub fn MetadataField.title(field: MetadataField) -> str {
+    match field {
+        .Title => "Title"
+        .Caption => "Caption"
+        .Headline => "Headline"
+        .Copyright => "Copyright"
+        .UsageTerms => "Usage terms"
+        .Creator => "Creator"
+        .CreatorTitle => "Job title"
+        .CreatorEmail => "Email"
+        .CreatorPhone => "Phone"
+        .CreatorWebsite => "Website"
+        .CreatorAddress => "Address"
+        .CreatorCity => "Creator's city"
+        .CreatorState => "Creator's state"
+        .CreatorPostalCode => "Postal code"
+        .CreatorCountry => "Creator's country"
+        .Credit => "Credit"
+        .Source => "Source"
+        .Instructions => "Instructions"
+        .Job => "Job"
+        .Sublocation => "Sublocation"
+        .City => "City"
+        .State => "State or province"
+        .Country => "Country"
+        .CountryCode => "Country code"
+    }
+}
+
+pub fn MetadataField.read(field: MetadataField, m: codec.Metadata) -> view str {
+    match field {
+        .Title => m.title
+        .Caption => m.caption
+        .Headline => m.headline
+        .Copyright => m.copyright
+        .UsageTerms => m.usage_terms
+        .Creator => m.creator
+        .CreatorTitle => m.creator_title
+        .CreatorEmail => m.creator_email
+        .CreatorPhone => m.creator_phone
+        .CreatorWebsite => m.creator_website
+        .CreatorAddress => m.creator_address
+        .CreatorCity => m.creator_city
+        .CreatorState => m.creator_state
+        .CreatorPostalCode => m.creator_postal_code
+        .CreatorCountry => m.creator_country
+        .Credit => m.credit
+        .Source => m.source
+        .Instructions => m.instructions
+        .Job => m.job
+        .Sublocation => m.sublocation
+        .City => m.city
+        .State => m.state
+        .Country => m.country
+        .CountryCode => m.country_code
+    }
+}
+
+pub fn MetadataField.write(field: MetadataField, mut m: codec.Metadata, value: str) {
+    let text = value.clone()
+    match field {
+        .Title => { m.title = move text }
+        .Caption => { m.caption = move text }
+        .Headline => { m.headline = move text }
+        .Copyright => { m.copyright = move text }
+        .UsageTerms => { m.usage_terms = move text }
+        .Creator => { m.creator = move text }
+        .CreatorTitle => { m.creator_title = move text }
+        .CreatorEmail => { m.creator_email = move text }
+        .CreatorPhone => { m.creator_phone = move text }
+        .CreatorWebsite => { m.creator_website = move text }
+        .CreatorAddress => { m.creator_address = move text }
+        .CreatorCity => { m.creator_city = move text }
+        .CreatorState => { m.creator_state = move text }
+        .CreatorPostalCode => { m.creator_postal_code = move text }
+        .CreatorCountry => { m.creator_country = move text }
+        .Credit => { m.credit = move text }
+        .Source => { m.source = move text }
+        .Instructions => { m.instructions = move text }
+        .Job => { m.job = move text }
+        .Sublocation => { m.sublocation = move text }
+        .City => { m.city = move text }
+        .State => { m.state = move text }
+        .Country => { m.country = move text }
+        .CountryCode => { m.country_code = move text }
+    }
+}

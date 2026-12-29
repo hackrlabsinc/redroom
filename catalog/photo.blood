@@ -1,0 +1,188 @@
+/// What the catalog knows about a photo, and the plain records around it.
+namespace catalog
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Flag { None, Pick, Reject }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Label { None, Red, Yellow, Green, Blue, Purple }
+
+pub const FLAGS: [Flag; 3] = [.None, .Pick, .Reject]
+pub const LABELS: [Label; 6] = [.None, .Red, .Yellow, .Green, .Blue, .Purple]
+
+pub fn Flag.title(flag: Flag) -> str {
+    match flag {
+        .None => "Unflagged"
+        .Pick => "Flagged"
+        .Reject => "Rejected"
+    }
+}
+
+pub fn Label.title(label: Label) -> str {
+    match label {
+        .None => "None"
+        .Red => "Red"
+        .Yellow => "Yellow"
+        .Green => "Green"
+        .Blue => "Blue"
+        .Purple => "Purple"
+    }
+}
+
+/// The label that `codec.Metadata.label` names, or `None` for any other text.
+pub fn Label.from_title(title: str) -> Label {
+    for label in LABELS { if std.text.lower(label.title()) == std.text.lower(title) { return label } }
+    .None
+}
+
+/// Ids are never reused. 0 means none.
+@derive(Eq, Show)
+pub struct Photo {
+    pub id: u64
+    pub folder: u64
+    pub file_name: str
+    /// The file's name when it was imported.
+    pub original_name: str = ""
+    pub size_bytes: u64 = 0
+    pub modified_ns: i64 = 0
+    /// In seconds since 1970, UTC.
+    pub added: i64 = 0
+    pub is_raw: bool = false
+    pub is_missing: bool = false
+    /// The rating is in `metadata.rating`. `metadata.keywords` and `metadata.label` are empty, since
+    /// `keywords` and `label` have them. `Catalog.export_metadata` fills them in.
+    pub metadata: codec.Metadata = codec.Metadata {}
+    pub flag: Flag = .None
+    pub label: Label = .None
+    pub keywords: Vec<u64> = []
+    /// The photo that this virtual copy is of, or 0.
+    pub master: u64 = 0
+    pub copy_name: str = ""
+    /// 0 for no stack. `stack_order` 0 is on top.
+    pub stack: u64 = 0
+    pub stack_order: u32 = 0
+    pub is_edited: bool = false
+    pub is_cropped: bool = false
+    /// Grows with each change of the settings, also when undoing. It is the time of that change, in
+    /// milliseconds since 1970, or 0 for settings that never changed.
+    pub revision: u64 = 0
+}
+
+/// When the photo was taken, or else when its file changed, in seconds since 1970.
+pub fn Photo.date(p: Photo) -> i64 {
+    if p.metadata.captured != 0 { p.metadata.captured } else { p.modified_ns.div_floor(1_000_000_000) }
+}
+
+/// Parents form a tree. A folder whose `parent` is 0 is at the top.
+@derive(Eq, Show)
+pub struct Folder {
+    pub id: u64
+    pub parent: u64
+    /// Absolute, and without a slash at the end.
+    pub path: str
+    pub name: str
+    /// Photos in the folder itself, and in it and all folders below it.
+    pub count: u64 = 0
+    pub total: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CollectionKind { Set, Manual, Smart }
+
+@derive(Eq, Show)
+pub struct Collection {
+    pub id: u64
+    pub parent: u64
+    pub name: str
+    pub kind: CollectionKind
+    /// For `Smart`.
+    pub rules: RuleSet = RuleSet {}
+    /// For `Manual`, in the person's order.
+    pub photos: Vec<u64> = []
+}
+
+@derive(Eq, Show)
+pub struct Keyword {
+    pub id: u64
+    pub parent: u64
+    pub name: str
+    pub synonyms: Vec<str> = []
+    pub is_exported: bool = true
+    /// Photos with this very keyword.
+    pub count: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Preset {
+    pub id: u64
+    pub group: str
+    pub name: str
+    pub settings: engine.Settings
+    pub parts: SettingsParts
+    pub is_built_in: bool = false
+    pub is_favorite: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub id: u64
+    pub photo: u64
+    pub name: str
+    pub settings: engine.Settings
+    pub made: i64
+}
+
+@derive(Eq, Show)
+pub struct HistoryStep {
+    pub name: str
+    pub settings: engine.Settings
+    pub made: i64
+}
+
+/// A file for `Catalog.add_photos`. Its metadata gives the rating, label and keywords.
+pub struct NewFile {
+    pub path: str
+    pub size_bytes: u64 = 0
+    pub modified_ns: i64 = 0
+    pub metadata: codec.Metadata = codec.Metadata {}
+    /// None starts with `engine.Settings.initial`.
+    pub settings: Option<engine.Settings> = .None
+    /// The name before the import renamed the file, or empty if it didn't.
+    pub original_name: str = ""
+}
+
+/// What `Catalog.undo` or `Catalog.redo` did, such as "Set rating", and the photos to draw again.
+@derive(Eq, Show)
+pub struct UndoDone {
+    pub name: str
+    pub photos: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Another program, or another window of this one, has the catalog open.
+    InUse { path: str }
+    /// A newer version of the app made the catalog.
+    TooNew { path: str }
+    Damaged { path: str }
+    DiskFull { path: str }
+    /// A file or folder can't be used, and why.
+    Unreadable { path: str, why: str }
+    /// The catalog has no such photo, folder, collection, keyword, preset or snapshot.
+    NotFound { id: u64 }
+    /// What was asked for can't be, and why, such as a collection inside itself.
+    Refused { why: str }
+}
+
+/// A sentence for the person.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InUse { path } => "The catalog $path is already open in another window or app."
+        .TooNew { path } => "The catalog $path was made by a newer version. Update Redroom to open it."
+        .Damaged { path } => "The catalog $path is damaged. Restore a backup."
+        .DiskFull { path } => "There is no space left to save $path."
+        .Unreadable { path, why } => "$path can't be used: $why."
+        .NotFound { .. } => "That item isn't in the catalog anymore."
+        .Refused { why } => why.clone()
+    }
+}

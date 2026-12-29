@@ -1,0 +1,172 @@
+/// Which groups of settings copy and paste, sync and presets apply.
+namespace catalog
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SettingsParts {
+    pub white: bool = true
+    pub exposure: bool = true
+    pub contrast: bool = true
+    pub highlights: bool = true
+    pub shadows: bool = true
+    pub whites: bool = true
+    pub blacks: bool = true
+    pub texture: bool = true
+    pub clarity: bool = true
+    pub dehaze: bool = true
+    pub vibrance: bool = true
+    pub saturation: bool = true
+    /// Black and white too.
+    pub profile: bool = true
+    pub curve: bool = true
+    pub mixer: bool = true
+    pub point_color: bool = true
+    pub grading: bool = true
+    pub sharpening: bool = true
+    pub noise: bool = true
+    pub lens_profile: bool = true
+    pub chromatic_aberration: bool = true
+    pub lens_manual: bool = true
+    pub transform: bool = false
+    pub crop: bool = false
+    pub vignette: bool = true
+    pub grain: bool = true
+    pub calibration: bool = true
+    pub lens_blur: bool = true
+    /// Red eyes too.
+    pub spots: bool = false
+    pub masks: bool = false
+}
+
+pub fn SettingsParts.all() -> SettingsParts {
+    SettingsParts { transform: true, crop: true, spots: true, masks: true }
+}
+
+pub fn SettingsParts.none() -> SettingsParts {
+    SettingsParts {
+        white: false
+        exposure: false
+        contrast: false
+        highlights: false
+        shadows: false
+        whites: false
+        blacks: false
+        texture: false
+        clarity: false
+        dehaze: false
+        vibrance: false
+        saturation: false
+        profile: false
+        curve: false
+        mixer: false
+        point_color: false
+        grading: false
+        sharpening: false
+        noise: false
+        lens_profile: false
+        chromatic_aberration: false
+        lens_manual: false
+        transform: false
+        crop: false
+        vignette: false
+        grain: false
+        calibration: false
+        lens_blur: false
+        spots: false
+        masks: false
+    }
+}
+
+/// `to` with the parts of `p` taken from `from`. A part brings the switch of its panel along if the
+/// panel would hide it.
+pub fn SettingsParts.apply(p: SettingsParts, from: engine.Settings, to: engine.Settings) -> engine.Settings {
+    let result = to.clone()
+    if p.white { result.white = from.white }
+
+    if p.exposure { result.tone.exposure = from.tone.exposure }
+    if p.contrast { result.tone.contrast = from.tone.contrast }
+    if p.highlights { result.tone.highlights = from.tone.highlights }
+    if p.shadows { result.tone.shadows = from.tone.shadows }
+    if p.whites { result.tone.whites = from.tone.whites }
+    if p.blacks { result.tone.blacks = from.tone.blacks }
+
+    if p.texture { result.presence.texture = from.presence.texture }
+    if p.clarity { result.presence.clarity = from.presence.clarity }
+    if p.dehaze { result.presence.dehaze = from.presence.dehaze }
+    if p.vibrance { result.presence.vibrance = from.presence.vibrance }
+    if p.saturation { result.presence.saturation = from.presence.saturation }
+
+    if p.profile {
+        result.profile = from.profile
+        result.profile_amount = from.profile_amount
+        result.is_monochrome = from.is_monochrome
+    }
+    if p.curve { result.curve = from.curve.clone() }
+    if p.mixer { result.mixer = from.mixer }
+    if p.point_color { result.point_colors = from.point_colors.clone() }
+    if p.grading { result.grading = from.grading }
+    if p.sharpening { result.sharpening = from.sharpening }
+    if p.noise { result.noise = from.noise }
+    apply_lens(p, from.lens, mut result.lens)
+    if p.transform { result.transform = from.transform.clone() }
+    if p.crop { result.crop = from.crop }
+    apply_effects(p, from.effects, mut result.effects)
+    if p.calibration { result.calibration = from.calibration }
+    if p.lens_blur { result.lens_blur = from.lens_blur }
+    if p.spots {
+        result.spots = from.spots.clone()
+        result.red_eyes = from.red_eyes.clone()
+    }
+    if p.masks { result.masks = from.masks.clone() }
+
+    result.panels = p.apply_panels(from.panels, to.panels)
+    result
+}
+
+priv fn apply_lens(p: SettingsParts, from: engine.LensCorrections, mut to: engine.LensCorrections) {
+    if p.lens_profile {
+        to.uses_profile = from.uses_profile
+        to.profile_distortion = from.profile_distortion
+        to.profile_vignetting = from.profile_vignetting
+    }
+    if p.chromatic_aberration { to.removes_chromatic_aberration = from.removes_chromatic_aberration }
+    if p.lens_manual {
+        to = engine.LensCorrections {
+            uses_profile: to.uses_profile
+            profile_distortion: to.profile_distortion
+            profile_vignetting: to.profile_vignetting
+            removes_chromatic_aberration: to.removes_chromatic_aberration
+            ..from
+        }
+    }
+}
+
+priv fn apply_effects(p: SettingsParts, from: engine.Effects, mut to: engine.Effects) {
+    if p.vignette {
+        to = engine.Effects { grain: to.grain, grain_size: to.grain_size, grain_roughness: to.grain_roughness, ..from }
+    }
+    if p.grain {
+        to.grain = from.grain
+        to.grain_size = from.grain_size
+        to.grain_roughness = from.grain_roughness
+    }
+}
+
+priv fn SettingsParts.apply_panels(p: SettingsParts, from: engine.Panels, to: engine.Panels) -> engine.Panels {
+    let basic = p.white || p.exposure || p.contrast || p.highlights || p.shadows || p.whites || p.blacks
+        || p.texture || p.clarity || p.dehaze || p.vibrance || p.saturation || p.profile
+    let lens = p.lens_profile || p.chromatic_aberration || p.lens_manual
+    engine.Panels {
+        basic: if basic { from.basic } else { to.basic }
+        curve: if p.curve { from.curve } else { to.curve }
+        mixer: if p.mixer || p.point_color { from.mixer } else { to.mixer }
+        grading: if p.grading { from.grading } else { to.grading }
+        detail: if p.sharpening || p.noise { from.detail } else { to.detail }
+        lens: if lens { from.lens } else { to.lens }
+        transform: if p.transform { from.transform } else { to.transform }
+        effects: if p.vignette || p.grain { from.effects } else { to.effects }
+        calibration: if p.calibration { from.calibration } else { to.calibration }
+        masks: if p.masks { from.masks } else { to.masks }
+        spots: if p.spots { from.spots } else { to.spots }
+        lens_blur: if p.lens_blur { from.lens_blur } else { to.lens_blur }
+    }
+}

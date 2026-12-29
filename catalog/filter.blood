@@ -1,0 +1,153 @@
+/// Which photos the grid shows, and in what order.
+namespace catalog
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Source {
+    All
+    Folder { id: u64, includes_subfolders: bool }
+    /// For a set, the photos of all collections in it.
+    Collection(u64)
+    Missing
+    Rejected
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextField { Any, FileName, CopyName, Title, Caption, Keywords, Creator, Copyright, Camera, Lens, Location, Folder }
+
+pub const TEXT_FIELDS: [TextField; 12] = [
+    .Any, .FileName, .CopyName, .Title, .Caption, .Keywords, .Creator, .Copyright, .Camera, .Lens, .Location, .Folder,
+]
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TextRule { ContainsAll, Contains, DoesNotContain, StartsWith, EndsWith }
+
+pub const TEXT_RULES: [TextRule; 5] = [.ContainsAll, .Contains, .DoesNotContain, .StartsWith, .EndsWith]
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Compare { AtLeast, AtMost, Is }
+
+/// A column of the metadata filter.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Facet {
+    Date, Month, Year
+    Camera, SerialNumber, Lens, Iso, Aperture, ShutterSpeed, FocalLength, Flash
+    FileType, Aspect, Keyword, Label, Rating, Flag, Edited
+    Creator, Copyright, Job, Country, State, City, Location
+}
+
+pub const FACETS: [Facet; 25] = [
+    .Date, .Month, .Year,
+    .Camera, .SerialNumber, .Lens, .Iso, .Aperture, .ShutterSpeed, .FocalLength, .Flash,
+    .FileType, .Aspect, .Keyword, .Label, .Rating, .Flag, .Edited,
+    .Creator, .Copyright, .Job, .Country, .State, .City, .Location,
+]
+
+/// Passes photos with any of `values`, as `Catalog.facets` returns them. An empty list passes all.
+@derive(Eq, Show, std.Json)
+pub struct MetadataFilter {
+    pub by: Facet
+    pub values: Vec<str> = []
+}
+
+/// The bar above the grid. The default passes everything, and a photo must pass every part.
+@derive(Eq, Show, std.Json)
+pub struct Filter {
+    pub text: str = ""
+    pub text_field: TextField = .Any
+    pub text_rule: TextRule = .ContainsAll
+    pub min_rating: u32 = 0
+    pub rating_rule: Compare = .AtLeast
+    /// Any of these, or all if empty.
+    pub flags: Vec<Flag> = []
+    pub labels: Vec<Label> = []
+    pub is_edited: Option<bool> = .None
+    pub is_copy: Option<bool> = .None
+    pub is_raw: Option<bool> = .None
+    pub columns: Vec<MetadataFilter> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortKey { Captured, Added, Edited, Rating, Pick, Label, FileName, FileType, AspectRatio, Custom }
+
+pub const SORT_KEYS: [SortKey; 10] = [
+    .Captured, .Added, .Edited, .Rating, .Pick, .Label, .FileName, .FileType, .AspectRatio, .Custom,
+]
+
+/// `Custom` is the order of a manual collection, and that of `Captured` anywhere else.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sort {
+    pub by: SortKey = .Captured
+    pub is_descending: bool = false
+}
+
+pub fn TextField.title(field: TextField) -> str {
+    match field {
+        .Any => "Any searchable field"
+        .FileName => "File name"
+        .CopyName => "Copy name"
+        .Title => "Title"
+        .Caption => "Caption"
+        .Keywords => "Keywords"
+        .Creator => "Creator"
+        .Copyright => "Copyright"
+        .Camera => "Camera"
+        .Lens => "Lens"
+        .Location => "Location"
+        .Folder => "Folder"
+    }
+}
+
+pub fn TextRule.title(rule: TextRule) -> str {
+    match rule {
+        .ContainsAll => "Contains all"
+        .Contains => "Contains"
+        .DoesNotContain => "Doesn't contain"
+        .StartsWith => "Starts with"
+        .EndsWith => "Ends with"
+    }
+}
+
+pub fn Facet.title(facet: Facet) -> str {
+    match facet {
+        .Date => "Date"
+        .Month => "Month"
+        .Year => "Year"
+        .Camera => "Camera"
+        .SerialNumber => "Serial number"
+        .Lens => "Lens"
+        .Iso => "ISO"
+        .Aperture => "Aperture"
+        .ShutterSpeed => "Shutter speed"
+        .FocalLength => "Focal length"
+        .Flash => "Flash"
+        .FileType => "File type"
+        .Aspect => "Aspect ratio"
+        .Keyword => "Keyword"
+        .Label => "Label"
+        .Rating => "Rating"
+        .Flag => "Flag"
+        .Edited => "Edited"
+        .Creator => "Creator"
+        .Copyright => "Copyright"
+        .Job => "Job"
+        .Country => "Country"
+        .State => "State or province"
+        .City => "City"
+        .Location => "Location"
+    }
+}
+
+pub fn SortKey.title(key: SortKey) -> str {
+    match key {
+        .Captured => "Capture time"
+        .Added => "Added order"
+        .Edited => "Edit time"
+        .Rating => "Rating"
+        .Pick => "Pick"
+        .Label => "Label"
+        .FileName => "File name"
+        .FileType => "File type"
+        .AspectRatio => "Aspect ratio"
+        .Custom => "Custom order"
+    }
+}

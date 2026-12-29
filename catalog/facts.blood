@@ -1,0 +1,60 @@
+/// Facts about a photo as text, the way photographers write them.
+namespace catalog
+
+/// What `file_type` returns.
+pub const FILE_TYPES: [str; 9] = ["Raw", "DNG", "JPEG", "HEIF", "TIFF", "PNG", "WebP", "AVIF", "Other"]
+
+pub fn file_type(file_name: str) -> str {
+    let extension = codec.extension(file_name)
+    if extension == "dng" { return "DNG" }
+    if codec.is_raw(file_name) { return "Raw" }
+    match extension {
+        "jpg" | "jpeg" => "JPEG"
+        "heic" | "heif" | "hif" => "HEIF"
+        "tif" | "tiff" => "TIFF"
+        "png" => "PNG"
+        "webp" => "WebP"
+        "avif" => "AVIF"
+        _ => "Other"
+    }
+}
+
+/// What `Photo.aspect` returns.
+pub const ASPECTS: [str; 4] = ["Landscape", "Portrait", "Square", "Panorama"]
+
+pub fn Photo.aspect(p: Photo) -> str {
+    let (width, height) = (p.metadata.width, p.metadata.height)
+    if width >= 2 * height && height > 0 { "Panorama" } else if width > height { "Landscape" } else if width < height { "Portrait" } else { "Square" }
+}
+
+/// The camera's make and model, without the make twice, such as `Canon EOS R5`.
+pub fn camera_name(m: codec.Metadata) -> str {
+    let make = m.make.trim()
+    let model = m.model.trim()
+    let first_word = make[0..std.text.find(make, " ") ?? make.len()].clone()
+    if make.is_empty() || std.text.lower(model).starts_with(std.text.lower(first_word)) { return model }
+    if model.is_empty() { make } else { "$make $model" }
+}
+
+/// A number with one decimal, or none if that is 0.
+priv fn short_number(n: f64) -> str {
+    let tenths = std.f64.round(n * 10.0).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// Such as `f/2.8`, or empty if unknown.
+pub fn aperture_text(aperture: f32) -> str {
+    if aperture <= 0.0 { "" } else { "f/${short_number(aperture.to_f64())}" }
+}
+
+/// Such as `1/250 s` or `2.5 s`, or empty if unknown.
+pub fn shutter_text(seconds: f64) -> str {
+    if seconds <= 0.0 { return "" }
+    if seconds >= 0.35 { return "${short_number(seconds)} s" }
+    "1/${std.f64.round(1.0 / seconds).to_u64()} s"
+}
+
+/// Such as `35 mm`, or empty if unknown.
+pub fn focal_length_text(millimeters: f32) -> str {
+    if millimeters <= 0.0 { "" } else { "${short_number(millimeters.to_f64())} mm" }
+}
