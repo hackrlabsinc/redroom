@@ -1,0 +1,171 @@
+/// Pages as pixels, for the screen and for picture files.
+namespace redroom
+
+/// RGBA pixels that things are drawn onto, `scale` of them for each point of the page.
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+    pub scale: f32
+}
+
+/// A rectangle of whole pixels inside a canvas.
+@derive(Copy)
+priv struct Box { left: u64, top: u64, right: u64, bottom: u64 }
+
+priv fn Canvas.box(c: Canvas, f: Frame) -> Box {
+    Box {
+        left: pixel_edge(f.x * c.scale, c.width), top: pixel_edge(f.y * c.scale, c.height)
+        right: pixel_edge(f.right() * c.scale, c.width), bottom: pixel_edge(f.bottom() * c.scale, c.height)
+    }
+}
+
+priv fn pixel_edge(at: f32, limit: u64) -> u64 { std.f32.round(std.num.clamp(at, 0.0, limit.to_f32())).to_u64() }
+
+/// The size of a photo on a page in pixels, before its turns.
+pub fn PagePhoto.pixel_size(p: PagePhoto, scale: f32) -> (u64, u64) {
+    let placed = p.placed()
+    let width = std.num.max(std.f32.round(placed.width * scale).to_u64(), 1)
+    let height = std.num.max(std.f32.round(placed.height * scale).to_u64(), 1)
+    if p.turns % 2 == 1 { (height, width) } else { (width, height) }
+}
+
+/// Draws a page. `pictures` has one for each item: the photo at its `pixel_size` or the logo of a
+/// mark, and an empty one for the rest and for photos that can't be shown.
+pub fn Page.draw(page: Page, scale: f32, pictures: [image.Image]) -> Canvas needs { lettering.Native } {
+    let width = std.num.max(std.f32.round(page.width * scale).to_u64(), 1)
+    let height = std.num.max(std.f32.round(page.height * scale).to_u64(), 1)
+    let canvas = Canvas { width, height, pixels: Vec.with_capacity(width * height * 4), scale }
+    for _ in 0..width * height {
+        canvas.pixels.push(page.background.r)
+        canvas.pixels.push(page.background.g)
+        canvas.pixels.push(page.background.b)
+        canvas.pixels.push(255)
+    }
+    for i in 0..page.items.len() {
+        match page.items[i] {
+            .Fill(fill) => canvas.fill(fill)
+            .Photo(photo) => canvas.photo(photo, pictures[i])
+            .Text(text) => canvas.text(text)
+            .Mark { mark, frame } => canvas.mark(mark, frame, pictures[i])
+        }
+    }
+    canvas
+}
+
+priv fn Canvas.fill(mut c: Canvas, fill: PageFill) {
+    let box = c.box(fill.frame)
+    let radians = fill.angle * 3.14159265 / 180.0
+    let (dx, dy) = (std.f32.cos(radians), 0.0 - std.f32.sin(radians))
+    let to = fill.to ?? fill.ink
+    let (width, height) = (std.num.max(box.right - box.left, 1).to_f32(), std.num.max(box.bottom - box.top, 1).to_f32())
+    // The blend goes from corner to corner in its direction.
+    let reach = std.f32.abs(dx) + std.f32.abs(dy)
+    for y in box.top..box.bottom {
+        for x in box.left..box.right {
+            let across = ((x - box.left).to_f32() / width - 0.5) * dx + ((y - box.top).to_f32() / height - 0.5) * dy
+            let share = across / reach + 0.5
+            blend(mut c.pixels, (y * c.width + x) * 4, mixed(fill.ink.r, to.r, share), mixed(fill.ink.g, to.g, share), mixed(fill.ink.b, to.b, share), fill.opacity)
+        }
+    }
+}
+
+priv fn mixed(from: u8, to: u8, share: f32) -> u8 { (from.to_f32() + (to.to_f32() - from.to_f32()) * share + 0.5).to_u8() }
+
+priv fn Canvas.photo(mut c: Canvas, p: PagePhoto, picture: image.Image) {
+    let visible = p.visible()
+    if p.shadow.is_on { c.shadow(visible, p.shadow) }
+    let box = c.box(visible)
+    if picture.w == 0 || picture.h == 0 {
+        c.fill(PageFill { frame: visible, ink: Ink { r: 128, g: 128, b: 128 }, opacity: 0.35 * p.opacity })
+    } else {
+        let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
+        let (across, down) = if p.turns % 2 == 1 { (height, width) } else { (width, height) }
+        let placed = p.placed()
+        let left = std.f32.round(placed.x * c.scale).to_i64()
+        let top = std.f32.round(placed.y * c.scale).to_i64()
+        for y in box.top..box.bottom {
+            let py = std.num.clamp(y.to_i64() - top, 0, down.to_i64() - 1).to_u64()
+            for x in box.left..box.right {
+                let px = std.num.clamp(x.to_i64() - left, 0, across.to_i64() - 1).to_u64()
+                let (from_x, from_y) = match p.turns % 4 {
+                    0 => (px, py)
+                    1 => (py, height - 1 - px)
+                    2 => (width - 1 - px, height - 1 - py)
+                    _ => (width - 1 - py, px)
+                }
+                let from = (from_y * width + from_x) * 4
+                let to = (y * c.width + x) * 4
+                if p.opacity >= 1.0 {
+                    for channel in 0..3u64 { c.pixels[to + channel] = picture.pixels[from + channel] }
+                } else { blend(mut c.pixels, to, picture.pixels[from], picture.pixels[from + 1], picture.pixels[from + 2], p.opacity) }
+            }
+        }
+    }
+    if p.stroke > 0.0 { c.stroke(visible, p.stroke, p.stroke_ink, p.opacity) }
+}
+
+/// A line inside the edge of `frame`, at least one pixel wide.
+priv fn Canvas.stroke(mut c: Canvas, frame: Frame, width: f32, ink: Ink, opacity: f32) {
+    let edge = std.num.min(std.num.max(width, 1.0 / c.scale), std.num.min(frame.width, frame.height) * 0.5)
+    let sides = [
+        Frame { height: edge, ..frame }
+        Frame { y: frame.bottom() - edge, height: edge, ..frame }
+        Frame { y: frame.y + edge, width: edge, height: frame.height - 2.0 * edge, ..frame }
+        Frame { x: frame.right() - edge, y: frame.y + edge, width: edge, height: frame.height - 2.0 * edge }
+    ]
+    for side in sides { c.fill(PageFill { frame: side, ink, opacity }) }
+}
+
+/// The shadow of a rectangle. A blurred rectangle is the product of two blurred lines, so no
+/// pixels have to be blurred.
+priv fn Canvas.shadow(mut c: Canvas, frame: Frame, shadow: Shadow) {
+    let radians = shadow.angle * 3.14159265 / 180.0
+    let cast = frame.moved(std.f32.cos(radians) * shadow.offset, 0.0 - std.f32.sin(radians) * shadow.offset)
+    let box = c.box(cast.inset(0.0 - shadow.radius))
+    let across = [soft_edge(x.to_f32() / c.scale, cast.x, cast.right(), shadow.radius) for x in box.left..box.right]
+    for y in box.top..box.bottom {
+        let down = soft_edge(y.to_f32() / c.scale, cast.y, cast.bottom(), shadow.radius)
+        for x in box.left..box.right {
+            let over = down * across[x - box.left] * shadow.opacity * 0.01
+            if over > 0.0 { blend(mut c.pixels, (y * c.width + x) * 4, 0, 0, 0, over) }
+        }
+    }
+}
+
+/// 1 between `start` and `end`, falling to 0 over `radius` on both sides of each.
+fn soft_edge(at: f32, start: f32, end: f32, radius: f32) -> f32 {
+    if radius <= 0.0 { return if at >= start && at < end { 1.0 } else { 0.0 } }
+    smooth((at - start) / radius * 0.5 + 0.5) * smooth((end - at) / radius * 0.5 + 0.5)
+}
+
+priv fn smooth(share: f32) -> f32 {
+    let x = std.num.clamp(share, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn Canvas.text(mut c: Canvas, text: PageText) needs { lettering.Native } {
+    let size = text.size * c.scale
+    if text.text.trim().is_empty() || size < 1.0 { return }
+    let kind = lettering.Type { face: text.face.clone(), size, leading: text.leading, tracking: text.tracking * c.scale, align: text.align }
+    let lines = lettering.wrap(text.text, kind, text.frame.width * c.scale)
+    let pad = if text.shadow.is_on { std.f32.ceil(size * (text.shadow.offset + text.shadow.radius * 1.5) * 0.01).to_u64() + 1 } else { std.f32.ceil(size * 0.25).to_u64() }
+    let coverage = lettering.draw(lines, kind, pad)
+    let stamp = Stamp.with_shadow(coverage, text.ink, text.shadow, size)
+    let (inner_width, inner_height) = ((stamp.width - 2 * pad).to_f32(), (stamp.height - 2 * pad).to_f32())
+    let (room_x, room_y) = (text.frame.width * c.scale - inner_width, text.frame.height * c.scale - inner_height)
+    let x = text.frame.x * c.scale + match text.align { .Left => 0.0, .Center => room_x * 0.5, .Right => room_x }
+    let y = text.frame.y * c.scale + match text.vertical { .Top => 0.0, .Middle => room_y * 0.5, .Bottom => room_y }
+    let (width, height) = (c.width, c.height)
+    stamp.draw_onto(mut c.pixels, width, height, std.f32.round(x).to_i64() - pad.to_i64(), std.f32.round(y).to_i64() - pad.to_i64(), text.opacity)
+}
+
+priv fn Canvas.mark(mut c: Canvas, mark: Watermark, frame: Frame, logo: image.Image) needs { lettering.Native } {
+    let box = c.box(frame)
+    let (width, height) = (box.right - box.left, box.bottom - box.top)
+    let picture: Option<image.Image> = if logo.w == 0 { .None } else { .Some(logo.clone()) }
+    let .Some(stamp) = mark.stamp(picture, width, height) else { return }
+    let (x, y) = mark.place(stamp, width, height)
+    let (canvas_width, canvas_height) = (c.width, c.height)
+    stamp.draw_onto(mut c.pixels, canvas_width, canvas_height, x + box.left.to_i64(), y + box.top.to_i64(), mark.opacity * 0.01)
+}

@@ -3,7 +3,7 @@ namespace redroom
 
 pub const FORM_LABEL_WIDTH: f32 = 104.0
 
-priv const FORM_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-center")
+priv const FORM_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-start")
 priv const FORM_LABEL: bloodyui.Class = bloodyui.css("text-xs text-foreground/90")
 priv const FORM_FIELD: bloodyui.Class = bloodyui.css("w-full h-8 px-2.5 py-[7px] rounded-md border border-input bg-background text-[13px]")
 priv const FORM_NOTE: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
@@ -12,11 +12,11 @@ priv const FORM_NOTE: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-f
 pub fn form_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
     let row = FORM_ROW.frame(mut v, t)
     v.row(key, row) { mut v =>
-        v.row("label", ui.Box { w: .Fixed { pt: FORM_LABEL_WIDTH } }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: FORM_LABEL_WIDTH }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
             bloodyui.text(mut v, t, "text", label, FORM_LABEL)
             v.decorative()
         }
-        v.col("control", ui.Box {}) { mut v => body(mut v) }
+        v.col("control", ui.Box { min_h: 32.0, justify: .Center }) { mut v => body(mut v) }
     }
 }
 
@@ -24,8 +24,36 @@ pub fn form_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, bo
 pub fn choice_row(
     mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, options: [str], selected: u64, menu: str, move toggle: Msg, pick: (u64) -> Msg,
 ) {
+    let is_open = menu == key
     form_row(mut v, t, key, label) { mut v =>
-        bloodyui.select(mut v, t, "select", label, options, std.num.min(selected, options.len() - 1), menu == key, toggle.clone(), pick)
+        v.col("choice", ui.Box { gap: 4.0 }) { mut v =>
+            let at = std.num.min(selected, options.len() - 1)
+            bloodyui.select(mut v, t, "select", label, options, at, false, toggle.clone(), pick)
+            if is_open { choice_list(mut v, t, options, at, pick) }
+        }
+    }
+}
+
+priv const CHOICES: bloodyui.Class = bloodyui.css("w-full p-1 rounded-lg border bg-popover")
+priv const CHOICE: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center justify-between rounded-md hover:bg-popover-accent")
+priv const CHOICE_LABEL: bloodyui.Class = bloodyui.css("text-[13px]")
+
+/// The options of an open choice. They move what is below them, since sections and scrolling panels
+/// would cut off a menu that floats.
+priv fn choice_list(mut v: ui.View<Msg>, t: bloodyui.Theme, options: [str], selected: u64, pick: (u64) -> Msg) {
+    let list = CHOICES.frame(mut v, t)
+    let row = CHOICE.frame(mut v, t)
+    v.col("options", list) { mut v =>
+        for i in 0..options.len() {
+            v.row_ix(i, row) { mut v =>
+                v.on_click(pick(i))
+                v.describe_label(options[i])
+                v.describe(if i == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                bloodyui.text(mut v, t, "label", options[i], CHOICE_LABEL)
+                v.decorative()
+                if i == selected { bloodyui.icon(mut v, "check", .Check, 14.0, t.foreground) }
+            }
+        }
     }
 }
 
@@ -51,6 +79,11 @@ pub fn check_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, i
 
 /// Something that can't be seen from the controls, under them.
 pub fn form_note(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, value: str) { bloodyui.text(mut v, t, key, value, FORM_NOTE) }
+
+priv const FORM_ERROR: bloodyui.Class = bloodyui.css("w-full text-xs text-destructive")
+
+/// What is wrong with the field above.
+pub fn form_error(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, value: str) { bloodyui.text(mut v, t, key, value, FORM_ERROR) }
 
 /// A slider whose label is as wide as those of the other rows.
 pub fn number_options(min: f32, max: f32, step: f32, decimals: u64) -> bloodyui.SliderRowOptions {

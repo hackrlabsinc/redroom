@@ -57,6 +57,7 @@ pub struct App {
     pub browse: Browse = Browse {}
     pub thumbs: Thumbs
     pub previews: Previews = Previews {}
+    pub pages: PagePreviews = PagePreviews {}
     /// Physical pixels per point of the window.
     pub scale: f32 = 1.0
     pub copied: Option<engine.Settings> = .None

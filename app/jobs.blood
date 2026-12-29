@@ -79,6 +79,9 @@ pub enum Done {
     Thumb { photo: u64, revision: u64, width: u64, height: u64, pixels: Vec<u8> }
     Task(TaskEvent)
     Side(SideDone)
+    Page(PageDone)
+    /// The names of the installed fonts.
+    Families(Vec<str>)
 }
 
 /// The channels to and from the background tasks.
@@ -87,6 +90,7 @@ pub struct Jobs {
     pub thumbs: std.sync.Channel<ThumbJob>
     pub tasks: std.sync.Channel<TaskJob>
     pub side: std.sync.Channel<SideJob>
+    pub pages: std.sync.Channel<PageJob>
     pub done: std.sync.Channel<Done>
     /// Set while the running task should stop early.
     pub is_cancelled: std.sync.Atomic<bool>
@@ -96,8 +100,8 @@ pub struct Jobs {
 
 pub fn Jobs.new() -> Jobs {
     Jobs {
-        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), side: std.sync.Channel.new(0), done: std.sync.Channel.new(0)
-        is_cancelled: std.sync.Atomic.new(false), scan_serial: std.sync.Atomic.new(0)
+        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), side: std.sync.Channel.new(0)
+        pages: std.sync.Channel.new(0), done: std.sync.Channel.new(0), is_cancelled: std.sync.Atomic.new(false), scan_serial: std.sync.Atomic.new(0)
     }
 }
 
@@ -109,15 +113,17 @@ pub fn Jobs.close(jobs: Jobs) {
     std.sync.Channel.close(jobs.thumbs)
     std.sync.Channel.close(jobs.tasks)
     std.sync.Channel.close(jobs.side)
+    std.sync.Channel.close(jobs.pages)
     std.sync.Channel.close(jobs.done)
 }
 
 pub fn Jobs.release(move jobs: Jobs) {
-    let Jobs { develop, thumbs, tasks, side, done, .. } = move jobs
+    let Jobs { develop, thumbs, tasks, side, pages, done, .. } = move jobs
     std.sync.Channel.release(move develop)
     std.sync.Channel.release(move thumbs)
     std.sync.Channel.release(move tasks)
     std.sync.Channel.release(move side)
+    std.sync.Channel.release(move pages)
     std.sync.Channel.release(move done)
 }
 

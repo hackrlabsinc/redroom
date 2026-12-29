@@ -22,6 +22,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     if app.export.is_open { app.prepare_export(mut window, jobs) }
     app.thumbs.want(app.strip_photos())
     app.thumbs.request(app.catalog, jobs)
+    app.pages.sweep(mut window)
     has_changed
 }
 
@@ -32,6 +33,8 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui
         .Opened { photo, as_shot, has_lens_profile } => app.develop.receive_opened(photo, as_shot, has_lens_profile)
         .OpenFailed { photo, why } => if photo == app.browse.active { app.previews.error = move why; app.previews.is_working = false }
         .Answered { photo, answer } => app.receive_answer(photo, move answer)
+        .Families(names) => app.pages.families = move names
+        .Page(page) => app.pages.receive(mut window, move page)
         .Task(event) => match move event {
             .Started { title } => app.activity = .Some(Activity { title: move title })
             .Progress { share, note } => if app.activity is .Some(running) { app.activity = .Some(Activity { title: running.title.clone(), share, note: move note }) }

@@ -1,0 +1,135 @@
+/// The dialog that makes and changes watermarks.
+namespace redroom
+
+pub struct WatermarkEditor {
+    pub is_open: bool = false
+    pub draft: Watermark = Watermark { name: "" }
+    /// The name of the watermark that `Save` replaces, or empty for a new one.
+    pub old_name: str = ""
+    pub text: bloodyui.TextAreaState = bloodyui.TextAreaState {}
+    pub menu: str = ""
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+}
+
+pub enum WatermarkMsg {
+    New
+    Edit(str)
+    Delete(str)
+    Name(str)
+    Text(bloodyui.TextAreaEvent)
+    Mark(MarkEvent)
+    CloseMenu
+    Save
+    Cancel
+}
+
+priv const EDITOR_WIDTH: f32 = 980.0
+priv const EDITOR_HEIGHT: f32 = 660.0
+priv const PREVIEW_WIDTH: f32 = 576.0
+priv const PREVIEW_HEIGHT: f32 = 384.0
+priv const EDITOR_FORM: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-2")
+priv const EDITOR_PREVIEW: bloodyui.Class = bloodyui.css("h-full p-6 gap-5")
+
+/// Applies `msg`, and returns the watermark to use from now on if it was saved.
+pub fn App.update_watermark(mut app: App, move msg: WatermarkMsg, mut cmds: ui.Cmds<Msg>) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .New => app.edit_watermark(Watermark { name: "" }, "")
+        .Edit(name) => if app.export.watermark(name) is .Some(mark) { app.edit_watermark(move mark, name) }
+        .Delete(name) => {
+            app.export.watermarks.retain { mark => mark.name != name }
+            app.store_watermarks()?
+        }
+        .Save => {
+            let WatermarkEditor { draft, old_name, .. } = std.mem.replace(mut app.export.editor, WatermarkEditor {})
+            draft.name = draft.name.trim()
+            let name = draft.name.clone()
+            let at = app.export.watermarks.len()
+            for i in 0..app.export.watermarks.len() { if app.export.watermarks[i].name == old_name { at = i } }
+            if at < app.export.watermarks.len() { app.export.watermarks[at] = move draft } else { app.export.watermarks.push(move draft) }
+            app.store_watermarks()?
+            return .Some(move name)
+        }
+        .Cancel => app.export.editor = WatermarkEditor {}
+        .Name(name) => app.export.editor.draft.name = move name
+        .CloseMenu => app.export.editor.menu = ""
+        .Text(event) => {
+            app.export.editor.text.update(move event, ui.key("root").child("watermark").child("center").child("panel").child("body").child("preview").child("text"), mut cmds)
+            app.export.editor.draft.text = app.export.editor.text.value.clone()
+        }
+        .Mark(event) => match move event {
+            .Change(mark) => { app.export.editor.draft = move mark; app.export.editor.menu = "" }
+            .Slide { number, event } => if app.export.editor.sliders.update(move event, mut cmds) is .Some(change) { app.export.editor.draft.set_number(number, change.value) }
+            .Menu(key) => app.export.editor.menu = if app.export.editor.menu == key { "" } else { move key }
+        }
+    }
+    .None
+}
+
+priv fn App.edit_watermark(mut app: App, move mark: Watermark, old_name: str) {
+    let text = bloodyui.TextAreaState.of(mark.text)
+    app.export.editor = WatermarkEditor { is_open: true, draft: move mark, old_name: old_name.clone(), text: move text }
+}
+
+priv fn App.store_watermarks(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(WATERMARKS, std.json.encode(app.export.watermarks))?
+}
+
+/// Why the watermark can't be saved, or empty.
+pub fn ExportState.watermark_obstacle(s: ExportState) -> str {
+    let name = s.editor.draft.name.trim()
+    if name != s.editor.old_name && s.watermarks.any({ mark => mark.name == name }) { "This name is taken" } else { "" }
+}
+
+/// Asks for the preview, on the active photo.
+pub fn App.prepare_watermark(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
+    if !app.export.editor.is_open { return }
+    let id = app.browse.active
+    let aspect = app.aspect_of(id)
+    let frame = Frame { width: PREVIEW_WIDTH, height: PREVIEW_HEIGHT }.fitting(aspect).moved_to_corner()
+    let page = Page { width: frame.width, height: frame.height, background: BLACK, items: [
+        .Photo(PagePhoto { photo: id, aspect, frame }), .Mark { mark: app.export.editor.draft.clone(), frame }
+    ] }
+    app.show_page(jobs, PageKey { view: .Watermark }, move page, app.scale)
+}
+
+/// `f` with its corner at the corner of the page.
+pub fn Frame.moved_to_corner(f: Frame) -> Frame { Frame { x: 0.0, y: 0.0, ..f } }
+
+priv fn watermark_msg(move msg: WatermarkMsg) -> Msg { .Export(.Watermark(move msg)) }
+
+pub fn watermark_dialog(app: App, editor: WatermarkEditor, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let draft = editor.draft
+    let obstacle = app.export.watermark_obstacle()
+    let title = if editor.old_name.is_empty() { "New watermark" } else { "Edit watermark" }
+    let form = MarkForm { menu: editor.menu.clone(), sliders: editor.sliders, families: app.pages.families }
+    large_dialog(mut v, t, "watermark", title, EDITOR_WIDTH, EDITOR_HEIGHT, watermark_msg(.Cancel), { mut v =>
+        let left = EDITOR_PREVIEW.frame(mut v, t)
+        v.col("preview", ui.Box { w: .Fixed { pt: PREVIEW_WIDTH + 48.0 }, ..left }) { mut v =>
+            v.col("photo", ui.Box { h: .Fixed { pt: PREVIEW_HEIGHT }, align: .Center, justify: .Center }) { mut v =>
+                page_image(mut v, "picture", app.pages.get(PageKey { view: .Watermark }), app.scale, "Preview")
+            }
+            if draft.kind == .Text {
+                let field = bloodyui.Field { label: "Text", placeholder: "© Your name" }
+                bloodyui.text_area(mut v, t, "text", field, editor.text, PREVIEW_WIDTH, bloodyui.TextAreaRows { min: 2, max: 4 }, { move event => watermark_msg(.Text(move event)) })
+            }
+        }
+        column_line(mut v, t, "between")
+        bloodyui.scroll_area(mut v, t, "form", EDITOR_FORM) { mut v =>
+            text_row(mut v, t, "name", "Name", draft.name, "") { move typed => watermark_msg(.Name(move typed)) }
+            if !obstacle.is_empty() { form_row(mut v, t, "obstacle", "") { mut v => form_error(mut v, t, "text", obstacle) } }
+            if !editor.menu.is_empty() { bloodyui.click_away(mut v, "away", watermark_msg(.CloseMenu)) }
+            draw_mark_form(mut v, t, draft, form, { move event => watermark_msg(.Mark(move event)) })
+        }
+    }, { mut v =>
+        let can_save = !draft.name.trim().is_empty() && obstacle.is_empty()
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, watermark_msg(.Cancel))
+        bloodyui.button(mut v, t, "save", "Save", bloodyui.ButtonOptions { is_disabled: !can_save }, watermark_msg(.Save))
+    })
+}
+
+/// A page that the worker drew, at its own size.
+pub fn page_image(mut v: ui.View<Msg>, key: str, preview: PagePreview, scale: f32, label: str) {
+    if preview.image.is_none() { return }
+    v.image(key, ui.Size { w: preview.width.to_f32() / scale, h: preview.height.to_f32() / scale }, preview.image)
+    v.describe_image(label)
+}
