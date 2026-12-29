@@ -40,8 +40,9 @@ priv struct PageCache {
 priv const MAX_KEPT_PIXELS: u64 = 100_000_000
 priv const SMALLEST_RENDER: u64 = 1024
 
-pub fn run_pages(jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_pages(jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let _ = jobs.done.try_send(.Families(lettering.families()))
+    let _ = jobs.done.try_send(.Printers(list_printers()))
     let cache = PageCache {}
     let waiting: Vec<PageJob> = []
     loop {
@@ -172,6 +173,7 @@ priv struct SentPage { page: Page, scale: f32, revisions: Vec<u64>, serial: u64,
 pub struct PagePreviews {
     /// The installed fonts, by name.
     pub families: Vec<str> = []
+    pub printers: Vec<str> = []
     sent: Map<PageKey, SentPage> = Map.new()
     serial: u64 = 0
     turn: u64 = 0

@@ -1,0 +1,21 @@
+/// Which photos of the filmstrip a print, slideshow, book or gallery is made of.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PhotoUse { All, Selected, Flagged }
+
+pub const PHOTO_USES: [PhotoUse; 3] = [.All, .Selected, .Flagged]
+
+pub fn PhotoUse.title(u: PhotoUse) -> str { match u { .All => "All photos", .Selected => "Selected", .Flagged => "Flagged" } }
+
+pub fn App.used_photos(app: App, uses: PhotoUse) -> Vec<u64> {
+    match uses {
+        .All => app.browse.photos.clone()
+        .Selected => app.browse.selection()
+        .Flagged => {
+            let flagged: Vec<u64> = []
+            for id in app.browse.photos { if app.catalog.photo(id) is .Some(photo) && photo.flag == .Pick { flagged.push(id) } }
+            flagged
+        }
+    }
+}

@@ -106,6 +106,14 @@ priv fn placed_along(start: f32, room: f32, size: f32, pan: f32) -> f32 {
     if size > room { middle - (size - room) * 0.5 * std.num.clamp(pan, -1.0, 1.0) } else { middle }
 }
 
+/// The pans after someone drags the photo by this many points.
+pub fn PagePhoto.dragged(p: PagePhoto, dx: f32, dy: f32) -> (f32, f32) {
+    let placed = p.placed()
+    (dragged_along(p.pan_x, dx, placed.width - p.frame.width), dragged_along(p.pan_y, dy, placed.height - p.frame.height))
+}
+
+priv fn dragged_along(pan: f32, by: f32, spare: f32) -> f32 { if spare <= 0.0 { pan } else { std.num.clamp(pan - by * 2.0 / spare, -1.0, 1.0) } }
+
 /// The part of the page that the photo covers.
 pub fn PagePhoto.visible(p: PagePhoto) -> Frame { p.placed().overlap(p.frame) }
 

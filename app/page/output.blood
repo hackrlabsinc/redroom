@@ -1,0 +1,160 @@
+/// Writes pages in the background: a PDF, a JPEG for each page, or paper.
+namespace redroom
+
+pub enum PageTarget {
+    /// The path of the file, without `.pdf`.
+    Pdf(str)
+    /// Files with this path, a number and `.jpg`.
+    Jpegs(str)
+    /// A printer of the system, and what else to tell it.
+    Printer { name: str, options: Vec<str>, copies: u64 }
+}
+
+pub struct PageOutput {
+    pub title: str
+    pub pages: Vec<Page>
+    pub sources: Map<u64, PhotoSource>
+    pub target: PageTarget
+    /// Pixels per inch.
+    pub resolution: f32 = 300.0
+    pub sharpening: engine.OutputSharpening = .None
+    pub sharpening_amount: engine.Amount = .Standard
+    /// From 1 to 100, for JPEGs.
+    pub quality: u32 = 92
+    /// Uses pictures of this many pixels at most, or 0 for as many as the page needs.
+    pub largest: u64 = 0
+    /// Opens the result when it is done.
+    pub opens: bool = false
+}
+
+pub fn run_page_output(o: PageOutput, jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let _ = jobs.done.try_send(.Task(.Started { title: o.title.clone() }))
+    let failures: Vec<ExportFailure> = []
+    let count = o.pages.len()
+    let written: u64 = 0
+    let first_path = ""
+    let book = PictureBook.new()
+    let base = match o.target {
+        .Pdf(path) => unused_base(path, ".pdf")
+        .Jpegs(path) => unused_base(path, numbered_page("", 0, count))
+        .Printer { .. } => ""
+    }
+    for i in 0..count {
+        if jobs.is_cancelled.load(.Acquire) { break }
+        let _ = jobs.done.try_send(.Task(.Progress { share: i.to_f32() / count.to_f32(), note: "Page ${i + 1} of $count" }))
+        let canvas = draw_full_page(o.pages[i], o, mut failures)
+        let (width, height) = (canvas.width, canvas.height)
+        let jpeg = encode_page(move canvas, o.quality, mut failures)
+        if jpeg.is_empty() { continue }
+        if o.target is .Jpegs(_) {
+            let path = numbered_page(base, i, count)
+            if first_path.is_empty() { first_path = path.clone() }
+            if write_output(path, jpeg, mut failures) { written += 1 }
+        } else {
+            book.add(o.pages[i].width, o.pages[i].height, jpeg, width, height)
+            written += 1
+        }
+    }
+    if !jobs.is_cancelled.load(.Acquire) && written > 0 {
+        match o.target {
+            .Pdf(_) => { first_path = "$base.pdf"; let _ = write_output(first_path, book.finish(), mut failures) }
+            .Printer { name, options, copies } => if !jobs.is_scripted { print_book(name, options, copies, book.finish(), mut failures) }
+            .Jpegs(_) => ()
+        }
+        if o.opens && !jobs.is_scripted && failures.is_empty() && !first_path.is_empty() {
+            let shown = if o.target is .Jpegs(_) { std.path.parent(first_path) ?? "/" } else { first_path }
+            start_program(opener(), [shown], mut failures)
+        }
+    }
+    let _ = jobs.done.try_send(.Task(.Export(.Done { count: written, failures: move failures })))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// `base`, or `base 2` and so on if there is a file with `ending` already.
+priv fn unused_base(base: str, ending: str) -> str needs { std.sys.Fs } {
+    let free = base.clone()
+    let number: u64 = 2
+    while std.sys.Fs.exists("$free$ending") ?? false {
+        free = "$base $number"
+        number += 1
+    }
+    free
+}
+
+/// Such as `/out/Trip-007.jpg`, with as many digits as the last page needs.
+fn numbered_page(base: str, index: u64, count: u64) -> str {
+    let digits = "$count".len()
+    let number = "${index + 1}"
+    while number.len() < digits { number = "0$number" }
+    "$base-$number.jpg"
+}
+
+/// Draws a page in full size, with each photo developed at the size that it has there.
+priv fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -> Canvas needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+    let scale = o.resolution / POINTS_PER_INCH
+    let pictures: Vec<image.Image> = []
+    for item in page.items {
+        pictures.push(match item {
+            .Photo(photo) => develop_for_page(photo, scale, o, mut failures)
+            .Mark { mark, .. } => mark.load_picture() ?? no_picture()
+            _ => no_picture()
+        })
+    }
+    page.draw(scale, pictures)
+}
+
+priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(source) = o.sources.get_view(photo.photo) else { return no_picture() }
+    let (width, height) = photo.pixel_size(scale)
+    try {
+        if o.largest > 0 && std.num.max(width, height) > o.largest {
+            let small = develop_thumb(source.path, source.settings, o.largest)?
+            return image.resample(small, width.to_u32(), height.to_u32(), .Hamming) ?? no_picture()
+        }
+        // Twice the size leaves enough for a crop.
+        let developer = engine.Developer.new(codec.open(source.path, std.num.max(width, height) * 2)?)
+        let options = engine.RenderOptions { width, height, sharpening: o.sharpening, sharpening_amount: o.sharpening_amount }
+        let engine.Rendered { pixels, .. } = developer.render(source.settings, options)
+        image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+    } catch { e => { failures.push(ExportFailure { path: source.path.clone(), why: describe(e) }); no_picture() } }
+}
+
+priv fn encode_page(move canvas: Canvas, quality: u32, mut failures: Vec<ExportFailure>) -> Vec<u8> {
+    let Canvas { width, height, pixels, .. } = move canvas
+    try { image.jpeg_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }, quality)? } catch {
+        _ => { failures.push(ExportFailure { path: "", why: "The page is too large" }); [] }
+    }
+}
+
+priv fn write_output(path: str, bytes: [u8], mut failures: Vec<ExportFailure>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch { std.sys.IoError { path, kind } => { failures.push(ExportFailure { path, why: kind.message() }); false } }
+}
+
+/// Hands a PDF to CUPS, which macOS and most Linux systems print with. It keeps its own copy.
+priv fn print_book(printer: str, options: [str], copies: u64, bytes: [u8], mut failures: Vec<ExportFailure>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let path = "/tmp/redroom-print-${std.sys.Clock.wall().ns}.pdf"
+    if !write_output(path, bytes, mut failures) { return }
+    let command = std.sys.command("lp")
+    for word in ["-d", printer.clone(), "-n", "$copies"] { std.sys.arg(mut command, word) }
+    for option in options { std.sys.arg(mut command, "-o"); std.sys.arg(mut command, option) }
+    std.sys.arg(mut command, path)
+    try { let _ = std.sys.Process.run(command)? } catch {
+        std.sys.IoError { kind, .. } => failures.push(ExportFailure { path: printer.clone(), why: kind.message() })
+        std.sys.Nonzero { .. } => failures.push(ExportFailure { path: printer.clone(), why: "The printer refused the job" })
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// The printers of the system, or none without CUPS.
+pub fn list_printers() -> Vec<str> needs { std.sys.Process } {
+    let command = std.sys.command("lpstat")
+    std.sys.arg(mut command, "-e")
+    try {
+        let output = std.sys.Process.run(command)?
+        [line.trim() for line in output.stdout.lines() if !line.trim().is_empty()]
+    } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => [] }
+}

@@ -264,7 +264,7 @@ priv fn draw_sizing(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
     number_row(mut v, t, e, "resolution", "Pixels per inch", .Resolution, number_options(72.0, 1200.0, 1.0, 0))
 }
 
-priv fn LengthUnit.per_inch(u: LengthUnit, resolution: f32) -> f32 { match u { .Pixels => resolution, .Inches => 1.0, .Centimeters => 2.54 } }
+fn LengthUnit.per_inch(u: LengthUnit, resolution: f32) -> f32 { match u { .Pixels => resolution, .Inches => 1.0, .Centimeters => 2.54 } }
 
 /// `s` with its lengths in another unit.
 pub fn ExportSettings.with_unit(s: ExportSettings, unit: LengthUnit) -> ExportSettings {
@@ -304,20 +304,12 @@ priv fn draw_metadata(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
 
 priv fn draw_watermark_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
     let s = e.settings
-    let names: Vec<str> = ["None"]
-    let selected: u64 = 0
-    for watermark in e.watermarks {
-        if watermark.name == s.watermark { selected = names.len() }
-        names.push(watermark.name.clone())
-    }
-    choice_row(mut v, t, "watermark", "Watermark", names, selected, e.menu, .Export(.Menu("watermark"))) { index =>
-        change(ExportSettings { watermark: if index == 0 { "" } else { names[index].clone() }, ..s.clone() })
-    }
+    watermark_choice(mut v, t, e.watermarks, s.watermark, e.menu, .Export(.Menu("watermark"))) { move name => change(ExportSettings { watermark: move name, ..s.clone() }) }
     form_row(mut v, t, "manage", "") { mut v =>
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
             let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
             bloodyui.button(mut v, t, "new", "New watermark", small, .Export(.Watermark(.New)))
-            if selected > 0 {
+            if e.watermark(s.watermark) is .Some(_) {
                 bloodyui.button(mut v, t, "edit", "Edit", small, .Export(.Watermark(.Edit(s.watermark.clone()))))
                 bloodyui.icon_button(mut v, t, "delete", "Delete watermark", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Export(.Watermark(.Delete(s.watermark.clone()))))
             }
