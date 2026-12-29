@@ -14,11 +14,14 @@ priv const LOWEST_INVERSE: f32 = 1048576.0
 /// The bits of `LOWEST`, without the 17 that `Table.at` interpolates with.
 priv const FIRST_BITS: u32 = 6848
 priv const ENTRIES: u64 = 1664
+/// A power of 2, so that `Table.at8` can limit an index with a mask.
+priv const ROOM: u64 = 2048
 priv const HIGHEST: f32 = 63.99
 
 pub fn Table.new(f: |f32| -> f32 from { f }) -> Table {
-    let values: Vec<f32> = Vec.with_capacity(ENTRIES + 1)
+    let values: Vec<f32> = Vec.with_capacity(ROOM)
     for i in 0..=ENTRIES { values.push(f(std.f32.from_bits((FIRST_BITS + i.to_u32()) << 17))) }
+    while values.len() < ROOM { values.push(values[ENTRIES]) }
     Table { values: move values, start: f(0.0) }
 }
 
@@ -43,6 +46,28 @@ pub fn Table.at(t: Table, x: f32) -> f32 {
     if x > 0.0 { t.start + (t.values[0] - t.start) * x * LOWEST_INVERSE } else { t.start }
 }
 
+@inline(always) @overflow(wrap)
+fn Table.at8(t: Table, x: simd<f32, 8>) -> simd<f32, 8> {
+    let bits = bits_of8(clamp8(x, LOWEST, HIGHEST))
+    let index = (bits >> std.simd.u32x8.splat(17)) - std.simd.u32x8.splat(FIRST_BITS)
+    let part = std.simd.u32x8.to_f32(bits & std.simd.u32x8.splat(0x1ffff)) * all8(0.00000762939453125)
+    let values = t.values.view_of()[0..ROOM]
+    let low = pick8(values, index)
+    let high = pick8(values, index + std.simd.u32x8.splat(1))
+    let near_zero = all8(t.start) + all8((t.values[0] - t.start) * LOWEST_INVERSE) * higher8(x, all8(0.0))
+    std.simd.f32x8.select(x > all8(LOWEST), mix8(low, high, part), near_zero)
+}
+
+/// The numbers at `index`, whose lanes count up to `ROOM`.
+@inline(always)
+priv fn pick8(values: [f32], index: simd<u32, 8>) -> simd<f32, 8> {
+    let i = std.simd.u32x8.to_array(index & std.simd.u32x8.splat(2047))
+    std.simd.f32x8.from_array([
+        values[i[0].to_u64()], values[i[1].to_u64()], values[i[2].to_u64()], values[i[3].to_u64()],
+        values[i[4].to_u64()], values[i[5].to_u64()], values[i[6].to_u64()], values[i[7].to_u64()],
+    ])
+}
+
 /// Within 0.0001 of the logarithm. `x` must be above 0.
 @inline(always)
 pub fn fast_log2(x: f32) -> f32 {
@@ -50,13 +75,4 @@ pub fn fast_log2(x: f32) -> f32 {
     let exponent = (bits >> 23).to_f32() - 127.0
     let m = std.f32.from_bits((bits & 0x7fffff) | 0x3f800000) - 1.0
     exponent + m * (1.4417403 + m * (-0.7077702 + m * (0.4123442 + m * (-0.1903190 + m * 0.0440047))))
-}
-
-/// Within 0.001% of the power of 2, for `x` from -100 to 100.
-@inline(always)
-pub fn fast_exp2(x: f32) -> f32 {
-    let whole = std.f32.floor(x)
-    let t = x - whole
-    let scale = std.f32.from_bits(((whole + 127.0).to_u32()) << 23)
-    scale * (1.0 + t * (0.6931536 + t * (0.2401442 + t * (0.0558586 + t * (0.0089484 + t * 0.0018952)))))
 }

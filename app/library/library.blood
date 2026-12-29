@@ -63,6 +63,7 @@ pub struct LibraryState {
     pub facet_values: Vec<Vec<(str, u64)>> = []
     pub dialog: LibraryDialog = .None
     pub form: LibraryForm = LibraryForm {}
+    pub picker: FolderPicker = FolderPicker {}
     pub popup: bloodyui.MenuState = bloodyui.MenuState {}
     pub popup_kind: LibraryPopup = .Sort
     /// Where the trees are in the window, for keyboard focus. Drawing them writes it.
@@ -74,7 +75,7 @@ pub struct LibraryState {
     has_loaded: bool = false
 }
 
-priv fn new_tree_id() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.key("tree")) }
+fn new_tree_id() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.key("tree")) }
 
 pub enum LibraryMsg {
     SetView(LibraryView)
@@ -111,6 +112,7 @@ pub enum LibraryMsg {
     Loupe(LoupeMsg)
     Quick(QuickMsg)
     Dialog(DialogMsg)
+    Picker(PickerMsg)
     KeywordList(KeywordListMsg)
     Sources(SourceMsg)
     SlideCell(bloodyui.SliderRowEvent)
@@ -172,6 +174,7 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
         .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
         .Dialog(msg) => app.update_dialog(move msg, mut cmds, jobs)?
+        .Picker(msg) => app.update_picker(move msg, mut cmds, jobs)?
         .Quick(msg) => app.update_quick(msg)?
         .KeywordList(msg) => app.update_keyword_list(move msg, mut cmds)?
         .Loupe(msg) => app.update_loupe(msg)?

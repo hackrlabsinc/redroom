@@ -71,7 +71,7 @@ pub fn run_page_output(o: PageOutput, jobs: Jobs) needs { codec.Native, letterin
 }
 
 /// `base`, or `base 2` and so on if there is a file with `ending` already.
-priv fn unused_base(base: str, ending: str) -> str needs { std.sys.Fs } {
+fn unused_base(base: str, ending: str) -> str needs { std.sys.Fs } {
     let free = base.clone()
     let number: u64 = 2
     while std.sys.Fs.exists("$free$ending") ?? false {
@@ -90,7 +90,7 @@ fn numbered_page(base: str, index: u64, count: u64) -> str {
 }
 
 /// Draws a page in full size, with each photo developed at the size that it has there.
-priv fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -> Canvas needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -> Canvas needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
     let scale = o.resolution / POINTS_PER_INCH
     let pictures: Vec<image.Image> = []
     for item in page.items {

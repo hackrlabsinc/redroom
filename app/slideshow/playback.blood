@@ -1,0 +1,148 @@
+/// Which slide shows when, without anything of the window.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum Slide { Intro, Photo(u64), Ending }
+
+/// The slides of a show in order. `photos` are ids.
+pub fn SlideshowSettings.slides(s: SlideshowSettings, photos: [u64]) -> Vec<Slide> {
+    let slides: Vec<Slide> = []
+    if photos.is_empty() { return slides }
+    if s.intro.is_on { slides.push(.Intro) }
+    for photo in photos { slides.push(.Photo(photo)) }
+    if s.ending.is_on { slides.push(.Ending) }
+    slides
+}
+
+/// `photos` in an order that depends on `seed`. `first` stays first if it is one of them.
+pub fn shuffled_photos(photos: [u64], first: u64, seed: u64) -> Vec<u64> {
+    let order = photos.to_vec()
+    let random = std.rand.seeded(seed)
+    random.shuffle(mut order)
+    for i in 0..order.len() {
+        if order[i] != first { continue }
+        order[i] = order[0]
+        order[0] = first
+        break
+    }
+    order
+}
+
+/// Seconds that a show of `count` slides takes. The first one doesn't fade in.
+pub fn SlideshowSettings.duration(s: SlideshowSettings, count: u64) -> f32 { std.num.max((s.hold + s.fade) * count.to_f32() - s.fade, 0.0) }
+
+/// Such as `2:05`.
+pub fn clock_text(seconds: f32) -> str {
+    let whole = std.f32.round(std.num.max(seconds, 0.0)).to_u64()
+    let rest = whole % 60
+    if rest < 10 { "${whole / 60}:0$rest" } else { "${whole / 60}:$rest" }
+}
+
+/// Longer pauses between frames than this, such as while the window is hidden, don't count.
+priv const LONGEST_STEP: f32 = 0.1
+
+/// A running show.
+pub struct Playback {
+    /// Grows while the show repeats.
+    pub slides: Vec<Slide> = []
+    /// How many of them are one round, or 0 for all.
+    pub cycle: u64 = 0
+    pub at: u64 = 0
+    /// Seconds since the slide began to fade in.
+    pub elapsed: f32 = 0.0
+    /// The slide that `at` fades in over, and how long that one had been there by now.
+    pub previous: Option<u64> = .None
+    pub previous_elapsed: f32 = 0.0
+    /// The slide to go to as soon as its picture is there.
+    pub pending: Option<u64> = .None
+    pub is_paused: bool = false
+    /// Whether the first slide has started.
+    pub has_begun: bool = false
+    pub is_over: bool = false
+    last_ns: u64 = 0
+}
+
+/// How many slides there are before the show repeats.
+pub fn Playback.cycle_length(p: Playback) -> u64 { if p.cycle > 0 { std.num.min(p.cycle, p.slides.len()) } else { p.slides.len() } }
+
+/// Moves the show on to `now_ns`. It waits where it is while the next slide isn't ready.
+pub fn Playback.advance(mut p: Playback, now_ns: u64, s: SlideshowSettings, is_ready: (u64) -> bool) {
+    let passed = if p.last_ns == 0 || now_ns < p.last_ns { 0.0 } else { (now_ns - p.last_ns).to_f32() / 1_000_000_000.0 }
+    p.last_ns = now_ns
+    if !p.has_begun {
+        if !is_ready(p.at) { return }
+        p.has_begun = true
+        // Nothing is there to fade in from.
+        p.elapsed = s.fade
+        return
+    }
+    if p.pending is .Some(to) && is_ready(to) { p.show(to, s); return }
+    if p.is_paused { return }
+    let step = std.num.min(passed, LONGEST_STEP)
+    p.elapsed += step
+    p.previous_elapsed += step
+    if p.elapsed >= s.fade { p.previous = .None }
+    if s.is_manual || p.elapsed < s.fade + s.hold { return }
+    if p.at + 1 >= p.slides.len() { p.is_over = true } else if is_ready(p.at + 1) { p.show(p.at + 1, s) }
+}
+
+priv fn Playback.show(mut p: Playback, to: u64, s: SlideshowSettings) {
+    p.previous = if s.fade > 0.0 && !p.is_paused { .Some(p.at) } else { .None }
+    p.previous_elapsed = p.elapsed
+    p.at = to
+    // A paused show has no crossfade, since time stands still.
+    p.elapsed = if p.is_paused { s.fade } else { 0.0 }
+    p.pending = .None
+}
+
+/// Goes this many slides on, or ends the show after the last one.
+pub fn Playback.step(mut p: Playback, by: i64) {
+    let from = (p.pending ?? p.at).to_i64()
+    let to = std.num.max(from + by, 0).to_u64()
+    if to >= p.slides.len() { p.is_over = true } else if to != p.at { p.pending = .Some(to) } else { p.pending = .None }
+}
+
+/// How much of the slide covers the one before it, from 0 to 1.
+pub fn Playback.opacity(p: Playback, s: SlideshowSettings) -> f32 { fade_share(p.elapsed, s.fade) }
+
+pub fn fade_share(elapsed: f32, fade: f32) -> f32 { if fade <= 0.0 { 1.0 } else { smooth(elapsed / fade) } }
+
+/// How far along its way a moving slide is, from 0 to 1. It moves while it fades in and out, too.
+pub fn SlideshowSettings.progress(s: SlideshowSettings, elapsed: f32) -> f32 {
+    std.num.clamp(elapsed / std.num.max(s.hold + s.fade * 2.0, 0.001), 0.0, 1.0)
+}
+
+/// A photo that moves behind an opening in its slide.
+@derive(Copy, Eq, Show)
+pub struct SlideMotion {
+    pub opening: Frame
+    /// Where all of the photo is before it moves, which covers the opening.
+    pub photo: Frame
+    /// How much larger it gets, such as 0.2.
+    pub growth: f32
+    /// Picks the direction.
+    pub turn: u64
+}
+
+/// The largest growth, for an amount of 100.
+priv const MOST_GROWTH: f32 = 0.4
+
+pub fn motion_growth(amount: f32) -> f32 { 0.04 + (MOST_GROWTH - 0.04) * amount * 0.01 }
+
+/// Where all of the photo is at `progress`. It always covers the opening.
+pub fn SlideMotion.placed(m: SlideMotion, progress: f32) -> Frame {
+    // Every other photo gets smaller instead, on the way back.
+    let along = if m.turn % 2 == 0 { progress } else { 1.0 - progress }
+    let zoom = 1.0 + m.growth * along
+    let (width, height) = (m.photo.width * zoom, m.photo.height * zoom)
+    let direction_x: f32 = if m.turn / 2 % 2 == 0 { 1.0 } else { -1.0 }
+    let direction_y: f32 = if (m.turn / 2 + m.turn / 4) % 2 == 0 { 1.0 } else { -1.0 }
+    // From one side of the middle to the other, without coming close to the edges.
+    let way = (along - 0.5) * 1.2
+    let spare_x = std.num.max(width - m.opening.width, 0.0) * 0.5
+    let spare_y = std.num.max(height - m.opening.height, 0.0) * 0.5
+    Frame {
+        x: m.opening.x - spare_x - spare_x * way * direction_x, y: m.opening.y - spare_y - spare_y * way * direction_y
+        width, height
+    }
+}

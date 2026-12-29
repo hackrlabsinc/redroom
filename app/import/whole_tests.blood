@@ -15,7 +15,7 @@ test "an import copies photos and shows them" {
         jobs.scan_serial.store(1, .Release)
         app.import.serial = 1
         run_scan(ScanJob { serial: 1, folders: [source.clone()] }, jobs)
-        while jobs.done.try_recv() is .Ok(done) { if done is .Side(side) { app.receive_side(side.clone()) } }
+        while jobs.done.try_recv() is .Ok(done) { if done is .Side(side) { app.receive_side(side.clone(), jobs) } }
         // The raw file and its JPEG are one photo.
         assert app.import.files.len() == 3
         let job = ImportJob { source, files: app.import.chosen(), options: app.import.options.clone() }

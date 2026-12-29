@@ -32,7 +32,7 @@ pub fn Keys.text(k: Keys) -> str {
     if k.mods.shift { text.push(if on_mac { "⇧" } else { "Shift+" }) }
     let name: str = match k.key {
         .Char { ch } => if ch == 32 { "Space" } else { std.text.upper(std.text.from_scalar(ch)) }
-        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", _ => ""
+        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", .F { n } => "F$n", _ => ""
     }
     "$text$name"
 }
@@ -49,6 +49,7 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
     menus.push(ActionMenu { title: "Library", actions: move actions })
     if app.module == .Map { menus.push(ActionMenu { title: "Map", actions: map_actions(app) }) }
+    if app.module == .Slideshow { menus.push(ActionMenu { title: "Slideshow", actions: slideshow_actions(app) }) }
     menus
 }
 
@@ -154,9 +155,11 @@ pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
         }
     }
     let steps_candidate = app.module == .Library && app.library.view == .Compare
+    // A photo in full in the preview of a gallery has the arrow keys for itself.
+    let steps_gallery = app.module == .Web && app.web.shown.is_some()
     if app.module == .Library { library_keys(app, mut v) }
-    if !steps_candidate { v.key(.Left, PLAIN, .Step { offset: -1, extends: false }) }
-    if !steps_candidate { v.key(.Right, PLAIN, .Step { offset: 1, extends: false }) }
+    if !steps_candidate && !steps_gallery { v.key(.Left, PLAIN, .Step { offset: -1, extends: false }) }
+    if !steps_candidate && !steps_gallery { v.key(.Right, PLAIN, .Step { offset: 1, extends: false }) }
     v.key(.Left, SHIFT, .Step { offset: -1, extends: true })
     v.key(.Right, SHIFT, .Step { offset: 1, extends: true })
     v.key(.Char { ch: '.' }, CTRL, .CancelTask)

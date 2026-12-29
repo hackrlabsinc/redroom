@@ -1,0 +1,111 @@
+/// The style sheet of a web gallery. Its sizes are the ones that `layout.blood` uses for the preview.
+namespace redroom
+
+/// A length for CSS.
+priv fn px(value: f32) -> str {
+    let text = std.text.fmt_f32_fixed(value, 2)
+    while text.ends_with("0") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    if text == "0" { "0px" } else { "${text}px" }
+}
+
+priv fn GalleryPalette.variables(p: GalleryPalette) -> str {
+    "--background:${p.background.to_hex()};--text:${p.text.to_hex()};--detail:${p.detail.to_hex()};--cells:${p.cells.to_hex()};--borders:${p.borders.to_hex()};--numbers:${p.numbers.to_hex()}"
+}
+
+pub fn GallerySite.style_sheet(site: GallerySite) -> str {
+    let s = site.settings
+    let out = match s.theme {
+        .Light => ":root{color-scheme:light;${s.light.variables()}}\n"
+        .Dark => ":root{color-scheme:dark;${s.dark.variables()}}\n"
+        .Auto => ":root{color-scheme:light dark;${s.light.variables()}}\n@media (prefers-color-scheme:dark){:root{${s.dark.variables()}}}\n"
+    }
+    let shadow = if s.has_shadow { "0 2px 8px rgb(0 0 0/.35)" } else { "none" }
+    out.push(":root{--gap:${px(s.gap)};--border:${px(s.border)};--shadow:$shadow}\n")
+    out.push(BASE_CSS)
+    out.push(match s.style {
+        .Grid | .Square => {
+            let gaps = px((s.columns - 1).to_f32() * s.gap)
+            let shape = if s.style == .Square { "1" } else { std.text.fmt_f32_fixed(s.shape.aspect(), 4) }
+            ".gallery{display:grid;gap:var(--gap);grid-template-columns:repeat(auto-fill,minmax(max(min(${px(s.thumb_size)},100%),calc((100% - $gaps)/${s.columns} - .1px)),1fr))}\n.gallery a{aspect-ratio:$shape}\n${if s.covers() { COVER_CSS } else { CONTAIN_CSS }}"
+        }
+        .Track => ".gallery{display:flex;flex-wrap:wrap;gap:var(--gap)}\n.gallery::after{content:\"\";flex:1000000 0 0}\n.gallery li{box-sizing:content-box;min-width:0;max-width:calc(100% - 2*var(--border));flex:calc(var(--shape)*100) 1 calc(var(--shape)*${px(s.row_height * TRACK_START)});border:var(--border) solid var(--borders);box-shadow:var(--shadow)}\n.gallery img{width:100%;height:auto}\n.gallery .number{top:calc(-1*var(--border));left:calc(-1*var(--border))}\n"
+        .Classic => {
+            let cell = s.thumb_size + 2.0 * CLASSIC_INSET
+            let widest = s.columns.to_f32() * (cell + 1.0) + 1.0
+            ".gallery{display:grid;gap:1px;padding:1px;margin:0 auto;max-width:${px(widest)};justify-content:center;grid-template-columns:repeat(auto-fill,min(${px(cell)},100%))}\n${CLASSIC_CSS}"
+        }
+    })
+    out
+}
+
+priv const BASE_CSS: str = r#"*,::before,::after{box-sizing:border-box}
+body{margin:0;padding:48px clamp(16px,4vw,48px);background:var(--background);color:var(--text);font:16px/24px system-ui,sans-serif;-webkit-text-size-adjust:100%;overflow-wrap:break-word}
+header,main,footer{max-width:1600px;margin:0 auto}
+header{margin-bottom:32px}
+h1,p,ul,figure{margin:0;padding:0}
+h1{font-size:32px;line-height:40px;font-weight:700}
+img{display:block}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--text);outline-offset:2px}
+.logo{width:auto;height:auto;max-width:100%;max-height:48px;margin-bottom:24px}
+.site{margin-bottom:4px;font-size:14px;line-height:20px;color:var(--detail)}
+.about{max-width:640px;margin-top:12px;color:var(--detail);white-space:pre-line}
+.gallery{list-style:none}
+.gallery a{display:block;position:relative}
+.gallery img{background:var(--cells)}
+.number{position:absolute;z-index:1;top:0;left:0;padding:0 6px;font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;background:var(--cells);color:var(--numbers)}
+nav{display:grid;grid-template-columns:repeat(3,1fr);font-size:14px;line-height:20px}
+main>.gallery+nav{margin-top:32px}
+nav span{padding:12px 0;text-align:center;color:var(--detail)}
+nav a{padding:12px 0;text-underline-offset:3px;text-decoration:none}
+nav a:last-child{text-align:right}
+nav a:hover,footer a:hover,.home:hover{text-decoration:underline}
+footer{margin-top:48px;font-size:14px;line-height:20px;color:var(--detail)}
+footer a{text-underline-offset:3px}
+h1.title,.title{font-size:16px;line-height:24px;font-weight:700}
+.caption{font-size:14px;line-height:20px;color:var(--detail);white-space:pre-line}
+figcaption{max-width:640px;margin:0 auto;text-align:center}
+.hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+dialog{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:var(--background);color:var(--text);overflow:hidden}
+dialog[open]{display:grid;grid-template-rows:56px minmax(0,1fr) auto}
+dialog button{width:44px;height:44px;padding:0;border:0;border-radius:22px;background:none;color:inherit;cursor:pointer}
+dialog button:hover{background:var(--cells)}
+dialog button[aria-disabled=true]{visibility:hidden}
+dialog svg{display:block;margin:auto;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.bar{display:flex;align-items:center;justify-content:space-between;padding:0 calc(clamp(16px,4vw,48px) - 12px) 0 clamp(16px,4vw,48px);font-size:14px;line-height:20px;color:var(--detail)}
+.bar button{color:var(--text)}
+.stage{position:relative;touch-action:pan-y pinch-zoom}
+.stage img{position:absolute;inset:0 72px;margin:auto;width:auto;height:auto;max-width:calc(100% - 144px);max-height:100%;border:var(--border) solid var(--borders);box-shadow:var(--shadow)}
+.stage button{position:absolute;top:calc(50% - 22px);left:14px}
+.stage .next{left:auto;right:14px}
+.words{max-height:40vh;padding:16px clamp(16px,4vw,48px);overflow-y:auto;text-align:center}
+.words p{max-width:640px;margin:0 auto}
+.words:not(:has(:not(:empty))){padding:0 0 24px}
+@media (max-width:599.98px){
+body{padding-top:24px}
+h1{font-size:24px;line-height:32px}
+.stage img{inset:0 16px 52px;max-width:calc(100% - 32px);max-height:calc(100% - 52px)}
+.stage button{top:auto;bottom:0}
+}
+"#
+
+/// Photos that fill their cells.
+priv const COVER_CSS: str = r#".gallery img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border:var(--border) solid var(--borders);box-shadow:var(--shadow)}
+"#
+
+/// Whole photos in the middle of square cells.
+priv const CONTAIN_CSS: str = r#".gallery a{display:grid;place-items:center;padding:7%;background:var(--cells)}
+.gallery img{width:calc(100%*min(1,var(--shape)));height:auto;border:var(--border) solid var(--borders);box-shadow:var(--shadow)}
+"#
+
+priv const CLASSIC_CSS: str = r#".gallery a{display:block;padding:16px;background:var(--cells);box-shadow:0 0 0 1px var(--borders);text-decoration:none}
+.gallery .number{position:static;display:block;height:28px;margin:-8px 0 8px;padding:0}
+.frame{display:grid;place-items:center;aspect-ratio:1}
+.gallery img{width:calc(100%*min(1,var(--shape)));height:auto;border:var(--border) solid var(--borders);box-shadow:var(--shadow)}
+.small{margin-bottom:12px;margin-top:-24px;font-size:14px;line-height:20px}
+.home{text-underline-offset:3px;text-decoration:none}
+.photo{margin-top:8px}
+.photo img{margin:0 auto 16px;width:auto;height:auto;max-width:100%;max-height:80vh;border:var(--border) solid var(--borders);box-shadow:var(--shadow)}
+@media (max-width:599.98px){.small{margin-top:0}}
+"#

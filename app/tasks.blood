@@ -1,4 +1,4 @@
-/// Long work with progress, one at a time: importing, exporting, merging and enhancing.
+/// Long work with progress, one at a time: importing, exporting, merging, enhancing, videos and web galleries.
 namespace redroom
 
 pub enum TaskJob {
@@ -7,6 +7,8 @@ pub enum TaskJob {
     Merge(MergeJob)
     Enhance(EnhanceJob)
     Pages(PageOutput)
+    Video(VideoJob)
+    Web(WebJob)
 }
 
 pub enum TaskEvent {
@@ -30,8 +32,10 @@ pub fn run_tasks(jobs: Jobs) needs {
             .Import(import) => run_import(import, jobs)
             .Export(export) => run_export(export, jobs)
             .Pages(output) => run_page_output(output, jobs)
+            .Video(video) => run_video(video, jobs)
             .Merge(merge) => run_merge(merge, jobs)
             .Enhance(enhance) => run_enhance(enhance, jobs)
+            .Web(web) => run_web(web, jobs)
         }
     }
 }

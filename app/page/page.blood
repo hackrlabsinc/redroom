@@ -50,8 +50,9 @@ pub enum PageItem {
     Fill(PageFill)
     Photo(PagePhoto)
     Text(PageText)
-    /// A watermark or an identity plate, placed in `frame` as on a photo.
-    Mark { mark: Watermark, frame: Frame }
+    /// A watermark or an identity plate, placed in `frame` as on a photo. Only the part inside
+    /// `clip` shows.
+    Mark { mark: Watermark, frame: Frame, clip: Option<Frame> = .None }
 }
 
 /// One color, or two that blend into each other.
@@ -88,6 +89,8 @@ pub struct PagePhoto {
     pub stroke_ink: Ink = BLACK
     /// `offset` and `radius` are in points.
     pub shadow: Shadow = Shadow {}
+    /// Leaves a clear opening instead of the photo, for one that moves behind the page.
+    pub is_opening: bool = false
 }
 
 /// Where the whole photo goes, which may be larger than its frame.
@@ -149,7 +152,7 @@ pub struct PhotoSource {
 pub fn Page.photos(page: Page) -> Vec<u64> {
     let seen: Set<u64> = Set.new()
     let photos: Vec<u64> = []
-    for item in page.items { if item is .Photo(p) && seen.insert(p.photo) { photos.push(p.photo) } }
+    for item in page.items { if item is .Photo(p) && !p.is_opening && seen.insert(p.photo) { photos.push(p.photo) } }
     photos
 }
 

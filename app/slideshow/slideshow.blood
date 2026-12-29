@@ -1,24 +1,533 @@
 /// Photos one after another.
 namespace redroom
 
-pub struct SlideshowState {}
+pub struct SlideshowState {
+    pub settings: SlideshowSettings = SlideshowSettings {}
+    pub view: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub menu: str = ""
+    pub folded: Set<str> = Set.new()
+    pub templates: Vec<Saved<SlideshowSettings>> = []
+    pub template_list: SavedList = SavedList {}
+    pub shows: Vec<Saved<SlideshowSettings>> = []
+    pub show_list: SavedList = SavedList {}
+    /// The text overlay that the panel shows.
+    pub picked_text: Option<u64> = .None
+    /// The slides, and where the show is. While nothing plays, `show.at` is the slide in the preview.
+    pub show: Playback = Playback {}
+    pub is_playing: bool = false
+    /// Whether the show covers the window instead of only the center.
+    pub is_full: bool = false
+    /// What was on the screen last while the pictures of the next slide aren't there.
+    pub still: Option<ShownSlide> = .None
+    /// The shape of the slides, width by height.
+    pub aspect: f32 = 1.5
+    /// The margin under the pointer.
+    pub edge: Option<SlideEdge> = .None
+    /// The path of `ffmpeg`, or empty.
+    pub ffmpeg: str = ""
+    grip: Option<SlideGrip> = .None
+    /// Counts shows, so that the pictures of one never stand in for those of another.
+    run: u64 = 0
+    /// How the photos of the slides that are up next move, by `slide_key`.
+    motions: Map<u64, SlideMotion> = Map.new()
+    /// `Browse.active` when the slide last followed it.
+    active: u64 = 0
+    starts_from_still: bool = false
+    /// The height of the window in pixels, now and before it went to full screen.
+    window_height: u64 = 0
+    height_before: u64 = 0
+    is_loaded: bool = false
+}
 
-pub enum SlideshowMsg { Nothing }
+/// A slide on the screen. A moving one has two layers.
+@derive(Copy)
+pub struct ShownSlide { pub key: u64, pub slide: Slide, pub is_moving: bool = false, pub elapsed: f32 = 0.0 }
+
+/// What the pointer moves on the slide.
+@derive(Copy)
+priv enum SlideGrip {
+    Margin(SlideEdge)
+    /// A text, or the rating for none, and how far the pointer is from its corner.
+    Text { index: Option<u64>, dx: f32, dy: f32 }
+}
+
+pub enum SlideshowMsg {
+    Change(SlideshowSettings)
+    Slide { number: SlideNumber, event: bloodyui.SliderRowEvent }
+    Identity(MarkEvent)
+    Menu(str)
+    Fold(str)
+    Template(SavedMsg)
+    SavedShow(SavedMsg)
+    View(bloodyui.ViewerEvent)
+    PickText(u64)
+    AddText
+    DeleteText(u64)
+    /// Puts the active photo behind the others.
+    UseBackdrop
+    /// Goes this many slides on.
+    Step(i64)
+    Play { is_full: bool }
+    Pause
+    Stop
+    /// The next frame of the show with this number.
+    Tick(u64)
+    Export
+}
+
+priv const SLIDESHOW_SETTINGS: str = "slideshow.settings"
+priv const SLIDESHOW_TEMPLATES: str = "slideshow.templates"
+priv const SLIDESHOW_SAVED: str = "slideshow.saved"
 
 pub fn App.update_slideshow(mut app: App, move msg: SlideshowMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .Change(settings) => {
+            app.slideshow.settings = move settings
+            app.slideshow.menu = ""
+            app.save_slideshow()?
+        }
+        .Slide { number, event } => if app.slideshow.sliders.update(move event, mut cmds) is .Some(change) {
+            app.slideshow.settings.set_number(number, change.value)
+            if change.is_final { app.save_slideshow()? }
+        }
+        .Identity(event) => match move event {
+            .Change(mark) => { app.slideshow.settings.identity = move mark; app.slideshow.menu = ""; app.save_slideshow()? }
+            .Slide { number, event } => if app.slideshow.sliders.update(move event, mut cmds) is .Some(change) {
+                app.slideshow.settings.identity.set_number(number, change.value)
+                if change.is_final { app.save_slideshow()? }
+            }
+            .Menu(key) => app.slideshow.menu = if app.slideshow.menu == key { "" } else { move key }
+        }
+        .Menu(key) => app.slideshow.menu = if app.slideshow.menu == key { "" } else { move key }
+        .Fold(key) => toggle_in(mut app.slideshow.folded, key)
+        .Template(msg) => app.update_slideshow_template(move msg)?
+        .SavedShow(msg) => app.update_saved_slideshow(move msg)?
+        .View(event) => {
+            app.slideshow.view.update(event, app.slide_view_options())
+            if event is .Pointer(pointer) { app.point_at_slide(pointer)? }
+        }
+        .PickText(index) => app.slideshow.picked_text = if app.slideshow.picked_text == .Some(index) { .None } else { .Some(index) }
+        .AddText => {
+            app.slideshow.settings.texts.push(SlideText {})
+            app.slideshow.settings.has_texts = true
+            app.slideshow.picked_text = .Some(app.slideshow.settings.texts.len() - 1)
+            app.save_slideshow()?
+        }
+        .DeleteText(index) => if index < app.slideshow.settings.texts.len() {
+            let _ = try app.slideshow.settings.texts.remove(index)
+            app.slideshow.picked_text = .None
+            app.save_slideshow()?
+        }
+        .UseBackdrop => {
+            app.slideshow.settings.backdrop = app.browse.active
+            app.slideshow.settings.has_backdrop = true
+            app.save_slideshow()?
+        }
+        .Step(by) => app.step_slideshow(by, mut cmds)
+        .Play { is_full } => app.play_slideshow(is_full, mut cmds)
+        .Pause => app.slideshow.show.is_paused = !app.slideshow.show.is_paused
+        .Stop => app.stop_slideshow(mut cmds)
+        .Tick(run) => if app.slideshow.is_playing && run == app.slideshow.run { app.tick_slideshow(mut cmds) }
+        .Export => app.export_slideshow(jobs, mut cmds)?
+    }
+}
+
+priv fn App.save_slideshow(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(SLIDESHOW_SETTINGS, std.json.encode(app.slideshow.settings))?
+}
+
+priv fn App.update_slideshow_template(mut app: App, move msg: SavedMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match update_saved(mut app.slideshow.template_list, mut app.slideshow.templates, move msg, app.slideshow.settings, []) {
+        .None => ()
+        .Load => {
+            let picked = app.slideshow.template_list.picked.clone()
+            for saved in slideshow_templates() { if saved.name == picked { app.use_slideshow(saved.settings) } }
+            for saved in app.slideshow.templates { if saved.name == picked { app.use_slideshow(saved.settings) } }
+            app.save_slideshow()?
+        }
+        .Store => app.catalog.set_preference(SLIDESHOW_TEMPLATES, std.json.encode(app.slideshow.templates))?
+    }
+}
+
+priv fn App.update_saved_slideshow(mut app: App, move msg: SavedMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let photos = app.used_photos(app.slideshow.settings.uses)
+    match update_saved(mut app.slideshow.show_list, mut app.slideshow.shows, move msg, app.slideshow.settings, photos) {
+        .None => ()
+        .Load => {
+            let picked = app.slideshow.show_list.picked.clone()
+            for saved in app.slideshow.shows {
+                if saved.name != picked { continue }
+                app.use_slideshow(saved.settings)
+                app.slideshow.settings.uses = .Selected
+                app.browse.show_only(saved.photos)
+            }
+            app.save_slideshow()?
+        }
+        .Store => app.catalog.set_preference(SLIDESHOW_SAVED, std.json.encode(app.slideshow.shows))?
+    }
+}
+
+priv fn App.use_slideshow(mut app: App, settings: SlideshowSettings) {
+    // A template changes neither the photos nor where an export goes.
+    let now = app.slideshow.settings
+    app.slideshow.settings = SlideshowSettings {
+        uses: now.uses, format: now.format, export_height: now.export_height, quality: now.quality, folder: now.folder.clone(), ..settings.clone()
+    }
+    app.slideshow.picked_text = .None
+    app.slideshow.menu = ""
+}
+
+/// The number that the pictures of a slide go by.
+priv fn SlideshowState.slide_key(s: SlideshowState, index: u64) -> u64 { s.run * 1_000_000 + index }
+
+pub fn slide_page_key(key: u64, layer: SlideLayer) -> PageKey {
+    PageKey { view: .Slide, index: key * 3 + match layer { .Flat => 0, .Mount => 1, .Moving => 2 } }
+}
+
+/// Whether the photo of `slide` moves in the running show.
+priv fn SlideshowState.moves(s: SlideshowState, slide: Slide) -> bool { s.is_playing && s.settings.has_motion && slide is .Photo(_) }
+
+/// Whether all pictures of a slide are there, in full quality.
+priv fn App.is_slide_ready(app: App, index: u64) -> bool {
+    app.slideshow.is_ready(app.pages, index)
+}
+
+priv fn SlideshowState.is_ready(s: SlideshowState, pages: PagePreviews, index: u64) -> bool {
+    if index >= s.show.slides.len() { return false }
+    let key = s.slide_key(index)
+    if s.moves(s.show.slides[index]) { pages.is_sharp(slide_page_key(key, .Mount)) && pages.is_sharp(slide_page_key(key, .Moving)) } else { pages.is_sharp(slide_page_key(key, .Flat)) }
+}
+
+fn SlideshowState.shown(s: SlideshowState, index: u64, elapsed: f32) -> ShownSlide {
+    ShownSlide { key: s.slide_key(index), slide: s.show.slides[index], is_moving: s.moves(s.show.slides[index]), elapsed }
+}
+
+fn SlideshowState.motion_of(s: SlideshowState, shown: ShownSlide) -> Option<SlideMotion> { s.motions.get_cloned(shown.key) }
+
+/// Starts from the slide in the preview. Full screen starts with the intro if that slide is the first photo.
+priv fn App.play_slideshow(mut app: App, is_full: bool, mut cmds: ui.Cmds<Msg>) {
+    if app.slideshow.is_playing || app.slideshow.show.slides.is_empty() { return }
+    let s = app.slideshow.settings
+    let photos = app.used_photos(s.uses)
+    let slide = app.slideshow.show.slides[app.slideshow.show.at]
+    let first = if slide is .Photo(id) { id } else { 0 }
+    let slides = s.slides(if s.is_random { shuffled_photos(photos, first, std.perf.now_ns()) } else { photos })
+    if slides.is_empty() { return }
+    let at = slides.find_index({ other => other == slide }) ?? 0
+    if is_full && at == 1 && slides[0] == .Intro { at = 0 }
+    // The last slide alone would be over right away.
+    if at + 1 == slides.len() { at = 0 }
+    app.slideshow.starts_from_still = !is_full || slides[at] == slide
+    app.slideshow.show = Playback { cycle: slides.len(), slides: move slides, at }
+    app.slideshow.run += 1
+    app.slideshow.is_playing = true
+    app.slideshow.is_full = is_full
+    app.slideshow.menu = ""
+    app.slideshow.view.set_zoom(.Fit)
+    if is_full && !app.shell.is_full {
+        app.slideshow.height_before = app.slideshow.window_height
+        cmds.fullscreen()
+    }
+    cmds.after(std.time.millis(1), .Slideshow(.Tick(app.slideshow.run)))
+}
+
+priv fn App.stop_slideshow(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if !app.slideshow.is_playing { return }
+    if app.slideshow.show.has_begun { app.slideshow.still = .Some(app.slideshow.shown(app.slideshow.show.at, app.slideshow.show.elapsed)) }
+    if app.slideshow.is_full && app.slideshow.height_before != 0 { cmds.fullscreen() }
+    app.slideshow.height_before = 0
+    app.slideshow.is_playing = false
+    app.slideshow.is_full = false
+    app.slideshow.run += 1
+    let slides = std.mem.replace(mut app.slideshow.show.slides, [])
+    app.slideshow.show = Playback { at: app.slideshow.show.at, slides: move slides }
+}
+
+priv fn App.step_slideshow(mut app: App, by: i64, mut cmds: ui.Cmds<Msg>) {
+    if app.slideshow.is_playing {
+        app.repeat_slides()
+        app.slideshow.show.step(by)
+        if app.slideshow.show.is_over { app.stop_slideshow(mut cmds) }
+        return
+    }
+    let count = app.slideshow.show.slides.len()
+    if count == 0 { return }
+    app.slideshow.show.at = std.num.clamp(app.slideshow.show.at.to_i64() + by, 0, count.to_i64() - 1).to_u64()
+    app.select_slide()
+}
+
+/// Has the filmstrip show the photo of the slide. Ratings and labels go to it, too.
+priv fn App.select_slide(mut app: App) {
+    let .Photo(photo) = app.slideshow.show.slides[app.slideshow.show.at] else { return }
+    if app.browse.active != photo && app.browse.index_of(photo) is .Some(_) { app.browse.select(photo, .Activate) }
+    app.slideshow.active = app.browse.active
+}
+
+/// Slides that are made while others show.
+priv const SLIDES_AHEAD: u64 = 2
+
+/// Adds the show once more at its end when it is close, if it repeats.
+priv fn App.repeat_slides(mut app: App) {
+    let show = app.slideshow.show
+    if !app.slideshow.settings.repeats || show.at + SLIDES_AHEAD < show.slides.len() { return }
+    let photos = app.used_photos(app.slideshow.settings.uses)
+    let again = app.slideshow.settings.slides(if app.slideshow.settings.is_random { shuffled_photos(photos, 0, std.perf.now_ns()) } else { photos })
+    for slide in again { app.slideshow.show.slides.push(slide) }
+}
+
+priv fn App.tick_slideshow(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.module != .Slideshow { app.stop_slideshow(mut cmds); return }
+    cmds.after(std.time.millis(1), .Slideshow(.Tick(app.slideshow.run)))
+    let before = app.slideshow.height_before
+    if app.slideshow.is_full && before != 0 && app.slideshow.window_height < before {
+        // The window was in full screen already, so it stays there now and after the show.
+        app.slideshow.height_before = 0
+        cmds.fullscreen()
+    }
+    if app.slideshow.show.has_begun { app.slideshow.still = .None }
+    app.repeat_slides()
+    // Someone picked another photo in the filmstrip.
+    if app.browse.active != app.slideshow.active {
+        app.slideshow.active = app.browse.active
+        let picked = app.browse.active
+        if app.slideshow.show.slides.find_index({ slide => slide == .Photo(picked) }) is .Some(index) { app.slideshow.show.pending = .Some(index) }
+    }
+    let last = app.slideshow.show.slides.len().to_i64() - 1
+    let ready = [app.is_slide_ready(index.to_u64()) for index in 0..=last if (index - app.slideshow.show.at.to_i64()) <= SLIDES_AHEAD.to_i64()]
+    let pending = app.slideshow.show.pending
+    let is_pending_ready = if pending is .Some(index) { app.is_slide_ready(index) } else { false }
+    let at = app.slideshow.show.at
+    app.slideshow.show.advance(std.perf.now_ns(), app.slideshow.settings) { index => if pending == .Some(index) { is_pending_ready } else { index < ready.len() && ready[index] } }
+    if app.slideshow.show.is_over { app.stop_slideshow(mut cmds) } else if app.slideshow.show.at != at || app.slideshow.active == 0 { app.select_slide() }
+}
+
+fn App.slide_view_options(app: App) -> bloodyui.ViewerOptions {
+    bloodyui.ViewerOptions {
+        label: "Slide", picture: ui.Size { w: SLIDE_HEIGHT * app.slideshow.aspect, h: SLIDE_HEIGHT }, device_scale: app.scale, pad: 24.0, has_tool: true, max_ratio: 4.0
+    }
+}
+
+/// The frame of the photo on the slide in the preview.
+priv fn App.slide_photo_frame(app: App) -> Option<(catalog.Photo, Frame)> needs { std.sys.Fs } {
+    let show = app.slideshow.show
+    if show.at >= show.slides.len() { return .None }
+    let .Photo(id) = show.slides[show.at] else { return .None }
+    let photo: catalog.Photo = app.catalog.photo(id)?.to_owned()
+    .Some((move photo, app.slideshow.settings.photo_on_slide(id, app.aspect_of(id), app.slideshow.aspect).visible()))
+}
+
+/// How close to a margin the pointer takes it, in points of the window.
+priv const EDGE_REACH: f32 = 6.0
+
+/// Moves margins, texts and the rating.
+priv fn App.point_at_slide(mut app: App, pointer: bloodyui.ViewerPointer) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if app.slideshow.is_playing { return }
+    let slide = Frame { width: SLIDE_HEIGHT * app.slideshow.aspect, height: SLIDE_HEIGHT }
+    match pointer.kind {
+        .Hover => app.slideshow.edge = app.edge_at(pointer.x, pointer.y)
+        .Leave => app.slideshow.edge = .None
+        .Down { .. } => {
+            app.slideshow.grip = .None
+            app.slideshow.edge = app.edge_at(pointer.x, pointer.y)
+            if app.slideshow.edge is .Some(edge) { app.slideshow.grip = .Some(.Margin(edge)); return }
+            let .Some((photo, frame)) = app.slide_photo_frame() else { return }
+            let s = app.slideshow.settings
+            if s.has_rating {
+                let area = s.rating.bounds(rating_stars(photo.metadata.rating), s.rating.base(slide, frame))
+                if area.has(pointer.x, pointer.y) { app.slideshow.grip = .Some(.Text { index: .None, dx: pointer.x - area.x, dy: pointer.y - area.y }) }
+            }
+            if !s.has_texts { return }
+            for i in 0..s.texts.len() {
+                let area = s.texts[i].bounds(expand_caption(s.texts[i].template, photo, 1, 1), s.texts[i].base(slide, frame))
+                if !area.has(pointer.x, pointer.y) { continue }
+                app.slideshow.grip = .Some(.Text { index: .Some(i), dx: pointer.x - area.x, dy: pointer.y - area.y })
+                app.slideshow.picked_text = .Some(i)
+            }
+        }
+        .Move => match app.slideshow.grip {
+            .None => ()
+            .Some(.Margin(edge)) => app.slideshow.settings.set_margin(edge, match edge {
+                .Left => pointer.x, .Right => slide.width - pointer.x, .Top => pointer.y, .Bottom => slide.height - pointer.y
+            })
+            .Some(.Text { index, dx, dy }) => {
+                let .Some((photo, frame)) = app.slide_photo_frame() else { return }
+                if index is .Some(i) {
+                    if i >= app.slideshow.settings.texts.len() { return }
+                    let base = app.slideshow.settings.texts[i].base(slide, frame)
+                    let area = app.slideshow.settings.texts[i].bounds(expand_caption(app.slideshow.settings.texts[i].template, photo, 1, 1), base)
+                    app.slideshow.settings.texts[i].move_to(Frame { x: pointer.x - dx, y: pointer.y - dy, ..area }, base)
+                } else {
+                    let base = app.slideshow.settings.rating.base(slide, frame)
+                    let area = app.slideshow.settings.rating.bounds(rating_stars(photo.metadata.rating), base)
+                    app.slideshow.settings.rating.move_to(Frame { x: pointer.x - dx, y: pointer.y - dy, ..area }, base)
+                }
+            }
+        }
+        .Up | .Cancel => if app.slideshow.grip is .Some(_) { app.slideshow.grip = .None; app.save_slideshow()? }
+        _ => ()
+    }
+}
+
+/// The margin at a point of the slide, while they show.
+priv fn App.edge_at(app: App, x: f32, y: f32) -> Option<SlideEdge> {
+    let s = app.slideshow.settings
+    let rect = app.slideshow.view.screen_rect()
+    if !s.has_guides || rect.w <= 0.0 { return .None }
+    let area = s.content(app.slideshow.aspect)
+    let reach = EDGE_REACH * SLIDE_HEIGHT * app.slideshow.aspect / rect.w
+    let edges: [(f32, SlideEdge); 4] = [(std.f32.abs(x - area.x), .Left), (std.f32.abs(x - area.right()), .Right), (std.f32.abs(y - area.y), .Top), (std.f32.abs(y - area.bottom()), .Bottom)]
+    let best = reach
+    let found: Option<SlideEdge> = .None
+    for (distance, edge) in edges { if distance < best { best = distance; found = .Some(edge) } }
+    found
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_slideshow(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+pub fn App.prepare_slideshow(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !app.slideshow.is_loaded {
+        app.slideshow.settings = app.saved(SLIDESHOW_SETTINGS, SlideshowSettings {})
+        app.slideshow.templates = app.saved(SLIDESHOW_TEMPLATES, [])
+        app.slideshow.shows = app.saved(SLIDESHOW_SAVED, [])
+        app.export.watermarks = app.saved(WATERMARKS, [])
+        app.slideshow.ffmpeg = std.sys.which("ffmpeg", .BinaryOnly) ?? ""
+        app.slideshow.is_loaded = true
+    }
+    let screen = window.pixel_size()
+    let (width, height) = (std.num.max(screen.w, 1).to_f32(), std.num.max(screen.h, 1).to_f32())
+    app.slideshow.window_height = screen.h.to_u64()
+    app.slideshow.aspect = app.slideshow.settings.shape.aspect(width / height)
+    if !app.slideshow.is_playing { app.follow_browse() }
+    let size = (SLIDE_HEIGHT * app.slideshow.aspect, SLIDE_HEIGHT)
+    let scale = if app.slideshow.is_full { std.num.min(width / size.0, height / size.1) } else { preview_scale(app.slideshow.view.ratio(), size) }
+    let wanted = app.slides_to_prepare()
+    let motions: Map<u64, SlideMotion> = Map.new()
+    for index in wanted { app.request_slide(index, scale, jobs, mut motions) }
+    if app.slideshow.still is .Some(still) {
+        for layer in [SlideLayer.Flat, .Mount, .Moving] { app.pages.keep(slide_page_key(still.key, layer)) }
+        if app.slideshow.motions.get_cloned(still.key) is .Some(motion) { motions.insert(still.key, motion) }
+    }
+    app.slideshow.motions = move motions
+    let show = app.slideshow.show
+    if !app.slideshow.is_playing && show.slides.is_empty() { app.slideshow.still = .None }
+    if !app.slideshow.is_playing && !show.slides.is_empty() && !app.pages.get(slide_page_key(app.slideshow.slide_key(show.at), .Flat)).image.is_none() {
+        app.slideshow.still = .Some(app.slideshow.shown(show.at, 0.0))
+    }
+}
 
-pub fn slideshow_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+/// The slides whose pictures have to be there, the most urgent first.
+priv fn App.slides_to_prepare(app: App) -> Vec<u64> {
+    let show = app.slideshow.show
+    if show.slides.is_empty() { return [] }
+    let wanted: Vec<u64> = [show.at]
+    if !app.slideshow.is_playing { return wanted }
+    if show.pending is .Some(index) { wanted.push(index) }
+    for i in 1..=SLIDES_AHEAD { wanted.push(show.at + i) }
+    if show.previous is .Some(index) { wanted.push(index) }
+    if show.at > 0 { wanted.push(show.at - 1) }
+    let once: Vec<u64> = []
+    for index in wanted { if index < show.slides.len() && !once.contains(index) { once.push(index) } }
+    once
+}
 
-pub fn slideshow_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+priv fn App.request_slide(mut app: App, index: u64, scale: f32, jobs: Jobs, mut motions: Map<u64, SlideMotion>) needs { std.sys.Fs } {
+    let slide = app.slideshow.show.slides[index]
+    let place = app.slideshow.show.place_of(index)
+    let key = app.slideshow.slide_key(index)
+    let aspect = app.slideshow.aspect
+    let is_moving = app.slideshow.moves(slide)
+    if !is_moving {
+        app.show_page(jobs, slide_page_key(key, .Flat), app.slide_page(app.slideshow.settings, place, aspect, false), scale)
+        return
+    }
+    let .Some(motion) = app.slide_motion(app.slideshow.settings, slide, aspect, index) else { return }
+    motions.insert(key, motion)
+    let page = app.moving_page(slide, motion)
+    app.show_page(jobs, slide_page_key(key, .Mount), app.slide_page(app.slideshow.settings, place, aspect, true), scale)
+    let most = preview_scale(scale * (1.0 + motion.growth), (page.width, page.height))
+    app.show_page(jobs, slide_page_key(key, .Moving), move page, most)
+}
 
-pub fn slideshow_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+/// Which photo of all a slide has. A show that repeats counts from the start again.
+fn Playback.place_of(p: Playback, index: u64) -> SlidePlace {
+    let ids: Set<u64> = Set.new()
+    let number: u64 = 0
+    let seen: Set<u64> = Set.new()
+    for i in 0..p.slides.len() {
+        let .Photo(id) = p.slides[i] else { continue }
+        let _ = ids.insert(id)
+        if i > index { continue }
+        if !seen.insert(id) { seen = Set.new(); let _ = seen.insert(id) }
+        number = seen.len()
+    }
+    SlidePlace { slide: p.slides[index], number, total: ids.len() }
+}
 
-/// The bar below the center.
-pub fn slideshow_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+/// Lists the slides again, and shows the one of the active photo when that changed.
+priv fn App.follow_browse(mut app: App) {
+    let slides = app.slideshow.settings.slides(app.used_photos(app.slideshow.settings.uses))
+    let active = app.browse.active
+    let has_moved = active != app.slideshow.active
+    let old = app.slideshow.show.at
+    if slides != app.slideshow.show.slides {
+        let slide: Slide = if old < app.slideshow.show.slides.len() { app.slideshow.show.slides[old] } else { .Photo(active) }
+        app.slideshow.show.at = slides.find_index({ other => other == slide }) ?? slides.find_index({ other => other is .Photo(_) }) ?? 0
+        app.slideshow.show.slides = move slides
+        app.slideshow.run += 1
+    }
+    if !has_moved { return }
+    app.slideshow.active = active
+    if app.slideshow.show.slides.find_index({ slide => slide == .Photo(active) }) is .Some(index) { app.slideshow.show.at = index }
+}
+
+/// Sends the slides to a background task that writes them.
+priv fn App.export_slideshow(mut app: App, jobs: Jobs, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
+    let s = app.slideshow.settings
+    let photos = app.used_photos(s.uses)
+    if photos.is_empty() { return }
+    if s.folder.trim().is_empty() { app.tell(.Destructive, "Choose a folder", mut cmds); return }
+    app.save_slideshow()?
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+    let picked = app.slideshow.show_list.picked
+    let base = std.path.join(expand_home(s.folder, home), if picked.is_empty() { "Slideshow" } else { picked.replace("/", "-") })
+    let _ = jobs.tasks.try_send(if app.slideshow.export_format() == .Video { TaskJob.Video(app.slide_video(s, photos, base)) } else { TaskJob.Pages(app.slide_output(s, photos, base)) })
+}
+
+/// The chosen format, or PDF for a video without `ffmpeg`.
+pub fn SlideshowState.export_format(s: SlideshowState) -> SlideFormat { if s.settings.format == .Video && s.ffmpeg.is_empty() { .Pdf } else { s.settings.format } }
+
+/// The shape of exported slides, which can't change with the window.
+priv fn SlideshowSettings.export_aspect(s: SlideshowSettings) -> f32 { s.shape.aspect(16.0 / 9.0) }
+
+priv fn App.slide_output(app: App, s: SlideshowSettings, photos: [u64], base: str) -> PageOutput needs { std.sys.Fs } {
+    let show = Playback { slides: s.slides(photos) }
+    let used = photos.to_vec()
+    if s.backdrop != 0 { used.push(s.backdrop) }
+    PageOutput {
+        title: if s.format == .Jpeg { "Writing JPEGs" } else { "Writing PDF" }
+        pages: [app.slide_page(s, show.place_of(i), s.export_aspect(), false) for i in 0..show.slides.len()]
+        sources: app.sources_of(used), target: if s.format == .Jpeg { .Jpegs(base.clone()) } else { .Pdf(base.clone()) }
+        resolution: s.export_height.to_f32() / SLIDE_HEIGHT * POINTS_PER_INCH, sharpening: .Screen, quality: s.quality, opens: true
+    }
+}
+
+priv fn App.slide_video(app: App, s: SlideshowSettings, photos: [u64], base: str) -> VideoJob needs { std.sys.Fs } {
+    let ordered = if s.is_random { shuffled_photos(photos, 0, std.perf.now_ns()) } else { photos.to_vec() }
+    let show = Playback { slides: s.slides(ordered) }
+    let aspect = s.export_aspect()
+    let slides: Vec<VideoSlide> = []
+    for i in 0..show.slides.len() {
+        let motion: Option<SlideMotion> = if s.has_motion { app.slide_motion(s, show.slides[i], aspect, i) } else { .None }
+        slides.push(VideoSlide {
+            page: app.slide_page(s, show.place_of(i), aspect, motion is .Some(_)), motion
+            photo: if motion is .Some(m) { .Some(app.moving_page(show.slides[i], m)) } else { .None }
+        })
+    }
+    let used = photos.to_vec()
+    if s.backdrop != 0 { used.push(s.backdrop) }
+    // Encoders take even sizes only.
+    let width = std.f32.round(s.export_height.to_f32() * aspect * 0.5).to_u64() * 2
+    VideoJob { slides: move slides, sources: app.sources_of(used), settings: s.clone(), width, height: s.export_height, path: base.clone(), ffmpeg: app.slideshow.ffmpeg.clone() }
+}

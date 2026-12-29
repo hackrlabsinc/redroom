@@ -114,30 +114,19 @@ pub fn CurveStage.new(c: Curve) -> Option<CurveStage> {
 }
 
 @inline(always)
-priv fn CurveStage.apply(s: CurveStage, color: [f32; 3]) -> [f32; 3] {
+fn CurveStage.apply8(s: CurveStage, color: Colors8) -> Colors8 {
     let c = color
     if s.all is .Some(table) {
-        let bent = [table.at(c[0]), table.at(c[1]), table.at(c[2])]
+        let bent = Colors8 { r: table.at8(c.r), g: table.at8(c.g), b: table.at8(c.b) }
         if s.saturation < 1.0 {
             // The same change of brightness for all channels keeps the saturation.
-            let before = luminance(c[0], c[1], c[2])
-            let gain = if before > 0.00001 { table.at(before) / before } else { 1.0 }
-            for i in 0..3u64 { bent[i] = c[i] * gain + (bent[i] - c[i] * gain) * s.saturation }
+            let before = higher8(c.luminance(), all8(0.00001))
+            let even = c.scaled(table.at8(before) / before)
+            let share = all8(s.saturation)
+            bent = Colors8 { r: mix8(even.r, bent.r, share), g: mix8(even.g, bent.g, share), b: mix8(even.b, bent.b, share) }
         }
         c = bent
     }
-    if !s.channels.is_empty() {
-        for i in 0..3u64 { c[i] = s.channels[i].at(c[i]) }
-    }
+    if !s.channels.is_empty() { c = Colors8 { r: s.channels[0].at8(c.r), g: s.channels[1].at8(c.g), b: s.channels[2].at8(c.b) } }
     c
-}
-
-pub fn CurveStage.apply_row(s: CurveStage, mut row: [f32]) {
-    for i in 0..row.len() / 3 {
-        let at = i * 3
-        let c = s.apply([row[at], row[at + 1], row[at + 2]])
-        row[at] = c[0]
-        row[at + 1] = c[1]
-        row[at + 2] = c[2]
-    }
 }

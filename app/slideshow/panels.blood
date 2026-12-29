@@ -1,0 +1,245 @@
+/// The panels and the toolbar of the Slideshow module.
+namespace redroom
+
+priv const SLIDE_NOTE: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const TEXT_ITEM: bloodyui.Class = bloodyui.css("w-full h-7 pl-2 pr-1 gap-1 items-center rounded-md hover:bg-sidebar-accent")
+priv const TEXT_ITEM_LABEL: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+
+priv fn slideshow_change(move settings: SlideshowSettings) -> Msg { .Slideshow(.Change(move settings)) }
+
+priv fn slideshow_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: SlideshowState, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    section(mut v, t, key, title, !s.folded.contains(key), .Slideshow(.Fold(key.clone())), body)
+}
+
+pub fn slideshow_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    slideshow_section(mut v, t, app.slideshow, "templates", "Templates") { mut v =>
+        saved_list(mut v, t, "list", "template", [saved.name.clone() for saved in slideshow_templates()], [saved.name.clone() for saved in app.slideshow.templates], app.slideshow.template_list, { move msg => .Slideshow(.Template(move msg)) })
+    }
+    slideshow_section(mut v, t, app.slideshow, "shows", "Saved slideshows") { mut v =>
+        saved_list(mut v, t, "list", "slideshow", [], [saved.name.clone() for saved in app.slideshow.shows], app.slideshow.show_list, { move msg => .Slideshow(.SavedShow(move msg)) })
+    }
+}
+
+pub fn slideshow_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    slideshow_section(mut v, t, app.slideshow, "options", "Options") { mut v => draw_slide_options(mut v, t, app.slideshow) }
+    slideshow_section(mut v, t, app.slideshow, "layout", "Layout") { mut v => draw_slide_layout(mut v, t, app.slideshow) }
+    slideshow_section(mut v, t, app.slideshow, "overlays", "Overlays") { mut v => draw_slide_overlays(app, mut v, t) }
+    slideshow_section(mut v, t, app.slideshow, "backdrop", "Backdrop") { mut v => draw_slide_backdrop(app, mut v, t) }
+    slideshow_section(mut v, t, app.slideshow, "titles", "Titles") { mut v => draw_slide_titles(mut v, t, app.slideshow) }
+    slideshow_section(mut v, t, app.slideshow, "playback", "Playback") { mut v => draw_slide_playback(mut v, t, app.slideshow) }
+    slideshow_section(mut v, t, app.slideshow, "export", "Export") { mut v => draw_slide_export(mut v, t, app.slideshow) }
+}
+
+priv fn slide_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: SlideshowState, key: str, label: str, number: SlideNumber, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Slideshow(.Slide { number, event: move event }) })
+}
+
+priv fn percent_options() -> bloodyui.SliderRowOptions { number_options(0.0, 100.0, 1.0, 0) }
+
+priv fn angle_options() -> bloodyui.SliderRowOptions { bloodyui.SliderRowOptions { origin: 0.0, ..number_options(-180.0, 180.0, 1.0, 0) } }
+
+priv fn draw_slide_options(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState) {
+    let s = state.settings
+    check_row(mut v, t, "covers", "Zoom to fill", s.covers, slideshow_change(SlideshowSettings { covers: !s.covers, ..s.clone() }))
+    check_row(mut v, t, "stroke", "Stroke border", s.has_stroke, slideshow_change(SlideshowSettings { has_stroke: !s.has_stroke, ..s.clone() }))
+    if s.has_stroke {
+        ink_row(mut v, t, "stroke-ink", "Color", s.stroke_ink) { ink => slideshow_change(SlideshowSettings { stroke_ink: ink, ..s.clone() }) }
+        slide_number(mut v, t, state, "stroke-width", "Width", .Stroke, number_options(1.0, 40.0, 1.0, 0))
+    }
+    check_row(mut v, t, "shadow", "Cast shadow", s.shadow.is_on, slideshow_change(SlideshowSettings { shadow: Shadow { is_on: !s.shadow.is_on, ..s.shadow }, ..s.clone() }))
+    if !s.shadow.is_on { return }
+    slide_number(mut v, t, state, "shadow-opacity", "Opacity", .ShadowOpacity, percent_options())
+    slide_number(mut v, t, state, "shadow-offset", "Offset", .ShadowOffset, number_options(0.0, 100.0, 1.0, 0))
+    slide_number(mut v, t, state, "shadow-radius", "Radius", .ShadowRadius, number_options(0.0, 100.0, 1.0, 0))
+    slide_number(mut v, t, state, "shadow-angle", "Angle", .ShadowAngle, angle_options())
+}
+
+priv fn draw_slide_layout(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState) {
+    let s = state.settings
+    choice_row(mut v, t, "shape", "Aspect ratio", [shape.title() for shape in SLIDE_SHAPES], index_in(SLIDE_SHAPES, s.shape), state.menu, .Slideshow(.Menu("shape"))) { index =>
+        slideshow_change(SlideshowSettings { shape: SLIDE_SHAPES[index], ..s.clone() })
+    }
+    check_row(mut v, t, "guides", "Show guides", s.has_guides, slideshow_change(SlideshowSettings { has_guides: !s.has_guides, ..s.clone() }))
+    check_row(mut v, t, "linked", "Link all margins", s.is_linked, slideshow_change(s.with_links(!s.is_linked)))
+    let margin = number_options(0.0, LARGEST_MARGIN, 1.0, 0)
+    if s.is_linked { slide_number(mut v, t, state, "margins", "Margins", .Left, margin); return }
+    slide_number(mut v, t, state, "left", "Left", .Left, margin)
+    slide_number(mut v, t, state, "right", "Right", .Right, margin)
+    slide_number(mut v, t, state, "top", "Top", .Top, margin)
+    slide_number(mut v, t, state, "bottom", "Bottom", .Bottom, margin)
+}
+
+priv fn draw_slide_overlays(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.slideshow.settings
+    check_row(mut v, t, "identity", "Identity plate", s.has_identity, slideshow_change(SlideshowSettings { has_identity: !s.has_identity, ..s.clone() }))
+    if s.has_identity {
+        draw_identity_text(mut v, t, s)
+        draw_mark_form(mut v, t, s.identity, MarkForm { menu: app.slideshow.menu.clone(), sliders: app.slideshow.sliders, families: app.pages.families }, { move event => .Slideshow(.Identity(move event)) })
+        check_row(mut v, t, "behind", "Render behind image", s.is_identity_behind, slideshow_change(SlideshowSettings { is_identity_behind: !s.is_identity_behind, ..s.clone() }))
+    }
+    watermark_choice(mut v, t, app.export.watermarks, s.watermark, app.slideshow.menu, .Slideshow(.Menu("watermark"))) { move name => slideshow_change(SlideshowSettings { watermark: move name, ..s.clone() }) }
+    check_row(mut v, t, "rating", "Rating stars", s.has_rating, slideshow_change(SlideshowSettings { has_rating: !s.has_rating, ..s.clone() }))
+    if s.has_rating {
+        v.col("rating-form", ui.Box { gap: 8.0 }) { mut v =>
+            draw_text_look(mut v, t, app.slideshow, s.rating, .RatingSize, .RatingOpacity) { move text => slideshow_change(SlideshowSettings { rating: move text, ..s.clone() }) }
+        }
+    }
+    check_row(mut v, t, "texts", "Text overlays", s.has_texts, slideshow_change(SlideshowSettings { has_texts: !s.has_texts, ..s.clone() }))
+    if s.has_texts { draw_slide_texts(app, mut v, t) }
+    if !s.has_rating && !s.has_texts { return }
+    check_row(mut v, t, "text-shadow", "Shadow of text", s.text_shadow.is_on, slideshow_change(SlideshowSettings { text_shadow: Shadow { is_on: !s.text_shadow.is_on, ..s.text_shadow }, ..s.clone() }))
+    if !s.text_shadow.is_on { return }
+    slide_number(mut v, t, app.slideshow, "text-shadow-opacity", "Opacity", .TextShadowOpacity, percent_options())
+    slide_number(mut v, t, app.slideshow, "text-shadow-offset", "Offset", .TextShadowOffset, number_options(0.0, 50.0, 1.0, 0))
+    slide_number(mut v, t, app.slideshow, "text-shadow-radius", "Radius", .TextShadowRadius, number_options(0.0, 50.0, 1.0, 0))
+    slide_number(mut v, t, app.slideshow, "text-shadow-angle", "Angle", .TextShadowAngle, angle_options())
+}
+
+priv fn draw_identity_text(mut v: ui.View<Msg>, t: bloodyui.Theme, s: SlideshowSettings) {
+    if s.identity.kind != .Text { return }
+    text_row(mut v, t, "identity-text", "Text", s.identity.text, "Your name") { move typed => slideshow_change(SlideshowSettings { identity: Watermark { text: move typed, ..s.identity.clone() }, ..s.clone() }) }
+}
+
+/// The texts by their templates, and what the picked one looks like.
+priv fn draw_slide_texts(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.slideshow.settings
+    v.col("text-list", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..s.texts.len() {
+            let text = s.texts[i]
+            let is_picked = app.slideshow.picked_text == .Some(i)
+            v.col_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                draw_text_item(mut v, t, i, text.template, is_picked)
+                if !is_picked { return }
+                caption_rows(mut v, t, "template", "Text", text.template) { move typed => slideshow_change(s.with_text(i, SlideText { template: move typed, ..text.clone() })) }
+                font_rows(mut v, t, "font", text.face, app.pages.families) { move face => slideshow_change(s.with_text(i, SlideText { face: move face, ..text.clone() })) }
+                draw_text_look(mut v, t, app.slideshow, text, .TextSize(i), .TextOpacity(i)) { move changed => slideshow_change(s.with_text(i, move changed)) }
+            }
+        }
+        v.row("add", ui.Box { gap: 8.0 }) { mut v => bloodyui.button(mut v, t, "button", "Add text", bloodyui.ButtonOptions { size: .Small, variant: .Outline }, .Slideshow(.AddText)) }
+    }
+}
+
+priv fn draw_text_item(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, template: str, is_picked: bool) {
+    let base = TEXT_ITEM.style(t)
+    let row = TEXT_ITEM.frame_with(mut v, ui.Style { bg: if is_picked { .Some(t.sidebar_accent) } else { base.bg }, ..base })
+    let label = if template.trim().is_empty() { "Empty text" } else { template }
+    v.row("item", row) { mut v =>
+        v.on_click(.Slideshow(.PickText(index)))
+        v.describe_label(label)
+        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.text(mut v, t, "label", label, TEXT_ITEM_LABEL)
+        v.decorative()
+        bloodyui.icon_button(mut v, t, "delete", "Delete text", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Slideshow(.DeleteText(index)))
+    }
+}
+
+/// How far a text is from the edges when someone picks a place for it.
+priv const TEXT_INSET: f32 = 24.0
+
+priv fn draw_text_look(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState, text: SlideText, size: SlideNumber, opacity: SlideNumber, change: (move SlideText) -> Msg) {
+    ink_row(mut v, t, "ink", "Color", text.ink) { ink => change(SlideText { ink, ..text.clone() }) }
+    slide_number(mut v, t, state, "size", "Size", size, number_options(8.0, 200.0, 1.0, 0))
+    slide_number(mut v, t, state, "opacity", "Opacity", opacity, percent_options())
+    form_row(mut v, t, "anchor", "Position") { mut v =>
+        anchor_picker(mut v, t, "grid", text.anchor) { anchor =>
+            change(SlideText { anchor, x: (1.0 - anchor.column.to_f32()) * TEXT_INSET, y: (1.0 - anchor.row.to_f32()) * TEXT_INSET, ..text.clone() })
+        }
+    }
+    check_row(mut v, t, "on-photo", "Inside the photo", text.is_on_photo, change(SlideText { is_on_photo: !text.is_on_photo, ..text.clone() }))
+}
+
+priv fn draw_slide_backdrop(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.slideshow.settings
+    ink_row(mut v, t, "background", "Background", s.background) { ink => slideshow_change(SlideshowSettings { background: ink, ..s.clone() }) }
+    check_row(mut v, t, "wash", "Color wash", s.has_wash, slideshow_change(SlideshowSettings { has_wash: !s.has_wash, ..s.clone() }))
+    if s.has_wash {
+        ink_row(mut v, t, "wash-ink", "Color", s.wash_ink) { ink => slideshow_change(SlideshowSettings { wash_ink: ink, ..s.clone() }) }
+        slide_number(mut v, t, app.slideshow, "wash-opacity", "Opacity", .WashOpacity, percent_options())
+        slide_number(mut v, t, app.slideshow, "wash-angle", "Angle", .WashAngle, angle_options())
+    }
+    let has_picture = s.backdrop != 0 && app.catalog.photo(s.backdrop) is .Some(_)
+    // Without a picture, the box takes the active photo.
+    check_row(mut v, t, "picture", "Background image", s.has_backdrop, if s.has_backdrop || has_picture { slideshow_change(SlideshowSettings { has_backdrop: !s.has_backdrop, ..s.clone() }) } else { .Slideshow(.UseBackdrop) })
+    if !s.has_backdrop { return }
+    form_row(mut v, t, "picture-name", "Photo") { mut v =>
+        let name = if app.catalog.photo(s.backdrop) is .Some(photo) { photo.file_name.clone() } else { "None" }
+        bloodyui.text(mut v, t, "name", name, SLIDE_NOTE)
+    }
+    v.row("picture-buttons", ui.Box { gap: 8.0 }) { mut v =>
+        bloodyui.button(mut v, t, "use", "Use active photo", bloodyui.ButtonOptions { size: .Small, variant: .Outline, is_disabled: app.browse.active == 0 }, .Slideshow(.UseBackdrop))
+    }
+    slide_number(mut v, t, app.slideshow, "picture-opacity", "Opacity", .BackdropOpacity, percent_options())
+}
+
+priv fn draw_slide_titles(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState) {
+    let s = state.settings
+    draw_title_form(mut v, t, state, "intro", "Intro screen", s.intro, .IntroSize) { move title => slideshow_change(SlideshowSettings { intro: move title, ..s.clone() }) }
+    draw_title_form(mut v, t, state, "ending", "Ending screen", s.ending, .EndingSize) { move title => slideshow_change(SlideshowSettings { ending: move title, ..s.clone() }) }
+}
+
+priv fn draw_title_form(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState, key: str, label: str, title: SlideTitle, size: SlideNumber, change: (move SlideTitle) -> Msg) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        check_row(mut v, t, "on", label, title.is_on, change(SlideTitle { is_on: !title.is_on, ..title.clone() }))
+        if !title.is_on { return }
+        ink_row(mut v, t, "background", "Background", title.background) { ink => change(SlideTitle { background: ink, ..title.clone() }) }
+        check_row(mut v, t, "identity", "Use identity plate", title.has_identity, change(SlideTitle { has_identity: !title.has_identity, ..title.clone() }))
+        if title.has_identity { draw_identity_text(mut v, t, state.settings) } else {
+            text_row(mut v, t, "text", "Text", title.text, "Title") { move typed => change(SlideTitle { text: move typed, ..title.clone() }) }
+        }
+        ink_row(mut v, t, "ink", "Color", title.ink) { ink => change(SlideTitle { ink, ..title.clone() }) }
+        slide_number(mut v, t, state, "size", "Size", size, if title.has_identity { number_options(1.0, 100.0, 1.0, 0) } else { number_options(12.0, 300.0, 1.0, 0) })
+    }
+}
+
+priv fn draw_slide_playback(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState) {
+    let s = state.settings
+    segment_row(mut v, t, "mode", "Playback mode", ["Automatic", "Manual"], if s.is_manual { 1 } else { 0 }) { index => slideshow_change(SlideshowSettings { is_manual: index == 1, ..s.clone() }) }
+    if !s.is_manual { slide_number(mut v, t, state, "hold", "Slide length", .Hold, number_options(0.5, 30.0, 0.1, 1)) }
+    slide_number(mut v, t, state, "fade", "Crossfade", .Fade, number_options(0.0, 10.0, 0.1, 1))
+    check_row(mut v, t, "motion", "Pan and zoom", s.has_motion, slideshow_change(SlideshowSettings { has_motion: !s.has_motion, ..s.clone() }))
+    if s.has_motion { slide_number(mut v, t, state, "motion-amount", "Amount", .Motion, percent_options()) }
+    check_row(mut v, t, "random", "Random order", s.is_random, slideshow_change(SlideshowSettings { is_random: !s.is_random, ..s.clone() }))
+    check_row(mut v, t, "repeats", "Repeat slideshow", s.repeats, slideshow_change(SlideshowSettings { repeats: !s.repeats, ..s.clone() }))
+}
+
+priv fn draw_slide_export(mut v: ui.View<Msg>, t: bloodyui.Theme, state: SlideshowState) {
+    let s = state.settings
+    let formats: Vec<SlideFormat> = [.Pdf, .Jpeg]
+    if !state.ffmpeg.is_empty() { formats.push(.Video) }
+    let format = state.export_format()
+    segment_row(mut v, t, "format", "Format", [format.title() for format in formats], index_in(formats, format)) { index => slideshow_change(SlideshowSettings { format: formats[index], ..s.clone() }) }
+    choice_row(mut v, t, "height", "Height", ["$height px" for height in SLIDE_SIZES], index_in(SLIDE_SIZES, s.export_height), state.menu, .Slideshow(.Menu("height"))) { index =>
+        slideshow_change(SlideshowSettings { export_height: SLIDE_SIZES[index], ..s.clone() })
+    }
+    slide_number(mut v, t, state, "quality", "Quality", .Quality, number_options(1.0, 100.0, 1.0, 0))
+    text_row(mut v, t, "folder", "Folder", s.folder, "~/Pictures/Slideshows") { move typed => slideshow_change(SlideshowSettings { folder: move typed, ..s.clone() }) }
+}
+
+/// The bar below the center.
+pub fn slideshow_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.slideshow.settings
+    let show = app.slideshow.show
+    let is_empty = show.slides.is_empty()
+    photo_use_buttons(mut v, t, "uses", s.uses) { uses => slideshow_change(SlideshowSettings { uses, ..s.clone() }) }
+    v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+    v.row("transport", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        bloodyui.toolbar_button(mut v, t, "back", "Previous slide", .SkipBack, bloodyui.ToolbarButtonOptions { is_disabled: is_empty || show.at == 0, tip: .Above }, .Slideshow(.Step(-1)))
+        let is_running = app.slideshow.is_playing && !show.is_paused
+        bloodyui.toolbar_button(mut v, t, "preview", if is_running { "Pause" } else { "Preview" }, if is_running { .Pause } else { .Play }, bloodyui.ToolbarButtonOptions { shortcut: if app.slideshow.is_playing { "Space" } else { "Alt+Enter" }, is_disabled: is_empty, tip: .Above }, if app.slideshow.is_playing { .Slideshow(.Pause) } else { .Slideshow(.Play { is_full: false }) })
+        bloodyui.toolbar_button(mut v, t, "stop", "Stop", .Square, bloodyui.ToolbarButtonOptions { is_disabled: !app.slideshow.is_playing, tip: .Above }, .Slideshow(.Stop))
+        bloodyui.toolbar_button(mut v, t, "next", "Next slide", .SkipForward, bloodyui.ToolbarButtonOptions { is_disabled: is_empty || (!app.slideshow.is_playing && show.at + 1 >= show.slides.len()), tip: .Above }, .Slideshow(.Step(1)))
+    }
+    if !is_empty { bloodyui.text(mut v, t, "place", app.slideshow.place_text(), SLIDE_NOTE) }
+    v.spacer("more-space", .Fill, .Fixed { pt: 1.0 })
+    let small = bloodyui.ButtonOptions { size: .Small, is_disabled: is_empty }
+    let label = match app.slideshow.export_format() { .Pdf => "Save PDF", .Jpeg => "Save JPEGs", .Video => "Save video" }
+    bloodyui.button(mut v, t, "export", label, bloodyui.ButtonOptions { variant: .Outline, ..small }, .Slideshow(.Export))
+    bloodyui.button(mut v, t, "play", "Play", small, .Slideshow(.Play { is_full: true }))
+}
+
+/// Such as `Slide 3 of 24 · 2:05`, with how long the whole show takes.
+priv fn SlideshowState.place_text(s: SlideshowState) -> str {
+    let count = s.show.cycle_length()
+    let place = "Slide ${s.show.at % std.num.max(count, 1) + 1} of $count"
+    if s.settings.is_manual { place } else { "$place · ${clock_text(s.settings.duration(count))}" }
+}

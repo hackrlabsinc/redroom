@@ -68,7 +68,8 @@ pub fn text_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, va
     form_row(mut v, t, key, label) { mut v => bare_input(mut v, t, "input", label, value, placeholder, send) }
 }
 
-/// A text field whose label only screen readers get.
+/// A text field whose label only screen readers get. Enter in it doesn't reach the shortcuts of the
+/// window: use `on_key` right after it.
 pub fn bare_input(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, placeholder: str, send: (move str) -> Msg) {
     let style = v.style(ui.Style {
         color: .Some(if value.is_empty() { t.muted_foreground } else { t.foreground })
@@ -76,6 +77,7 @@ pub fn bare_input(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, 
         ..FORM_FIELD.style(t)
     })
     v.field(key, placeholder, value, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style }, send)
+    v.on_input_masked(ui.InputMask.of(.Key)) { move event => if event.kind is .Key { key: .Enter, .. } { .Take } else { .Pass } }
     v.describe_label(label)
 }
 

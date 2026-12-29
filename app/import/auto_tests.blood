@@ -1,0 +1,43 @@
+namespace redroom
+
+test "a watched folder reports only new files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-watch")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.join("a.jpg")?, "one")?
+        put(dir.join("notes.txt")?, "text")?
+        put(dir.join("sub/b.jpg")?, "two")?
+        let all = new_in(WatchJob { folder: folder_of(dir.join("a.jpg")?), known: Set.new() })
+        assert [file_name_of(file.path) for file in all] == ["a.jpg", "b.jpg"]
+        let known: Set<u64> = Set.new()
+        let _ = known.insert(file_thumb_id(all[0].path, all[0].size_bytes, all[0].modified_ns))
+        let rest = new_in(WatchJob { folder: folder_of(dir.join("a.jpg")?), known: move known })
+        assert [file_name_of(file.path) for file in rest] == ["b.jpg"]
+        assert new_in(WatchJob { folder: dir.join("gone")?, known: Set.new() }).is_empty()
+    }
+}
+
+test "the JPEG of a separated pair is read on its own" {
+    let pair = ImportFile { path: "/c/a.cr3", pair: "/c/a.jpg", size_bytes: 9, metadata: codec.Metadata { iso: 100 } }
+    let files = chosen_files([pair.clone()], true)
+    assert files.len() == 2
+    assert files[0].pair.is_empty() && !files[0].needs_reading
+    assert files[1].path == "/c/a.jpg" && files[1].needs_reading
+    assert chosen_files([pair], false).len() == 1
+}
+
+test "a folder that is gone starts at the closest one above" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-near")?
+        defer std.r#test.TempDir.close(move dir)?
+        put(dir.join("a/x.txt")?, "x")?
+        assert nearest_folder(dir.join("a/b/c")?, "/home") == dir.join("a")?
+        assert nearest_folder("", "/home") == "/home"
+    }
+}
+
+test "paths from the command line start where the shell is" {
+    assert absolute_path("Trip/a.jpg", "/home/me") == "/home/me/Trip/a.jpg"
+    assert absolute_path("../card", "/home/me") == "/home/card"
+    assert absolute_path("/card", "/home/me") == "/card"
+}

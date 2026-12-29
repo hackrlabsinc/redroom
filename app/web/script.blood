@@ -1,0 +1,102 @@
+/// The scripts of a web gallery. They read texts from attributes and only ever write them as text.
+namespace redroom
+
+/// Shows photos over the page, with an address for each. Without it, photos open as plain files.
+pub const LIGHTBOX_SCRIPT: str = r#""use strict";
+const dialog = document.querySelector("dialog");
+const links = [...document.querySelectorAll("a[data-photo]")];
+const stage = dialog.querySelector(".stage");
+const place = dialog.querySelector(".place");
+const title = dialog.querySelector(".title");
+const caption = dialog.querySelector(".caption");
+const previous = dialog.querySelector(".previous");
+const next = dialog.querySelector(".next");
+let shown = -1;
+let touch = null;
+
+function show(index) {
+  const { photo, width, height, title: name, caption: about } = links[index].dataset;
+  const picture = new Image(width, height);
+  picture.alt = links[index].querySelector("img").alt;
+  picture.src = links[index].href;
+  stage.querySelector("img")?.remove();
+  stage.prepend(picture);
+  place.textContent = `${photo} of ${dialog.dataset.count}`;
+  title.textContent = name;
+  caption.textContent = about;
+  previous.setAttribute("aria-disabled", index === 0);
+  next.setAttribute("aria-disabled", index === links.length - 1);
+  shown = index;
+  if (!dialog.open) dialog.showModal();
+  for (const near of [index + 1, index - 1]) if (links[near]) new Image().src = links[near].href;
+}
+
+// The address decides what shows, so that links, reloading and the back button work.
+function follow() {
+  const index = links.findIndex((link) => `#photo-${link.dataset.photo}` === location.hash);
+  if (index >= 0) return show(index);
+  if (!dialog.open) return;
+  dialog.close();
+  links[shown].focus();
+  links[shown].scrollIntoView({ block: "nearest" });
+}
+
+function move(by) {
+  const link = links[shown + by];
+  if (!link) return;
+  history.replaceState(history.state, "", `#photo-${link.dataset.photo}`);
+  follow();
+}
+
+function close() {
+  if (history.state?.isPhoto) return history.back();
+  history.replaceState(null, "", location.pathname + location.search);
+  follow();
+}
+
+for (const link of links) {
+  link.addEventListener("click", (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    history.pushState({ isPhoto: true }, "", `#photo-${link.dataset.photo}`);
+    follow();
+  });
+}
+previous.addEventListener("click", () => move(-1));
+next.addEventListener("click", () => move(1));
+dialog.querySelector(".close").addEventListener("click", close);
+dialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  close();
+});
+dialog.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const by = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (!by) return;
+  event.preventDefault();
+  move(by);
+});
+stage.addEventListener("touchstart", (event) => {
+  touch = event.touches.length === 1 && visualViewport.scale === 1 ? event.touches[0] : null;
+}, { passive: true });
+stage.addEventListener("touchend", (event) => {
+  if (!touch) return;
+  const across = event.changedTouches[0].clientX - touch.clientX;
+  const down = event.changedTouches[0].clientY - touch.clientY;
+  if (Math.abs(across) > 48 && Math.abs(across) > 2 * Math.abs(down)) move(across < 0 ? 1 : -1);
+  touch = null;
+}, { passive: true });
+addEventListener("popstate", follow);
+addEventListener("hashchange", follow);
+follow();
+"#
+
+/// Goes to the photo or page before or after this one with the arrow keys.
+pub const CLASSIC_SCRIPT: str = r#""use strict";
+addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const rel = { ArrowLeft: "prev", ArrowRight: "next" }[event.key];
+  const link = rel && document.querySelector(`nav a[rel=${rel}]`);
+  if (link) location.href = link.href;
+});
+"#

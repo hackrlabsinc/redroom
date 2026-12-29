@@ -39,7 +39,8 @@ test "less refined saturation keeps the ratio of the channels" {
     let c = Curve { rgb: [CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 100.0, y: 60.0 }, CurvePoint { x: 255.0, y: 255.0 }], refine_saturation: 0.0 }
     let .Some(stage) = CurveStage.new(c) else { assert false; return }
     let row: [f32; 3] = [0.2, 0.1, 0.05]
-    stage.apply_row(mut row)
+    let bent = stage.apply8(load_colors(row, 0, 1))
+    store_colors(bent, mut row, 0, 1)
     assert std.f32.abs(row[0] / row[1] - 2.0) < 0.01 && std.f32.abs(row[1] / row[2] - 2.0) < 0.01
     assert row[1] < 0.1
 }

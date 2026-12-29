@@ -1,0 +1,164 @@
+/// Writes a web gallery to a folder, in the background.
+namespace redroom
+
+pub struct WebJob {
+    pub title: str
+    pub settings: GallerySettings
+    /// The large photos and then the thumbnails, whose folders are chosen here.
+    pub export: ExportJob
+    /// The texts of the photos of `export`.
+    pub photos: Vec<GalleryPhoto>
+    /// Where the gallery goes. Another gallery there is replaced, but nothing else is.
+    pub folder: str
+    pub opens: bool = true
+}
+
+/// The files that an export wrote, one per line. It says that a folder is ours, and which files to
+/// remove when the next export doesn't write them.
+priv const GALLERY_LIST: str = "redroom-gallery.txt"
+
+pub fn run_web(job: WebJob, jobs: Jobs) needs {
+    codec.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let _ = jobs.done.try_send(.Task(.Started { title: job.title.clone() }))
+    let root = gallery_folder(job.folder)
+    let old = old_gallery_files(root)
+    let export = placed_export(job.export, root)
+    let ExportTally { written, failures: all, .. } = write_exports(export, plan_export(export), jobs)
+    // A photo that can't be read fails in both sizes.
+    let failures: Vec<ExportFailure> = []
+    for failure in all { if !failures.any({ other => other.path == failure.path }) { failures.push(ExportFailure { path: failure.path.clone(), why: failure.why.clone() }) } }
+    let count: u64 = 0
+    if jobs.is_cancelled.load(.Acquire) { undo_gallery(root, old, written) } else {
+        count = finish_gallery(job, root, old, written, mut failures)
+        if job.opens && count > 0 && !jobs.is_scripted { start_program(opener(), ["$root/index.html"], mut failures) }
+    }
+    let _ = jobs.done.try_send(.Task(.Export(.Done { count, failures: move failures })))
+    let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
+}
+
+/// `folder`, or one with a number if there is something else in it.
+fn gallery_folder(folder: str) -> str needs { std.sys.Fs } {
+    let free = folder.clone()
+    let number: u64 = 2
+    while !can_hold_gallery(free) {
+        free = "$folder-$number"
+        number += 1
+    }
+    free
+}
+
+priv fn can_hold_gallery(folder: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(folder) ?? true) { return true }
+    if std.sys.Fs.exists("$folder/$GALLERY_LIST") ?? false { return true }
+    let entries = std.sys.Fs.list(folder) ?? { return false }
+    entries.is_empty()
+}
+
+/// What the last export wrote into `root`.
+fn old_gallery_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$root/$GALLERY_LIST")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    [line.clone() for line in text.lines() if is_gallery_file(line)]
+}
+
+/// Whether `path` is one that an export writes. Someone may have changed the list, and what it names
+/// gets deleted.
+fn is_gallery_file(path: str) -> bool {
+    let name = if path.starts_with("photos/") || path.starts_with("thumbs/") { path[7..path.len()].clone() } else { path.clone() }
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let is_plain = byte >= 'a' && byte <= 'z' || byte >= '0' && byte <= '9' || byte == '-' || byte == '_' || byte == '.'
+        if !is_plain { return false }
+    }
+    true
+}
+
+/// `job` with its first batch in `photos` and its second one in `thumbs`.
+fn placed_export(job: ExportJob, root: str) -> ExportJob {
+    let placed = job.clone()
+    placed.batches[0].settings.folder = "$root/photos"
+    placed.batches[1].settings.folder = "$root/thumbs"
+    placed
+}
+
+/// Writes everything but the photos, and returns how many photos the gallery has.
+priv fn finish_gallery(job: WebJob, root: str, old: [str], written: [ExportTarget], mut failures: Vec<ExportFailure>) -> u64 needs { std.sys.Fs } {
+    let site = GallerySite { settings: job.settings.clone(), files: gallery_files(job.photos, written) }
+    if site.files.is_empty() { return 0 }
+    let names: Vec<str> = []
+    for file in site.files {
+        names.push("photos/${file.name}")
+        names.push("thumbs/${file.name}")
+    }
+    try {
+        if load_logo(job.settings.logo) is .Some(logo) {
+            site.logo_width = logo.w.to_u64()
+            site.logo_height = logo.h.to_u64()
+            std.sys.Fs.write_atomic("$root/logo.png", image.png_encode(logo) ?? [])?
+            names.push("logo.png")
+        }
+        for (name, text) in site.files() {
+            std.sys.Fs.write_atomic("$root/$name", std.bytes.of_str(text))?
+            names.push(name.clone())
+        }
+        std.sys.Fs.write_atomic("$root/$GALLERY_LIST", std.bytes.of_str("${std.text.join(names, "\n")}\n"))?
+    } catch { std.sys.IoError { path, kind } => { failures.push(ExportFailure { path, why: kind.message() }); return 0 } }
+    remove_gallery_files(root, old, names)
+    site.files.len()
+}
+
+/// Removes the files of `old` that aren't in `kept`.
+priv fn remove_gallery_files(root: str, old: [str], kept: [str]) needs { std.sys.Fs } {
+    let still: Set<str> = Set.new()
+    for name in kept { let _ = still.insert(name.clone()) }
+    for name in old { if !still.contains(name) { let _ = try std.sys.Fs.remove("$root/$name") } }
+}
+
+/// Removes what a cancelled export wrote. An older gallery in the folder keeps its files, some of
+/// which are new versions.
+priv fn undo_gallery(root: str, old: [str], written: [ExportTarget]) needs { std.sys.Fs } {
+    let kept: Set<str> = Set.new()
+    for name in old { let _ = kept.insert("$root/$name") }
+    for target in written { if !kept.contains(target.path) { let _ = try std.sys.Fs.remove(target.path) } }
+    if !old.is_empty() { return }
+    // These only go if they are empty.
+    for folder in ["$root/photos", "$root/thumbs", root.clone()] {
+        let entries = std.sys.Fs.list(folder) ?? { continue }
+        if entries.is_empty() { let _ = try std.sys.Fs.remove_tree(folder) }
+    }
+}
+
+/// The photos that have both files, in order, with the sizes of those.
+priv fn gallery_files(photos: [GalleryPhoto], written: [ExportTarget]) -> Vec<GalleryFile> needs { std.sys.Fs } {
+    let large: Map<u64, str> = Map.new()
+    let small: Map<u64, str> = Map.new()
+    for target in written { if target.batch == 0 { large.insert(target.photo, target.path.clone()) } else { small.insert(target.photo, target.path.clone()) } }
+    let files: Vec<GalleryFile> = []
+    for i in 0..photos.len() {
+        let .Some(path) = large.get_view(i) else { continue }
+        let .Some(thumb) = small.get_view(i) else { continue }
+        let .Some((width, height)) = picture_size(path) else { continue }
+        let .Some((thumb_width, thumb_height)) = picture_size(thumb) else { continue }
+        files.push(GalleryFile {
+            name: std.path.file_name(path) ?? "", title: photos[i].title.clone(), caption: photos[i].caption.clone(), width, height, thumb_width, thumb_height
+        })
+    }
+    files
+}
+
+priv fn picture_size(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? { return .None }
+    let header = image.inspect(bytes, image.Caps.default()) ?? { return .None }
+    .Some((header.w.to_u64(), header.h.to_u64()))
+}
+
+/// The logo for sharp screens, at twice its height on the page.
+priv fn load_logo(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    if path.trim().is_empty() { return .None }
+    let .Some(logo) = read_picture(path) else { return .None }
+    let most = (LOGO_HEIGHT * 2.0).to_u32()
+    if logo.h <= most || logo.h == 0 { return .Some(move logo) }
+    let width = std.num.max(logo.w.to_u64() * most.to_u64() / logo.h.to_u64(), 1).to_u32()
+    .Some(image.resample(logo, width, most, .Lanczos) ?? { return .None })
+}

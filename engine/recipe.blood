@@ -2,43 +2,6 @@
 /// exposure, then tone, curves and color.
 namespace engine
 
-priv const CONTRAST_ROWS: u64 = 17
-priv const CONTRAST_COLUMNS: u64 = 256
-
-/// Tables for tone sliders that differ from pixel to pixel.
-priv struct LocalTone {
-    encode: Table
-    decode: Table
-    /// `bend_contrast` for amounts from -2 to 2, a row for each.
-    contrast: Vec<f32>
-}
-
-priv fn LocalTone.new() -> LocalTone {
-    let contrast: Vec<f32> = []
-    for row in 0..CONTRAST_ROWS {
-        let amount = (row.to_f32() - 8.0) / 4.0
-        for column in 0..=CONTRAST_COLUMNS { contrast.push(bend_contrast(column.to_f32() / CONTRAST_COLUMNS.to_f32(), amount)) }
-    }
-    LocalTone { encode: Table.new({ x => encode_srgb(x) }), decode: Table.new({ x => decode_srgb(x) }), contrast: move contrast }
-}
-
-/// Applies contrast, whites and blacks, from -2 to 2, to a linear value.
-@inline
-priv fn LocalTone.bend(t: LocalTone, x: f32, contrast: f32, whites: f32, blacks: f32) -> f32 {
-    let v = t.encode.at(x)
-    if contrast != 0.0 {
-        let row = (std.f32.clamp(contrast, -1.999, 1.999) + 2.0) * 4.0
-        let column = std.f32.clamp(v, 0.0, 0.9999) * CONTRAST_COLUMNS.to_f32()
-        let at = row.to_u64() * (CONTRAST_COLUMNS + 1) + column.to_u64()
-        let part = column - column.to_u64().to_f32()
-        let weaker = t.contrast[at] + (t.contrast[at + 1] - t.contrast[at]) * part
-        let next = at + CONTRAST_COLUMNS + 1
-        let stronger = t.contrast[next] + (t.contrast[next + 1] - t.contrast[next]) * part
-        v = weaker + (stronger - weaker) * (row - row.to_u64().to_f32())
-    }
-    t.decode.at(lower(bend_ends(v, whites, blacks), 1.0))
-}
-
 /// Everything that turns the light of the scene into the picture, for one photo.
 pub struct Recipe {
     /// White balance, calibration and exposure.
@@ -46,7 +9,7 @@ pub struct Recipe {
     tone: ToneStage
     curve: Option<CurveStage>
     color: Option<ColorStage>
-    local_tone: Option<LocalTone>
+    has_local_tone: bool
     /// What `tones` needs to become the logarithm of light as a finished photo has it.
     tone_offset: f32
     changes_regions: bool
@@ -76,7 +39,7 @@ pub fn Recipe.new(source: Source, s: Settings, white: White, locals: Option<view
         tone: ToneStage.new(tone, source.is_raw, style, has_local_exposure)
         curve: if s.panels.curve { CurveStage.new(s.curve) } else { .None }
         color: ColorStage.new(s, style, has_local_color)
-        local_tone: if has_local_tone { .Some(LocalTone.new()) } else { .None }
+        has_local_tone
         tone_offset: tone.exposure + if source.is_raw { 0.95 } else { 0.0 }
         changes_regions: tone.highlights != 0.0 || tone.shadows != 0.0 || has_local_regions
     }
@@ -86,21 +49,36 @@ pub fn Recipe.new(source: Source, s: Settings, white: White, locals: Option<view
 /// each pixel if the recipe changes highlights or shadows. `first` is the index of the row's first
 /// pixel in `locals`.
 pub fn Recipe.expose_row(r: Recipe, from: [f32], tones: [f32], locals: Option<view LocalPlanes>, first: u64, mut out: [f32]) {
-    if locals is .Some(l) {
-        if l.changes_light() { return r.expose_row_locally(from, tones, l, first, mut out) }
-    }
-    let m = r.matrix
     let count = out.len() / 3
-    for i in 0..count {
-        let at = i * 3
-        let red = from[at]
-        let green = from[at + 1]
-        let blue = from[at + 2]
-        let gain: f32 = 1.0
-        if r.changes_regions { gain = fast_exp2(region_stops(tones[i] + r.tone_offset, r.tone.highlights, r.tone.shadows)) }
-        out[at] = higher((m[0] * red + m[1] * green + m[2] * blue) * gain, 0.0)
-        out[at + 1] = higher((m[3] * red + m[4] * green + m[5] * blue) * gain, 0.0)
-        out[at + 2] = higher((m[6] * red + m[7] * green + m[8] * blue) * gain, 0.0)
+    let i: u64 = 0
+    while i < count {
+        let some = std.num.min(count - i, LANES)
+        store_colors(r.expose8(load_colors(from, i, some), local8(tones, i, some), locals, first + i, some), mut out, i, some)
+        i += LANES
+    }
+}
+
+/// The second part: from the light of the scene to the finished colors, linear from 0 to 1, or as a
+/// screen encodes them.
+pub fn Recipe.finish_row(r: Recipe, mut row: [f32], locals: Option<view LocalPlanes>, first: u64, encodes: bool) {
+    let count = row.len() / 3
+    let i: u64 = 0
+    while i < count {
+        let some = std.num.min(count - i, LANES)
+        store_colors(r.finish8(load_colors(row, i, some), locals, first + i, some, encodes), mut row, i, some)
+        i += LANES
+    }
+}
+
+/// Both parts, for when nothing comes between them.
+pub fn Recipe.develop_row(r: Recipe, from: [f32], tones: [f32], locals: Option<view LocalPlanes>, first: u64, encodes: bool, mut out: [f32]) {
+    let count = out.len() / 3
+    let i: u64 = 0
+    while i < count {
+        let some = std.num.min(count - i, LANES)
+        let light = r.expose8(load_colors(from, i, some), local8(tones, i, some), locals, first + i, some)
+        store_colors(r.finish8(light, locals, first + i, some, encodes), mut out, i, some)
+        i += LANES
     }
 }
 
@@ -108,77 +86,72 @@ pub fn LocalPlanes.changes_light(l: LocalPlanes) -> bool {
     !l.temperature.is_empty() || !l.tint.is_empty() || !l.exposure.is_empty() || !l.highlights.is_empty() || !l.shadows.is_empty()
 }
 
-priv fn Recipe.expose_row_locally(r: Recipe, from: [f32], tones: [f32], l: LocalPlanes, first: u64, mut out: [f32]) {
-    let m = r.matrix
-    for i in 0..out.len() / 3 {
-        let at = i * 3
-        let index = first + i
-        let stops = local_at(l.exposure, index)
-        if r.changes_regions {
-            let highlights = r.tone.highlights + local_at(l.highlights, index) * 0.01
-            let shadows = r.tone.shadows + local_at(l.shadows, index) * 0.01
-            stops += region_stops(tones[i] + r.tone_offset + stops, std.f32.clamp(highlights, -2.0, 2.0), std.f32.clamp(shadows, -2.0, 2.0))
+@inline(always)
+priv fn Recipe.expose8(r: Recipe, from: Colors8, tones: simd<f32, 8>, locals: Option<view LocalPlanes>, first: u64, count: u64) -> Colors8 {
+    let c = from.transformed(r.matrix)
+    let highlights = all8(r.tone.highlights)
+    let shadows = all8(r.tone.shadows)
+    if locals is .Some(l) {
+        if l.changes_light() {
+            let percent = all8(0.01)
+            let stops = local8(l.exposure, first, count)
+            if r.changes_regions {
+                highlights = clamp8(highlights + local8(l.highlights, first, count) * percent, -2.0, 2.0)
+                shadows = clamp8(shadows + local8(l.shadows, first, count) * percent, -2.0, 2.0)
+                stops = stops + region_stops8(tones + all8(r.tone_offset) + stops, highlights, shadows)
+            }
+            // Both keep the luminance of gray.
+            let warmth = local8(l.temperature, first, count) * percent
+            let tint = local8(l.tint, first, count) * percent
+            c.r = c.r * exp8(stops + warmth * all8(0.38) + tint * all8(0.20))
+            c.g = c.g * exp8(stops - warmth * all8(0.08) - tint * all8(0.11))
+            c.b = c.b * exp8(stops - warmth * all8(0.95) + tint * all8(0.28))
+            return c.above_zero()
         }
-        // Both keep the luminance of gray.
-        let warmth = local_at(l.temperature, index) * 0.01
-        let tint = local_at(l.tint, index) * 0.01
-        let red_gain = fast_exp2(stops + warmth * 0.38 + tint * 0.20)
-        let green_gain = fast_exp2(stops - warmth * 0.08 - tint * 0.11)
-        let blue_gain = fast_exp2(stops - warmth * 0.95 + tint * 0.28)
-        let red = from[at]
-        let green = from[at + 1]
-        let blue = from[at + 2]
-        out[at] = higher((m[0] * red + m[1] * green + m[2] * blue) * red_gain, 0.0)
-        out[at + 1] = higher((m[3] * red + m[4] * green + m[5] * blue) * green_gain, 0.0)
-        out[at + 2] = higher((m[6] * red + m[7] * green + m[8] * blue) * blue_gain, 0.0)
     }
+    if r.changes_regions { c = c.scaled(exp8(region_stops8(tones + all8(r.tone_offset), highlights, shadows))) }
+    c.above_zero()
 }
 
-/// The second part: from the light of the scene to the finished colors, linear from 0 to 1.
-pub fn Recipe.finish_row(r: Recipe, mut row: [f32], locals: Option<view LocalPlanes>, first: u64) {
-    if r.tone.has_own_shoulder && r.local_tone is .None {
-        for i in 0..row.len() / 3 {
-            let at = i * 3
-            let c = bend_color(r.tone.table, row[at], row[at + 1], row[at + 2])
-            row[at] = c[0]
-            row[at + 1] = c[1]
-            row[at + 2] = c[2]
-        }
-    } else if locals is .Some(l) { r.bend_row_locally(mut row, l, first) }
-    if r.curve is .Some(curve) { curve.apply_row(mut row) }
-    if r.color is .Some(color) { color.apply_row(mut row, locals, first) }
+@inline(always)
+priv fn Recipe.finish8(r: Recipe, light: Colors8, locals: Option<view LocalPlanes>, first: u64, count: u64, encodes: bool) -> Colors8 {
+    let c = light
+    if locals is .Some(l) { c = r.bend_locally8(c, l, first, count) } else { c = r.tone.table.bend8(c) }
+    if r.curve is .Some(curve) { c = curve.apply8(c) }
+    if r.color is .Some(color) { c = color.apply8(c, locals, first, count) }
+    if encodes { c = Colors8 { r: encode_srgb8(c.r), g: encode_srgb8(c.g), b: encode_srgb8(c.b) } }
+    c
 }
 
-priv fn Recipe.bend_row_locally(r: Recipe, mut row: [f32], l: LocalPlanes, first: u64) {
-    for i in 0..row.len() / 3 {
-        let at = i * 3
-        let index = first + i
-        let c = [row[at], row[at + 1], row[at + 2]]
-        if !r.tone.has_own_shoulder {
-            let brightest = fast_exp2(higher(r.tone.exposure + local_at(l.exposure, index), 0.0))
-            let high = higher(c[0], higher(c[1], c[2]))
-            if high > SHOULDER_START && brightest > 1.0 {
-                let scale = shoulder(high, brightest) / high
-                for k in 0..3u64 { c[k] *= scale }
-            }
-        }
-        c = bend_color(r.tone.table, c[0], c[1], c[2])
-        if r.local_tone is .Some(t) {
-            let contrast = local_at(l.contrast, index) * 0.01
-            let whites = local_at(l.whites, index) * 0.01
-            let blacks = local_at(l.blacks, index) * 0.01
-            if contrast != 0.0 || whites != 0.0 || blacks != 0.0 {
-                let high = higher(c[0], higher(c[1], c[2]))
-                let low = lower(c[0], lower(c[1], c[2]))
-                let new_low = t.bend(low, contrast, whites, blacks)
-                let slope = if high > low * 1.000001 { (t.bend(high, contrast, whites, blacks) - new_low) / (high - low) } else { 0.0 }
-                for k in 0..3u64 { c[k] = new_low + (c[k] - low) * slope }
-            }
-        }
-        row[at] = c[0]
-        row[at + 1] = c[1]
-        row[at + 2] = c[2]
+/// The tone with what masks add to it.
+@inline(always)
+priv fn Recipe.bend_locally8(r: Recipe, light: Colors8, l: LocalPlanes, first: u64, count: u64) -> Colors8 {
+    let c = light
+    if !r.tone.has_own_shoulder {
+        let brightest = exp8(higher8(all8(r.tone.exposure) + local8(l.exposure, first, count), all8(0.0)))
+        let high = higher8(c.highest(), all8(0.000001))
+        c = c.scaled(shoulder8(high, brightest) / high)
     }
+    let low = c.lowest()
+    let high = c.highest()
+    let new_low = r.tone.table.at8(low)
+    let new_high = r.tone.table.at8(high)
+    if r.has_local_tone {
+        let percent = all8(0.01)
+        let contrast = clamp8(local8(l.contrast, first, count) * percent, -2.0, 2.0)
+        let whites = local8(l.whites, first, count) * percent
+        let blacks = local8(l.blacks, first, count) * percent
+        let changes = (contrast != all8(0.0)) | (whites != all8(0.0)) | (blacks != all8(0.0))
+        new_low = std.simd.f32x8.select(changes, bend_tone8(new_low, contrast, whites, blacks), new_low)
+        new_high = std.simd.f32x8.select(changes, bend_tone8(new_high, contrast, whites, blacks), new_high)
+    }
+    c.with_ends(low, high, new_low, new_high)
+}
+
+/// Applies contrast, whites and blacks to linear values.
+@inline(always)
+priv fn bend_tone8(x: simd<f32, 8>, contrast: simd<f32, 8>, whites: simd<f32, 8>, blacks: simd<f32, 8>) -> simd<f32, 8> {
+    decode_srgb8(lower8(bend_ends8(bend_contrast8(encode_srgb8(x), contrast), whites, blacks), all8(1.0)))
 }
 
 /// The photo that color picking and range masks go by: after the curves, and before the colors

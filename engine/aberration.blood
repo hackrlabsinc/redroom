@@ -101,7 +101,13 @@ priv fn RadialEdge.read(e: RadialEdge, photo: Photo, along: f32, channel: u64) -
     let y = e.y + e.out_y * along - 0.5
     let left = std.f32.floor(x)
     let top = std.f32.floor(y)
-    read_bilinear(photo, left.to_i64(), top.to_i64(), x - left, y - top)[channel]
+    let last_x = photo.width.to_i64() - 1
+    let last_y = photo.height.to_i64() - 1
+    let x0 = std.num.clamp(left.to_i64(), 0, last_x).to_u64() * 3 + channel
+    let x1 = std.num.clamp(left.to_i64() + 1, 0, last_x).to_u64() * 3 + channel
+    let above = photo_row(photo, std.num.clamp(top.to_i64(), 0, last_y).to_u64())
+    let below = photo_row(photo, std.num.clamp(top.to_i64() + 1, 0, last_y).to_u64())
+    mix(mix(above[x0], above[x1], x - left), mix(below[x0], below[x1], x - left), y - top)
 }
 
 /// How much farther out `channel` has what green has here, as a scale of the whole photo.

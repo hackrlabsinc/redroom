@@ -67,6 +67,36 @@ priv fn Geometry.stretch(g: Geometry, r: f32) -> f32 {
     if r <= g.distortion_reach { factor } else { (inner * factor + (r - inner) * g.slope(inner)) / r }
 }
 
+/// `to_source` for eight points.
+@inline(always)
+fn Geometry.to_source8(g: Geometry, x: simd<f32, 8>, y: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (px, py) = g.to_centered8(x, y)
+    let half = g.longer_side() * 0.5
+    (all8(0.5) + px * all8(half / g.source_width), all8(0.5) + py * all8(half / g.source_height))
+}
+
+/// The same, but in the centered coordinates.
+@inline(always)
+fn Geometry.to_centered8(g: Geometry, u: simd<f32, 8>, v: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let m = g.to_photo
+    let scale = all8(1.0) / higher8(all8(m[6]) * u + all8(m[7]) * v + all8(m[8]), all8(0.0001))
+    let x = (all8(m[0]) * u + all8(m[1]) * v + all8(m[2])) * scale
+    let y = (all8(m[3]) * u + all8(m[4]) * v + all8(m[5])) * scale
+    if !g.is_distorted() { return (x * all8(g.zoom), y * all8(g.zoom)) }
+    let zx = x * all8(g.zoom)
+    let zy = y * all8(g.zoom)
+    let r = std.simd.f32x8.sqrt(zx * zx + zy * zy) * all8(1.0 / g.lens_radius())
+    let d = g.distortion
+    let factor = all8(1.0) + r * (all8(d[0]) + r * (all8(d[1]) + r * (all8(d[2]) + r * all8(d[3]))))
+    let is_far = r > all8(g.distortion_reach)
+    if std.simd.boolx8.any(is_far) {
+        let reach = g.distortion_reach
+        let edge = reach * g.stretch(reach)
+        factor = std.simd.f32x8.select(is_far, (all8(edge) + (r - all8(reach)) * all8(g.slope(reach))) / higher8(r, all8(0.0001)), factor)
+    }
+    (zx * factor, zy * factor)
+}
+
 /// How much the radius in the source grows with `r`.
 priv fn Geometry.slope(g: Geometry, r: f32) -> f32 {
     let d = g.distortion

@@ -47,7 +47,7 @@ pub fn Page.draw(page: Page, scale: f32, pictures: [image.Image]) -> Canvas need
             .Fill(fill) => canvas.fill(fill)
             .Photo(photo) => canvas.photo(photo, pictures[i])
             .Text(text) => canvas.text(text)
-            .Mark { mark, frame } => canvas.mark(mark, frame, pictures[i])
+            .Mark { mark, frame, clip } => canvas.mark(mark, frame, clip ?? page.frame(), pictures[i])
         }
     }
     canvas
@@ -79,7 +79,9 @@ priv fn Canvas.photo(mut c: Canvas, p: PagePhoto, picture: image.Image) {
     let visible = p.visible()
     if p.shadow.is_on { c.shadow(visible, p.shadow) }
     let box = c.box(visible)
-    if picture.w == 0 || picture.h == 0 {
+    if p.is_opening {
+        for y in box.top..box.bottom { for x in box.left..box.right { c.pixels[(y * c.width + x) * 4 + 3] = 0 } }
+    } else if picture.w == 0 || picture.h == 0 {
         c.fill(PageFill { frame: visible, ink: Ink { r: 128, g: 128, b: 128 }, opacity: 0.35 * p.opacity })
     } else {
         let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
@@ -142,7 +144,7 @@ fn soft_edge(at: f32, start: f32, end: f32, radius: f32) -> f32 {
     smooth((at - start) / radius * 0.5 + 0.5) * smooth((end - at) / radius * 0.5 + 0.5)
 }
 
-priv fn smooth(share: f32) -> f32 {
+fn smooth(share: f32) -> f32 {
     let x = std.num.clamp(share, 0.0, 1.0)
     x * x * (3.0 - 2.0 * x)
 }
@@ -163,12 +165,17 @@ priv fn Canvas.text(mut c: Canvas, text: PageText) needs { lettering.Native } {
     stamp.draw_onto(mut c.pixels, width, height, std.f32.round(x).to_i64() - pad.to_i64(), std.f32.round(y).to_i64() - pad.to_i64(), text.opacity)
 }
 
-priv fn Canvas.mark(mut c: Canvas, mark: Watermark, frame: Frame, logo: image.Image) needs { lettering.Native } {
-    let box = c.box(frame)
-    let (width, height) = (box.right - box.left, box.bottom - box.top)
+priv fn Canvas.mark(mut c: Canvas, mark: Watermark, frame: Frame, clip: Frame, logo: image.Image) needs { lettering.Native } {
+    // The frame can be partly outside of the canvas, and the mark still goes where it is on all of it.
+    let (left, top) = (std.f32.round(frame.x * c.scale).to_i64(), std.f32.round(frame.y * c.scale).to_i64())
+    let width = std.num.max(std.f32.round(frame.right() * c.scale).to_i64() - left, 0).to_u64()
+    let height = std.num.max(std.f32.round(frame.bottom() * c.scale).to_i64() - top, 0).to_u64()
+    let shown = c.box(clip)
+    if width == 0 || height == 0 || shown.left >= shown.right || shown.top >= shown.bottom { return }
     let picture: Option<image.Image> = if logo.w == 0 { .None } else { .Some(logo.clone()) }
     let .Some(stamp) = mark.stamp(picture, width, height) else { return }
     let (x, y) = mark.place(stamp, width, height)
     let (canvas_width, canvas_height) = (c.width, c.height)
-    stamp.draw_onto(mut c.pixels, canvas_width, canvas_height, x + box.left.to_i64(), y + box.top.to_i64(), mark.opacity * 0.01)
+    let part = Overlap { left: shown.left, top: shown.top, right: shown.right, bottom: shown.bottom }
+    stamp.draw_part_onto(mut c.pixels, canvas_width, canvas_height, x + left, y + top, mark.opacity * 0.01, part)
 }

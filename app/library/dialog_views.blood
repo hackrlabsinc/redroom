@@ -15,7 +15,13 @@ priv const LIBRARY_FORM_LABEL: bloodyui.Class = bloodyui.css("w-[118px] text-xs 
 
 priv fn typed(field: FormField, move text: str) -> Msg { .Library(.Dialog(.Type { field, text })) }
 
+/// Whether something is over the window, so that its shortcuts have to wait.
+pub fn App.has_library_dialog(app: App) -> bool { app.library.dialog != .None || app.library.picker.purpose != .None || app.shows_failures() }
+
+priv fn App.shows_failures(app: App) -> bool { !app.import.failures.is_empty() && !app.import.is_running && !app.import.is_open }
+
 pub fn library_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.shows_failures() && app.library.dialog == .None { draw_import_failures(app, mut v, t); return }
     let selected = app.browse.selected.len()
     let photos: str = if selected == 1 { "1 photo" } else { "$selected photos" }
     match app.library.dialog {
@@ -29,6 +35,11 @@ pub fn library_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         .Rename => framed(mut v, t, "Rename $photos", 520.0) { mut v => draw_rename(app, mut v, t) }
         .CaptureTime => framed(mut v, t, "Change capture time", 460.0) { mut v => draw_capture_time(app, mut v, t) }
         .Smart { id } => framed(mut v, t, if id == 0 { "New smart collection" } else { "Edit smart collection" }, 640.0) { mut v => draw_smart(app, mut v, t, id) }
+        .ImportPreset => framed(mut v, t, "New import preset", 420.0) { mut v =>
+            bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: app.library.form.name.clone() }, { move text => typed(.Name, move text) })
+            draw_footer(app, mut v, t, "Create")
+        }
+        .AutoImport => framed(mut v, t, "Auto import", 480.0) { mut v => draw_auto_import(app, mut v, t) }
         .MetadataPreset => framed(mut v, t, "New metadata preset", 720.0) { mut v => draw_metadata_preset(app, mut v, t) }
     }
 }
@@ -47,6 +58,55 @@ priv fn draw_footer(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, action: st
         bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Library(.Dialog(.Close)))
         bloodyui.button(mut v, t, "confirm", action, bloodyui.ButtonOptions { is_disabled: !why.is_empty() }, .Library(.Dialog(.Confirm)))
     }
+}
+
+priv const IMPORT_FAILURE_LIST: bloodyui.Class = bloodyui.css("w-full h-[260px]")
+priv const IMPORT_FAILURE_ROWS: bloodyui.Class = bloodyui.css("w-full gap-3 pr-2")
+priv const IMPORT_FAILURE_ROW: bloodyui.Class = bloodyui.css("w-full gap-0.5")
+
+/// The files that an import left out, and why.
+priv fn draw_import_failures(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let failures = app.import.failures
+    let title: str = if failures.len() == 1 { "1 photo wasn't imported" } else { "${failures.len()} photos weren't imported" }
+    bloodyui.dialog_with(mut v, t, "import-failures", title, bloodyui.DialogOptions { width: 520.0 }, .Import(.CloseFailures)) { mut v =>
+        let frame = if failures.len() > 5 { IMPORT_FAILURE_LIST.frame(mut v, t) } else { LIBRARY_FORM_PART.frame(mut v, t) }
+        v.stack("list", frame) { mut v =>
+            if failures.len() > 5 { bloodyui.scroll_area(mut v, t, "scroll", IMPORT_FAILURE_ROWS) { mut v => draw_import_failure_rows(failures, mut v, t) } }
+            else { let rows = IMPORT_FAILURE_ROWS.frame(mut v, t); v.col("rows", rows) { mut v => draw_import_failure_rows(failures, mut v, t) } }
+        }
+        v.key(.Enter, ui.Mods {}, .Import(.CloseFailures))
+        let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+        v.row("footer", footer) { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Import(.CloseFailures)) }
+    }
+}
+
+priv fn draw_import_failure_rows(failures: [ImportFailure], mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let row = IMPORT_FAILURE_ROW.frame(mut v, t)
+    for i in 0..failures.len() {
+        v.col_ix(i, row) { mut v =>
+            bloodyui.fading_text(mut v, t, "path", failures[i].path, LIBRARY_FORM_TEXT, false)
+            bloodyui.text(mut v, t, "why", failures[i].why, LIBRARY_FORM_NOTE)
+        }
+    }
+}
+
+priv fn draw_auto_import(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let auto = app.import.auto
+    let line = LIBRARY_FORM_LINE.frame(mut v, t)
+    let button = bloodyui.ButtonOptions { variant: .Outline, size: .Small }
+    v.row("folder", line) { mut v =>
+        bloodyui.text(mut v, t, "label", "Watched folder", LIBRARY_FORM_LABEL)
+        bloodyui.fading_text(mut v, t, "path", if auto.folder.is_empty() { "None" } else { auto.folder.clone() }, LIBRARY_FORM_TEXT, false)
+        bloodyui.button(mut v, t, "choose", "Choose…", button, .Library(.Picker(.Open(.WatchedFolder))))
+    }
+    v.row("preset", line) { mut v =>
+        bloodyui.text(mut v, t, "label", "Import preset", LIBRARY_FORM_LABEL)
+        bloodyui.menu_button(mut v, t, "pick", if auto.preset.is_empty() { NO_AUTO_PRESET } else { auto.preset.clone() }, button) { rect => .Library(.Dialog(.OpenAutoPresets(rect))) }
+    }
+    let options = bloodyui.CheckboxOptions { is_disabled: auto.folder.is_empty() }
+    bloodyui.checkbox(mut v, t, "on", "Import new photos on their own", bloodyui.CheckState.of(auto.is_on && !auto.folder.is_empty()), options, .Import(.SetAuto(AutoImport { is_on: !auto.is_on, ..auto.clone() })))
+    let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+    v.row("footer", footer) { mut v => bloodyui.button(mut v, t, "done", "Done", bloodyui.ButtonOptions {}, .Library(.Dialog(.Close))) }
 }
 
 priv fn draw_delete(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

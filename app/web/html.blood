@@ -1,0 +1,184 @@
+/// The files of a web gallery, apart from its photos. Every text that comes from a person or a photo
+/// goes through `escaped`.
+namespace redroom
+
+/// A photo whose files are written.
+@derive(Eq, Show)
+pub struct GalleryFile {
+    /// The name in both `photos/` and `thumbs/`, made of letters that need no escaping.
+    pub name: str
+    pub title: str = ""
+    pub caption: str = ""
+    pub width: u64
+    pub height: u64
+    pub thumb_width: u64
+    pub thumb_height: u64
+}
+
+@derive(Eq, Show)
+pub struct GallerySite {
+    pub settings: GallerySettings
+    pub files: Vec<GalleryFile>
+    /// The size of `logo.png`, or zeros without one.
+    pub logo_width: u64 = 0
+    pub logo_height: u64 = 0
+}
+
+/// Photos at the top of a page load right away.
+priv const EAGER_PHOTOS: u64 = 6
+
+/// `text` for HTML, between tags or in a quoted attribute. Characters that HTML forbids are left out.
+pub fn escaped(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let entity: str = match byte {
+            '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;"
+            _ => if byte < 32 && byte != '\n' && byte != '\t' || byte == 127 { "" } else { continue }
+        }
+        out.push(text[from..i])
+        out.push(entity)
+        from = i + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// `index.html`, `page-2.html` and so on.
+pub fn gallery_page_name(page: u64) -> str { if page == 0 { "index.html" } else { "page-${page + 1}.html" } }
+
+/// The page of a photo in a classic gallery.
+pub fn GalleryFile.page_name(f: GalleryFile) -> str { "photo-${f.name[0..f.name.len() - 4]}.html" }
+
+/// All files that aren't pictures, as names and contents.
+pub fn GallerySite.files(site: GallerySite) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = [("style.css", site.style_sheet()), ("gallery.js", if site.settings.style == .Classic { CLASSIC_SCRIPT } else { LIGHTBOX_SCRIPT })]
+    for page in 0..site.settings.page_count(site.files.len()) { files.push((gallery_page_name(page), site.index_html(page))) }
+    if site.settings.style == .Classic { for i in 0..site.files.len() { files.push((site.files[i].page_name(), site.photo_html(i))) } }
+    files
+}
+
+/// The start of a document, up to and including `<body>`.
+priv fn GallerySite.head(site: GallerySite, title: str, more: str) -> str {
+    let s = site.settings
+    let about = if s.description.trim().is_empty() { "" } else { "<meta name=\"description\" content=\"${escaped(s.description.trim())}\">\n" }
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${escaped(title)}</title>\n$about")
+    // Without an icon of its own, a browser would ask the server for one.
+    out.push("<link rel=\"icon\" href=\"data:,\">\n<link rel=\"stylesheet\" href=\"style.css\">\n<script src=\"gallery.js\" defer></script>\n")
+    out.push("$more</head>\n<body>\n")
+    out
+}
+
+/// The name of the gallery for the tab of the browser.
+pub fn GallerySettings.name(s: GallerySettings) -> str {
+    let title = s.title.trim()
+    if !title.is_empty() { return title }
+    let site = s.site_title.trim()
+    if site.is_empty() { "Gallery" } else { site }
+}
+
+/// A page with thumbnails.
+pub fn GallerySite.index_html(site: GallerySite, page: u64) -> str {
+    let s = site.settings
+    let pages = s.page_count(site.files.len())
+    let name = s.name()
+    let out = site.head(if page == 0 { name } else { "$name, page ${page + 1}" }, neighbors_head(if page > 0 { gallery_page_name(page - 1) } else { "" }, if page + 1 < pages { gallery_page_name(page + 1) } else { "" }))
+    out.push(site.header_html())
+    out.push("<main>\n<ul class=\"gallery\" role=\"list\">\n")
+    let (first, end) = s.page_range(page, site.files.len())
+    for i in first..end { out.push(site.thumb_html(i, i - first)) }
+    out.push("</ul>\n")
+    if pages > 1 {
+        out.push(links_html("Pages", gallery_place("Page", page + 1, pages), if page > 0 { gallery_page_name(page - 1) } else { "" }, if page + 1 < pages { gallery_page_name(page + 1) } else { "" }))
+    }
+    out.push("</main>\n")
+    out.push(site.footer_html())
+    if s.style != .Classic { out.push(LIGHTBOX_HTML.replace("<dialog ", "<dialog data-count=\"${site.files.len()}\" ")) }
+    out.push("</body>\n</html>\n")
+    out
+}
+
+priv fn GallerySite.header_html(site: GallerySite) -> str {
+    let s = site.settings
+    let out = "<header>\n"
+    // The titles next to it say what a logo would.
+    if site.logo_width > 0 { out.push("<img class=\"logo\" src=\"logo.png\" width=\"${site.logo_width}\" height=\"${site.logo_height}\" alt=\"\">\n") }
+    if !s.site_title.trim().is_empty() { out.push("<p class=\"site\" dir=\"auto\">${escaped(s.site_title.trim())}</p>\n") }
+    // Without a title, screen readers still get a heading.
+    if s.title.trim().is_empty() { out.push("<h1 class=\"hidden\">${escaped(s.name())}</h1>\n") } else { out.push("<h1 dir=\"auto\">${escaped(s.title.trim())}</h1>\n") }
+    if !s.description.trim().is_empty() { out.push("<p class=\"about\" dir=\"auto\">${escaped(s.description.trim())}</p>\n") }
+    out.push("</header>\n")
+    out
+}
+
+priv fn GallerySite.footer_html(site: GallerySite) -> str {
+    let s = site.settings
+    let link = gallery_link(s.link)
+    let text = if s.contact.trim().is_empty() { s.link.trim() } else { s.contact.trim() }
+    if link is .Some(address) { return "<footer><a href=\"${escaped(address)}\" dir=\"auto\">${escaped(text)}</a></footer>\n" }
+    if s.contact.trim().is_empty() { "" } else { "<footer dir=\"auto\">${escaped(text)}</footer>\n" }
+}
+
+/// What a photo is called where it can't be seen.
+priv fn GallerySite.alt(site: GallerySite, index: u64) -> str {
+    let file = site.files[index]
+    if !file.title.is_empty() { file.title.clone() } else if !file.caption.is_empty() { file.caption.clone() } else { "Photo ${index + 1}" }
+}
+
+priv fn GallerySite.thumb_html(site: GallerySite, index: u64, on_page: u64) -> str {
+    let s = site.settings
+    let file = site.files[index]
+    let shape = std.text.fmt_f32_fixed(file.thumb_width.to_f32() / std.num.max(file.thumb_height, 1).to_f32(), 4)
+    let number = if s.has_numbers { "<span class=\"number\" aria-hidden=\"true\">${index + 1}</span>" } else { "" }
+    let link = if s.style == .Classic { "href=\"${file.page_name()}\"" } else {
+        "href=\"photos/${file.name}\" data-photo=\"${index + 1}\" data-width=\"${file.width}\" data-height=\"${file.height}\" data-title=\"${escaped(file.title)}\" data-caption=\"${escaped(file.caption)}\""
+    }
+    let loading = if on_page < EAGER_PHOTOS { "" } else { " loading=\"lazy\"" }
+    let picture = "<img src=\"thumbs/${file.name}\" width=\"${file.thumb_width}\" height=\"${file.thumb_height}\" alt=\"${escaped(site.alt(index))}\"$loading decoding=\"async\">"
+    let framed = if s.style == .Classic { "<span class=\"frame\">$picture</span>" } else { picture }
+    "<li style=\"--shape:$shape\"><a $link>$number$framed</a></li>\n"
+}
+
+/// Links to the pages before and after this one, for browsers.
+priv fn neighbors_head(back: str, on: str) -> str {
+    let out = ""
+    if !back.is_empty() { out.push("<link rel=\"prev\" href=\"$back\">\n") }
+    if !on.is_empty() { out.push("<link rel=\"next\" href=\"$on\">\n") }
+    out
+}
+
+/// `Previous`, where the page is, and `Next`. An empty link isn't there.
+priv fn links_html(label: str, place: str, back: str, on: str) -> str {
+    let previous = if back.is_empty() { "<span></span>" } else { "<a href=\"$back\" rel=\"prev\">Previous</a>" }
+    let next = if on.is_empty() { "<span></span>" } else { "<a href=\"$on\" rel=\"next\">Next</a>" }
+    "<nav aria-label=\"$label\">$previous<span>$place</span>$next</nav>\n"
+}
+
+/// The page of a photo in a classic gallery.
+pub fn GallerySite.photo_html(site: GallerySite, index: u64) -> str {
+    let s = site.settings
+    let file = site.files[index]
+    let back = if index > 0 { site.files[index - 1].page_name() } else { "" }
+    let on = if index + 1 < site.files.len() { site.files[index + 1].page_name() } else { "" }
+    let home = gallery_page_name(index / s.page_size())
+    let alt = site.alt(index)
+    let out = site.head("$alt, ${s.name()}", neighbors_head(back, on))
+    out.push("<header class=\"small\"><a class=\"home\" href=\"$home\" dir=\"auto\">${escaped(s.name())}</a></header>\n<main>\n")
+    out.push(links_html("Photos", "${index + 1} of ${site.files.len()}", back, on))
+    out.push("<figure class=\"photo\">\n<img src=\"photos/${file.name}\" width=\"${file.width}\" height=\"${file.height}\" alt=\"${escaped(alt)}\">\n")
+    let title = if file.title.is_empty() { "<h1 class=\"hidden\">${escaped(alt)}</h1>" } else { "<h1 class=\"title\" dir=\"auto\">${escaped(file.title)}</h1>" }
+    out.push("<figcaption>$title")
+    if !file.caption.is_empty() { out.push("<p class=\"caption\" dir=\"auto\">${escaped(file.caption)}</p>") }
+    out.push("</figcaption>\n</figure>\n</main>\n</body>\n</html>\n")
+    out
+}
+
+/// The window that shows a photo in full. The script puts the photo in it.
+priv const LIGHTBOX_HTML: str = r#"<dialog aria-label="Photo">
+<div class="bar"><span class="place" aria-live="polite"></span><button type="button" class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<div class="stage"><button type="button" class="previous" aria-label="Previous photo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button><button type="button" class="next" aria-label="Next photo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button></div>
+<div class="words" aria-live="polite"><p class="title" dir="auto"></p><p class="caption" dir="auto"></p></div>
+</dialog>
+"#

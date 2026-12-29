@@ -174,8 +174,7 @@ pub fn Developer.color_at(mut d: Developer, s: Settings, x: f32, y: f32) -> Colo
     let own = log_light(c[0], c[1], c[2])
     let tone = if d.tone_fit is .Some(fit) { bilinear(fit.slope, x, y) * own + bilinear(fit.offset, x, y) } else { own }
     let row: [f32; 3] = [0.0; 3]
-    recipe.expose_row(c, [tone], .None, 0, mut row)
-    recipe.finish_row(mut row, .None, 0)
+    recipe.develop_row(c, [tone], .None, 0, false, mut row)
     ColorSample.from_linear(row[0], row[1], row[2])
 }
 

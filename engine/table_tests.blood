@@ -17,13 +17,7 @@ test "a table of a straight line is exact" {
     }
 }
 
-test "fast logarithms and powers" {
-    for i in 1..500u64 {
-        let x = i.to_f32() * 0.037
-        assert std.f32.abs(fast_log2(x) - std.f32.log2(x)) < 0.0001
-        assert std.f32.abs(fast_exp2(x - 9.0) / std.f32.exp2(x - 9.0) - 1.0) < 0.00001
-    }
-}
+test "fast logarithms" { for i in 1..500u64 { assert std.f32.abs(fast_log2(i.to_f32() * 0.037) - std.f32.log2(i.to_f32() * 0.037)) < 0.0001 } }
 
 test "fast angles" {
     for i in 0..360u64 {

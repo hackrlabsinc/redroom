@@ -15,7 +15,7 @@
 namespace redroom
 
 fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, path: str) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
 } {
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => { std.sys.Stdio.eprintln("Can't read $path"); return } }
     let turns = bloodyui.Loop.new()
@@ -49,7 +49,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
 
 /// Draws frames for `ms` milliseconds.
 priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, ms: u64) needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
 } {
     let end = std.perf.now_ns() + ms * 1_000_000
     loop {
@@ -151,7 +151,7 @@ fn parse_key(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
     let last = parts[parts.len() - 1]
     let key: ui.KeyIn = match last {
         "Left" => .Left, "Right" => .Right, "Up" => .Up, "Down" => .Down, "Enter" => .Enter, "Escape" => .Escape, "Tab" => .Tab
-        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End, "F2" => .F { n: 2 }
+        "Space" => .Char { ch: 32 }, "Backspace" => .Backspace, "Delete" => .Delete, "Home" => .Home, "End" => .End, "F2" => .F { n: 2 }, "F5" => .F { n: 5 }
         _ => if last.len() == 1 { .Char { ch: last.byte(0).to_u32() } } else { return .None }
     }
     .Some((key, mods))

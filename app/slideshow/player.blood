@@ -1,0 +1,136 @@
+/// The preview, and the player that covers the window.
+namespace redroom
+
+priv const EMPTY_SHOW: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
+priv const MARGIN_GUIDE: ui.Color = ui.Color.from_rgb(0x3b82f6, 0.9)
+
+pub fn slideshow_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.slideshow.show.slides.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            bloodyui.text(mut v, t, "text", match app.slideshow.settings.uses { .All => "No photos here", .Selected => "No photos selected", .Flagged => "No flagged photos" }, EMPTY_SHOW)
+        }
+        return
+    }
+    v.key(.Enter, PLAIN, .Slideshow(.Play { is_full: true }))
+    if app.slideshow.is_playing {
+        v.key(.Escape, PLAIN, .Slideshow(.Stop))
+        v.key(.Char { ch: 32 }, PLAIN, .Slideshow(.Pause))
+    }
+    bloodyui.image_viewer(mut v, t, "slide", [], app.slide_view_options(), app.slideshow.view, { mut v, move space =>
+        if space.scale <= 0.0 { return }
+        draw_show(app, mut v, space.rect)
+        if !app.slideshow.is_playing { draw_slide_guides(app.slideshow, mut v, t, space) }
+    }) { event => .Slideshow(.View(event)) }
+}
+
+/// Lines along the margins, over the whole slide so that they are easy to take.
+priv fn draw_slide_guides(state: SlideshowState, mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let s = state.settings
+    if !s.has_guides || !(state.show.slides[state.show.at] is .Photo(_)) { return }
+    let slide = Frame { width: SLIDE_HEIGHT * state.aspect, height: SLIDE_HEIGHT }
+    let area = s.content(state.aspect)
+    let hovered = state.edge
+    v.canvas("guides", space.size) { mut c, _ =>
+        let lines: [(SlideEdge, f32, f32, f32, f32); 4] = [
+            (.Left, area.x, 0.0, area.x, slide.height), (.Right, area.right(), 0.0, area.right(), slide.height)
+            (.Top, 0.0, area.y, slide.width, area.y), (.Bottom, 0.0, area.bottom(), slide.width, area.bottom())
+        ]
+        for (edge, x, y, to_x, to_y) in lines {
+            let is_hovered = hovered == .Some(edge) || (s.is_linked && hovered is .Some(_))
+            let stroke = if is_hovered { ui.canvas.StrokeStyle { ink: MARGIN_GUIDE, width: 2.0 } } else { ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.6), width: 1.0 } }
+            c.line(space.to_view(x, y), space.to_view(to_x, to_y), stroke)
+        }
+    }
+    v.decorative()
+}
+
+/// Whether the player covers the window. Then nothing else is drawn.
+pub fn App.is_presenting(app: App) -> bool { app.module == .Slideshow && app.slideshow.is_playing && app.slideshow.is_full }
+
+pub fn draw_player(app: App, mut v: ui.View<Msg>) {
+    bind_player_keys(app, mut v)
+    let black = v.style(ui.Style { bg: .Some(BLACK.color()) })
+    v.stack("player", ui.Box { style: black, h: .Fill }) { mut v =>
+        v.on_click(.Slideshow(.Step(1)))
+        v.describe_label("Slideshow")
+        let room = Frame { width: v.width(), height: v.height() }.fitting(app.slideshow.aspect)
+        draw_show(app, mut v, ui.Rect { x: room.x, y: room.y, w: room.width, h: room.height })
+    }
+}
+
+priv fn bind_player_keys(app: App, mut v: ui.View<Msg>) {
+    let stops: [ui.KeyIn; 3] = [.Escape, .F { n: 5 }, .Enter]
+    for key in stops { v.key(key, PLAIN, .Slideshow(.Stop)) }
+    v.key(.Char { ch: 32 }, PLAIN, .Slideshow(.Pause))
+    let forward: [ui.KeyIn; 3] = [.Right, .Down, .PageDown]
+    let back: [ui.KeyIn; 3] = [.Left, .Up, .PageUp]
+    for key in forward { v.key(key, PLAIN, .Slideshow(.Step(1))) }
+    for key in back { v.key(key, PLAIN, .Slideshow(.Step(-1))) }
+    // Rating the photo that shows works as everywhere else.
+    for action in app.rating_actions() { if action.keys is .Some(keys) { v.key(keys.key, keys.mods, action.msg.clone()) } }
+}
+
+/// The slides that show now in `area`: the current one over the one that it replaces.
+fn draw_show(app: App, mut v: ui.View<Msg>, area: ui.Rect) {
+    let show = app.slideshow.show
+    let layers: Vec<(ShownSlide, f32)> = []
+    if !app.slideshow.is_playing {
+        if app.slideshow.still is .Some(still) { layers.push((still, 1.0)) }
+    } else if !show.has_begun {
+        if app.slideshow.starts_from_still && app.slideshow.still is .Some(still) { layers.push((still, 1.0)) }
+    } else {
+        if show.previous is .Some(index) { layers.push((app.slideshow.shown(index, show.previous_elapsed), 1.0)) }
+        layers.push((app.slideshow.shown(show.at, show.elapsed), if show.previous is .Some(_) { show.opacity(app.slideshow.settings) } else { 1.0 }))
+    }
+    for (shown, opacity) in layers { draw_shown_slide(app, mut v, area, shown, opacity) }
+}
+
+priv fn draw_shown_slide(app: App, mut v: ui.View<Msg>, area: ui.Rect, shown: ShownSlide, opacity: f32) {
+    let look = v.style(ui.Style { clip_children: true, opacity })
+    place_in(mut v, "slide-${shown.key}", area) { mut v =>
+        v.stack("whole", ui.Box { style: look, w: .Fixed { pt: area.w }, h: .Fixed { pt: area.h } }) { mut v =>
+            let all = ui.Rect { x: 0.0, y: 0.0, w: area.w, h: area.h }
+            if !shown.is_moving { draw_slide_layer(app, mut v, shown.key, .Flat, all); return }
+            if app.slideshow.motion_of(shown) is .Some(motion) { draw_moving_photo(app, mut v, shown, motion, area.h) }
+            draw_slide_layer(app, mut v, shown.key, .Mount, all)
+        }
+    }
+}
+
+/// Draws the photo only where the slide over it is open. Both fade in at the same time, so whatever
+/// is under the rest of the slide would show through it.
+priv fn draw_moving_photo(app: App, mut v: ui.View<Msg>, shown: ShownSlide, motion: SlideMotion, height: f32) {
+    let mount = app.pages.get(slide_page_key(shown.key, .Mount))
+    if mount.height == 0 { return }
+    let opening = motion.opening.on_pixels(mount.height.to_f32() / SLIDE_HEIGHT)
+    let placed = motion.placed(app.slideshow.settings.progress(shown.elapsed))
+    let scale = height / SLIDE_HEIGHT
+    let clip = v.style(ui.Style { clip_children: true })
+    place_in(mut v, "opening", ui.Rect { x: opening.x * scale, y: opening.y * scale, w: opening.width * scale, h: opening.height * scale }) { mut v =>
+        v.stack("clip", ui.Box { style: clip, w: .Fixed { pt: opening.width * scale }, h: .Fixed { pt: opening.height * scale } }) { mut v =>
+            draw_slide_layer(app, mut v, shown.key, .Moving, ui.Rect {
+                x: (placed.x - opening.x) * scale, y: (placed.y - opening.y) * scale, w: placed.width * scale, h: placed.height * scale
+            })
+        }
+    }
+}
+
+/// `f` with its edges between the pixels of a page with `scale` pixels per point, where the page
+/// puts the opening for it.
+priv fn Frame.on_pixels(f: Frame, scale: f32) -> Frame {
+    let (x, y) = (std.f32.round(f.x * scale) / scale, std.f32.round(f.y * scale) / scale)
+    Frame { x, y, width: std.f32.round(f.right() * scale) / scale - x, height: std.f32.round(f.bottom() * scale) / scale - y }
+}
+
+priv fn draw_slide_layer(app: App, mut v: ui.View<Msg>, key: u64, layer: SlideLayer, area: ui.Rect) {
+    let preview = app.pages.get(slide_page_key(key, layer))
+    if preview.image.is_none() { return }
+    place_in(mut v, match layer { .Flat => "flat", .Mount => "mount", .Moving => "moving" }, area) { mut v => v.image("image", ui.Size { w: area.w, h: area.h }, preview.image) }
+}
+
+/// Draws `body`, which has the size of `area`, at its place in the stack around it. The corner can
+/// be outside of the stack: content longer than its parent sticks out at the start.
+priv fn place_in(mut v: ui.View<Msg>, key: str, area: ui.Rect, body: (mut ui.View<Msg>) -> ()) {
+    let (right, bottom) = (std.num.max(area.x + area.w, 0.0), std.num.max(area.y + area.h, 0.0))
+    v.col(key, ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: bottom }, align: .End, justify: .End }) { mut v => body(mut v) }
+}

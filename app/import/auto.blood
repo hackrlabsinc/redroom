@@ -1,0 +1,136 @@
+/// Importing on its own what appears in a folder, such as one that a camera or a phone sends to.
+namespace redroom
+
+@derive(Eq, Show, std.Json)
+pub struct AutoImport {
+    pub is_on: bool = false
+    pub folder: str = ""
+    /// The name of an import preset. Without one, photos stay where they are.
+    pub preset: str = ""
+}
+
+/// Choices of the import dialog under a name.
+@derive(Eq, Show, std.Json)
+pub struct ImportPreset { pub name: str, pub options: ImportOptions }
+
+pub struct WatchJob {
+    pub folder: str
+    /// The files that were looked at before, as `ImportFile.thumb_id`.
+    pub known: Set<u64>
+}
+
+priv const IMPORT_AUTO: str = "import.auto"
+priv const IMPORT_PRESETS: str = "import.presets"
+/// How long to wait between looks at the watched folder.
+priv const WATCH_NS: u64 = 10_000_000_000
+/// A file that stays the same for this long is complete.
+priv const SETTLE_MS: i64 = 2000
+
+/// Reads what the catalog knows about importing. It runs once.
+fn App.load_import(mut app: App) {
+    if app.import.has_loaded { return }
+    app.import.has_loaded = true
+    if app.catalog.preference(IMPORT_AUTO) is .Some(text) { app.import.auto = try { std.json.decode<AutoImport>(text)? } catch { std.json.Bad { .. } => AutoImport {} } }
+    if app.catalog.preference(IMPORT_PRESETS) is .Some(text) { app.import.presets = try { std.json.decode<Vec<ImportPreset>>(text)? } catch { std.json.Bad { .. } => [] } }
+}
+
+fn App.save_auto_import(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(IMPORT_AUTO, std.json.encode(app.import.auto))?
+    app.import.next_watch_ns = 0
+}
+
+fn App.save_import_presets(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(IMPORT_PRESETS, std.json.encode(app.import.presets))?
+}
+
+/// Runs before each frame, and looks at the watched folder from time to time.
+pub fn App.prepare_watch(mut app: App, jobs: Jobs) {
+    app.load_import()
+    let auto = app.import.auto
+    if !auto.is_on || auto.folder.is_empty() || app.import.is_watching || app.import.is_running { return }
+    let now = std.perf.now_ns()
+    if now < app.import.next_watch_ns { return }
+    app.import.next_watch_ns = now + WATCH_NS
+    app.import.is_watching = jobs.side.try_send(.Watch(WatchJob { folder: auto.folder.clone(), known: app.import.watched.clone() })) is .Ok(_)
+}
+
+/// Finds files that weren't there before and that nothing writes to anymore.
+pub fn run_watch(job: WatchJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<ImportFile> = []
+    let first = new_in(job)
+    if !first.is_empty() {
+        try { std.tasks.sleep(std.time.millis(SETTLE_MS))? } catch { _ => () }
+        for file in new_in(job) { if first.contains(file) { files.push(read_found(file)) } }
+    }
+    let _ = jobs.done.try_send(.Side(.Watched { files: move files }))
+}
+
+priv fn new_in(job: WatchJob) -> Vec<catalog.Found> needs { std.sys.Fs } {
+    // A folder on a drive that isn't there now may come back.
+    let all = try { catalog.scan_folder(job.folder, true)? } catch { _ => return [] }
+    [file.clone() for file in all if (file.pair.is_empty() || codec.is_raw(file.path)) && !job.known.contains(file_thumb_id(file.path, file.size_bytes, file.modified_ns))]
+}
+
+pub fn App.receive_watched(mut app: App, move files: Vec<ImportFile>, jobs: Jobs) {
+    app.import.is_watching = false
+    if !app.import.auto.is_on { return }
+    let new: Vec<ImportFile> = []
+    for file in move files {
+        let _ = app.import.watched.insert(file.thumb_id())
+        if app.catalog.find_duplicate(file_name_of(file.path), file.size_bytes, file.metadata.captured) == 0 { new.push(move file) }
+    }
+    if new.is_empty() { return }
+    let options = ImportOptions { mode: .Add }
+    for preset in app.import.presets { if preset.name == app.import.auto.preset { options = preset.options.clone() } }
+    if options.mode.has_destination() && options.destination.is_empty() { options.mode = .Add }
+    let source = app.import.auto.folder.clone()
+    app.run_import_of(chosen_files(new, options.separates_pairs), move options, source, true, jobs)
+}
+
+fn absolute_path(path: str, base: str) -> str {
+    std.path.normalize(if base.is_empty() || std.path.is_abs_in(std.path.host_flavor(), path) { path.clone() } else { std.path.join(base, path) })
+}
+
+/// Opens the import dialog with the photos and folders from the command line.
+pub fn App.open_paths(mut app: App, paths: [str], jobs: Jobs) needs { std.sys.Env, std.sys.Fs } {
+    let folders: Vec<str> = []
+    let wanted: Set<str> = Set.new()
+    // The shell says where it is.
+    let base = std.sys.Env.var("PWD") ?? ""
+    for given in paths {
+        let path = absolute_path(given, base)
+        let folder = if codec.is_photo(path) { let _ = wanted.insert(path.clone()); folder_of(path) } else { path.clone() }
+        if !folders.contains(folder) { folders.push(folder) }
+    }
+    if folders.is_empty() { return }
+    app.open_import(jobs)
+    app.go_to(folders[0].clone(), jobs)
+    // Only the named photos, unless a whole folder is among them.
+    app.import.wanted = if wanted.len() == paths.len() { move wanted } else { Set.new() }
+    if folders.len() > 1 { app.start_scan(move folders, jobs) }
+}
+
+fn import_preset_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let presets = app.import.presets
+    let items: Vec<bloodyui.MenuItem<Msg>> = [
+        bloodyui.MenuItem { label: preset.name.clone(), msg: .Some(.Import(.SetOptions(preset.options.clone()))), is_checked: preset.options == app.import.options } for preset in presets
+    ]
+    if !items.is_empty() { items.push(menu_break()) }
+    items.push(menu_choice("Save as preset…", .Library(.Dialog(.Open(.ImportPreset))), false))
+    if !presets.is_empty() {
+        let old: Vec<bloodyui.MenuItem<Msg>> = [menu_choice(preset.name, .Import(.DeletePreset(preset.name.clone())), false) for preset in presets]
+        items.push(bloodyui.MenuItem { label: "Delete preset", items: move old })
+    }
+    items
+}
+
+fn auto_preset_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let auto = app.import.auto
+    let items: Vec<bloodyui.MenuItem<Msg>> = [bloodyui.MenuItem { label: NO_AUTO_PRESET, msg: .Some(.Import(.SetAuto(AutoImport { preset: "", ..auto.clone() }))), is_checked: auto.preset.is_empty() }]
+    for preset in app.import.presets {
+        items.push(bloodyui.MenuItem { label: preset.name.clone(), msg: .Some(.Import(.SetAuto(AutoImport { preset: preset.name.clone(), ..auto.clone() }))), is_checked: auto.preset == preset.name })
+    }
+    items
+}
+
+pub const NO_AUTO_PRESET: str = "Leave photos where they are"

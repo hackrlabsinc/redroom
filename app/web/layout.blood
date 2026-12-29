@@ -1,0 +1,344 @@
+/// Where everything on a page of a web gallery goes, as a browser lays out what `html.blood`
+/// writes. The sizes here are also the ones in the style sheet.
+namespace redroom
+
+pub const MAX_GALLERY_WIDTH: f32 = 1600.0
+/// Narrower windows get smaller headings and margins.
+pub const NARROW: f32 = 600.0
+pub const LOGO_HEIGHT: f32 = 48.0
+pub const CLASSIC_INSET: f32 = 16.0
+pub const CLASSIC_NUMBER: f32 = 28.0
+/// The space around a photo in its cell, as a share of the cell.
+pub const CELL_PADDING: f32 = 0.07
+/// Rows of a track start with this share of their height, and then grow to the width of the page. So
+/// they end up around the height that was asked for.
+pub const TRACK_START: f32 = 0.8
+pub const GALLERY_SHADOW: Shadow = Shadow { is_on: true, opacity: 35.0, offset: 2.0, radius: 8.0, angle: -90.0 }
+
+/// The text styles: size, line height, and whether it is bold.
+@derive(Copy)
+struct GalleryType { size: f32, line: f32, is_bold: bool = false }
+
+const SITE_TYPE: GalleryType = GalleryType { size: 14.0, line: 20.0 }
+const TITLE_TYPE: GalleryType = GalleryType { size: 32.0, line: 40.0, is_bold: true }
+const NARROW_TITLE_TYPE: GalleryType = GalleryType { size: 24.0, line: 32.0, is_bold: true }
+const BODY_TYPE: GalleryType = GalleryType { size: 16.0, line: 24.0 }
+const PHOTO_TITLE_TYPE: GalleryType = GalleryType { size: 16.0, line: 24.0, is_bold: true }
+const NUMBER_TYPE: GalleryType = GalleryType { size: 12.0, line: 20.0 }
+const MAX_TEXT_WIDTH: f32 = 640.0
+
+/// What a click on a part of the preview does.
+@derive(Copy, Eq, Show)
+pub enum GalleryAction {
+    /// Shows a photo in full, counted from 0 in the whole gallery.
+    Show(u64)
+    Page(u64)
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub struct GallerySpot { pub frame: Frame, pub action: GalleryAction }
+
+/// A page as wide as the window, and as long as what is on it.
+pub struct GalleryPage {
+    pub page: Page
+    pub spots: Vec<GallerySpot> = []
+}
+
+/// A photo for the gallery, with its text.
+@derive(Eq, Show)
+pub struct GalleryPhoto { pub id: u64, pub aspect: f32, pub title: str = "", pub caption: str = "" }
+
+/// Photos of a page of the gallery, and where they are in all of it.
+pub struct GalleryPart {
+    pub photos: Vec<GalleryPhoto>
+    /// The place of the first one among all photos.
+    pub first: u64 = 0
+    pub count: u64
+    pub page: u64 = 0
+    pub pages: u64 = 1
+}
+
+/// The look of a page, and what draws it.
+pub struct GalleryLook {
+    pub settings: GallerySettings
+    pub palette: GalleryPalette
+    pub watermark: Option<Watermark> = .None
+}
+
+pub fn gallery_margin(width: f32) -> f32 { std.num.clamp(width * 0.04, 16.0, 48.0) }
+
+/// Cells next to each other, and the width of each. `least` is their smallest width.
+pub fn gallery_columns(room: f32, most: u64, least: f32, gap: f32) -> (u64, f32) {
+    let shared = (room - (most - 1).to_f32() * gap) / most.to_f32()
+    let track = std.num.max(std.num.min(least, room), shared - 0.1)
+    let count = std.num.max(((room + gap) / (track + gap)).to_u64(), 1)
+    (count, (room - (count - 1).to_f32() * gap) / count.to_f32())
+}
+
+/// Rows of photos with `aspects`, as `(first, end, height)`. A photo is `height` tall without its
+/// border. Rows grow until they are as wide as `room`, except for the last one.
+pub fn track_rows(aspects: [f32], room: f32, height: f32, gap: f32, border: f32) -> Vec<(u64, u64, f32)> {
+    let rows: Vec<(u64, u64, f32)> = []
+    let first: u64 = 0
+    while first < aspects.len() {
+        let end = first
+        let shapes: f32 = 0.0
+        let fixed: f32 = 0.0
+        while end < aspects.len() {
+            let more = if end == first { 2.0 * border } else { gap + 2.0 * border }
+            if end > first && (shapes + aspects[end]) * height + fixed + more > room { break }
+            shapes += aspects[end]
+            fixed += more
+            end += 1
+        }
+        let grown = (room - fixed) / shapes
+        // An empty item after the last photo takes the space that is left, if there is room for one.
+        let has_filler = end == aspects.len() && shapes * height + fixed + gap <= room
+        rows.push((first, end, if has_filler { height } else { grown }))
+        first = end
+    }
+    rows
+}
+
+/// Adds text at `y`, and returns how tall it is.
+priv fn add_gallery_text(
+    mut page: Page, text: str, kind: GalleryType, ink: Ink, align: lettering.Align, x: f32, y: f32, width: f32,
+) -> f32 needs { lettering.Native } {
+    if text.trim().is_empty() || width <= 0.0 { return 0.0 }
+    let face = lettering.Face { is_bold: kind.is_bold }
+    let lines = lettering.wrap(text, lettering.Type { face: face.clone(), size: kind.size }, width)
+    let height = lines.len().to_f32() * kind.line
+    page.items.push(.Text(PageText {
+        // A little wider, so that rounding doesn't wrap a line again.
+        frame: Frame { x: x - (if align == .Center { 1.0 } else { 0.0 }), y, width: width + 2.0, height }, text: std.text.join(lines, "\n"), face: move face, size: kind.size
+        leading: kind.line / kind.size, ink, align, vertical: .Middle
+    }))
+    height
+}
+
+/// The page with thumbnails, for a window of `width` points.
+pub fn GalleryLook.index_page(look: GalleryLook, part: GalleryPart, width: f32, logo_aspect: f32) -> GalleryPage needs { lettering.Native } {
+    let s = look.settings
+    let g = GalleryPage { page: Page { width, height: 0.0, background: look.palette.background } }
+    let margin = gallery_margin(width)
+    let room = std.num.min(width - 2.0 * margin, MAX_GALLERY_WIDTH)
+    let left = (width - room) * 0.5
+    let y = look.add_header(mut g.page, left, room, width < NARROW, logo_aspect)
+    let after = match s.style {
+        .Grid | .Square => look.add_grid(mut g, part, left, y, room)
+        .Track => look.add_track(mut g, part, left, y, room)
+        .Classic => look.add_classic(mut g, part, left, y, room)
+    }
+    if part.pages > 1 { after = look.add_page_links(mut g, part, left, after + 32.0, room) }
+    if !s.contact.trim().is_empty() || gallery_link(s.link) is .Some(_) {
+        let text = if s.contact.trim().is_empty() { s.link.trim() } else { s.contact.trim() }
+        after += 48.0
+        after += add_gallery_text(mut g.page, text, SITE_TYPE, look.palette.detail, .Left, left, after, room)
+    }
+    g.page.height = after + 48.0
+    g
+}
+
+priv fn GalleryLook.add_header(look: GalleryLook, mut page: Page, left: f32, room: f32, is_narrow: bool, logo_aspect: f32) -> f32 needs { lettering.Native } {
+    let s = look.settings
+    let y: f32 = if is_narrow { 24.0 } else { 48.0 }
+    let start = y
+    if logo_aspect > 0.0 {
+        let height = std.num.min(LOGO_HEIGHT, room / logo_aspect)
+        let mark = Watermark { name: "", kind: .Picture, picture: s.logo.clone(), opacity: 100.0, sizing: .Fit, anchor: Anchor { column: 0, row: 0 } }
+        page.items.push(.Mark { mark: move mark, frame: Frame { x: left, y, width: height * logo_aspect, height } })
+        y += height + 24.0
+    }
+    let site = add_gallery_text(mut page, s.site_title, SITE_TYPE, look.palette.detail, .Left, left, y, room)
+    if site > 0.0 { y += site + 4.0 }
+    y += add_gallery_text(mut page, s.title, if is_narrow { NARROW_TITLE_TYPE } else { TITLE_TYPE }, look.palette.text, .Left, left, y, room)
+    let about = add_gallery_text(mut page, s.description, BODY_TYPE, look.palette.detail, .Left, left, y + 12.0, std.num.min(room, MAX_TEXT_WIDTH))
+    if about > 0.0 { y += about + 12.0 }
+    if y > start { y + 32.0 } else { y }
+}
+
+/// Adds a photo with its shadow and border. `outer` includes the border.
+priv fn GalleryLook.add_photo(look: GalleryLook, mut page: Page, photo: GalleryPhoto, outer: Frame, covers: bool) {
+    let border = look.settings.border
+    if look.settings.has_shadow { page.items.push(.Photo(PagePhoto { photo: photo.id, aspect: outer.width / outer.height, frame: outer, shadow: GALLERY_SHADOW })) }
+    if border > 0.0 { page.items.push(.Fill(PageFill { frame: outer, ink: look.palette.borders })) }
+    let item = PagePhoto { photo: photo.id, aspect: photo.aspect, frame: outer.inset(border), covers }
+    page.items.push(.Photo(item))
+    if look.watermark is .Some(mark) { page.items.push(.Mark { mark: mark.clone(), frame: item.placed(), clip: .Some(item.frame) }) }
+}
+
+/// A photo that opens when it is clicked. `index` is its place in the whole gallery.
+priv fn GalleryLook.add_thumb(look: GalleryLook, mut g: GalleryPage, photo: GalleryPhoto, index: u64, outer: Frame, covers: bool) {
+    look.add_photo(mut g.page, photo, outer, covers)
+    g.spots.push(GallerySpot { frame: outer, action: .Show(index) })
+}
+
+/// The number of a photo, over its corner.
+priv fn GalleryLook.add_number(look: GalleryLook, mut page: Page, index: u64, x: f32, y: f32) needs { lettering.Native } {
+    if !look.settings.has_numbers { return }
+    let text = "${index + 1}"
+    let width = lettering.measure(text, lettering.Type { size: NUMBER_TYPE.size }).width + 12.0
+    page.items.push(.Fill(PageFill { frame: Frame { x, y, width, height: NUMBER_TYPE.line }, ink: look.palette.cells }))
+    let _ = add_gallery_text(mut page, text, NUMBER_TYPE, look.palette.numbers, .Left, x + 6.0, y, width)
+}
+
+/// Where a photo with `aspect` goes in a square cell, at its middle and with its border.
+priv fn in_square(cell: Frame, aspect: f32, border: f32) -> Frame {
+    let width = cell.width * std.num.min(aspect, 1.0)
+    let height = std.num.max(width - 2.0 * border, 0.0) / aspect + 2.0 * border
+    Frame { x: cell.x + (cell.width - width) * 0.5, y: cell.y + (cell.height - height) * 0.5, width, height }
+}
+
+priv fn GalleryLook.add_grid(look: GalleryLook, mut g: GalleryPage, part: GalleryPart, left: f32, top: f32, room: f32) -> f32 needs { lettering.Native } {
+    let s = look.settings
+    let (columns, cell) = gallery_columns(room, s.columns, s.thumb_size, s.gap)
+    let height = if s.style == .Square { cell } else { cell / s.shape.aspect() }
+    for i in 0..part.photos.len() {
+        let frame = Frame { x: left + (i % columns).to_f32() * (cell + s.gap), y: top + (i / columns).to_f32() * (height + s.gap), width: cell, height }
+        if !s.covers() { g.page.items.push(.Fill(PageFill { frame, ink: look.palette.cells })) }
+        let outer = if s.covers() { frame } else { in_square(frame.inset(cell * CELL_PADDING), part.photos[i].aspect, s.border) }
+        look.add_thumb(mut g, part.photos[i], part.first + i, outer, s.covers())
+        look.add_number(mut g.page, part.first + i, frame.x, frame.y)
+    }
+    top + rows_height((part.photos.len() + columns - 1) / columns, height, s.gap)
+}
+
+priv fn rows_height(rows: u64, height: f32, gap: f32) -> f32 { if rows == 0 { 0.0 } else { rows.to_f32() * (height + gap) - gap } }
+
+priv fn GalleryLook.add_track(look: GalleryLook, mut g: GalleryPage, part: GalleryPart, left: f32, top: f32, room: f32) -> f32 needs { lettering.Native } {
+    let s = look.settings
+    let y = top
+    for (first, end, height) in track_rows([photo.aspect for photo in part.photos], room, s.row_height * TRACK_START, s.gap, s.border) {
+        if y > top { y += s.gap }
+        let x = left
+        for i in first..end {
+            let width = part.photos[i].aspect * height + 2.0 * s.border
+            look.add_thumb(mut g, part.photos[i], part.first + i, Frame { x, y, width, height: height + 2.0 * s.border }, false)
+            look.add_number(mut g.page, part.first + i, x, y)
+            x += width + s.gap
+        }
+        y += height + 2.0 * s.border
+    }
+    y
+}
+
+/// Cells with lines of one pixel between and around them.
+priv fn GalleryLook.add_classic(look: GalleryLook, mut g: GalleryPage, part: GalleryPart, left: f32, top: f32, room: f32) -> f32 needs { lettering.Native } {
+    let s = look.settings
+    let inner = room - 2.0
+    let cell = std.num.min(s.thumb_size + 2.0 * CLASSIC_INSET, inner)
+    let columns = std.num.clamp(((inner + 1.0) / (cell + 1.0)).to_u64(), 1, s.columns)
+    let above: f32 = if s.has_numbers { CLASSIC_NUMBER } else { 0.0 }
+    let height = cell + above
+    let start = left + (room - columns.to_f32() * (cell + 1.0) + 1.0) * 0.5
+    for i in 0..part.photos.len() {
+        let frame = Frame { x: start + (i % columns).to_f32() * (cell + 1.0), y: top + 1.0 + (i / columns).to_f32() * (height + 1.0), width: cell, height }
+        g.page.items.push(.Fill(PageFill { frame: frame.inset(-1.0), ink: look.palette.borders }))
+        g.page.items.push(.Fill(PageFill { frame, ink: look.palette.cells }))
+        if s.has_numbers {
+            let _ = add_gallery_text(mut g.page, "${part.first + i + 1}", NUMBER_TYPE, look.palette.numbers, .Left, frame.x + CLASSIC_INSET, frame.y + 8.0, cell)
+        }
+        let square = Frame { y: frame.y + above, height: cell, ..frame }.inset(CLASSIC_INSET)
+        look.add_thumb(mut g, part.photos[i], part.first + i, in_square(square, part.photos[i].aspect, s.border), false)
+    }
+    top + rows_height((part.photos.len() + columns - 1) / columns, height, 1.0) + 2.0
+}
+
+/// `Previous`, where the page is, and `Next`.
+priv fn GalleryLook.add_page_links(look: GalleryLook, mut g: GalleryPage, part: GalleryPart, left: f32, top: f32, room: f32) -> f32 needs { lettering.Native } {
+    let place = gallery_place("Page", part.page + 1, part.pages)
+    look.add_links(mut g, place, if part.page > 0 { .Some(.Page(part.page - 1)) } else { .None }, if part.page + 1 < part.pages { .Some(.Page(part.page + 1)) } else { .None }, left, top, room)
+    top + LINKS_HEIGHT
+}
+
+pub const LINKS_HEIGHT: f32 = 44.0
+
+/// Such as `Page 2 of 5`.
+pub fn gallery_place(noun: str, number: u64, count: u64) -> str { "$noun $number of $count" }
+
+/// A line in three parts, with links on both sides.
+priv fn GalleryLook.add_links(
+    look: GalleryLook, mut g: GalleryPage, middle: str, back: Option<GalleryAction>, on: Option<GalleryAction>, left: f32, top: f32, room: f32,
+) needs { lettering.Native } {
+    let y = top + (LINKS_HEIGHT - SITE_TYPE.line) * 0.5
+    let side = room / 3.0
+    if back is .Some(action) {
+        let _ = add_gallery_text(mut g.page, "Previous", SITE_TYPE, look.palette.text, .Left, left, y, side)
+        g.spots.push(GallerySpot { frame: Frame { x: left, y: top, width: side, height: LINKS_HEIGHT }, action })
+    }
+    let _ = add_gallery_text(mut g.page, middle, SITE_TYPE, look.palette.detail, .Center, left + side, y, side)
+    if on is .Some(action) {
+        let _ = add_gallery_text(mut g.page, "Next", SITE_TYPE, look.palette.text, .Right, left + 2.0 * side - 2.0, y, side)
+        g.spots.push(GallerySpot { frame: Frame { x: left + 2.0 * side, y: top, width: side, height: LINKS_HEIGHT }, action })
+    }
+}
+
+pub const LIGHTBOX_BAR: f32 = 56.0
+/// The room for the arrows beside a photo.
+pub const LIGHTBOX_SIDE: f32 = 72.0
+
+/// A photo in full, in a window of `width` by `height`. `index` counts all `count` photos.
+pub fn GalleryLook.photo_page(look: GalleryLook, photo: GalleryPhoto, index: u64, count: u64, width: f32, height: f32) -> GalleryPage needs { lettering.Native } {
+    let g = GalleryPage { page: Page { width, height, background: look.palette.background } }
+    let back: Option<GalleryAction> = if index > 0 { .Some(.Show(index - 1)) } else { .None }
+    let on: Option<GalleryAction> = if index + 1 < count { .Some(.Show(index + 1)) } else { .None }
+    if look.settings.style == .Classic { look.add_classic_photo(mut g, photo, index, count, back, on); return g }
+    let margin = gallery_margin(width)
+    let _ = add_gallery_text(mut g.page, "${index + 1} of $count", SITE_TYPE, look.palette.detail, .Left, margin, (LIGHTBOX_BAR - SITE_TYPE.line) * 0.5, width * 0.5)
+    let close = Frame { x: width - margin - 32.0, y: 6.0, width: 44.0, height: 44.0 }
+    look.add_glyph(mut g, "×", close, .Close)
+    let words = Page { width, height: 0.0 }
+    let below = look.add_photo_text(mut words, photo, width, 0.0)
+    let bottom = if below > 0.0 { below + 32.0 } else { 24.0 }
+    let side = if width < NARROW { 16.0f32 } else { LIGHTBOX_SIDE }
+    // Narrow windows have the arrows below the photo.
+    let stage = Frame { width, height }.inset_by(side, LIGHTBOX_BAR, side, if width < NARROW { bottom + 52.0 } else { bottom })
+    look.add_photo(mut g.page, photo, look.settings.large_frame(photo.aspect, stage), false)
+    let level = if width < NARROW { height - bottom - 44.0 } else { stage.y + stage.height * 0.5 - 22.0 }
+    if back is .Some(action) { look.add_glyph(mut g, "‹", Frame { x: 14.0, y: level, width: 44.0, height: 44.0 }, action) }
+    if on is .Some(action) { look.add_glyph(mut g, "›", Frame { x: width - 58.0, y: level, width: 44.0, height: 44.0 }, action) }
+    let _ = look.add_photo_text(mut g.page, photo, width, height - bottom + 16.0)
+    g
+}
+
+/// Where a photo and its border go in the middle of `stage`: as large as fits, but no larger than
+/// the file.
+priv fn GallerySettings.large_frame(s: GallerySettings, aspect: f32, stage: Frame) -> Frame {
+    let (width, height) = if aspect >= 1.0 { (s.large_size, s.large_size / aspect) } else { (s.large_size * aspect, s.large_size) }
+    let scale = std.num.clamp(std.num.min((stage.width - 2.0 * s.border) / width, (stage.height - 2.0 * s.border) / height), 0.0, 1.0)
+    let (outer_width, outer_height) = (width * scale + 2.0 * s.border, height * scale + 2.0 * s.border)
+    Frame { x: stage.x + (stage.width - outer_width) * 0.5, y: stage.y + (stage.height - outer_height) * 0.5, width: outer_width, height: outer_height }
+}
+
+priv fn GalleryLook.add_glyph(look: GalleryLook, mut g: GalleryPage, glyph: str, frame: Frame, action: GalleryAction) {
+    g.page.items.push(.Text(PageText { frame, text: glyph.clone(), size: 28.0, ink: look.palette.text, align: .Center, vertical: .Middle, leading: 1.0 }))
+    g.spots.push(GallerySpot { frame, action })
+}
+
+/// The title and caption in the middle, from `y`. Returns their height.
+priv fn GalleryLook.add_photo_text(look: GalleryLook, mut page: Page, photo: GalleryPhoto, width: f32, y: f32) -> f32 needs { lettering.Native } {
+    let room = std.num.min(width - 2.0 * gallery_margin(width), MAX_TEXT_WIDTH)
+    let left = (width - room) * 0.5
+    let title = add_gallery_text(mut page, photo.title, PHOTO_TITLE_TYPE, look.palette.text, .Center, left, y, room)
+    title + add_gallery_text(mut page, photo.caption, SITE_TYPE, look.palette.detail, .Center, left, y + title, room)
+}
+
+/// The page that a classic gallery has for each photo.
+priv fn GalleryLook.add_classic_photo(
+    look: GalleryLook, mut g: GalleryPage, photo: GalleryPhoto, index: u64, count: u64, back: Option<GalleryAction>, on: Option<GalleryAction>,
+) needs { lettering.Native } {
+    let (width, height) = (g.page.width, g.page.height)
+    let margin = gallery_margin(width)
+    let room = std.num.min(width - 2.0 * margin, MAX_GALLERY_WIDTH)
+    let left = (width - room) * 0.5
+    let y = add_gallery_text(mut g.page, look.settings.title, SITE_TYPE, look.palette.text, .Left, left, 24.0, room)
+    g.spots.push(GallerySpot { frame: Frame { x: left, y: 12.0, width: room, height: 44.0 }, action: .Close })
+    look.add_links(mut g, "${index + 1} of $count", back, on, left, y + 32.0, room)
+    let top = y + 32.0 + LINKS_HEIGHT + 8.0
+    let frame = look.settings.large_frame(photo.aspect, Frame { x: left, y: top, width: room, height: height * 0.8 })
+    look.add_photo(mut g.page, photo, Frame { y: top, ..frame }, false)
+    let bottom = top + frame.height
+    let words = look.add_photo_text(mut g.page, photo, width, bottom + 16.0)
+    g.page.height = std.num.max(height, bottom + 16.0 + words + 48.0)
+}

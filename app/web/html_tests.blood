@@ -1,0 +1,62 @@
+namespace redroom
+
+const NASTY: str = "\"><script>alert('x')</script>&"
+
+fn sample_site(style: GalleryStyle) -> GallerySite {
+    let files: Vec<GalleryFile> = []
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        files.push(GalleryFile { name: name.clone(), title: NASTY, caption: NASTY, width: 300, height: 200, thumb_width: 150, thumb_height: 100 })
+    }
+    let settings = GallerySettings { style, rows: 1, columns: 2, site_title: NASTY, title: NASTY, description: NASTY, contact: NASTY, link: "me@example.com" }
+    GallerySite { settings: move settings, files: move files }
+}
+
+test "texts can't become markup" {
+    assert escaped(NASTY) == "&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;"
+    assert escaped("صورة\u{0}\n2") == "صورة\n2"
+    for style in GALLERY_STYLES {
+        for (name, text) in sample_site(style).files() {
+            if name.ends_with(".html") { assert !text.contains("alert('x')") && !text.contains("<script>") }
+        }
+    }
+}
+
+test "nothing comes from another server" {
+    for style in GALLERY_STYLES {
+        for (_, text) in sample_site(style).files() { assert !text.contains("http:") && !text.contains("https:") && !text.contains("url(") }
+    }
+}
+
+test "a classic gallery has pages for photos that link to each other" {
+    let site = sample_site(.Classic)
+    let names: Vec<str> = []
+    for (name, _) in site.files() { names.push(name.clone()) }
+    assert names == ["style.css", "gallery.js", "index.html", "page-2.html", "photo-a.html", "photo-b.html", "photo-c.html"].to_vec()
+    let middle = site.photo_html(1)
+    assert middle.contains("href=\"photo-a.html\"") && middle.contains("href=\"photo-c.html\"") && middle.contains("href=\"index.html\"")
+    assert site.photo_html(2).contains("href=\"page-2.html\"")
+}
+
+test "links are web or mail addresses, or nothing" {
+    assert gallery_link("me@example.com") == .Some("mailto:me@example.com")
+    assert gallery_link(" example.com/a ") == .Some("https://example.com/a")
+    assert gallery_link("HTTP://example.com") == .Some("HTTP://example.com")
+    assert gallery_link("javascript:alert(1)//.") == .None
+    assert gallery_link("data:text/html,x.") == .None
+    assert gallery_link("file:///etc/x") == .None
+    assert gallery_link("") == .None
+}
+
+test "names of files need no escaping" {
+    assert url_name("IMG 0042 (1)", "photo") == "img-0042-1"
+    assert url_name("صورة", "photo") == "photo"
+    assert url_name("--", "photo") == "photo"
+}
+
+test "templates keep what a gallery is about" {
+    let now = GallerySettings { title: "Hills", folder: "/out", columns: 9 }
+    let used = GallerySettings { title: "Other", columns: 3 }.keeping(now)
+    assert used.title == "Hills" && used.folder == "/out" && used.columns == 3
+    for saved in gallery_templates() { assert std.json.decode<GallerySettings>(std.json.encode(saved.settings))? == saved.settings }
+    assert std.json.decode<GallerySettings>("{}")? == GallerySettings {}
+}

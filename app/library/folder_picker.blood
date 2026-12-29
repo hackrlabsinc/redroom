@@ -1,0 +1,167 @@
+/// Choosing a folder on the disk, or a file that went missing.
+namespace redroom
+
+/// What happens with the choice.
+@derive(Copy, Eq, Show)
+pub enum FolderPurpose {
+    None
+    /// Shows a folder in the catalog, and offers to import what is in it.
+    AddFolder
+    /// Where a folder of the catalog is now.
+    FindFolder { folder: u64 }
+    /// Where the file of a photo is now.
+    FindPhoto { photo: u64 }
+    ImportDestination
+    ImportBackup
+    WatchedFolder
+}
+
+pub struct FolderPicker {
+    pub purpose: FolderPurpose = .None
+    browser: bloodyui.FileBrowserState = bloodyui.FileBrowserState {}
+    places: Vec<bloodyui.FilePlace> = []
+    /// Where it is in the window, for keyboard focus. Drawing it writes this.
+    id: std.cell.Cell<ui.Id> = new_tree_id()
+}
+
+pub enum PickerMsg {
+    Open(FolderPurpose)
+    Browser(bloodyui.FileBrowserEvent)
+}
+
+priv fn FolderPurpose.title(purpose: FolderPurpose) -> str {
+    match purpose {
+        .None => ""
+        .AddFolder => "Add folder"
+        .FindFolder { .. } => "Find missing folder"
+        .FindPhoto { .. } => "Find missing photo"
+        .ImportDestination => "Import to"
+        .ImportBackup => "Second copy in"
+        .WatchedFolder => "Watched folder"
+    }
+}
+
+priv fn FolderPurpose.wants_file(purpose: FolderPurpose) -> bool { purpose is .FindPhoto { .. } }
+
+priv fn FolderPicker.options(p: FolderPicker) -> bloodyui.FileBrowserOptions {
+    bloodyui.FileBrowserOptions { mode: if p.purpose.wants_file() { .Open } else { .Folder }, places: p.places.clone() }
+}
+
+pub fn App.update_picker(mut app: App, move msg: PickerMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match move msg {
+        .Open(purpose) => {
+            let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+            let start = app.picker_start(purpose)
+            app.library.picker = FolderPicker { purpose }
+            app.library.picker.places = [
+                bloodyui.FilePlace { label: place.name.clone(), path: place.path.clone(), icon: if place.is_drive { .HardDrive } else { .Folder } }
+                for place in find_places(home, std.sys.Env.var("USER") ?? "")
+            ]
+            app.library.picker.go(nearest_folder(start, home))
+        }
+        .Browser(event) => {
+            let options = app.library.picker.options()
+            let id = app.library.picker.id.get()
+            match app.library.picker.browser.update(move event, options, id, mut cmds) {
+                .None => ()
+                .Some(.Go(path)) => app.library.picker.go(path)
+                .Some(.NewFolder { parent, name }) => {
+                    let folder = std.path.join(parent, name)
+                    try { std.sys.Fs.create_dir(folder)? } catch { std.sys.IoError { kind, .. } => {
+                        app.tell(.Destructive, "The folder can't be made: ${kind.message()}", mut cmds)
+                    } }
+                    app.library.picker.go(parent)
+                }
+                .Some(.Pick(paths)) => {
+                    let purpose = app.library.picker.purpose
+                    app.library.picker = FolderPicker {}
+                    if !paths.is_empty() { app.use_picked(purpose, paths[0], mut cmds, jobs)? }
+                }
+                .Some(.Cancel) => app.library.picker = FolderPicker {}
+            }
+        }
+    }
+}
+
+/// The folder to show first.
+priv fn App.picker_start(app: App, purpose: FolderPurpose) -> str {
+    match purpose {
+        .FindFolder { folder } => if app.catalog.folder(folder) is .Some(one) { folder_of(one.path) } else { "" }
+        .FindPhoto { photo } => folder_of(app.catalog.photo_path(photo))
+        .ImportDestination => app.import.options.destination.clone()
+        .ImportBackup => app.import.options.backup.clone()
+        .WatchedFolder => app.import.auto.folder.clone()
+        .None | .AddFolder => ""
+    }
+}
+
+/// `path`, or the closest folder above it that exists.
+fn nearest_folder(path: str, home: str) -> str needs { std.sys.Fs } {
+    if path.trim().is_empty() { return home.clone() }
+    let at = path.clone()
+    while !(std.sys.Fs.exists(at) ?? false) {
+        let above = folder_of(at)
+        if above == at { return home.clone() }
+        at = above
+    }
+    at
+}
+
+priv fn FolderPicker.go(mut p: FolderPicker, path: str) needs { std.sys.Fs } {
+    let options = p.options()
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { kind, .. } => { p.browser.fail(kind.message()); return } }
+    let shown: Vec<bloodyui.FileEntry> = []
+    for entry in entries {
+        if entry.hidden || entry.name.starts_with(".") { continue }
+        if entry.kind == .Dir { shown.push(bloodyui.FileEntry { name: entry.name.clone(), is_folder: true }) }
+        else if p.purpose.wants_file() && codec.is_photo(entry.name) { shown.push(bloodyui.FileEntry { name: entry.name.clone(), icon: .Some(.Image) }) }
+    }
+    p.browser.show(path, move shown, options)
+}
+
+priv fn App.use_picked(mut app: App, purpose: FolderPurpose, path: str, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs
+} fails { catalog.Error } {
+    match purpose {
+        .None => ()
+        .AddFolder => {
+            let id = app.catalog.add_folder(path)?
+            app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders })
+            app.sync_open_folder(false, mut cmds, jobs)?
+        }
+        .FindFolder { folder } => { app.catalog.relocate_folder(folder, path)?; app.refresh() }
+        .FindPhoto { photo } => app.find_photo(photo, path, mut cmds)?
+        .ImportDestination => app.import.options.destination = path.clone()
+        .ImportBackup => app.import.options.backup = path.clone()
+        .WatchedFolder => { app.import.auto.folder = path.clone(); app.save_auto_import()? }
+    }
+}
+
+/// Follows a file that was moved outside of the app. Other missing photos that were next to it, and
+/// are next to it again, come along.
+priv fn App.find_photo(mut app: App, photo: u64, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(one) = app.catalog.photo(photo) else { return }
+    let (old_folder, new_folder) = (one.folder, folder_of(path))
+    let others: Vec<(u64, str)> = [(other.id, other.file_name.clone()) for other in app.catalog.photos if other.is_missing && other.folder == old_folder && other.id != photo && other.master == 0]
+    let found: Vec<u64> = [photo]
+    app.catalog.move_photo(photo, new_folder, file_name_of(path))?
+    for (id, name) in others {
+        if !(std.sys.Fs.exists(std.path.join(new_folder, name)) ?? false) { continue }
+        app.catalog.move_photo(id, new_folder, name)?
+        found.push(id)
+    }
+    app.catalog.set_missing(found, false)?
+    app.refresh()
+    if found.len() > 1 { app.tell(.Neutral, "Found ${found.len()} photos", mut cmds) }
+}
+
+pub fn folder_picker(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.library.picker.purpose == .None { return }
+    let options = bloodyui.DialogOptions { width: 760.0, height: .Some(520.0), has_padding: false }
+    bloodyui.dialog_with(mut v, t, "folder-picker", app.library.picker.purpose.title(), options, .Library(.Picker(.Browser(.Cancel)))) { mut v =>
+        app.library.picker.id.set(v.scope_id().child("browser"))
+        bloodyui.file_browser(mut v, t, "browser", app.library.picker.options(), app.library.picker.browser) { move event => .Library(.Picker(.Browser(move event))) }
+    }
+}

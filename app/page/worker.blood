@@ -25,6 +25,8 @@ pub struct PageDone {
     pub width: u64
     pub height: u64
     pub pixels: Vec<u8>
+    /// Whether a sharper picture of the same page follows.
+    pub is_draft: bool
 }
 
 priv struct KeptPhoto { revision: u64, longest: u64, used: u64, picture: image.Image }
@@ -51,14 +53,14 @@ pub fn run_pages(jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Fs,
         let job = try { waiting.remove(0)? } catch { std.NotFound { .. } => continue }
         cache.turn += 1
         let is_sharp = cache.is_sharp(job)
-        send_page(job, mut cache, jobs)
+        send_page(job, mut cache, jobs, !is_sharp)
         if is_sharp { continue }
         for item in job.page.items {
             if item is .Photo(photo) { cache.develop(photo, job) }
             take_newer(jobs, mut waiting)
             if waiting.any({ newer => newer.key == job.key }) { break }
         }
-        if !waiting.any({ newer => newer.key == job.key }) { send_page(job, mut cache, jobs) }
+        if !waiting.any({ newer => newer.key == job.key }) { send_page(job, mut cache, jobs, false) }
         cache.make_room()
     }
 }
@@ -108,7 +110,7 @@ priv fn PageCache.develop(mut c: PageCache, photo: PagePhoto, job: PageJob) need
 }
 
 /// Draws a page with the photos that are there, and thumbnails for the others.
-priv fn send_page(job: PageJob, mut cache: PageCache, jobs: Jobs) needs { lettering.Native, std.sys.Fs } {
+priv fn send_page(job: PageJob, mut cache: PageCache, jobs: Jobs, is_draft: bool) needs { lettering.Native, std.sys.Fs } {
     let pictures: Vec<image.Image> = []
     for item in job.page.items {
         pictures.push(match item {
@@ -118,7 +120,7 @@ priv fn send_page(job: PageJob, mut cache: PageCache, jobs: Jobs) needs { letter
         })
     }
     let Canvas { width, height, pixels, .. } = job.page.draw(job.scale, pictures)
-    let _ = jobs.done.try_send(.Page(PageDone { key: job.key, serial: job.serial, width, height, pixels: move pixels }))
+    let _ = jobs.done.try_send(.Page(PageDone { key: job.key, serial: job.serial, width, height, pixels: move pixels, is_draft }))
 }
 
 pub fn no_picture() -> image.Image { image.Image { w: 0, h: 0, pixels: [] } }
@@ -167,7 +169,7 @@ priv fn PageCache.make_room(mut c: PageCache) {
 @derive(Copy)
 pub struct PagePreview { pub image: ui.ImageId = ui.ImageId.none(), pub width: u64 = 0, pub height: u64 = 0 }
 
-priv struct SentPage { page: Page, scale: f32, revisions: Vec<u64>, serial: u64, turn: u64, preview: PagePreview, shown: u64 }
+priv struct SentPage { page: Page, scale: f32, revisions: Vec<u64>, serial: u64, turn: u64, preview: PagePreview, shown: u64, is_draft: bool = true }
 
 /// The pages that the window has uploaded.
 pub struct PagePreviews {
@@ -181,6 +183,17 @@ pub struct PagePreviews {
 
 pub fn PagePreviews.get(p: PagePreviews, key: PageKey) -> PagePreview {
     if p.sent.get_view(key) is .Some(sent) { sent.preview } else { PagePreview {} }
+}
+
+/// Whether the picture for `key` is the last one that was asked for, in full quality.
+pub fn PagePreviews.is_sharp(p: PagePreviews, key: PageKey) -> bool {
+    if p.sent.get_view(key) is .Some(sent) { sent.shown == sent.serial && !sent.is_draft } else { false }
+}
+
+/// Keeps the picture for `key` in this frame, without asking for it.
+pub fn PagePreviews.keep(mut p: PagePreviews, key: PageKey) {
+    let turn = p.turn
+    let _ = p.sent.modify(key) { mut sent => sent.turn = turn }
 }
 
 /// Asks for a picture of `page`, unless the last one for `key` is the same. Call this in every
@@ -213,6 +226,7 @@ pub fn PagePreviews.receive(mut p: PagePreviews, mut window: ui.Window, move don
     let _ = p.sent.modify(done.key) { mut sent =>
         sent.preview = PagePreview { image, width: done.width, height: done.height }
         sent.shown = done.serial
+        sent.is_draft = done.is_draft
     }
 }
 
