@@ -1,0 +1,238 @@
+/// The geometry of the crop tool. The photo is drawn whole and turned, and the crop is an upright
+/// box on it, so that the photo turns around the middle of the box.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum CropHandle { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, Inside, Outside }
+
+/// The lines over the crop that help to compose.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CropGuide { Thirds, Golden, Diagonals, Triangles, Spiral, Grid, None }
+
+pub const CROP_GUIDES: [CropGuide; 7] = [.Thirds, .Golden, .Diagonals, .Triangles, .Spiral, .Grid, .None]
+
+pub fn CropGuide.title(guide: CropGuide) -> str {
+    match guide {
+        .Thirds => "Thirds"
+        .Golden => "Golden ratio"
+        .Diagonals => "Diagonals"
+        .Triangles => "Triangles"
+        .Spiral => "Golden spiral"
+        .Grid => "Grid"
+        .None => "None"
+    }
+}
+
+/// Width divided by height of common formats, in landscape. 0 is for the shape of the photo.
+pub const CROP_ASPECTS: [(str, f32); 9] = [
+    ("Original", 0.0), ("1:1", 1.0), ("5:4", 1.25), ("4:3", 1.333333), ("7:5", 1.4), ("3:2", 1.5), ("16:10", 1.6), ("16:9", 1.777778), ("2:1", 2.0),
+]
+
+/// The photo after quarter turns, in pixels. Shapes only make sense in pixels.
+@derive(Copy)
+pub struct CropFrame { pub width: f32, pub height: f32 }
+
+/// The crop in pixels of the photo: its middle, and half of its sides.
+@derive(Copy)
+struct CropBox { x: f32, y: f32, half_w: f32, half_h: f32 }
+
+priv const SMALLEST: f32 = 16.0
+
+fn CropFrame.box_of(f: CropFrame, crop: engine.Crop) -> CropBox {
+    CropBox {
+        x: (crop.left + crop.right) * 0.5 * f.width
+        y: (crop.top + crop.bottom) * 0.5 * f.height
+        half_w: (crop.right - crop.left) * 0.5 * f.width
+        half_h: (crop.bottom - crop.top) * 0.5 * f.height
+    }
+}
+
+priv fn CropFrame.crop_of(f: CropFrame, b: CropBox, crop: engine.Crop) -> engine.Crop {
+    engine.Crop {
+        left: (b.x - b.half_w) / f.width
+        right: (b.x + b.half_w) / f.width
+        top: (b.y - b.half_h) / f.height
+        bottom: (b.y + b.half_h) / f.height
+        ..crop
+    }
+}
+
+/// `(x, y)` turned clockwise by `degrees`.
+priv fn turn(x: f32, y: f32, degrees: f32) -> (f32, f32) {
+    let angle = degrees * std.f32.PI / 180.0
+    let (sin, cos) = (std.f32.sin(angle), std.f32.cos(angle))
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+/// Whether all of the box shows photo.
+fn CropFrame.contains(f: CropFrame, b: CropBox, angle: f32) -> bool {
+    let corners: [(f32, f32); 4] = [(-b.half_w, -b.half_h), (b.half_w, -b.half_h), (b.half_w, b.half_h), (-b.half_w, b.half_h)]
+    for corner in corners {
+        // The photo is turned one way, so its box is turned the other way.
+        let (dx, dy) = turn(corner.0, corner.1, -angle)
+        let (x, y) = (b.x + dx, b.y + dy)
+        if x < -0.01 || y < -0.01 || x > f.width + 0.01 || y > f.height + 0.01 { return false }
+    }
+    true
+}
+
+/// `crop`, made smaller around its middle until all of it shows photo.
+pub fn CropFrame.fit(f: CropFrame, crop: engine.Crop) -> engine.Crop {
+    let b = f.box_of(crop)
+    b.x = std.num.clamp(b.x, 1.0, f.width - 1.0)
+    b.y = std.num.clamp(b.y, 1.0, f.height - 1.0)
+    if f.contains(b, crop.angle) { return f.crop_of(b, crop) }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..20 {
+        let share = (low + high) * 0.5
+        if f.contains(CropBox { half_w: b.half_w * share, half_h: b.half_h * share, ..b }, crop.angle) { low = share } else { high = share }
+    }
+    f.crop_of(CropBox { half_w: b.half_w * low, half_h: b.half_h * low, ..b }, crop)
+}
+
+/// The last crop on the way from `from` to `to` that shows only photo.
+priv fn CropFrame.go(f: CropFrame, from: engine.Crop, to: engine.Crop) -> engine.Crop {
+    let (a, b) = (f.box_of(from), f.box_of(to))
+    if f.contains(b, to.angle) { return to }
+    if !f.contains(a, to.angle) { return f.fit(to) }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..20 {
+        let share = (low + high) * 0.5
+        if f.contains(mix_boxes(a, b, share), to.angle) { low = share } else { high = share }
+    }
+    f.crop_of(mix_boxes(a, b, low), to)
+}
+
+priv fn mix_boxes(a: CropBox, b: CropBox, share: f32) -> CropBox {
+    CropBox {
+        x: a.x + (b.x - a.x) * share
+        y: a.y + (b.y - a.y) * share
+        half_w: a.half_w + (b.half_w - a.half_w) * share
+        half_h: a.half_h + (b.half_h - a.half_h) * share
+    }
+}
+
+/// What is at `(x, y)`, from 0 to 1 across the photo. `reach` is how close to an edge counts, in
+/// pixels of the photo.
+pub fn CropFrame.handle_at(f: CropFrame, crop: engine.Crop, x: f32, y: f32, reach: f32) -> CropHandle {
+    let (px, py) = (x * f.width, y * f.height)
+    let (left, right) = (crop.left * f.width, crop.right * f.width)
+    let (top, bottom) = (crop.top * f.height, crop.bottom * f.height)
+    if px < left - reach || px > right + reach || py < top - reach || py > bottom + reach { return .Outside }
+    let at_left = std.f32.abs(px - left) <= reach
+    let at_right = std.f32.abs(px - right) <= reach
+    let at_top = std.f32.abs(py - top) <= reach
+    let at_bottom = std.f32.abs(py - bottom) <= reach
+    if at_top { return if at_left { .TopLeft } else if at_right { .TopRight } else { .Top } }
+    if at_bottom { return if at_left { .BottomLeft } else if at_right { .BottomRight } else { .Bottom } }
+    if at_left { .Left } else if at_right { .Right } else { .Inside }
+}
+
+/// The way each handle moves its edges.
+priv fn CropHandle.direction(handle: CropHandle) -> (f32, f32) {
+    match handle {
+        .TopLeft => (-1.0, -1.0)
+        .Top => (0.0, -1.0)
+        .TopRight => (1.0, -1.0)
+        .Right => (1.0, 0.0)
+        .BottomRight => (1.0, 1.0)
+        .Bottom => (0.0, 1.0)
+        .BottomLeft => (-1.0, 1.0)
+        .Left => (-1.0, 0.0)
+        .Inside | .Outside => (0.0, 0.0)
+    }
+}
+
+/// The crop after a drag of `handle` from `from` by `(dx, dy)`, in shares of the photo. `is_centered`
+/// moves the opposite edges too.
+pub fn CropFrame.drag(f: CropFrame, from: engine.Crop, handle: CropHandle, dx: f32, dy: f32, is_centered: bool) -> engine.Crop {
+    let start = f.box_of(from)
+    let (mx, my) = (dx * f.width, dy * f.height)
+    let b = start
+    if handle == .Inside {
+        let (x, y) = turn(mx, my, -from.angle)
+        b.x += x
+        b.y += y
+        // Along an edge of the photo, the other direction still moves.
+        let moved = f.go(from, f.crop_of(CropBox { x: b.x, ..start }, from))
+        return f.go(moved, f.crop_of(CropBox { x: f.box_of(moved).x, ..b }, from))
+    }
+    let (sx, sy) = handle.direction()
+    let share: f32 = if is_centered { 1.0 } else { 0.5 }
+    b.half_w = std.num.max(start.half_w + mx * sx * share, SMALLEST)
+    b.half_h = std.num.max(start.half_h + my * sy * share, SMALLEST)
+    if from.aspect > 0.0 {
+        // An edge decides alone, and a corner goes with whichever side moved farther.
+        let follows_width = if sx == 0.0 { false } else if sy == 0.0 { true } else { b.half_w / start.half_w >= b.half_h / start.half_h }
+        if follows_width { b.half_h = b.half_w / from.aspect } else { b.half_w = b.half_h * from.aspect }
+    }
+    if !is_centered {
+        let (x, y) = turn((b.half_w - start.half_w) * sx, (b.half_h - start.half_h) * sy, -from.angle)
+        b.x += x
+        b.y += y
+    }
+    f.go(from, f.crop_of(b, from))
+}
+
+/// The crop with the photo turned to `angle`. It stays as large as it can.
+pub fn CropFrame.turn_to(f: CropFrame, from: engine.Crop, angle: f32) -> engine.Crop {
+    f.fit(engine.Crop { angle: std.num.clamp(angle, -45.0, 45.0), ..from })
+}
+
+/// The angle in degrees between two positions, as seen from the middle of the crop.
+pub fn CropFrame.angle_between(f: CropFrame, crop: engine.Crop, from: (f32, f32), to: (f32, f32)) -> f32 {
+    let b = f.box_of(crop)
+    let first = std.f32.atan2(from.1 * f.height - b.y, from.0 * f.width - b.x)
+    let last = std.f32.atan2(to.1 * f.height - b.y, to.0 * f.width - b.x)
+    let degrees = (last - first) * 180.0 / std.f32.PI
+    if degrees > 180.0 { degrees - 360.0 } else if degrees < -180.0 { degrees + 360.0 } else { degrees }
+}
+
+/// The angle that makes a line on the photo level or upright, whichever is closer.
+pub fn CropFrame.straighten(f: CropFrame, crop: engine.Crop, from: (f32, f32), to: (f32, f32)) -> f32 {
+    let slope = std.f32.atan2((to.1 - from.1) * f.height, (to.0 - from.0) * f.width) * 180.0 / std.f32.PI
+    let off = slope - std.f32.round(slope / 90.0) * 90.0
+    std.num.clamp(crop.angle - off, -45.0, 45.0)
+}
+
+/// The crop in the shape `aspect`, around the same middle and as large as the longer side allows.
+/// 0 lets it have any shape, and changes nothing now.
+pub fn CropFrame.shape(f: CropFrame, from: engine.Crop, aspect: f32) -> engine.Crop {
+    if aspect <= 0.0 { return engine.Crop { aspect: 0.0, ..from } }
+    let b = f.box_of(from)
+    let longer = std.num.max(b.half_w, b.half_h)
+    b.half_w = if aspect >= 1.0 { longer } else { longer * aspect }
+    b.half_h = b.half_w / aspect
+    f.fit(f.crop_of(b, engine.Crop { aspect, ..from }))
+}
+
+/// The shape of the crop now.
+pub fn CropFrame.aspect_of(f: CropFrame, crop: engine.Crop) -> f32 {
+    let b = f.box_of(crop)
+    if b.half_h <= 0.0 { 1.0 } else { b.half_w / b.half_h }
+}
+
+/// The crop after the photo was turned by a quarter, which keeps the same part of it.
+pub fn turn_crop(crop: engine.Crop, is_clockwise: bool) -> engine.Crop {
+    let turned = if is_clockwise {
+        engine.Crop { left: 1.0 - crop.bottom, right: 1.0 - crop.top, top: crop.left, bottom: crop.right, turns: (crop.turns + 1) % 4, ..crop }
+    } else {
+        engine.Crop { left: crop.top, right: crop.bottom, top: 1.0 - crop.right, bottom: 1.0 - crop.left, turns: (crop.turns + 3) % 4, ..crop }
+    }
+    // The flips come after the turns, so on their own they would now flip the other way.
+    turned.flips_horizontally = crop.flips_vertically
+    turned.flips_vertically = crop.flips_horizontally
+    if crop.aspect > 0.0 { turned.aspect = 1.0 / crop.aspect }
+    turned
+}
+
+/// The crop after the photo was mirrored, which keeps the same part of it.
+pub fn flip_crop(crop: engine.Crop, is_horizontal: bool) -> engine.Crop {
+    if is_horizontal {
+        engine.Crop { left: 1.0 - crop.right, right: 1.0 - crop.left, angle: -crop.angle, flips_horizontally: !crop.flips_horizontally, ..crop }
+    } else {
+        engine.Crop { top: 1.0 - crop.bottom, bottom: 1.0 - crop.top, angle: -crop.angle, flips_vertically: !crop.flips_vertically, ..crop }
+    }
+}
