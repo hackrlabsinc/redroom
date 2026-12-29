@@ -1,11 +1,127 @@
+/// The window: a header, a panel on each side, the module between them, and the filmstrip.
 namespace redroom
 
-const PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
+priv const PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
+priv const HEADER: bloodyui.Class = bloodyui.css("w-full h-10 pl-4 pr-2 gap-1 items-center bg-sidebar")
+priv const NAME: bloodyui.Class = bloodyui.css("text-[13px] font-semibold pr-3")
+priv const SPACE: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const MODULE: bloodyui.Class = bloodyui.css("w-fit h-7 px-2.5 items-center rounded-md text-[13px] text-muted-foreground hover:text-foreground")
+priv const MODULE_OPEN: bloodyui.Class = MODULE.with("text-foreground font-medium")
+priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
+priv const PANELS: bloodyui.Class = bloodyui.css("w-full pb-6")
+priv const CENTER: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const VIEW: bloodyui.Class = bloodyui.css("w-full h-full overflow-hidden")
+priv const TOOLBAR: bloodyui.Class = bloodyui.css("w-full h-10 px-3 gap-2 items-center bg-sidebar")
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
+        let has_dialog = app.import.is_open || app.export.is_open || app.command.is_open
+        if !has_dialog {
+            bind_shortcuts(app, mut v)
+            bloodyui.command_shortcut(mut v, .Command(.Open))
+        }
+        let column = PAGE.frame(mut v, t)
+        v.col("window", column) { mut v =>
+            draw_header(app, mut v, t)
+            bloodyui.separator(mut v, t, "line")
+            draw_body(app, mut v, t)
+        }
+        if app.import.is_open { import_dialog(app, mut v, t) }
+        if app.export.is_open { export_dialog(app, mut v, t) }
+        if app.command.is_open {
+            bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) })
+        }
         bloodyui.toasts(mut v, t, "toasts", app.toasts, { move event => .Toasts(move event) })
+    }
+}
+
+priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.window_drag_area(mut v, t, "header", HEADER) { mut v =>
+        bloodyui.text(mut v, t, "name", "Redroom", NAME)
+        let space = SPACE.frame(mut v, t)
+        v.rect("space", space)
+        for module in MODULES {
+            let class = if app.module == module { MODULE_OPEN } else { MODULE }
+            draw_tab(mut v, t, class, module, app.module == module)
+        }
+    }
+}
+
+priv fn draw_tab(mut v: ui.View<Msg>, t: bloodyui.Theme, class: bloodyui.Class, module: Module, is_open: bool) {
+    let frame = class.frame(mut v, t)
+    v.row(module.title(), frame) { mut v => bloodyui.text(mut v, t, "label", module.title(), class) }
+    v.on_click(.Open(module))
+    v.describe_label(module.title())
+    v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn draw_body(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.split(mut v, t, "film", .Bottom, app.shell.film, { event => .Shell(.Film(event)) }, { mut v =>
+        let film = SIDE.frame(mut v, t)
+        v.stack("film", film) { mut v => draw_filmstrip(app, mut v, t) }
+    }) { mut v =>
+        bloodyui.split(mut v, t, "left", .Left, app.shell.left, { event => .Shell(.Left(event)) }, { mut v => draw_side(app, mut v, t, true) }) { mut v =>
+            bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => draw_side(app, mut v, t, false) }) { mut v =>
+                draw_center(app, mut v, t)
+            }
+        }
+    }
+}
+
+priv fn draw_side(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_left: bool) {
+    let side = SIDE.frame(mut v, t)
+    v.col("side", side) { mut v =>
+        bloodyui.scroll_area(mut v, t, app.module.title(), PANELS) { mut v =>
+            match (app.module, is_left) {
+                (.Library, true) => library_left(app, mut v, t)
+                (.Library, false) => library_right(app, mut v, t)
+                (.Develop, true) => develop_left(app, mut v, t)
+                (.Develop, false) => develop_right(app, mut v, t)
+                (.Map, true) => map_left(app, mut v, t)
+                (.Map, false) => map_right(app, mut v, t)
+                (.Book, true) => book_left(app, mut v, t)
+                (.Book, false) => book_right(app, mut v, t)
+                (.Slideshow, true) => slideshow_left(app, mut v, t)
+                (.Slideshow, false) => slideshow_right(app, mut v, t)
+                (.Print, true) => print_left(app, mut v, t)
+                (.Print, false) => print_right(app, mut v, t)
+                (.Web, true) => web_left(app, mut v, t)
+                (.Web, false) => web_right(app, mut v, t)
+            }
+        }
+    }
+}
+
+priv fn draw_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let center = CENTER.frame(mut v, t)
+    v.col("center", center) { mut v =>
+        let view = VIEW.frame(mut v, t)
+        v.stack("view", view) { mut v =>
+            match app.module {
+                .Library => library_center(app, mut v, t)
+                .Develop => develop_center(app, mut v, t)
+                .Map => map_center(app, mut v, t)
+                .Book => book_center(app, mut v, t)
+                .Slideshow => slideshow_center(app, mut v, t)
+                .Print => print_center(app, mut v, t)
+                .Web => web_center(app, mut v, t)
+            }
+        }
+        if !app.shell.has_toolbar { return }
+        bloodyui.separator(mut v, t, "line")
+        let toolbar = TOOLBAR.frame(mut v, t)
+        v.row("toolbar", toolbar) { mut v =>
+            match app.module {
+                .Library => library_toolbar(app, mut v, t)
+                .Develop => develop_toolbar(app, mut v, t)
+                .Map => map_toolbar(app, mut v, t)
+                .Book => book_toolbar(app, mut v, t)
+                .Slideshow => slideshow_toolbar(app, mut v, t)
+                .Print => print_toolbar(app, mut v, t)
+                .Web => web_toolbar(app, mut v, t)
+            }
+        }
     }
 }

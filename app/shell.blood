@@ -1,0 +1,52 @@
+/// The panels around each module: which are open, and how wide they are.
+namespace redroom
+
+/// How dark everything but the photo is.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Lights { On, Dim, Off }
+
+pub struct ShellState {
+    pub left: bloodyui.PaneState = bloodyui.PaneState {}
+    pub right: bloodyui.PaneState = bloodyui.PaneState { size: 300.0, snap_size: 300.0 }
+    pub film: bloodyui.PaneState = bloodyui.PaneState { size: 112.0, min_size: 84.0, max_size: 220.0, snap_size: 112.0 }
+    pub has_toolbar: bool = true
+    pub lights: Lights = .On
+    pub strip: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
+}
+
+pub enum ShellMsg {
+    Left(bloodyui.PaneEvent)
+    Right(bloodyui.PaneEvent)
+    Film(bloodyui.PaneEvent)
+    ToggleSides
+    ToggleAll
+    ToggleToolbar
+    DimLights
+    LightsOn
+    Strip(bloodyui.PhotoGridEvent)
+}
+
+pub fn App.update_shell(mut app: App, move msg: ShellMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Left(event) => app.shell.left.update(event)
+        .Right(event) => app.shell.right.update(event)
+        .Film(event) => app.shell.film.update(event)
+        .ToggleSides => app.shell.collapse_sides(app.shell.has_side())
+        .ToggleAll => {
+            let collapses = app.shell.has_side() || !app.shell.film.is_collapsed
+            app.shell.collapse_sides(collapses)
+            app.shell.film.is_collapsed = collapses
+        }
+        .ToggleToolbar => app.shell.has_toolbar = !app.shell.has_toolbar
+        .DimLights => app.shell.lights = match app.shell.lights { .On => .Dim, .Dim => .Off, .Off => .On }
+        .LightsOn => app.shell.lights = .On
+        .Strip(event) => app.follow_strip(event)
+    }
+}
+
+priv fn ShellState.has_side(s: ShellState) -> bool { !s.left.is_collapsed || !s.right.is_collapsed }
+
+priv fn ShellState.collapse_sides(mut s: ShellState, is_collapsed: bool) {
+    s.left.is_collapsed = is_collapsed
+    s.right.is_collapsed = is_collapsed
+}

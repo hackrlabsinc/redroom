@@ -1,0 +1,139 @@
+/// Every command of the app, for the menus, the command menu and the keyboard.
+namespace redroom
+
+pub struct Action {
+    pub label: str
+    pub msg: Msg
+    /// None for commands without a shortcut.
+    pub keys: Option<Keys> = .None
+    pub is_disabled: bool = false
+    pub is_checked: bool = false
+    pub starts_group: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Keys { pub key: ui.KeyIn, pub mods: ui.Mods = ui.Mods {} }
+
+pub struct ActionMenu { pub title: str, pub actions: Vec<Action> }
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+priv const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+priv fn letter(ch: u32, mods: ui.Mods) -> Option<Keys> { .Some(Keys { key: .Char { ch }, mods }) }
+
+/// How a shortcut reads, such as `Ctrl+Shift+Z`.
+pub fn Keys.text(k: Keys) -> str {
+    let on_mac = std.os.target_os() == 1
+    let text: str = ""
+    if k.mods.cmd { text.push(if on_mac { "⌘" } else { "Ctrl+" }) }
+    if k.mods.opt { text.push(if on_mac { "⌥" } else { "Alt+" }) }
+    if k.mods.shift { text.push(if on_mac { "⇧" } else { "Shift+" }) }
+    let name: str = match k.key {
+        .Char { ch } => if ch == 32 { "Space" } else { std.text.upper(std.text.from_scalar(ch)) }
+        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", _ => ""
+    }
+    "$text$name"
+}
+
+pub fn App.menus(app: App) -> Vec<ActionMenu> {
+    let has_photo = app.browse.active != 0
+    [
+        ActionMenu { title: "File", actions: file_actions(has_photo) }
+        ActionMenu { title: "Edit", actions: edit_actions(app, has_photo) }
+        ActionMenu { title: "Photo", actions: photo_actions(app, has_photo) }
+        ActionMenu { title: "View", actions: view_actions(app) }
+    ]
+}
+
+priv fn file_actions(has_photo: bool) -> Vec<Action> {
+    [
+        Action { label: "Import photos…", msg: .Import(.Open), keys: letter('i', CTRL_SHIFT) }
+        Action { label: "Export…", msg: .Export(.Open), keys: letter('e', CTRL_SHIFT), is_disabled: !has_photo }
+        Action { label: "Quit", msg: .Quit, keys: letter('q', CTRL), starts_group: true }
+    ]
+}
+
+priv fn edit_actions(app: App, has_photo: bool) -> Vec<Action> {
+    let undo = app.catalog.undo_name()
+    let redo = app.catalog.redo_name()
+    [
+        Action { label: if undo is .Some(name) { "Undo ${std.text.lower(name)}" } else { "Undo" }, msg: .Undo, keys: letter('z', CTRL), is_disabled: undo is .None }
+        Action { label: if redo is .Some(name) { "Redo ${std.text.lower(name)}" } else { "Redo" }, msg: .Redo, keys: letter('z', CTRL_SHIFT), is_disabled: redo is .None }
+        Action { label: "Select all", msg: .SelectAll, keys: letter('a', CTRL), starts_group: true }
+        Action { label: "Select none", msg: .SelectNone, keys: letter('d', CTRL) }
+        Action { label: "Invert selection", msg: .SelectInverse }
+        Action { label: "Copy settings", msg: .CopySettings, keys: letter('c', CTRL_SHIFT), is_disabled: !has_photo, starts_group: true }
+        Action { label: "Paste settings", msg: .PasteSettings, keys: letter('v', CTRL_SHIFT), is_disabled: !has_photo || app.copied is .None }
+        Action { label: "Reset settings", msg: .ResetSettings, keys: letter('r', CTRL_SHIFT), is_disabled: !has_photo }
+    ]
+}
+
+priv fn photo_actions(app: App, has_photo: bool) -> Vec<Action> {
+    let actions: Vec<Action> = [
+        Action { label: "Create virtual copy", msg: .MakeVirtualCopy, keys: letter('\'', CTRL), is_disabled: !has_photo }
+        Action { label: "Add to quick collection", msg: .ToggleQuickCollection, keys: letter('b', PLAIN), is_disabled: !has_photo }
+        Action { label: "Rotate left", msg: .Rotate { is_clockwise: false }, keys: letter('[', CTRL), is_disabled: !has_photo, starts_group: true }
+        Action { label: "Rotate right", msg: .Rotate { is_clockwise: true }, keys: letter(']', CTRL), is_disabled: !has_photo }
+        Action { label: "Flag", msg: .SetFlag(.Pick), keys: letter('p', PLAIN), is_disabled: !has_photo, starts_group: true }
+        Action { label: "Unflag", msg: .SetFlag(.None), keys: letter('u', PLAIN), is_disabled: !has_photo }
+        Action { label: "Reject", msg: .SetFlag(.Reject), keys: letter('x', PLAIN), is_disabled: !has_photo }
+    ]
+    // X swaps the sides of a crop in Develop.
+    if app.module == .Develop { let _ = try actions.pop() }
+    for stars in 0..=5 {
+        let label: str = match stars { 0 => "No stars", 1 => "1 star", _ => "$stars stars" }
+        actions.push(Action { label, msg: .Rate(stars.to_u32()), keys: letter(48 + stars.to_u32(), PLAIN), is_disabled: !has_photo, starts_group: stars == 0 })
+    }
+    let labels: [(catalog.Label, u32); 4] = [(.Red, '6'), (.Yellow, '7'), (.Green, '8'), (.Blue, '9')]
+    for (label, key) in labels {
+        actions.push(Action { label: "${label.title()} label", msg: .SetLabel(label), keys: letter(key, PLAIN), is_disabled: !has_photo, starts_group: label == .Red })
+    }
+    actions.push(Action { label: "Purple label", msg: .SetLabel(.Purple), is_disabled: !has_photo })
+    actions
+}
+
+priv fn view_actions(app: App) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    for i in 0..MODULES.len() {
+        let module = MODULES[i]
+        let keys: Option<Keys> = match module { .Library => letter('1', ui.Mods { cmd: true, opt: true }), .Develop => letter('d', PLAIN), _ => letter(49 + i.to_u32(), ui.Mods { cmd: true, opt: true }) }
+        actions.push(Action { label: module.title(), msg: .Open(module), keys, is_checked: app.module == module })
+    }
+    actions.push(Action { label: "Left panel", msg: .Shell(.Left(.Toggle)), keys: .None, is_checked: !app.shell.left.is_collapsed, starts_group: true })
+    actions.push(Action { label: "Right panel", msg: .Shell(.Right(.Toggle)), keys: .None, is_checked: !app.shell.right.is_collapsed })
+    actions.push(Action { label: "Filmstrip", msg: .Shell(.Film(.Toggle)), keys: .None, is_checked: !app.shell.film.is_collapsed })
+    actions.push(Action { label: "Side panels", msg: .Shell(.ToggleSides), keys: .Some(Keys { key: .Tab }), is_checked: !app.shell.left.is_collapsed || !app.shell.right.is_collapsed })
+    actions.push(Action { label: "All panels", msg: .Shell(.ToggleAll), keys: .Some(Keys { key: .Tab, mods: SHIFT }) })
+    actions.push(Action { label: "Lights out", msg: .Shell(.DimLights), keys: letter('l', PLAIN), is_checked: app.shell.lights != .On })
+    actions.push(Action { label: "Toolbar", msg: .Shell(.ToggleToolbar), keys: letter('t', PLAIN), is_checked: app.shell.has_toolbar })
+    actions.push(Action { label: if app.is_dark { "Light theme" } else { "Dark theme" }, msg: .ToggleTheme, starts_group: true })
+    actions
+}
+
+/// Binds the shortcuts of all enabled commands. Call it in the root of the window.
+pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
+    for menu in app.menus() {
+        for action in menu.actions {
+            if action.is_disabled { continue }
+            if action.keys is .Some(keys) { v.key(keys.key, keys.mods, action.msg.clone()) }
+        }
+    }
+    v.key(.Left, PLAIN, .Step { offset: -1, extends: false })
+    v.key(.Right, PLAIN, .Step { offset: 1, extends: false })
+    v.key(.Left, SHIFT, .Step { offset: -1, extends: true })
+    v.key(.Right, SHIFT, .Step { offset: 1, extends: true })
+    v.key(.Char { ch: '.' }, CTRL, .CancelTask)
+}
+
+/// The enabled commands with where each one is, for the command menu.
+pub fn App.commands(app: App) -> Vec<bloodyui.Command> {
+    [bloodyui.Command { label: action.label.clone(), hint: if action.keys is .Some(keys) { keys.text() } else { "" } } for action in app.enabled_actions()]
+}
+
+pub fn App.enabled_actions(app: App) -> Vec<Action> {
+    let enabled: Vec<Action> = []
+    for menu in app.menus() { for action in menu.actions { if !action.is_disabled { enabled.push(action.clone()) } } }
+    enabled
+}

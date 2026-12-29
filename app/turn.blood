@@ -8,6 +8,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
         receive(mut app, mut window, move done)
         has_changed = true
     }
+    app.prepare_strip()
     match app.module {
         .Library => app.prepare_library(mut window, jobs)
         .Develop => app.prepare_develop(mut window, jobs)
@@ -19,6 +20,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     }
     if app.import.is_open { app.prepare_import(mut window, jobs) }
     if app.export.is_open { app.prepare_export(mut window, jobs) }
+    app.thumbs.want(app.strip_photos())
     app.thumbs.request(app.catalog, jobs)
     has_changed
 }

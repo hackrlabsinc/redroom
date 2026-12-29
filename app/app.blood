@@ -33,8 +33,8 @@ pub enum Msg {
     MakeVirtualCopy
     ToggleQuickCollection
     ToggleTheme
-    ToggleInfo
     CancelTask
+    Shell(ShellMsg)
     /// Each module handles its own.
     Library(LibraryMsg)
     Develop(DevelopMsg)
@@ -70,6 +70,7 @@ pub struct App {
     pub web: WebState = WebState {}
     pub import: ImportState = ImportState {}
     pub export: ExportState = ExportState {}
+    pub shell: ShellState = ShellState {}
     pub activity: Option<Activity> = .None
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}
     pub command: bloodyui.CommandState = bloodyui.CommandState {}

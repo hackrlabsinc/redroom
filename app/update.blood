@@ -60,7 +60,6 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
             app.refresh()
         }
         .ToggleTheme => app.is_dark = !app.is_dark
-        .ToggleInfo => ()
         .CancelTask => jobs.is_cancelled.store(true, .Release)
         .Library(msg) => app.update_library(move msg, mut cmds, jobs)?
         .Develop(msg) => app.update_develop(move msg, mut cmds, jobs)?
@@ -72,7 +71,14 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Import(msg) => app.update_import(move msg, mut cmds, jobs)?
         .Export(msg) => app.update_export(move msg, mut cmds, jobs)?
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
-        .Command(_) => ()
+        .Shell(msg) => app.update_shell(move msg, mut cmds)
+        .Command(event) => {
+            let picked = app.command.update(move event, app.commands(), ui.key("root").child("command"), mut cmds)
+            if picked is .Some(index) {
+                let actions = app.enabled_actions()
+                if index < actions.len() { cmds.send(actions[index].msg.clone()) }
+            }
+        }
         .Quit => cmds.quit()
     }
 }

@@ -1,0 +1,58 @@
+/// The strip of photos along the bottom, which every module shares.
+namespace redroom
+
+priv const STRIP_PAD: f32 = 8.0
+
+fn App.strip_options(app: App) -> bloodyui.PhotoGridOptions {
+    bloodyui.PhotoGridOptions { label: "Filmstrip", cell: app.shell.film.size - 2.0 * STRIP_PAD - 4.0, gap: 4.0, pad: STRIP_PAD, is_strip: true }
+}
+
+/// Applies an event of the strip, then has the shared selection follow it.
+fn App.follow_strip(mut app: App, event: bloodyui.PhotoGridEvent) {
+    let options = app.strip_options()
+    let count = app.browse.photos.len()
+    if !app.shell.strip.update(event, count, options) { return }
+    app.browse.take_selection(app.shell.strip)
+}
+
+/// Has the strip show the shared selection, and scrolls to the active photo when it changed.
+pub fn App.prepare_strip(mut app: App) {
+    let active = app.browse.index_of(app.browse.active)
+    let selected: Vec<u64> = [i for i in 0..app.browse.photos.len() if app.browse.selected.contains(app.browse.photos[i])]
+    let has_moved = app.shell.strip.active != active
+    app.shell.strip.select(selected, active)
+    if has_moved && active is .Some(index) { app.shell.strip.scroll_to(index) }
+}
+
+/// The photos in view, for `Thumbs.want`.
+pub fn App.strip_photos(app: App) -> Vec<u64> {
+    if app.shell.film.is_collapsed { return [] }
+    let (first, end) = app.shell.strip.visible()
+    let last = std.num.min(end, app.browse.photos.len())
+    [app.browse.photos[i] for i in first..std.num.max(first, last)]
+}
+
+/// Takes over what a grid of `Browse.photos` has selected.
+pub fn Browse.take_selection(mut b: Browse, grid: bloodyui.PhotoGridState) {
+    b.selected = Set.new()
+    for i in grid.selected() { if i < b.photos.len() { let _ = b.selected.insert(b.photos[i]) } }
+    if grid.active is .Some(i) && i < b.photos.len() { b.active = b.photos[i] }
+    b.anchor = b.active
+}
+
+pub fn draw_filmstrip(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let options = app.strip_options()
+    bloodyui.photo_grid(mut v, t, "strip", app.browse.photos.len(), options, app.shell.strip, { mut v, move cell =>
+        draw_thumb(app, mut v, t, app.browse.photos[cell.index], cell.size)
+    }, { event => .Shell(.Strip(event)) })
+}
+
+/// The picture of a photo, as large as fits in a square of `size` points. Draw it in a stack.
+pub fn draw_thumb(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: u64, size: f32) {
+    v.row("thumb", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        let .Some(thumb) = app.thumbs.get(photo) else { return }
+        if thumb.image.is_none() { return }
+        let (width, height) = fit_size((thumb.width, thumb.height), size.to_u64(), size.to_u64())
+        v.image("image", ui.Size { w: width.to_f32(), h: height.to_f32() }, thumb.image)
+    }
+}

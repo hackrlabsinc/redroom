@@ -1,0 +1,50 @@
+namespace redroom
+
+priv fn sample() -> Browse {
+    let b = Browse { photos: [10, 20, 30, 40, 50] }
+    b.select(20, .Only)
+    b
+}
+
+test "a range selects everything from the anchor to the photo" {
+    let b = sample()
+    b.select(40, .Range)
+    assert b.selection() == [20, 30, 40]
+    assert b.active == 40
+    b.select(10, .Range)
+    assert b.selection() == [10, 20]
+}
+
+test "toggling the active photo off activates another selected one" {
+    let b = sample()
+    b.select(50, .Toggle)
+    assert b.selection() == [20, 50]
+    b.select(50, .Toggle)
+    assert b.selection() == [20]
+    assert b.active == 20
+    b.select(20, .Toggle)
+    assert b.selection() == [20]
+}
+
+test "stepping stops at the ends and keeps a selection of several" {
+    let b = sample()
+    b.step(-5, false)
+    assert b.active == 10
+    b.select(30, .Range)
+    b.step(-1, false)
+    assert b.active == 20
+    assert b.selection() == [10, 20, 30]
+}
+
+test "inverting selects the others" {
+    let b = sample()
+    b.invert()
+    assert b.selection() == [10, 30, 40, 50]
+    assert b.active == 10
+}
+
+test "a size keeps its shape when it is fitted" {
+    assert fit_size((6000, 4000), 512, 512) == (512, 341)
+    assert fit_size((4000, 6000), 300, 300) == (200, 300)
+    assert fit_size((0, 10), 300, 300) == (1, 1)
+}

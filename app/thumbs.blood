@@ -28,14 +28,16 @@ pub struct Thumbs {
 
 pub fn Thumbs.get(t: Thumbs, photo: u64) -> Option<view Thumb> { t.by_photo.get_view(photo) }
 
-/// Asks for the pictures of `photos`, which are the ones in view.
-pub fn Thumbs.want(mut t: Thumbs, photos: [u64]) {
-    t.wanted.clear()
-    for photo in photos { t.wanted.push(photo) }
-}
+/// Asks for the pictures of `photos`, which are in view in this frame. The first ones come first.
+pub fn Thumbs.want(mut t: Thumbs, photos: [u64]) { for photo in photos { t.wanted.push(photo) } }
 
 /// Sends jobs for the photos in view that have no current picture.
 pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
+    t.send_wanted(c, jobs)
+    t.wanted.clear()
+}
+
+priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
     t.turn += 1
     for i in 0..t.wanted.len() {
         let id = t.wanted[i]
