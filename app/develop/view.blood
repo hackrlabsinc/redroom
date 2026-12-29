@@ -244,9 +244,8 @@ priv fn Slider.is_detail(slider: Slider) -> bool {
 }
 
 priv fn App.closeup_options(app: App) -> bloodyui.ViewerOptions {
-    let fit = app.previews.fit
     bloodyui.ViewerOptions {
-        label: "Detail", picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }, device_scale: app.develop.view.device_scale
+        label: "Detail", picture: app.loupe_size(app.develop.work.photo, app.previews.fit), device_scale: app.develop.view.device_scale, ignores_wheel: true
     }
 }
 
@@ -257,8 +256,9 @@ fn detail_window(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if !app.develop.prefs.open.contains(.Detail) { return }
     let frame = CLOSEUP.frame(mut v, t)
     v.stack("window", frame) { mut v =>
-        let images = viewer_images(app.previews.fit, app.previews.closeup, true)
-        bloodyui.image_viewer(mut v, t, "closeup", images, app.closeup_options(), app.develop.view.closeup, { mut _v, move _space => () }, { event => .Develop(.View(.Closeup(event))) })
+        let options = app.closeup_options()
+        let images = app.loupe_images(app.develop.work.photo, options.picture, app.previews.fit, app.previews.closeup, true)
+        bloodyui.image_viewer(mut v, t, "closeup", images, options, app.develop.view.closeup, { mut _v, move _space => () }, { event => .Develop(.View(.Closeup(event))) })
     }
 }
 
