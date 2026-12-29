@@ -227,7 +227,7 @@ priv fn tile_span(start: f32, length: f32, all: u64) -> (u64, u64) {
 }
 
 /// The pictures to draw, with the sharp part on top.
-priv fn viewer_images(whole: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
+fn viewer_images(whole: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
     let images: Vec<bloodyui.ViewerImage> = []
     if whole.width == 0 { return images }
     let (w, h) = (whole.full_width.to_f32(), whole.full_height.to_f32())
