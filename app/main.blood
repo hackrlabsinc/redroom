@@ -41,7 +41,7 @@ pub fn main() -> u8 {
 }
 
 fn run(options: Options) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, codec.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, codec.Native
 } fails { catalog.Error } {
     let path = if options.catalog.is_empty() { default_catalog() } else { options.catalog.clone() }
     let open = catalog.Catalog.open(path)?

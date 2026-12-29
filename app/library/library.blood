@@ -1,18 +1,205 @@
 /// The grid, the loupe, comparing, and everything that organizes photos.
 namespace redroom
 
-pub struct LibraryState {}
+@derive(Copy, Eq, Show, std.Json)
+pub enum LibraryView { Grid, Loupe, Compare, Survey }
 
-pub enum LibraryMsg { Nothing }
+/// What stays when the app closes.
+@derive(Eq, Show, std.Json)
+pub struct LibraryPrefs {
+    pub cell: f32 = 180.0
+    pub is_expanded: bool = false
+    pub shows_filter: bool = false
+    /// Keeps the filter when the source changes.
+    pub is_filter_locked: bool = false
+    pub sort: catalog.Sort = catalog.Sort {}
+    /// The columns of the metadata filter.
+    pub facets: Vec<catalog.Facet> = [.Date, .Camera, .Lens, .Label]
+    /// The collection that B adds to, or 0 for the quick collection.
+    pub target: u64 = 0
+    pub closed_sections: Vec<str> = []
+    pub writes_xmp: bool = false
+}
+
+pub const CELL_SIZES: (f32, f32) = (96.0, 420.0)
+
+pub struct LibraryState {
+    pub view: LibraryView = .Grid
+    pub prefs: LibraryPrefs = LibraryPrefs {}
+    /// The photo next to the active one while comparing, or 0.
+    pub candidate: u64 = 0
+    has_loaded: bool = false
+}
+
+pub enum LibraryMsg {
+    SetView(LibraryView)
+    ToggleLoupe
+    SetSource(catalog.Source)
+    SetFilter(catalog.Filter)
+    ToggleFacet { column: u64, value: str }
+    SetFacet { column: u64, facet: catalog.Facet }
+    ToggleFilterBar
+    ToggleFiltering
+    ToggleFilterLock
+    ClearFilter
+    SortBy(catalog.SortKey)
+    ReverseSort
+    SetCell(f32)
+    ToggleExpandedCells
+    ToggleSection(str)
+    SwapCandidate
+    PromoteCandidate
+    /// Shows another photo next to the active one.
+    StepCandidate(i64)
+    /// Takes a photo out of the survey.
+    Dismiss(u64)
+    Stack
+    Unstack
+    StackOnTop(u64)
+    AutoStack(i64)
+    ToggleStacks
+    Reveal(u64)
+}
+
+priv const LIBRARY_PREFS: str = "library"
 
 pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .SetView(view) => app.show_library_view(view)
+        .ToggleLoupe => app.show_library_view(if app.library.view == .Grid { .Loupe } else { .Grid })
+        .SetSource(source) => app.show_source(source)
+        .SetFilter(filter) => app.set_filter(move filter)
+        .ToggleFacet { column, value } => app.set_filter(toggle_facet(app.browse.filter, app.library.prefs.facets, column, value))
+        .SetFacet { column, facet } => {
+            if column >= app.library.prefs.facets.len() { return }
+            app.library.prefs.facets[column] = facet
+            app.set_filter(keep_facets(app.browse.filter, app.library.prefs.facets))
+            app.save_library()?
+        }
+        .ToggleFilterBar => { app.library.prefs.shows_filter = !app.library.prefs.shows_filter; app.save_library()? }
+        .ToggleFiltering => { app.browse.is_filtering = !app.browse.is_filtering; app.refresh() }
+        .ToggleFilterLock => { app.library.prefs.is_filter_locked = !app.library.prefs.is_filter_locked; app.save_library()? }
+        .ClearFilter => app.set_filter(catalog.Filter {})
+        .SortBy(key) => app.set_sort(catalog.Sort { by: key, is_descending: app.browse.sort.is_descending })?
+        .ReverseSort => app.set_sort(catalog.Sort { by: app.browse.sort.by, is_descending: !app.browse.sort.is_descending })?
+        .SetCell(size) => { app.library.prefs.cell = std.num.clamp(size, CELL_SIZES.0, CELL_SIZES.1); app.save_library()? }
+        .ToggleExpandedCells => { app.library.prefs.is_expanded = !app.library.prefs.is_expanded; app.save_library()? }
+        .ToggleSection(name) => {
+            if app.library.prefs.closed_sections.find_index({ other => other == name }) is .Some(at) {
+                let _ = app.library.prefs.closed_sections.remove(at) ?? ""
+            } else { app.library.prefs.closed_sections.push(move name) }
+            app.save_library()?
+        }
+        .SwapCandidate => app.swap_candidate()
+        .PromoteCandidate => { app.swap_candidate(); app.library.candidate = app.neighbor(app.browse.active, 1) }
+        .StepCandidate(offset) => app.library.candidate = app.neighbor(app.library.candidate, offset)
+        .Dismiss(photo) => if app.browse.selected.len() > 1 { app.browse.select(photo, .Toggle) }
+        .Stack => { let _ = app.catalog.stack(app.browse.selection())?; app.refresh() }
+        .Unstack => { app.catalog.unstack(app.browse.selection())?; app.refresh() }
+        .StackOnTop(photo) => { app.catalog.set_stack_top(photo)?; app.refresh() }
+        .AutoStack(seconds) => { app.catalog.auto_stack(app.browse.photos, seconds)?; app.refresh() }
+        .ToggleStacks => { app.browse.collapses_stacks = !app.browse.collapses_stacks; app.refresh() }
+        .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
+    }
+}
+
+priv fn App.save_library(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(LIBRARY_PREFS, std.json.encode(app.library.prefs))?
+}
+
+/// Reads the preferences the first time that the module shows.
+priv fn App.load_library(mut app: App) needs { std.sys.Clock } {
+    if app.library.has_loaded { return }
+    app.library.has_loaded = true
+    let .Some(text) = app.catalog.preference(LIBRARY_PREFS) else { return }
+    app.library.prefs = try { std.json.decode<LibraryPrefs>(text)? } catch { std.json.Bad { .. } => return }
+    app.browse.sort = app.library.prefs.sort
+    app.refresh()
+}
+
+priv fn App.show_library_view(mut app: App, view: LibraryView) {
+    if view == .Compare {
+        // The first two selected photos, or the active one and the next.
+        let others = [photo for photo in app.browse.selection() if photo != app.browse.active]
+        app.library.candidate = if others.is_empty() { app.neighbor(app.browse.active, 1) } else { others[0] }
+    }
+    app.library.view = view
+}
+
+/// Shows other photos. Without a lock, they start unfiltered.
+pub fn App.show_source(mut app: App, source: catalog.Source) needs { std.sys.Clock } {
+    app.browse.source = source
+    if !app.library.prefs.is_filter_locked { app.browse.filter = catalog.Filter {} }
+    app.refresh()
+    if app.library.view == .Compare || app.library.view == .Survey { app.library.view = .Grid }
+}
+
+priv fn App.set_filter(mut app: App, move filter: catalog.Filter) needs { std.sys.Clock } {
+    app.browse.filter = move filter
+    app.browse.is_filtering = true
+    app.refresh()
+}
+
+priv fn App.set_sort(mut app: App, sort: catalog.Sort) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.browse.sort = sort
+    app.library.prefs.sort = sort
+    app.save_library()?
+    app.refresh()
+}
+
+/// The photo `offset` places after `photo` that isn't the active one, or `photo` at either end.
+priv fn App.neighbor(app: App, photo: u64, offset: i64) -> u64 {
+    let at = (app.browse.index_of(photo) ?? return photo).to_i64()
+    let step: i64 = if offset < 0 { -1 } else { 1 }
+    let next = at + offset
+    loop {
+        if next < 0 || next >= app.browse.photos.len().to_i64() { return photo }
+        let found = app.browse.photos[next.to_u64()]
+        if found != app.browse.active { return found }
+        next += step
+    }
+}
+
+priv fn App.swap_candidate(mut app: App) {
+    let candidate = app.library.candidate
+    if candidate == 0 || candidate == app.browse.active { return }
+    app.library.candidate = app.browse.active
+    app.browse.select(candidate, .Only)
+}
+
+/// `filter` with `value` chosen in a column of the metadata filter, or not anymore.
+fn toggle_facet(filter: catalog.Filter, facets: [catalog.Facet], column: u64, value: str) -> catalog.Filter {
+    let changed = filter.clone()
+    if column >= facets.len() { return changed }
+    let by = facets[column]
+    let at = changed.columns.find_index({ entry => entry.by == by }) ?? {
+        changed.columns.push(catalog.MetadataFilter { by })
+        changed.columns.len() - 1
+    }
+    if changed.columns[at].values.find_index({ other => other == value }) is .Some(known) {
+        let _ = changed.columns[at].values.remove(known) ?? ""
+    } else { changed.columns[at].values.push(value.clone()) }
+    changed.columns.retain { entry => !entry.values.is_empty() }
+    changed
+}
+
+/// `filter` without columns that don't show anymore.
+fn keep_facets(filter: catalog.Filter, facets: [catalog.Facet]) -> catalog.Filter {
+    let kept = filter.clone()
+    kept.columns.retain { entry =>
+        let is_shown = false
+        for facet in facets { if facet == entry.by { is_shown = true } }
+        is_shown
+    }
+    kept
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    app.load_library()
+}
 
 pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
