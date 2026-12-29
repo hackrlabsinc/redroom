@@ -114,6 +114,6 @@ pub fn encode(picture: Picture, options: EncodeOptions) -> Vec<u8> needs { Nativ
 }
 
 /// A DNG file with the linear pixels of `source`, for merged photos.
-pub fn encode_dng(_source: engine.Source, _metadata: Metadata) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    fail .Unsupported { path: "" }
+pub fn encode_dng(source: engine.Source, metadata: Metadata) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    write_dng(source, metadata) ?? fail .Unsupported { path: "" }
 }

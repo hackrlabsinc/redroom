@@ -102,7 +102,7 @@ pub struct Developer {
 pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source, selections: SelectionCache.new() } }
 
 /// The size of the cropped photo at full resolution, in pixels.
-pub fn Developer.size(d: Developer, s: Settings) -> (u64, u64) {
+pub fn Developer.size(mut d: Developer, s: Settings) -> (u64, u64) needs { std.tasks.Tasks } {
     let (width, height) = d.uncropped_size(s)
     let crop = if s.panels.transform && s.transform.constrains_crop { d.constrained_crop(s) } else { s.crop }
     let share_x = std.f32.clamp(crop.right - crop.left, 0.0, 1.0)
@@ -113,10 +113,9 @@ pub fn Developer.size(d: Developer, s: Settings) -> (u64, u64) {
 /// The size of the whole photo at full resolution after quarter turns, for `ignores_crop`.
 pub fn Developer.uncropped_size(d: Developer, s: Settings) -> (u64, u64) { turned_size(d.source.photo.width, d.source.photo.height, s.crop) }
 
-/// `s.crop`, made smaller around its middle until it shows nothing outside the photo. Upright
-/// counts from the first render with it on.
-pub fn Developer.constrained_crop(d: Developer, s: Settings) -> Crop {
-    let upright = if d.upright is .Some(known) { if known.fits(s.transform) { known.matrix } else { IDENTITY } } else { IDENTITY }
+/// The largest part of `s.crop` with its shape that shows nothing outside the photo.
+pub fn Developer.constrained_crop(mut d: Developer, s: Settings) -> Crop needs { std.tasks.Tasks } {
+    let upright = d.find_upright(s)
     constrained_crop(d.source.photo.width, d.source.photo.height, s, d.source.lens, upright)
 }
 
@@ -168,9 +167,9 @@ pub fn Developer.white_at(mut d: Developer, _s: Settings, x: f32, y: f32) -> Whi
 
 /// The developed color at a point of the source, for `PointColor` and `MaskShape.ColorRange`: after
 /// tone and curves, and before the color mixer and masks.
-pub fn Developer.color_at(mut d: Developer, s: Settings, x: f32, y: f32) -> ColorSample {
-    let auto = if d.light is .Some(light) { neutralizing_white(d.source, light) } else { White {} }
-    let recipe = Recipe.new(d.source, s, shown_white(d.source, s.white, auto), .None).without_color()
+pub fn Developer.color_at(mut d: Developer, s: Settings, x: f32, y: f32) -> ColorSample needs { std.tasks.Tasks } {
+    let recipe = Recipe.new(d.source, s, d.white(s), .None).without_color()
+    if recipe.changes_regions { d.fit_source_tones() }
     let c = d.source.photo.color_near(x, y)
     let own = log_light(c[0], c[1], c[2])
     let tone = if d.tone_fit is .Some(fit) { bilinear(fit.slope, x, y) * own + bilinear(fit.offset, x, y) } else { own }

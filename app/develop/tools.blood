@@ -1,0 +1,541 @@
+/// What the pointer and the keys do on the photo. Each tool has a file of its own.
+namespace redroom
+
+/// What the next click on the photo picks.
+@derive(Copy, Eq, Show)
+pub enum Pick {
+    None
+    /// Something gray, for the white balance.
+    White
+    PointColor
+    /// Two ends of a line that should be level or upright.
+    Guide
+    /// Dragging up and down on the photo changes the sliders of the color or tone there.
+    Target(TargetKind)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TargetKind { Curve, Mixer(MixerPart) }
+
+/// What a drag on the photo changes, with what it was at the start. Positions are where it began.
+pub enum Drag {
+    None
+    CropBox { handle: CropHandle, from: engine.Crop, x: f32, y: f32 }
+    Straighten { x0: f32, y0: f32, x1: f32, y1: f32 }
+    SpotStroke
+    /// Moves a spot, or only the part that it copies.
+    SpotMove { index: u64, moves_source: bool, from: engine.Spot, x: f32, y: f32 }
+    Pupil { index: u64, x: f32, y: f32 }
+    Guide { index: u64, moves_end: bool }
+    /// `sliders` with their share of the change and their value at the start.
+    Target { sliders: Vec<(Slider, f32, f32)>, window_y: f32 }
+}
+
+pub struct Tools {
+    pub pick: Pick = .None
+    pub drag: Drag = .None
+    /// Hides the marks of the tool on the photo.
+    pub hides_marks: bool = false
+    /// The slider that the keys change.
+    pub keyed: Option<Slider> = .None
+
+    pub guide: CropGuide = .Thirds
+    /// Which way triangles and spirals turn, from 0 to 3.
+    pub guide_turn: u32 = 0
+    /// The crop from before the tool opened, for Escape.
+    crop_before: Option<engine.Crop> = .None
+
+    pub spot: Option<u64> = .None
+    pub new_spot: SpotBrush = SpotBrush {}
+    pub shows_spots: bool = false
+
+    pub pupil: Option<u64> = .None
+    pub is_pet: bool = false
+}
+
+@derive(Copy)
+pub struct SpotBrush { pub kind: engine.SpotKind = .Remove, pub size: f32 = 0.02, pub feather: f32 = 0.0, pub opacity: f32 = 100.0 }
+
+/// Whether the left button is for a tool and not for moving the photo.
+fn DevelopState.takes_pointer(d: DevelopState) -> bool { d.tool != .None || d.tools.pick != .None }
+
+/// The point of the source, from 0 to 1, at a point of the shown photo.
+pub fn App.source_at(app: App, x: f32, y: f32) -> (f32, f32) { app.previews.fit.geometry.to_source(x, y) }
+
+/// Where a point of the source is in the viewer.
+pub fn App.on_screen(app: App, space: bloodyui.ViewerSpace, x: f32, y: f32) -> ui.canvas.Pt {
+    let (rx, ry) = app.previews.fit.geometry.to_result(x, y)
+    ui.canvas.Pt.new(space.rect.x + rx * space.rect.w, space.rect.y + ry * space.rect.h)
+}
+
+/// How long a fraction of the longer side of the source is in the viewer, around a point.
+pub fn App.length_on_screen(app: App, space: bloodyui.ViewerSpace, x: f32, y: f32, length: f32) -> f32 {
+    let g = app.previews.fit.geometry
+    let across = 0.01 * g.longer_side() / g.source_width
+    app.on_screen(space, x, y).dist(app.on_screen(space, x + across, y)) * length / 0.01
+}
+
+/// How far a point of the screen reaches, as a fraction of the longer side of the source.
+fn App.reach_of(app: App, points: f32) -> f32 {
+    let g = app.previews.fit.geometry
+    let rect = app.develop.view.viewer.screen_rect()
+    if rect.w <= 0.0 { return 0.0 }
+    let (x0, y0) = g.to_source(0.5, 0.5)
+    let (x1, y1) = g.to_source(0.5 + points / rect.w, 0.5)
+    app.distance((x0, y0), (x1, y1))
+}
+
+/// The distance of two points of the source, as a fraction of its longer side.
+fn App.distance(app: App, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (across, down) = app.sides()
+    std.f32.hypot((a.0 - b.0) * across, (a.1 - b.1) * down)
+}
+
+/// The sides of the source as fractions of the longer one.
+fn App.sides(app: App) -> (f32, f32) {
+    let g = app.previews.fit.geometry
+    (g.source_width / g.longer_side(), g.source_height / g.longer_side())
+}
+
+/// Does what the open tool does with the pointer. `x` and `y` go from 0 to 1 across the shown photo,
+/// and are outside of that beyond it.
+pub fn App.use_tool(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { catalog.Error } {
+    if app.develop.work.photo == 0 { return }
+    if pointer.kind == .Cancel || pointer.kind == .Up {
+        let drag = std.mem.replace(mut app.develop.tools.drag, .None)
+        return app.end_drag(move drag, x, y, mut cmds, jobs)?
+    }
+    if pointer.kind == .Move && !(app.develop.tools.drag is .None) { return app.move_drag(pointer, x, y, mut cmds)? }
+    if app.develop.tools.pick != .None {
+        if pointer.kind is .Down { .. } { app.pick_at(pointer, x, y, mut cmds, jobs)? }
+        return
+    }
+    match app.develop.tool {
+        .None => ()
+        .Crop => if pointer.kind is .Down { clicks } { app.press_crop(pointer, x, y, clicks, mut cmds)? }
+        .Heal => match pointer.kind {
+            .Down { .. } => app.press_spot(pointer, x, y, mut cmds)?
+            .Wheel { dy } => app.resize_brush(if dy < 0.0 { 1.1 } else { 1.0 / 1.1 }, mut cmds)?
+            _ => ()
+        }
+        .RedEye => if pointer.kind is .Down { .. } { app.press_pupil(x, y, mut cmds)? }
+        .Mask => ()
+    }
+}
+
+priv fn App.pick_at(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { return }
+    let (sx, sy) = app.source_at(x, y)
+    match app.develop.tools.pick {
+        .None => ()
+        .White => {
+            app.develop.auto_only = .None
+            // Shift keeps the eyedropper, to try several places.
+            if !pointer.mods.shift { app.develop.tools.pick = .None }
+            app.ask(.WhiteAt { x: sx, y: sy }, jobs)
+        }
+        .PointColor => {
+            if !pointer.mods.shift { app.develop.tools.pick = .None }
+            app.ask(.ColorAt { x: sx, y: sy, purpose: .PointColor }, jobs)
+        }
+        .Guide => {
+            let index = app.develop.work.now.transform.guides.len()
+            // Four lines say everything that the correction can use.
+            if index >= 4 { app.develop.tools.pick = .None; return }
+            let guide = engine.Guide { x0: sx, y0: sy, x1: sx, y1: sy }
+            app.edit("Add guide", "", .Live, mut cmds) { mut s => s.transform.guides.push(guide) }?
+            app.develop.tools.drag = .Guide { index, moves_end: true }
+        }
+        .Target(kind) => {
+            let .Some(color) = app.previews.color_at(x, y) else { return }
+            let facts = app.develop.work.facts
+            let now = app.develop.work.now.clone()
+            let sliders: Vec<(Slider, f32, f32)> = []
+            for (slider, share) in targets(kind, color, now.curve) { sliders.push((slider, share, slider.read(now, facts))) }
+            app.develop.tools.drag = .Target { sliders: move sliders, window_y: pointer.window_y }
+        }
+    }
+}
+
+/// The sliders that change `color`, and how much of a drag each gets.
+fn targets(kind: TargetKind, color: [f32; 3], curve: engine.Curve) -> Vec<(Slider, f32)> {
+    let (hue, _, _) = hue_of(color)
+    match kind {
+        .Curve => {
+            let light = (0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]) * 100.0
+            let slider: Slider = if light < curve.shadow_split { .CurveShadows } else if light < curve.midtone_split { .CurveDarks } else if light < curve.highlight_split { .CurveLights } else { .CurveHighlights }
+            [(slider, 1.0)]
+        }
+        .Mixer(part) => {
+            // The hue is between two of the mixer's, which share the change by how close each is.
+            for i in 0..8 {
+                let start = HUE_ANGLES[i]
+                let end = if i == 7 { 360.0f32 } else { HUE_ANGLES[i + 1] }
+                if hue < start || hue > end { continue }
+                let share = (hue - start) / (end - start)
+                let near: Slider = .Mixer { part, hue: i }
+                let far: Slider = .Mixer { part, hue: (i + 1) % 8 }
+                if share < 0.1 { return [(near, 1.0)] }
+                if share > 0.9 { return [(far, 1.0)] }
+                return [(near, std.num.min(2.0 * (1.0 - share), 1.0)), (far, std.num.min(2.0 * share, 1.0))]
+            }
+            []
+        }
+    }
+}
+
+/// The hues of the color mixer in degrees.
+const HUE_ANGLES: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0]
+
+/// Hue in degrees, and saturation and lightness from 0 to 1.
+fn hue_of(color: [f32; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (color[0], color[1], color[2])
+    let most = std.num.max(r, std.num.max(g, b))
+    let least = std.num.min(r, std.num.min(g, b))
+    let light = (most + least) * 0.5
+    let span = most - least
+    if span <= 0.0001 { return (0.0, 0.0, light) }
+    let sector = if most == r { (g - b) / span } else if most == g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 }
+    let hue = sector * 60.0
+    (if hue < 0.0 { hue + 360.0 } else { hue }, span / (1.0 - std.f32.abs(2.0 * light - 1.0) + 0.0001), light)
+}
+
+priv fn App.move_drag(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let drag = std.mem.replace(mut app.develop.tools.drag, .None)
+    let (sx, sy) = app.source_at(x, y)
+    match drag {
+        .None => ()
+        .CropBox { handle, from, x: x0, y: y0 } => app.drag_crop(handle, from, (x0, y0), (x, y), pointer.mods, .Live, mut cmds)?
+        .Straighten { x0, y0, .. } => { app.develop.tools.drag = .Straighten { x0, y0, x1: x, y1: y }; return }
+        .SpotStroke => app.extend_spot(sx, sy, mut cmds)?
+        .SpotMove { index, moves_source, from, x: x0, y: y0 } => app.move_spot(index, moves_source, from, sx - x0, sy - y0, mut cmds)?
+        .Pupil { index, x: x0, y: y0 } => app.size_pupil(index, app.distance((x0, y0), (sx, sy)), mut cmds)?
+        .Guide { index, moves_end } => app.edit("Add guide", "", .Live, mut cmds) { mut s =>
+            if index < s.transform.guides.len() {
+                let guide = s.transform.guides[index]
+                s.transform.guides[index] = if moves_end { engine.Guide { x1: sx, y1: sy, ..guide } } else { engine.Guide { x0: sx, y0: sy, ..guide } }
+            }
+        }?
+        .Target { sliders, window_y } => {
+            let change = (window_y - pointer.window_y) * 0.5
+            let facts = app.develop.work.facts
+            if sliders.len() > 0 {
+                app.edit(sliders[0].0.step_title(), "", .Live, mut cmds) { mut s =>
+                    for (slider, share, start) in sliders {
+                        let spec = slider.spec(facts)
+                        slider.write(mut s, std.num.clamp(std.f32.round(start + change * share), spec.min, spec.max), facts)
+                    }
+                }?
+            }
+        }
+    }
+    app.develop.tools.drag = move drag
+}
+
+priv fn App.end_drag(mut app: App, move drag: Drag, x: f32, y: f32, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match drag {
+        .None => return
+        .Straighten { x0, y0, x1, y1 } => {
+            let frame = app.crop_frame()
+            let crop = app.develop.work.now.crop
+            if std.f32.hypot((x1 - x0) * frame.width, (y1 - y0) * frame.height) < 8.0 { return }
+            let angle = frame.straighten(crop, (x0, y0), (x1, y1))
+            app.edit("Straighten", "", .Now, mut cmds) { mut s => s.crop = frame.turn_to(crop, angle) }?
+        }
+        .SpotStroke => app.finish_spot(mut cmds, jobs)?
+        .Guide { index, .. } => {
+            let guides = app.develop.work.now.transform.guides
+            if index < guides.len() && app.distance((guides[index].x0, guides[index].y0), (guides[index].x1, guides[index].y1)) < 0.02 {
+                app.edit("Add guide", "", .Live, mut cmds) { mut s => let _ = try s.transform.guides.remove(index) }?
+            }
+            app.save_develop()?
+        }
+        _ => app.save_develop()?
+    }
+}
+
+/// The marks of the open tool over the photo.
+pub fn tool_overlay(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let tools = app.develop.tools
+    if app.develop.tool != .Crop && (tools.pick == .Guide || app.develop.work.now.transform.upright == .Guided) { guide_marks(app, mut v, space) }
+    if !tools.hides_marks {
+        match app.develop.tool {
+            .None => ()
+            .Crop => crop_marks(app, mut v, space)
+            .Heal => spot_marks(app, mut v, t, space)
+            .RedEye => pupil_marks(app, mut v, space)
+            .Mask => ()
+        }
+    }
+    if tools.keyed is .Some(slider) { keyed_note(app, mut v, t, slider) }
+}
+
+const MARK: ui.Color = ui.Color.from_rgb(0xffffff, 0.95)
+const MARK_SHADE: ui.Color = ui.Color.from_rgb(0x000000, 0.45)
+
+/// A line that shows on bright and on dark parts of a photo.
+fn mark_line(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt) {
+    c.line(a, b, ui.canvas.StrokeStyle { ink: MARK_SHADE, width: 3.0 })
+    c.line(a, b, ui.canvas.StrokeStyle { ink: MARK, width: 1.25 })
+}
+
+fn mark_circle(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, radius: f32) {
+    if radius < 0.5 { return }
+    c.arc(at, radius, 0.0, 6.2832, ui.canvas.StrokeStyle { ink: MARK_SHADE, width: 3.0 })
+    c.arc(at, radius, 0.0, 6.2832, ui.canvas.StrokeStyle { ink: MARK, width: 1.25 })
+}
+
+/// A round handle, filled if it is selected.
+fn mark_dot(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, is_on: bool) {
+    c.arc(at, 5.0, 0.0, 6.2832, ui.canvas.StrokeStyle { ink: MARK_SHADE, width: 4.0 })
+    c.arc(at, if is_on { 2.5 } else { 5.0 }, 0.0, 6.2832, ui.canvas.StrokeStyle { ink: MARK, width: if is_on { 5.0 } else { 1.5 } })
+}
+
+priv fn guide_marks(app: App, mut v: ui.View<Msg>, space: bloodyui.ViewerSpace) {
+    v.canvas("guides", space.size) { mut c, _ =>
+        for guide in app.develop.work.now.transform.guides {
+            let (a, b) = (app.on_screen(space, guide.x0, guide.y0), app.on_screen(space, guide.x1, guide.y1))
+            mark_line(mut c, a, b)
+            mark_dot(mut c, a, false)
+            mark_dot(mut c, b, false)
+        }
+    }
+}
+
+priv const KEYED_PLACE: bloodyui.Class = bloodyui.css("w-full h-full p-4 items-center justify-end")
+priv const KEYED_TAG: bloodyui.Class = bloodyui.css("w-fit h-8 px-3 gap-2 items-center rounded-md text-sm bg-background/80 text-foreground")
+
+/// The slider that the keys change, since it may be out of view.
+priv fn keyed_note(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slider: Slider) {
+    let place = KEYED_PLACE.frame(mut v, t)
+    let frame = KEYED_TAG.frame(mut v, t)
+    let work = app.develop.work
+    v.col("keyed", place) { mut v =>
+        v.row("note", frame) { mut v =>
+            bloodyui.text(mut v, t, "title", slider.step_title(), KEYED_TAG)
+            bloodyui.text(mut v, t, "value", slider.spec(work.facts).format(slider.read(work.now, work.facts)), KEYED_TAG)
+        }
+    }
+}
+
+pub enum ToolMsg {
+    Pick(Pick)
+    /// Closes the tool or eyedropper that is open, and keeps what it did.
+    Finish
+    /// Closes the crop tool without its changes, or takes back what is selected.
+    Escape
+    Delete
+    ToggleMarks
+    /// The keys of the brush.
+    Resize(f32)
+    Soften(f32)
+    KeySlider(i32)
+    NudgeSlider(f32)
+    ResetKeyed
+    Crop(CropMsg)
+    Spot(SpotMsg)
+}
+
+/// The sliders that `,` and `.` go through.
+priv const KEYED_SLIDERS: [Slider; 13] = [
+    .Temperature, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Texture, .Clarity, .Dehaze, .Vibrance, .Saturation,
+]
+
+pub fn App.update_tools(mut app: App, move msg: ToolMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Pick(pick) => app.develop.tools.pick = if app.develop.tools.pick == pick { .None } else { pick }
+        .Finish => if app.develop.tools.pick != .None { app.develop.tools.pick = .None } else { app.open_tool(.None)? }
+        .Escape => {
+            if app.develop.tools.pick != .None { app.develop.tools.pick = .None; return }
+            if app.develop.tool == .Crop && app.develop.tools.crop_before is .Some(before) && before != app.develop.work.now.crop {
+                app.edit("Crop", "", .Now, mut cmds) { mut s => s.crop = before }?
+            }
+            app.develop.tools.keyed = .None
+            app.open_tool(.None)?
+        }
+        .Delete => app.delete_selected(mut cmds)?
+        .ToggleMarks => app.develop.tools.hides_marks = !app.develop.tools.hides_marks
+        .Resize(factor) => app.resize_brush(factor, mut cmds)?
+        .Soften(change) => app.soften_brush(change)
+        .KeySlider(offset) => {
+            let at = if app.develop.tools.keyed is .Some(slider) { place_of(KEYED_SLIDERS, slider).to_i32() + offset } else { 2 }
+            app.develop.tools.keyed = .Some(KEYED_SLIDERS[std.num.clamp(at, 0, KEYED_SLIDERS.len().to_i32() - 1).to_u64()])
+        }
+        .NudgeSlider(steps) => {
+            let slider = app.develop.tools.keyed ?? .Exposure
+            app.develop.tools.keyed = .Some(slider)
+            let work = app.develop.work
+            let spec = slider.spec(work.facts)
+            let size: f32 = match slider { .Temperature => if work.facts.is_raw { 50.0 } else { 1.0 }, .Exposure => 0.1, .Tint => 1.0, _ => 5.0 }
+            let value = std.num.clamp(slider.read(work.now, work.facts) + steps * size, spec.min, spec.max)
+            app.set_slider(slider, value, .Soon, mut cmds)?
+        }
+        .ResetKeyed => if app.develop.tools.keyed is .Some(slider) { app.set_slider(slider, slider.spec(app.develop.work.facts).default_value, .Now, mut cmds)? }
+        .Crop(msg) => app.update_crop(msg, mut cmds)?
+        .Spot(msg) => app.update_spots(msg, mut cmds, jobs)?
+    }
+}
+
+/// Opens `tool`, or closes it if it is open.
+pub fn App.open_tool(mut app: App, tool: Tool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.save_develop()?
+    let next: Tool = if app.develop.tool == tool { .None } else { tool }
+    app.develop.tool = next
+    app.develop.tools.pick = .None
+    app.develop.tools.drag = .None
+    app.develop.tools.spot = .None
+    app.develop.tools.pupil = .None
+    app.develop.tools.crop_before = if next == .Crop { .Some(app.develop.work.now.crop) } else { .None }
+    // The whole photo has to show for a crop.
+    if next == .Crop { app.develop.view.viewer.set_zoom(.Fit); app.develop.view.compare = .Off }
+}
+
+/// Drops what was selected in a photo that isn't open any more.
+fn Tools.forget_photo(mut tools: Tools) {
+    tools.drag = .None
+    tools.spot = .None
+    tools.pupil = .None
+    tools.crop_before = .None
+}
+
+priv fn App.delete_selected(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let tools = app.develop.tools
+    match app.develop.tool {
+        .Heal => if tools.spot is .Some(index) {
+            app.develop.tools.spot = .None
+            app.edit("Delete spot", "", .Now, mut cmds) { mut s => if index < s.spots.len() { let _ = try s.spots.remove(index) } }?
+        }
+        .RedEye => if tools.pupil is .Some(index) {
+            app.develop.tools.pupil = .None
+            app.edit("Delete red eye correction", "", .Now, mut cmds) { mut s => if index < s.red_eyes.len() { let _ = try s.red_eyes.remove(index) } }?
+        }
+        .None | .Crop | .Mask => ()
+    }
+}
+
+priv fn App.resize_brush(mut app: App, factor: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let size = std.num.clamp(app.develop.tools.new_spot.size * factor, 0.001, 0.25)
+    app.develop.tools.new_spot.size = size
+    if app.develop.tools.spot is .Some(index) {
+        app.edit("Spot size", "", .Soon, mut cmds) { mut s => if index < s.spots.len() { s.spots[index].size = std.num.clamp(s.spots[index].size * factor, 0.001, 0.25) } }?
+    }
+}
+
+priv fn App.soften_brush(mut app: App, change: f32) {
+    if app.develop.tool == .Heal { app.develop.tools.new_spot.feather = std.num.clamp(app.develop.tools.new_spot.feather + change, 0.0, 100.0) }
+}
+
+/// Binds the module's shortcuts. A letter with Shift arrives as a capital.
+pub fn develop_keys(app: App, mut v: ui.View<Msg>) {
+    if app.develop.dialog != .None || app.import.is_open || app.export.is_open || app.command.is_open { return }
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+    develop_key(mut v, 'r', plain, .PickTool(.Crop))
+    develop_key(mut v, 'q', plain, .PickTool(.Heal))
+    develop_key(mut v, 'w', plain, .Tools(.Pick(.White)))
+    develop_key(mut v, 'v', plain, .SetMonochrome(!app.develop.work.now.is_monochrome))
+    develop_key(mut v, 'j', plain, .View(.ToggleWarnings))
+    develop_key(mut v, '\\', plain, .View(.ToggleCompare(.Before)))
+    develop_key(mut v, 'y', plain, .View(.ToggleCompare(.SideBySide)))
+    develop_key(mut v, 'Y', shift, .View(.ToggleCompare(.SplitSide)))
+    develop_key(mut v, 'y', ui.Mods { opt: true }, .View(.ToggleCompare(.TopBottom)))
+    develop_key(mut v, 'R', shift, .View(.ToggleCompare(.Reference)))
+    develop_key(mut v, 's', plain, .View(.ToggleProof))
+    develop_key(mut v, 'z', plain, .View(.ToggleZoom))
+    develop_key(mut v, '=', ctrl, .View(.ZoomBy(1.5)))
+    develop_key(mut v, '-', ctrl, .View(.ZoomBy(1.0 / 1.5)))
+    develop_key(mut v, 'h', plain, .Tools(.ToggleMarks))
+    develop_key(mut v, '[', plain, .Tools(.Resize(1.0 / 1.15)))
+    develop_key(mut v, ']', plain, .Tools(.Resize(1.15)))
+    develop_key(mut v, '{', shift, .Tools(.Soften(-10.0)))
+    develop_key(mut v, '}', shift, .Tools(.Soften(10.0)))
+    develop_key(mut v, ',', plain, .Tools(.KeySlider(-1)))
+    develop_key(mut v, '.', plain, .Tools(.KeySlider(1)))
+    develop_key(mut v, '=', plain, .Tools(.NudgeSlider(1.0)))
+    develop_key(mut v, '-', plain, .Tools(.NudgeSlider(-1.0)))
+    develop_key(mut v, '+', shift, .Tools(.NudgeSlider(4.0)))
+    develop_key(mut v, '_', shift, .Tools(.NudgeSlider(-4.0)))
+    develop_key(mut v, ';', plain, .Tools(.ResetKeyed))
+    develop_key(mut v, 'U', shift, .PickWhite(.Auto))
+    develop_key(mut v, 'u', ctrl, .AutoTone)
+    develop_key(mut v, 'n', ctrl, .OpenDialog(.CreateSnapshot))
+    develop_key(mut v, 'n', ui.Mods { cmd: true, shift: true }, .OpenDialog(.CreatePreset))
+    develop_key(mut v, 's', ui.Mods { cmd: true, shift: true }, .OpenDialog(.Sync))
+    develop_key(mut v, 'v', ui.Mods { cmd: true, opt: true }, .UsePrevious)
+    if app.develop.tool == .Crop {
+        develop_key(mut v, 'o', plain, .Tools(.Crop(.NextGuide)))
+        develop_key(mut v, 'O', shift, .Tools(.Crop(.TurnGuide)))
+        develop_key(mut v, 'a', plain, .Tools(.Crop(.ToggleLock)))
+        develop_key(mut v, 'x', plain, .Tools(.Crop(.Swap)))
+    }
+    if app.develop.takes_pointer() {
+        v.key(.Enter, plain, .Develop(.Tools(.Finish)))
+        v.key(.Delete, plain, .Develop(.Tools(.Delete)))
+        v.key(.Backspace, plain, .Develop(.Tools(.Delete)))
+    }
+    if app.develop.takes_pointer() || app.develop.tools.keyed is .Some(_) { v.key(.Escape, plain, .Develop(.Tools(.Escape))) }
+}
+
+priv fn develop_key(mut v: ui.View<Msg>, ch: u32, mods: ui.Mods, move msg: DevelopMsg) { v.key(.Char { ch }, mods, .Develop(move msg)) }
+
+/// What to draw instead of the photo now.
+fn App.shown_now(app: App) -> engine.Shown {
+    // Holding Alt while dragging shows what the slider works on.
+    if app.develop.sliding is .Some(slider) && app.develop.sliders.mods().opt {
+        if slider is .SharpenAmount | .SharpenRadius | .SharpenDetail | .SharpenMasking { return .SharpeningMask }
+        if slider is .BlurNear | .BlurFar { return .Depth }
+    }
+    if app.develop.tool == .Heal && app.develop.tools.shows_spots { return .Spots }
+    .Photo
+}
+
+/// Whether Alt marks shadows and highlights without detail, for the slider that moves.
+fn DevelopState.warnings(d: DevelopState) -> (bool, bool) {
+    let (shadows, highlights) = (d.view.warns_about_shadows, d.view.warns_about_highlights)
+    if d.sliding is .Some(slider) && d.sliders.mods().opt {
+        return (shadows || slider is .Shadows | .Blacks, highlights || slider is .Exposure | .Highlights | .Whites)
+    }
+    (shadows, highlights)
+}
+
+const TOOL_ROW: bloodyui.Class = bloodyui.css("w-full gap-1 items-center")
+
+/// A small button of a tool.
+fn tool_button(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, icon: bloodyui.Icon, is_on: bool, move msg: ToolMsg) {
+    let options = bloodyui.ButtonOptions { variant: if is_on { .Secondary } else { .Ghost }, size: .Small }
+    bloodyui.icon_button(mut v, t, key, label, icon, options, .Develop(.Tools(move msg)))
+}
+
+priv const TOOL_STRIP: bloodyui.Class = bloodyui.css("w-full px-4 py-2 gap-1 items-center")
+priv const TOOL_OPTIONS: bloodyui.Class = bloodyui.css("w-full px-4 pb-4 gap-2")
+priv const TOOL_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px] bg-border")
+
+/// The buttons for the tools, with the options of the open one below.
+fn tool_strip(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.develop.work.photo == 0 { return }
+    let strip = TOOL_STRIP.frame(mut v, t)
+    let options = TOOL_OPTIONS.frame(mut v, t)
+    let line = TOOL_LINE.frame(mut v, t)
+    let tool = app.develop.tool
+    v.row("tools", strip) { mut v =>
+        let tools: [(Tool, str, bloodyui.Icon); 3] = [(.Crop, "Crop", .Crop), (.Heal, "Healing", .Bandage), (.RedEye, "Red eye", .Eye)]
+        for (one, label, icon) in tools {
+            let look = bloodyui.ButtonOptions { variant: if tool == one { .Secondary } else { .Ghost } }
+            bloodyui.icon_button(mut v, t, label, label, icon, look, .Develop(.PickTool(one)))
+        }
+    }
+    if tool != .None {
+        v.col("tool options", options) { mut v =>
+            match tool {
+                .Crop => crop_options(app, mut v, t)
+                .Heal => spot_options(app, mut v, t)
+                .RedEye => pupil_options(app, mut v, t)
+                .None | .Mask => ()
+            }
+        }
+    }
+    v.rect("tool line", line)
+}

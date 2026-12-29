@@ -7,7 +7,7 @@ pub enum Tool { None, Crop, Heal, RedEye, Mask }
 
 /// The menu that is open. Only one can be.
 @derive(Copy, Eq, Show)
-pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom }
+pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom, Aspect, CropGuide }
 
 pub struct DevelopState {
     pub work: Working = Working {}
@@ -21,6 +21,9 @@ pub struct DevelopState {
     pub mixer_tab: u64 = 0
     pub grading_tab: u64 = 0
     pub view: ViewState = ViewState {}
+    pub tools: Tools = Tools {}
+    /// The slider that someone drags now.
+    sliding: Option<Slider> = .None
     pub histogram: HistogramState = HistogramState {}
     pub past: Past = Past {}
     pub trial: Option<Origin> = .None
@@ -85,6 +88,7 @@ pub enum DevelopMsg {
     Form(FormMsg)
     View(ViewMsg)
     Histogram(HistogramMsg)
+    Tools(ToolMsg)
 }
 
 /// Settings that are on or off.
@@ -112,7 +116,7 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
         .ToggleSolo => { app.develop.prefs.is_solo = !app.develop.prefs.is_solo; app.save_develop_prefs()? }
         .ToggleAutoSync => { app.develop.prefs.is_auto_sync = !app.develop.prefs.is_auto_sync; app.save_develop_prefs()? }
         .OpenMenu(menu) => app.develop.menu = if app.develop.menu == menu { .None } else { menu }
-        .PickTool(tool) => app.develop.tool = if app.develop.tool == tool { .None } else { tool }
+        .PickTool(tool) => app.open_tool(tool)?
         .SetMonochrome(is_monochrome) => app.edit(if is_monochrome { "Black and white" } else { "Color" }, "", .Now, mut cmds) { mut s => s.is_monochrome = is_monochrome }?
         .PickWhite(mode) => app.pick_white(mode, mut cmds, jobs)?
         .PickProfile(profile) => {
@@ -150,7 +154,8 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
         .OpenDialog(dialog) => app.open_develop_dialog(dialog, mut cmds)?
         .ConfirmDialog => app.confirm_develop_dialog(mut cmds)?
         .Form(msg) => app.update_form(move msg)
-        .View(msg) => app.update_view(msg)
+        .View(msg) => app.update_view(msg, mut cmds, jobs)?
+        .Tools(msg) => app.update_tools(move msg, mut cmds, jobs)?
         .Histogram(msg) => app.update_histogram(msg, mut cmds)?
     }
 }

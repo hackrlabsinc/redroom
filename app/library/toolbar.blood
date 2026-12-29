@@ -1,9 +1,9 @@
 /// The bar below the photos.
 namespace redroom
 
-priv const TOOL_BUTTON: bloodyui.Class = bloodyui.css("w-[24px] h-[26px] items-center justify-center rounded-sm hover:bg-accent")
+priv const TOOLBAR_TOGGLE: bloodyui.Class = bloodyui.css("w-[24px] h-[26px] items-center justify-center rounded-sm hover:bg-accent")
 priv const TOOL_TEXT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
-priv const TOOL_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-[18px] bg-border")
+priv const TOOLBAR_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-[18px] bg-border")
 priv const TOOL_DOT: bloodyui.Class = bloodyui.css("w-[11px] h-[11px] rounded-full")
 priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[176px] pl-2")
 
@@ -12,23 +12,23 @@ pub fn cell_slider() -> bloodyui.SliderRowOptions {
 }
 
 pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    let line = TOOL_LINE.frame(mut v, t)
+    let line = TOOLBAR_LINE.frame(mut v, t)
     let active = app.catalog.photo(app.browse.active)
     let rating: u32 = if active is .Some(photo) { photo.metadata.rating } else { 0 }
     let flag: catalog.Flag = if active is .Some(photo) { photo.flag } else { .None }
-    tool_button(mut v, t, "filter", "Filter bar", .ListFilter, app.library.prefs.shows_filter, .Library(.ToggleFilterBar))
+    toolbar_toggle(mut v, t, "filter", "Filter bar", .ListFilter, app.library.prefs.shows_filter, .Library(.ToggleFilterBar))
     v.rect("line1", line)
     for star in 1..=5 {
         let value = star.to_u32()
-        tool_button(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
+        toolbar_toggle(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
     }
     v.rect("line2", line)
-    tool_button(mut v, t, "pick", "Flag", .Flag, flag == .Pick, .SetFlag(if flag == .Pick { .None } else { .Pick }))
-    tool_button(mut v, t, "reject", "Reject", .FlagOff, flag == .Reject, .SetFlag(if flag == .Reject { .None } else { .Reject }))
+    toolbar_toggle(mut v, t, "pick", "Flag", .Flag, flag == .Pick, .SetFlag(if flag == .Pick { .None } else { .Pick }))
+    toolbar_toggle(mut v, t, "reject", "Reject", .FlagOff, flag == .Reject, .SetFlag(if flag == .Reject { .None } else { .Reject }))
     v.rect("line3", line)
     for label in catalog.LABELS {
         if label == .None { continue }
-        let button = TOOL_BUTTON.frame(mut v, t)
+        let button = TOOLBAR_TOGGLE.frame(mut v, t)
         v.row("label-${label.title()}", button) { mut v =>
             v.on_click(.SetLabel(label))
             v.describe_label("${label.title()} label")
@@ -40,7 +40,7 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.rect("line4", line)
     let ghost = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
     bloodyui.menu_button(mut v, t, "sort", app.browse.sort.by.title(), ghost, { button => .Library(.OpenSort(button)) })
-    tool_button(mut v, t, "direction", if app.browse.sort.is_descending { "Sort ascending" } else { "Sort descending" }, if app.browse.sort.is_descending { .ArrowDownWideNarrow } else { .ArrowUpNarrowWide }, true, .Library(.ReverseSort))
+    toolbar_toggle(mut v, t, "direction", if app.browse.sort.is_descending { "Sort ascending" } else { "Sort descending" }, if app.browse.sort.is_descending { .ArrowDownWideNarrow } else { .ArrowUpNarrowWide }, true, .Library(.ReverseSort))
     v.space()
     let selected = app.browse.selected.len()
     let count = app.browse.photos.len()
@@ -54,8 +54,8 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
 }
 
-priv fn tool_button(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, name: bloodyui.Icon, is_on: bool, move msg: Msg) {
-    let button = TOOL_BUTTON.frame(mut v, t)
+priv fn toolbar_toggle(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, name: bloodyui.Icon, is_on: bool, move msg: Msg) {
+    let button = TOOLBAR_TOGGLE.frame(mut v, t)
     v.row(key, button) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)

@@ -460,6 +460,18 @@ priv fn signed_ratio_field(tag: u32, numbers: [f64]) -> TiffField {
     TiffField { tag, kind: 10, count: numbers.len(), bytes: move bytes }
 }
 
+/// Signed ratios for the colors of a DNG, which need more digits.
+priv fn matrix_field(tag: u32, m: Matrix) -> TiffField {
+    let bytes: Vec<u8> = []
+    for row in m.rows {
+        for n in row {
+            bytes.push_u32_le(std.f64.round(n * 1_000_000.0).to_i32().to_u32())
+            bytes.push_u32_le(1_000_000)
+        }
+    }
+    TiffField { tag, kind: 10, count: 9, bytes: move bytes }
+}
+
 /// Appends a directory to `out`, whose start is the start of the TIFF file, and returns where it is.
 priv fn push_directory(mut out: Vec<u8>, move fields: Vec<TiffField>) -> u32 {
     fields.sort_by { a, b => a.tag.cmp(b.tag) }

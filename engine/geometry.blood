@@ -187,43 +187,90 @@ priv fn crop_matrix(crop: Crop, half_x: f32, half_y: f32, ignores_crop: bool) ->
     multiply(turned, [2.0 * width, 0.0, -width, 0.0, 2.0 * height, -height, 0.0, 0.0, 1.0])
 }
 
-/// Whether the edges of the result are all inside the source.
-priv fn Geometry.is_covered(g: Geometry) -> bool {
+/// How far the edges of the result go outside the source, as a part of its sides. 0 or less if they
+/// are all inside.
+priv fn Geometry.excess(g: Geometry) -> f32 {
     let slack_x = 0.01 / g.source_width + 0.00001
     let slack_y = 0.01 / g.source_height + 0.00001
+    let most: f32 = -1.0
     for step in 0..=24u64 {
         let t = step.to_f32() / 24.0
         let edges: [(f32, f32); 4] = [(t, 0.0), (t, 1.0), (0.0, t), (1.0, t)]
         for edge in edges {
             let (sx, sy) = g.to_source(edge.0, edge.1)
-            if sx < -slack_x || sy < -slack_y || sx > 1.0 + slack_x || sy > 1.0 + slack_y { return false }
+            let outside_x = std.f32.abs(sx - 0.5) - 0.5 - slack_x
+            let outside_y = std.f32.abs(sy - 0.5) - 0.5 - slack_y
+            most = std.f32.max(most, std.f32.max(outside_x, outside_y))
         }
     }
-    true
+    most
 }
 
-/// `crop`, made smaller around its middle until nothing in it is outside the source.
-priv fn constrain(g: Geometry, crop: Crop, to_corrected: [f32; 9], half_x: f32, half_y: f32) -> Crop {
+priv fn Geometry.is_covered(g: Geometry) -> bool { g.excess() <= 0.0 }
+
+/// The same if the result showed `crop`.
+priv fn Geometry.excess_of(g: Geometry, crop: Crop, to_corrected: [f32; 9], half_x: f32, half_y: f32) -> f32 {
     let tried = g
     tried.to_photo = multiply(to_corrected, crop_matrix(crop, half_x, half_y, false))
-    if tried.is_covered() { return crop }
-    let low: f32 = 0.05
-    let high: f32 = 1.0
-    for _ in 0..16u64 {
-        let middle = (low + high) * 0.5
-        tried.to_photo = multiply(to_corrected, crop_matrix(crop.shrunk(middle), half_x, half_y, false))
-        if tried.is_covered() { low = middle } else { high = middle }
-    }
-    crop.shrunk(low)
+    tried.excess()
 }
 
-/// `c` with its sides multiplied by `share`, around the same middle.
-priv fn Crop.shrunk(c: Crop, share: f32) -> Crop {
-    let x = (c.left + c.right) * 0.5
-    let y = (c.top + c.bottom) * 0.5
-    let width = (c.right - c.left) * 0.5 * share
-    let height = (c.bottom - c.top) * 0.5 * share
-    Crop { left: x - width, right: x + width, top: y - height, bottom: y + height, ..c }
+/// The largest part of `crop` with its shape that has nothing outside the source.
+priv fn constrain(g: Geometry, crop: Crop, to_corrected: [f32; 9], half_x: f32, half_y: f32) -> Crop {
+    if g.excess_of(crop, to_corrected, half_x, half_y) <= 0.0 { return crop }
+    let low: f32 = 0.05
+    let high: f32 = 1.0
+    // Where the part is in the room that its size leaves, from -1 to 1.
+    let at_x: f32 = 0.0
+    let at_y: f32 = 0.0
+    for _ in 0..14u64 {
+        let share = (low + high) * 0.5
+        let x = at_x
+        let y = at_y
+        let excess = g.excess_of(crop.part(share, x, y, half_x, half_y), to_corrected, half_x, half_y)
+        let step: f32 = 0.5
+        while excess > 0.0 && step > 0.01 {
+            let best = excess
+            let best_x = x
+            let best_y = y
+            for direction in 0..8u64 {
+                let angle = direction.to_f32() * 45.0 * DEGREE
+                let next_x = std.f32.clamp(x + std.f32.cos(angle) * step, -1.0, 1.0)
+                let next_y = std.f32.clamp(y + std.f32.sin(angle) * step, -1.0, 1.0)
+                let next = g.excess_of(crop.part(share, next_x, next_y, half_x, half_y), to_corrected, half_x, half_y)
+                if next < best {
+                    best = next
+                    best_x = next_x
+                    best_y = next_y
+                }
+            }
+            if best < excess {
+                excess = best
+                x = best_x
+                y = best_y
+            } else { step *= 0.5 }
+        }
+        if excess <= 0.0 {
+            low = share
+            at_x = x
+            at_y = y
+        } else { high = share }
+    }
+    crop.part(low, at_x, at_y, half_x, half_y)
+}
+
+/// The part of `c` whose sides are `share` as long. `x` and `y` go from -1 to 1, from one side of
+/// `c` to the other.
+priv fn Crop.part(c: Crop, share: f32, x: f32, y: f32, half_x: f32, half_y: f32) -> Crop {
+    let width = c.right - c.left
+    let height = c.bottom - c.top
+    let room = (1.0 - share) * 0.5
+    let (moved_x, moved_y) = transform_point(rotation(-c.angle), x * room * width * half_x, y * room * height * half_y)
+    let middle_x = (c.left + c.right) * 0.5 + moved_x / half_x
+    let middle_y = (c.top + c.bottom) * 0.5 + moved_y / half_y
+    let reach_x = width * 0.5 * share
+    let reach_y = height * 0.5 * share
+    Crop { left: middle_x - reach_x, right: middle_x + reach_x, top: middle_y - reach_y, bottom: middle_y + reach_y, ..c }
 }
 
 /// The crop that `Transform.constrains_crop` would leave.

@@ -83,7 +83,8 @@ pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
     let fit = app.previews.fit
     bloodyui.ViewerOptions {
         picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }
-        device_scale: app.develop.view.device_scale, pad: 16.0
+        device_scale: app.develop.view.device_scale, pad: if app.develop.tool == .Crop { 36.0 } else { 16.0 }
+        has_tool: app.develop.takes_pointer(), has_wheel_tool: app.develop.tool == .Heal
     }
 }
 
@@ -95,7 +96,7 @@ priv fn App.reference_options(app: App) -> bloodyui.ViewerOptions {
     }
 }
 
-pub fn App.update_view(mut app: App, msg: ViewMsg) {
+pub fn App.update_view(mut app: App, msg: ViewMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let options = app.viewer_options()
     match msg {
         .Viewer(event) => {
@@ -104,6 +105,7 @@ pub fn App.update_view(mut app: App, msg: ViewMsg) {
                 let (x, y) = (pointer.x / options.picture.w, pointer.y / options.picture.h)
                 let is_over = pointer.kind != .Leave && x >= 0.0 && y >= 0.0 && x <= 1.0 && y <= 1.0
                 app.develop.view.pointer = if is_over { .Some((x, y)) } else { .None }
+                app.use_tool(pointer, x, y, mut cmds, jobs)?
             }
         }
         .Reference(event) => { let own = app.reference_options(); app.develop.view.reference.update(event, own) }
@@ -172,9 +174,10 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     }
     let path = app.catalog.photo_path(photo)
     let longest = app.longest_side(photo)
+    let (warns_about_shadows, warns_about_highlights) = app.develop.warnings()
     let whole = engine.RenderOptions {
         width: app.develop.view.fit_width, height: app.develop.view.fit_height, is_draft: work.is_live
-        warns_about_shadows: app.develop.view.warns_about_shadows, warns_about_highlights: app.develop.view.warns_about_highlights, proof: app.develop.view.proof
+        ignores_crop: app.develop.tool == .Crop, shown: app.shown_now(), warns_about_shadows, warns_about_highlights, proof: app.develop.view.proof
     }
     let has_after = app.develop.view.compare != .Before
     let settings = work.now
@@ -188,13 +191,13 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
             let other = app.develop.view.reference_photo
             if app.catalog.photo(other) is .None { return }
             let saved = app.settings_of(other)
-            app.previews.request(jobs, .Before, other, app.catalog.photo_path(other), saved, engine.RenderOptions { is_draft: false, ..whole }, app.longest_side(other))
+            app.previews.request(jobs, .Before, other, app.catalog.photo_path(other), saved, engine.RenderOptions { is_draft: false, shown: .Photo, ..whole }, app.longest_side(other))
         }
         _ => {
             let before = before_settings(work.now, work.facts.is_raw)
-            let plain = engine.RenderOptions { is_draft: false, ..whole }
+            let plain = engine.RenderOptions { is_draft: false, shown: .Photo, ..whole }
             app.previews.request(jobs, .Before, photo, path, before, plain, longest)
-            if tile is .Some(options) { app.previews.request(jobs, .BeforeDetail, photo, path, before, engine.RenderOptions { is_draft: false, ..options }, longest) }
+            if tile is .Some(options) { app.previews.request(jobs, .BeforeDetail, photo, path, before, engine.RenderOptions { is_draft: false, shown: .Photo, ..options }, longest) }
         }
     }
 }
@@ -249,7 +252,7 @@ priv const VIEW_TAG: bloodyui.Class = bloodyui.css("w-fit h-6 px-2 items-center 
 priv const VIEW_TAG_PLACE: bloodyui.Class = bloodyui.css("w-full h-full p-3 items-start justify-end")
 
 pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    view_keys(app, mut v)
+    develop_keys(app, mut v)
     if app.develop.work.photo == 0 { return view_note(mut v, t, "No photo selected") }
     if !app.previews.error.is_empty() { return view_note(mut v, t, app.previews.error) }
     let views = VIEW_PAIR.frame(mut v, t)
@@ -295,6 +298,7 @@ priv fn photo_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, i
         if app.develop.view.compare is .SplitSide | .SplitTop { split_view(app, mut v, t, before, space) }
         if app.develop.view.compare is .SideBySide | .TopBottom { view_tag(mut v, t, "After") }
         if app.develop.view.has_grid { grid_lines(mut v, space) }
+        tool_overlay(app, mut v, t, space)
     }, { event => .Develop(.View(.Viewer(event))) })
 }
 
@@ -422,23 +426,3 @@ priv const PROOF_SPACES: [engine.ColorSpace; 5] = [.Srgb, .DisplayP3, .AdobeRgb,
 priv fn space_title(space: engine.ColorSpace) -> str {
     match space { .Srgb => "sRGB", .DisplayP3 => "Display P3", .AdobeRgb => "Adobe RGB", .ProPhoto => "ProPhoto RGB", .Rec2020 => "Rec. 2020" }
 }
-
-/// Binds the shortcuts for looking at the photo. A letter with Shift arrives as a capital.
-priv fn view_keys(app: App, mut v: ui.View<Msg>) {
-    if app.develop.dialog != .None { return }
-    let plain = ui.Mods {}
-    let shift = ui.Mods { shift: true }
-    let ctrl = ui.Mods { cmd: true }
-    view_key(mut v, 'j', plain, .ToggleWarnings)
-    view_key(mut v, '\\', plain, .ToggleCompare(.Before))
-    view_key(mut v, 'y', plain, .ToggleCompare(.SideBySide))
-    view_key(mut v, 'Y', shift, .ToggleCompare(.SplitSide))
-    view_key(mut v, 'y', ui.Mods { opt: true }, .ToggleCompare(.TopBottom))
-    view_key(mut v, 'R', shift, .ToggleCompare(.Reference))
-    view_key(mut v, 's', plain, .ToggleProof)
-    view_key(mut v, 'z', plain, .ToggleZoom)
-    view_key(mut v, '=', ctrl, .ZoomBy(1.5))
-    view_key(mut v, '-', ctrl, .ZoomBy(1.0 / 1.5))
-}
-
-priv fn view_key(mut v: ui.View<Msg>, ch: u32, mods: ui.Mods, move msg: ViewMsg) { v.key(.Char { ch }, mods, .Develop(.View(move msg))) }

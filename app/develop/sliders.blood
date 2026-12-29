@@ -56,6 +56,8 @@ pub enum Slider {
     Local { mask: u64, part: LocalPart }
     Spot { index: u64, part: SpotPart }
     PupilSize(u64), PupilDarken(u64)
+    /// Of the next spot, which isn't part of the settings.
+    NewSpot(SpotPart)
 }
 
 pub const MIXER_PARTS: [MixerPart; 4] = [.Hue, .Saturation, .Luminance, .Gray]
@@ -140,9 +142,9 @@ pub fn Slider.spec(slider: Slider, facts: PhotoFacts) -> SliderSpec {
         .GrainSize => from_zero(25.0)
         .CropAngle => SliderSpec { min: -45.0, max: 45.0, step: 0.01, decimals: 2 }
         // Sizes are fractions of the longer side in the settings, and percents here.
-        .Spot { part: .Size, .. } => SliderSpec { min: 0.1, max: 25.0, step: 0.1, decimals: 1, default_value: 2.0 }
-        .Spot { part: .Feather, .. } => from_zero(0.0)
-        .Spot { part: .Opacity, .. } => from_zero(100.0)
+        .Spot { part: .Size, .. } | .NewSpot(.Size) => SliderSpec { min: 0.1, max: 25.0, step: 0.1, decimals: 1, default_value: 2.0 }
+        .Spot { part: .Feather, .. } | .NewSpot(.Feather) => from_zero(0.0)
+        .Spot { part: .Opacity, .. } | .NewSpot(.Opacity) => from_zero(100.0)
         .PupilSize(_) => SliderSpec { min: 0.1, max: 15.0, step: 0.1, decimals: 1, default_value: 1.0 }
         .PupilDarken(_) => from_zero(50.0)
         _ => SliderSpec {}
@@ -221,7 +223,7 @@ pub fn Slider.title(slider: Slider) -> str {
         .RedSaturation | .GreenSaturation | .BlueSaturation => "Saturation"
         .CropAngle => "Angle"
         .Local { part, .. } => part.title()
-        .Spot { part, .. } => match part { .Size => "Size", .Feather => "Feather", .Opacity => "Opacity" }
+        .Spot { part, .. } | .NewSpot(part) => match part { .Size => "Size", .Feather => "Feather", .Opacity => "Opacity" }
         .PupilSize(_) => "Pupil size"
         .PupilDarken(_) => "Darken"
     }
@@ -257,7 +259,7 @@ pub fn Slider.step_title(slider: Slider) -> str {
         .BlueHue | .BlueSaturation => "Blue primary $lower"
         .CropAngle => "Crop angle"
         .MaskAmount(_) | .Local { .. } => "Mask $lower"
-        .Spot { .. } => "Spot $lower"
+        .Spot { .. } | .NewSpot(_) => "Spot $lower"
         .PupilDarken(_) => "Pupil darken"
         _ => title
     }
@@ -361,6 +363,7 @@ pub fn Slider.read(slider: Slider, s: engine.Settings, facts: PhotoFacts) -> f32
         }
         .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius * 100.0 } else { 0.0 }
         .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken } else { 0.0 }
+        .NewSpot(_) => 0.0
     }
 }
 
@@ -458,6 +461,7 @@ pub fn Slider.write(slider: Slider, mut s: engine.Settings, value: f32, facts: P
         }
         .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius = value / 100.0 }
         .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken = value }
+        .NewSpot(_) => ()
     }
 }
 

@@ -1,0 +1,246 @@
+/// The tools for healing and for red eyes.
+namespace redroom
+
+pub const SPOT_KINDS: [engine.SpotKind; 3] = [.Remove, .Heal, .Clone]
+
+fn spot_title(kind: engine.SpotKind) -> str { match kind { .Remove => "Remove", .Heal => "Heal", .Clone => "Clone" } }
+
+@derive(Copy)
+pub enum SpotMsg {
+    Kind(engine.SpotKind)
+    Select(Option<u64>)
+    /// Finds another part to copy for the selected spot.
+    FindSource
+    ToggleSpots
+    TogglePet
+    ResetSpots
+    ResetPupils
+}
+
+/// Reads and writes the brush in the units of its sliders, where sizes are percents.
+fn SpotBrush.get(b: SpotBrush, part: SpotPart) -> f32 { match part { .Size => b.size * 100.0, .Feather => b.feather, .Opacity => b.opacity } }
+
+fn SpotBrush.set(mut b: SpotBrush, part: SpotPart, value: f32) { match part { .Size => b.size = value / 100.0, .Feather => b.feather = value, .Opacity => b.opacity = value } }
+
+/// Whether `(x, y)` is on a stroke through `points`, which `(dx, dy)` moves.
+priv fn App.is_on_spot(app: App, spot: engine.Spot, dx: f32, dy: f32, x: f32, y: f32) -> bool {
+    let reach = std.num.max(spot.size * 0.5, app.reach_of(6.0))
+    for i in 0..spot.points.len() {
+        let a = spot.points[i]
+        let b = spot.points[if i == 0 { 0 } else { i - 1 }]
+        if app.distance_to_line((x, y), (a.x + dx, a.y + dy), (b.x + dx, b.y + dy)) <= reach { return true }
+    }
+    false
+}
+
+/// How far a point is from the line between two others, as a fraction of the longer side.
+fn App.distance_to_line(app: App, p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (w, h) = app.sides()
+    let (dx, dy) = ((b.0 - a.0) * w, (b.1 - a.1) * h)
+    let length = dx * dx + dy * dy
+    let share = if length == 0.0 { 0.0 } else { std.num.clamp(((p.0 - a.0) * w * dx + (p.1 - a.1) * h * dy) / length, 0.0, 1.0) }
+    app.distance(p, (a.0 + (b.0 - a.0) * share, a.1 + (b.1 - a.1) * share))
+}
+
+fn App.press_spot(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (sx, sy) = app.source_at(x, y)
+    let spots = app.develop.work.now.spots
+    // The source of the selected spot is on top of everything.
+    if app.develop.tools.spot is .Some(index) && index < spots.len() && spots[index].has_source && app.is_on_spot(spots[index], spots[index].source_dx, spots[index].source_dy, sx, sy) {
+        app.develop.tools.drag = .SpotMove { index, moves_source: true, from: spots[index].clone(), x: sx, y: sy }
+        return
+    }
+    for back in 1..=spots.len() {
+        let index = spots.len() - back
+        if !app.is_on_spot(spots[index], 0.0, 0.0, sx, sy) { continue }
+        let from = spots[index].clone()
+        app.develop.tools.spot = .Some(index)
+        app.develop.tools.drag = .SpotMove { index, moves_source: false, from: move from, x: sx, y: sy }
+        return
+    }
+    if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { return }
+    let brush = app.develop.tools.new_spot
+    let index = spots.len()
+    let last: Option<engine.Dab> = if pointer.mods.shift && index > 0 { .Some(spots[index - 1].points[spots[index - 1].points.len() - 1]) } else { .None }
+    app.edit(spot_title(brush.kind), "", .Live, mut cmds) { mut s =>
+        let points: Vec<engine.Dab> = []
+        // Shift goes on in a straight line from the last spot.
+        if last is .Some(dab) { points.push(dab) }
+        points.push(engine.Dab { x: sx, y: sy })
+        s.spots.push(engine.Spot { kind: brush.kind, points: move points, size: brush.size, feather: brush.feather, opacity: brush.opacity })
+    }?
+    app.develop.tools.spot = .Some(index)
+    app.develop.tools.drag = .SpotStroke
+}
+
+fn App.extend_spot(mut app: App, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(index) = app.develop.tools.spot else { return }
+    let spots = app.develop.work.now.spots
+    if index >= spots.len() { return }
+    let spot = spots[index]
+    let last = spot.points[spot.points.len() - 1]
+    if app.distance((last.x, last.y), (x, y)) < spot.size * 0.2 { return }
+    app.edit(spot_title(spot.kind), "", .Live, mut cmds) { mut s => s.spots[index].points.push(engine.Dab { x, y }) }?
+}
+
+/// Has the engine find what a new spot copies. Both are one step, so the spot waits for the answer,
+/// or for whatever else happens next.
+fn App.finish_spot(mut app: App, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(index) = app.develop.tools.spot else { return }
+    let spots = app.develop.work.now.spots
+    if index >= spots.len() { return }
+    app.edit(spot_title(spots[index].kind), "", .Later, mut cmds) { mut _s => () }?
+    app.ask(.SpotSource(index), jobs)
+}
+
+/// Moves a spot by a drag. What it copies stays, unless that is what moves.
+fn App.move_spot(mut app: App, index: u64, moves_source: bool, from: engine.Spot, dx: f32, dy: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.edit(if moves_source { "Move source" } else { "Move spot" }, "", .Live, mut cmds) { mut s =>
+        if index >= s.spots.len() { return }
+        if moves_source {
+            s.spots[index].source_dx = from.source_dx + dx
+            s.spots[index].source_dy = from.source_dy + dy
+        } else {
+            s.spots[index].points = [engine.Dab { x: dab.x + dx, y: dab.y + dy } for dab in from.points]
+            s.spots[index].source_dx = from.source_dx - dx
+            s.spots[index].source_dy = from.source_dy - dy
+        }
+    }?
+}
+
+fn App.press_pupil(mut app: App, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (sx, sy) = app.source_at(x, y)
+    let eyes = app.develop.work.now.red_eyes
+    for i in 0..eyes.len() {
+        if app.distance((eyes[i].x, eyes[i].y), (sx, sy)) <= std.num.max(eyes[i].radius, app.reach_of(6.0)) { app.develop.tools.pupil = .Some(i); return }
+    }
+    if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { return }
+    let index = eyes.len()
+    let is_pet = app.develop.tools.is_pet
+    app.edit(if is_pet { "Pet eye" } else { "Red eye" }, "", .Live, mut cmds) { mut s => s.red_eyes.push(engine.RedEye { x: sx, y: sy, radius: 0.01, is_pet }) }?
+    app.develop.tools.pupil = .Some(index)
+    app.develop.tools.drag = .Pupil { index, x: sx, y: sy }
+}
+
+/// The pupil is as large as the drag from its middle, or stays small after a click.
+fn App.size_pupil(mut app: App, index: u64, radius: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let is_pet = app.develop.tools.is_pet
+    app.edit(if is_pet { "Pet eye" } else { "Red eye" }, "", .Live, mut cmds) { mut s => if index < s.red_eyes.len() { s.red_eyes[index].radius = std.num.clamp(radius, 0.002, 0.2) } }?
+}
+
+fn App.update_spots(mut app: App, msg: SpotMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match msg {
+        .Kind(kind) => {
+            app.develop.tools.new_spot.kind = kind
+            if app.develop.tools.spot is .Some(index) { app.edit("Spot type", spot_title(kind), .Now, mut cmds) { mut s => if index < s.spots.len() { s.spots[index].kind = kind } }? }
+        }
+        .Select(spot) => app.develop.tools.spot = spot
+        .FindSource => if app.develop.tools.spot is .Some(index) { app.ask(.SpotSource(index), jobs) }
+        .ToggleSpots => app.develop.tools.shows_spots = !app.develop.tools.shows_spots
+        .TogglePet => app.develop.tools.is_pet = !app.develop.tools.is_pet
+        .ResetSpots => { app.develop.tools.spot = .None; app.edit("Reset healing", "", .Now, mut cmds) { mut s => s.spots = [] }? }
+        .ResetPupils => { app.develop.tools.pupil = .None; app.edit("Reset red eyes", "", .Now, mut cmds) { mut s => s.red_eyes = [] }? }
+    }
+}
+
+/// Outlines the selected spot and what it copies, marks the others, and shows the brush.
+fn spot_marks(app: App, mut v: ui.View<Msg>, _t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let tools = app.develop.tools
+    let spots = app.develop.work.now.spots
+    v.canvas("spots", space.size) { mut c, _ =>
+        for i in 0..spots.len() {
+            let spot = spots[i]
+            let first = spot.points[0]
+            let at = app.on_screen(space, first.x, first.y)
+            if tools.spot != .Some(i) { mark_dot(mut c, at, false); continue }
+            let radius = app.length_on_screen(space, first.x, first.y, spot.size * 0.5)
+            spot_outline(app, mut c, space, spot, 0.0, 0.0, radius)
+            if spot.has_source {
+                spot_outline(app, mut c, space, spot, spot.source_dx, spot.source_dy, radius)
+                let from = app.on_screen(space, first.x + spot.source_dx, first.y + spot.source_dy)
+                let apart = at.dist(from)
+                // From edge to edge, so that it doesn't cover what it is about.
+                if apart > radius * 2.0 {
+                    let share = radius / apart
+                    let (dx, dy) = ((at.x - from.x) * share, (at.y - from.y) * share)
+                    mark_line(mut c, from.translate(dx, dy), at.translate(-dx, -dy))
+                }
+            }
+        }
+        if tools.drag is .None && app.develop.view.pointer is .Some(pointer) {
+            let (x, y) = app.source_at(pointer.0, pointer.1)
+            mark_circle(mut c, app.on_screen(space, x, y), app.length_on_screen(space, x, y, tools.new_spot.size * 0.5))
+        }
+    }
+}
+
+/// The outline of a round spot or of a stroke: a line on each side, and round ends.
+priv fn spot_outline(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, spot: engine.Spot, dx: f32, dy: f32, radius: f32) {
+    let count = spot.points.len()
+    let first = app.on_screen(space, spot.points[0].x + dx, spot.points[0].y + dy)
+    if count == 1 { return mark_circle(mut c, first, radius) }
+    // A canvas holds only so many lines.
+    let step = std.num.max((count + 47) / 48, 1)
+    let line = ui.canvas.StrokeStyle { ink: MARK, width: 1.5 }
+    let last = first
+    let i: u64 = 0
+    while i < count - 1 {
+        i = std.num.min(i + step, count - 1)
+        let next = app.on_screen(space, spot.points[i].x + dx, spot.points[i].y + dy)
+        let length = last.dist(next)
+        if length < 0.5 && i < count - 1 { continue }
+        let angle = std.f32.atan2(next.y - last.y, next.x - last.x)
+        let (across, down) = (-std.f32.sin(angle) * radius, std.f32.cos(angle) * radius)
+        c.line(last.translate(across, down), next.translate(across, down), line)
+        c.line(last.translate(-across, -down), next.translate(-across, -down), line)
+        let quarter = std.f32.PI * 0.5
+        if last == first { c.arc(first, radius, angle + quarter, angle + 3.0 * quarter, line) }
+        if i == count - 1 { c.arc(next, radius, angle - quarter, angle + quarter, line) }
+        last = next
+    }
+}
+
+fn pupil_marks(app: App, mut v: ui.View<Msg>, space: bloodyui.ViewerSpace) {
+    let tools = app.develop.tools
+    v.canvas("pupils", space.size) { mut c, _ =>
+        let eyes = app.develop.work.now.red_eyes
+        for i in 0..eyes.len() {
+            let at = app.on_screen(space, eyes[i].x, eyes[i].y)
+            mark_circle(mut c, at, app.length_on_screen(space, eyes[i].x, eyes[i].y, eyes[i].radius))
+            if tools.pupil == .Some(i) { mark_dot(mut c, at, true) }
+        }
+    }
+}
+
+fn spot_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let tools = app.develop.tools
+    let spots = app.develop.work.now.spots
+    let kind = if tools.spot is .Some(index) && index < spots.len() { spots[index].kind } else { tools.new_spot.kind }
+    bloodyui.tabs(mut v, t, "kind", [spot_title(one) for one in SPOT_KINDS], place_of(SPOT_KINDS, kind), { index => .Develop(.Tools(.Spot(.Kind(SPOT_KINDS[index])))) })
+    if tools.spot is .Some(index) && index < spots.len() {
+        sliders(app, mut v, t, "spot", [.Spot { index, part: .Size }, .Spot { index, part: .Feather }, .Spot { index, part: .Opacity }])
+        bloodyui.button(mut v, t, "source", "Find another source", SMALL_GHOST, .Develop(.Tools(.Spot(.FindSource))))
+    } else {
+        sliders(app, mut v, t, "brush", [.NewSpot(.Size), .NewSpot(.Feather), .NewSpot(.Opacity)])
+    }
+    bloodyui.checkbox(mut v, t, "visualize", "Visualize spots", bloodyui.CheckState.of(tools.shows_spots), bloodyui.CheckboxOptions {}, .Develop(.Tools(.Spot(.ToggleSpots))))
+    let footer = TOOL_ROW.frame(mut v, t)
+    v.row("footer", footer) { mut v =>
+        if !spots.is_empty() { bloodyui.button(mut v, t, "reset", "Reset", SMALL_GHOST, .Develop(.Tools(.Spot(.ResetSpots)))) }
+        v.space()
+        bloodyui.button(mut v, t, "done", "Done", bloodyui.ButtonOptions { size: .Small, variant: .Secondary }, .Develop(.Tools(.Finish)))
+    }
+}
+
+fn pupil_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let tools = app.develop.tools
+    let eyes = app.develop.work.now.red_eyes
+    bloodyui.tabs(mut v, t, "kind", ["Red eye", "Pet eye"], if tools.is_pet { 1 } else { 0 }, { _index => .Develop(.Tools(.Spot(.TogglePet))) })
+    if tools.pupil is .Some(index) && index < eyes.len() { sliders(app, mut v, t, "pupil", [.PupilSize(index), .PupilDarken(index)]) }
+    let footer = TOOL_ROW.frame(mut v, t)
+    v.row("footer", footer) { mut v =>
+        if !eyes.is_empty() { bloodyui.button(mut v, t, "reset", "Reset", SMALL_GHOST, .Develop(.Tools(.Spot(.ResetPupils)))) }
+        v.space()
+        bloodyui.button(mut v, t, "done", "Done", bloodyui.ButtonOptions { size: .Small, variant: .Secondary }, .Develop(.Tools(.Finish)))
+    }
+}
