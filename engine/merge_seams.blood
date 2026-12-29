@@ -1,0 +1,661 @@
+/// Cuts overlapping photos of a panorama where they agree, and hides the cuts.
+///
+/// Cuts are the cheapest way through the differences between two photos (Kwatra's graph cut), found
+/// in a small view. Blending then mixes coarse changes of light over a wide band around each cut,
+/// and fine details over a narrow one (Burt and Adelson).
+namespace engine
+
+/// What one photo shows in the small view.
+struct SeamLayer {
+    /// The square root of the light, so that differences in shadows count too.
+    colors: Vec<f32>
+    /// How deep inside of its photo each place is, from 1 in the middle to 0 for one outside.
+    depth: Vec<f32>
+}
+
+/// The mean of each square of `step` by `step` pixels.
+priv fn reduced_photo(photo: Photo, step: u64) -> Photo needs { std.tasks.Tasks } {
+    let width = std.num.max(photo.width / step, 2)
+    let height = std.num.max(photo.height / step, 2)
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    let source: [f32] = photo.pixels
+    let share = 1.0 / (step * step).to_f32()
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 3) { row, mut out =>
+        for line in row * step..(row + 1) * step {
+            let from = source[line * photo.width * 3..(line + 1) * photo.width * 3]
+            for x in 0..width {
+                for k in x * step..(x + 1) * step {
+                    for c in 0..3u64 { out[x * 3 + c] += share * from[k * 3 + c] }
+                }
+            }
+        }
+    }
+    Photo { width, height, pixels: move pixels }
+}
+
+/// How much darker the lens makes a pixel, for the lenses that are known.
+fn PanoramaCamera.falloff_at(c: PanoramaCamera, x: f64, y: f64) -> f32 {
+    let .Some(lens) = c.lens else { return 1.0 }
+    let half_short = 0.5 * std.num.min(c.width, c.height).to_f64()
+    let dx = (x - 0.5 * (c.width - 1).to_f64()) / half_short
+    let dy = (y - 0.5 * (c.height - 1).to_f64()) / half_short
+    let r = (dx * dx + dy * dy).to_f32()
+    std.f32.maximum(1.0 + r * (lens.vignetting[0] + r * (lens.vignetting[1] + r * lens.vignetting[2])), 0.1)
+}
+
+priv fn small_layers(sources: [Source], cameras: [PanoramaCamera], view: PanoramaView, width: u64, height: u64, step: f64) -> Vec<SeamLayer> needs { std.tasks.Tasks } {
+    let layers: Vec<SeamLayer> = []
+    for i in 0..sources.len() {
+        let camera = cameras[i]
+        let reduction = std.num.max((step * camera.focal / view.scale).to_u64(), 1)
+        let small = reduced_photo(sources[i].photo, reduction)
+        let shift = 0.5 / reduction.to_f64() - 0.5
+        // Three colors and the depth.
+        let values: Vec<f32> = Vec.filled(width * height * 4, 0.0)
+        std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width * 4) { row, mut out =>
+            for x in 0..width {
+                let d = view.direction_at((x.to_f64() + 0.5) * step - 0.5, (row.to_f64() + 0.5) * step - 0.5)
+                let .Some((u, v)) = camera.pixel_at(d) else { continue }
+                let across = std.f64.minimum(u, (camera.width - 1).to_f64() - u) / camera.width.to_f64()
+                let down = std.f64.minimum(v, (camera.height - 1).to_f64() - v) / camera.height.to_f64()
+                let depth = 2.0 * std.f64.minimum(across, down)
+                if depth < 0.0 { continue }
+                let color = sample_photo_linear(small.pixels, small.width, small.height, u / reduction.to_f64() + shift, v / reduction.to_f64() + shift)
+                let falloff = camera.falloff_at(u, v)
+                for c in 0..3u64 { out[x * 4 + c] = std.f32.maximum(color[c] / falloff, 0.0) }
+                out[x * 4 + 3] = std.f32.maximum(depth.to_f32(), 1e-4)
+            }
+        }
+        let colors: Vec<f32> = Vec.with_capacity(width * height * 3)
+        let depth: Vec<f32> = Vec.with_capacity(width * height)
+        for at in 0..width * height {
+            for c in 0..3u64 { colors.push(values[at * 4 + c]) }
+            depth.push(values[at * 4 + 3])
+        }
+        layers.push(SeamLayer { colors: move colors, depth: move depth })
+    }
+    move layers
+}
+
+/// What to multiply each channel of each photo by, so that they are equally bright where they
+/// overlap. The least is 1, so that what a sensor clipped stays white instead of turning gray.
+priv fn even_exposures(layers: [SeamLayer]) -> Vec<[f32; 3]> {
+    let count = layers.len()
+    let gains: Vec<[f32; 3]> = Vec.filled(count, [1.0f32; 3])
+    let ratios: Vec<(u64, u64, [f64; 3], f64)> = []
+    for a in 0..count {
+        for b in a + 1..count {
+            let logs: [Vec<f32>; 3] = [[], [], []]
+            let step = std.num.max(layers[a].depth.len() / 60000, 1)
+            for i in 0..layers[a].depth.len() / step {
+                let at = i * step
+                if layers[a].depth[at] <= 0.0 || layers[b].depth[at] <= 0.0 { continue }
+                let one = color_at(layers[a].colors, at)
+                let two = color_at(layers[b].colors, at)
+                if brightest(one) > 0.8 || brightest(two) > 0.8 { continue }
+                for c in 0..3u64 {
+                    if one[c] + two[c] > 0.004 && one[c] > 0.0005 && two[c] > 0.0005 { logs[c].push(std.f32.ln(one[c] / two[c])) }
+                }
+            }
+            if logs[1].len() < 50 { continue }
+            let share = [median_of(mut logs[0]).to_f64(), median_of(mut logs[1]).to_f64(), median_of(mut logs[2]).to_f64()]
+            ratios.push((a, b, share, logs[1].len().to_f64()))
+        }
+    }
+    for c in 0..3u64 {
+        let normal: Vec<f64> = Vec.filled(count * count, 0.0)
+        let right: Vec<f64> = Vec.filled(count, 0.0)
+        for i in 0..count { normal[i * count + i] = 1.0 }
+        for (a, b, share, weight) in ratios {
+            normal[a * count + a] += weight
+            normal[b * count + b] += weight
+            normal[a * count + b] -= weight
+            normal[b * count + a] -= weight
+            right[a] -= weight * share[c]
+            right[b] += weight * share[c]
+        }
+        if !solve_equations(mut normal.view_of_mut(), mut right.view_of_mut(), count) { continue }
+        for i in 0..count { gains[i][c] = std.f64.exp(right[i]).to_f32() }
+    }
+    let least = std.f32.INFINITY
+    for g in gains { for c in 0..3u64 { least = std.f32.minimum(least, g[c]) } }
+    for i in 0..count { for c in 0..3u64 { gains[i][c] /= least } }
+    move gains
+}
+
+/// Marks a place that no photo covers.
+const NO_PHOTO: u8 = 255
+
+/// Picks the photo to show at each place, by adding one photo after the other. Turns the colors of
+/// `layers` into what is compared: with their gains, and the square root of the light.
+priv fn cut_seams(mut layers: Vec<SeamLayer>, gains: [[f32; 3]], width: u64, height: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    for i in 0..layers.len() {
+        let gain = gains[i]
+        std.tasks.par_for_chunks_mut(mut layers[i].colors.view_of_mut(), width * 3) { _, mut out =>
+            for x in 0..width {
+                for c in 0..3u64 { out[x * 3 + c] = std.f32.sqrt(out[x * 3 + c] * gain[c]) }
+            }
+        }
+    }
+    let limits = [std.f32.sqrt(std.f32.minimum(g[0], std.f32.minimum(g[1], g[2]))) for g in gains]
+    let labels: Vec<u8> = Vec.filled(width * height, NO_PHOTO)
+    let is_added: Vec<bool> = Vec.filled(layers.len(), false)
+    for _ in 0..layers.len() {
+        // The next photo is the one that overlaps the most with those that are there.
+        let next: u64 = 0
+        let most = -1.0f64
+        for i in 0..layers.len() {
+            if is_added[i] { continue }
+            let overlap = 0.0f64
+            for at in 0..labels.len() { if layers[i].depth[at] > 0.0 && labels[at] != NO_PHOTO { overlap += 1.0 } }
+            if overlap > most {
+                most = overlap
+                next = i
+            }
+        }
+        is_added[next] = true
+        add_layer(layers, limits, next, mut labels, width, height)
+    }
+    move labels
+}
+
+/// The price of a cut between two alike places. It keeps cuts short.
+const CUT_PRICE: f32 = 6.0
+/// More than any cut costs.
+const FIXED: i32 = 1000000
+
+/// How little to like a place that is clipped, as `limit` is the root of the light that clips.
+@inline
+priv fn clipped_price(color: [f32; 3], limit: f32) -> f32 { if brightest(color) > 0.96 * limit { 30.0 } else { 0.0 } }
+
+/// Shows photo `added` where that hides the cut to the others best.
+priv fn add_layer(layers: [SeamLayer], limits: [f32], added: u64, mut labels: Vec<u8>, width: u64, height: u64) {
+    let count = width * height
+    let mine = layers[added]
+    let is_shared: Vec<bool> = Vec.filled(count, false)
+    let has_shared = false
+    for at in 0..count {
+        if mine.depth[at] <= 0.0 { continue }
+        if labels[at] == NO_PHOTO {
+            labels[at] = added.to_u8()
+        } else {
+            is_shared[at] = true
+            has_shared = true
+        }
+    }
+    if !has_shared { return }
+    // Positive ties a place to the photos that are there, and negative to the added one.
+    let ties: Vec<i32> = Vec.filled(count, 0)
+    let price: Vec<f32> = Vec.filled(count, 0.0)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            if !is_shared[at] { continue }
+            let shown = layers[labels[at].to_u64()]
+            let difference = 0.0f32
+            for c in 0..3u64 { difference += distance(shown.colors[at * 3 + c], mine.colors[at * 3 + c]) }
+            // Slight differences are noise, and large ones are things that moved.
+            price[at] = CUT_PRICE + 1500.0 * difference * difference / (difference + 0.05)
+            let preference = 4.0 * (shown.depth[at] - mine.depth[at])
+                + clipped_price(color_at(mine.colors, at), limits[added]) - clipped_price(color_at(shown.colors, at), limits[labels[at].to_u64()])
+            let touches_old = false
+            let touches_new = false
+            for side in 0..4u64 {
+                let .Some(other) = neighbor_of(at, side, width, height) else { continue }
+                if is_shared[other] || labels[other] == NO_PHOTO { continue }
+                if labels[other] == added.to_u8() { touches_new = true } else { touches_old = true }
+            }
+            ties[at] = if touches_old && !touches_new { FIXED } else if touches_new && !touches_old { -FIXED } else { std.f32.round(preference).to_i32() }
+        }
+    }
+    let keeps = layered_cut(is_shared, price, move ties, width, height)
+    for at in 0..count { if is_shared[at] && !keeps[at] { labels[at] = added.to_u8() } }
+}
+
+/// The place to the right, left, below or above.
+@inline
+priv fn neighbor_of(at: u64, side: u64, width: u64, height: u64) -> Option<u64> {
+    if side == 0 { return if at % width + 1 < width { Option.Some(at + 1) } else { .None } }
+    if side == 1 { return if at % width > 0 { Option.Some(at - 1) } else { .None } }
+    if side == 2 { return if at + width < width * height { Option.Some(at + width) } else { .None } }
+    if at >= width { Option.Some(at - width) } else { .None }
+}
+
+/// How far from the cut of the half size the exact one may be, in places of the half size.
+const CUT_REACH: u64 = 3
+
+/// Like `min_cut`, but cuts a view of half the size first, and then only looks close to that cut.
+priv fn layered_cut(is_active: [bool], price: [f32], move ties: Vec<i32>, width: u64, height: u64) -> Vec<bool> {
+    if width * height < 20000 { return min_cut(is_active, price, move ties, width, height) }
+    let half_width = (width + 1) / 2
+    let half_height = (height + 1) / 2
+    let half_count = half_width * half_height
+    let half_active: Vec<bool> = Vec.filled(half_count, false)
+    let half_price: Vec<f32> = Vec.filled(half_count, 0.0)
+    let half_ties: Vec<i32> = Vec.filled(half_count, 0)
+    for at in 0..width * height {
+        if !is_active[at] { continue }
+        let half = at / width / 2 * half_width + at % width / 2
+        half_active[half] = true
+        // Two of the four prices make up one side.
+        half_price[half] += 0.5 * price[at]
+        half_ties[half] = std.num.clamp(half_ties[half] + ties[at], -FIXED, FIXED)
+    }
+    let half_keeps = layered_cut(half_active, half_price, move half_ties, half_width, half_height)
+    let is_near: Vec<bool> = Vec.filled(half_count, false)
+    for y in 0..half_height {
+        for x in 0..half_width {
+            let at = y * half_width + x
+            if !half_active[at] { continue }
+            for side in [0u64, 2] {
+                let .Some(other) = neighbor_of(at, side, half_width, half_height) else { continue }
+                if !half_active[other] || half_keeps[at] == half_keeps[other] { continue }
+                for row in std.num.max(y, CUT_REACH) - CUT_REACH..std.num.min(y + CUT_REACH + 2, half_height) {
+                    for column in std.num.max(x, CUT_REACH) - CUT_REACH..std.num.min(x + CUT_REACH + 2, half_width) {
+                        is_near[row * half_width + column] = true
+                    }
+                }
+            }
+        }
+    }
+    let half_of = [at / width / 2 * half_width + at % width / 2 for at in 0..width * height]
+    let is_open = [is_active[at] && is_near[half_of[at]] for at in 0..width * height]
+    for at in 0..width * height {
+        if !is_open[at] { continue }
+        for side in 0..4u64 {
+            let .Some(other) = neighbor_of(at, side, width, height) else { continue }
+            if is_active[other] && !is_open[other] { ties[at] = if half_keeps[half_of[other]] { FIXED } else { -FIXED } }
+        }
+    }
+    let keeps = min_cut(is_open, price, move ties, width, height)
+    for at in 0..width * height { if !is_open[at] { keeps[at] = half_keeps[half_of[at]] } }
+    move keeps
+}
+
+/// Splits the active places in two along the cheapest line (Dinic's algorithm). A cut between two
+/// neighbors costs the sum of their prices, and one from a place's tie the size of the tie. True for
+/// those on the side of positive ties.
+priv fn min_cut(is_active: [bool], price: [f32], move ties: Vec<i32>, width: u64, height: u64) -> Vec<bool> {
+    let count = width * height
+    let room: Vec<i32> = Vec.filled(count * 4, 0)
+    for at in 0..count {
+        if !is_active[at] { continue }
+        for side in 0..4u64 {
+            if neighbor_of(at, side, width, height) is .Some(other) {
+                if is_active[other] { room[at * 4 + side] = (price[at] + price[other]).to_i32() }
+            }
+        }
+    }
+    let level: Vec<i32> = Vec.filled(count, -1)
+    let tried: Vec<u8> = Vec.filled(count, 0)
+    let queue: Vec<u64> = Vec.with_capacity(count)
+    while true {
+        for at in 0..count { level[at] = -1; tried[at] = 0 }
+        queue.clear()
+        for at in 0..count {
+            if ties[at] > 0 { level[at] = 0; queue.push(at) }
+        }
+        let starts = queue.len()
+        let end_level = std.i32.MAX
+        let head: u64 = 0
+        while head < queue.len() {
+            let at = queue[head]
+            head += 1
+            if level[at] >= end_level { break }
+            for side in 0..4u64 {
+                if room[at * 4 + side] <= 0 { continue }
+                let other = step_to(at, side, width)
+                if level[other] >= 0 { continue }
+                level[other] = level[at] + 1
+                if ties[other] < 0 { end_level = level[other] }
+                queue.push(other)
+            }
+        }
+        if end_level == std.i32.MAX { break }
+        let path: Vec<u64> = []
+        for i in 0..starts {
+            let start = queue[i]
+            let at = start
+            path.clear()
+            while ties[start] > 0 {
+                if ties[at] < 0 {
+                    // Send as much as fits, and go back to where the way became full.
+                    let amount = std.num.min(ties[start], -ties[at])
+                    for step in path { amount = std.num.min(amount, room[step]) }
+                    ties[start] -= amount
+                    ties[at] += amount
+                    let full = path.len()
+                    for k in 0..path.len() {
+                        let step = path[k]
+                        let next = step_to(step / 4, step % 4, width)
+                        room[step] -= amount
+                        room[next * 4 + (step % 4 ^ 1)] += amount
+                        if room[step] == 0 && k < full { full = k }
+                    }
+                    if full < path.len() {
+                        at = path[full] / 4
+                        path.truncate(full)
+                    }
+                    continue
+                }
+                let moved = false
+                while tried[at] < 4 {
+                    let side = tried[at].to_u64()
+                    if room[at * 4 + side] > 0 {
+                        let other = step_to(at, side, width)
+                        if level[other] == level[at] + 1 {
+                            path.push(at * 4 + side)
+                            at = other
+                            moved = true
+                            break
+                        }
+                    }
+                    tried[at] += 1
+                }
+                if moved { continue }
+                if path.is_empty() { break }
+                let last = path[path.len() - 1]
+                path.truncate(path.len() - 1)
+                at = last / 4
+                tried[at] += 1
+            }
+        }
+    }
+    [l >= 0 for l in level]
+}
+
+@inline
+priv fn step_to(at: u64, side: u64, width: u64) -> u64 {
+    if side == 0 { at + 1 } else if side == 1 { at - 1 } else if side == 2 { at + width } else { at - width }
+}
+
+/// The photo to show at each place of the small view, whose places are `step` pixels wide.
+struct SmallLabels { width: u64, height: u64, step: f64, labels: Vec<u8> }
+
+/// How many pixels lie between places whose exact position in a photo is computed.
+const GRID: u64 = 8
+
+/// Where the pixels of one row are in a photo. `x` is not a number where the camera can't look.
+struct PixelRow { x: Vec<f64>, y: Vec<f64> }
+
+/// The places in a photo for `count` pixels of a row of the view, from `left` on. Between every
+/// eighth pixel they are on a straight line to within a few thousandths of a pixel.
+priv fn pixel_row(camera: PanoramaCamera, view: PanoramaView, left: u64, y: u64, count: u64) -> PixelRow {
+    let row = PixelRow { x: Vec.with_capacity(count + GRID), y: Vec.with_capacity(count + GRID) }
+    let before = camera.pixel_at(view.direction_at(left.to_f64(), y.to_f64()))
+    let start = left
+    while row.x.len() < count {
+        let after = camera.pixel_at(view.direction_at((start + GRID).to_f64(), y.to_f64()))
+        for k in 0..GRID {
+            let t = k.to_f64() / GRID.to_f64()
+            match (before, after) {
+                (.Some((x0, y0)), .Some((x1, y1))) => {
+                    row.x.push(x0 + (x1 - x0) * t)
+                    row.y.push(y0 + (y1 - y0) * t)
+                }
+                _ => { row.x.push(std.f64.NAN); row.y.push(std.f64.NAN) }
+            }
+        }
+        before = after
+        start += GRID
+    }
+    move row
+}
+
+/// The photo to show at each pixel of `area`.
+priv fn full_labels(cameras: [PanoramaCamera], view: PanoramaView, area: Region, small: SmallLabels) -> Vec<u8> needs { std.tasks.Tasks } {
+    let labels: Vec<u8> = Vec.filled(area.width * area.height, NO_PHOTO)
+    let order = [i for i in 0..cameras.len()]
+    std.tasks.par_for_chunks_mut(mut labels.view_of_mut(), area.width) { line, mut out =>
+        let y = line + area.y
+        let rows = [pixel_row(cameras[i], view, area.x, y, area.width) for i in order]
+        let v = std.f64.maximum((y.to_f64() + 0.5) / small.step - 0.5, 0.0)
+        let y0 = std.num.min(v.to_u64(), small.height - 1)
+        let y1 = std.num.min(y0 + 1, small.height - 1)
+        let fy = std.f64.minimum(v - y0.to_f64(), 1.0)
+        for x in 0..area.width {
+            let u = std.f64.maximum(((x + area.x).to_f64() + 0.5) / small.step - 0.5, 0.0)
+            let x0 = std.num.min(u.to_u64(), small.width - 1)
+            let x1 = std.num.min(x0 + 1, small.width - 1)
+            let fx = std.f64.minimum(u - x0.to_f64(), 1.0)
+            let near = [
+                small.labels[y0 * small.width + x0], small.labels[y0 * small.width + x1],
+                small.labels[y1 * small.width + x0], small.labels[y1 * small.width + x1],
+            ]
+            let shares = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
+            let best = NO_PHOTO
+            let most = 0.0f64
+            for i in 0..4u64 {
+                if near[i] == NO_PHOTO || near[i] == best { continue }
+                let share = 0.0f64
+                for k in 0..4u64 { if near[k] == near[i] { share += shares[k] } }
+                if share > most && is_inside(cameras[near[i].to_u64()], rows[near[i].to_u64()], x) {
+                    most = share
+                    best = near[i]
+                }
+            }
+            if best == NO_PHOTO {
+                for i in 0..cameras.len() {
+                    if is_inside(cameras[i], rows[i], x) { best = i.to_u8(); break }
+                }
+            }
+            out[x] = best
+        }
+    }
+    move labels
+}
+
+@inline
+priv fn is_inside(camera: PanoramaCamera, row: PixelRow, x: u64) -> bool {
+    row.x[x] >= 0.0 && row.y[x] >= 0.0 && row.x[x] <= (camera.width - 1).to_f64() && row.y[x] <= (camera.height - 1).to_f64()
+}
+
+/// One size of a photo that is being blended: three colors and a weight for each pixel.
+struct BlendLevel { width: u64, height: u64, values: Vec<f32> }
+
+/// The row at `at`, or the closest one there is.
+@inline
+priv fn level_row(level: BlendLevel, at: i64) -> [f32] {
+    let y = std.num.clamp(at, 0, level.height.to_i64() - 1).to_u64()
+    level.values[y * level.width * 4..(y + 1) * level.width * 4]
+}
+
+/// Half of the size: every second pixel after a small blur.
+priv fn halved(level: BlendLevel) -> BlendLevel needs { std.tasks.Tasks } {
+    let width = (level.width + 1) / 2
+    let height = (level.height + 1) / 2
+    let values: Vec<f32> = Vec.filled(width * height * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width * 4) { row, mut out =>
+        let y = (row * 2).to_i64()
+        let a = level_row(level, y - 2)
+        let b = level_row(level, y - 1)
+        let c = level_row(level, y)
+        let d = level_row(level, y + 1)
+        let e = level_row(level, y + 2)
+        let mixed: Vec<f32> = Vec.filled(level.width * 4, 0.0)
+        for i in 0..level.width * 4 { mixed[i] = 0.0625 * (a[i] + e[i]) + 0.25 * (b[i] + d[i]) + 0.375 * c[i] }
+        let last = level.width - 1
+        for x in 0..width {
+            let far_left = std.num.max(2 * x, 2) - 2
+            let left = std.num.max(2 * x, 1) - 1
+            let right = std.num.min(2 * x + 1, last)
+            let far_right = std.num.min(2 * x + 2, last)
+            for k in 0..4u64 {
+                out[x * 4 + k] = 0.0625 * (mixed[far_left * 4 + k] + mixed[far_right * 4 + k])
+                    + 0.25 * (mixed[left * 4 + k] + mixed[right * 4 + k]) + 0.375 * mixed[2 * x * 4 + k]
+            }
+        }
+    }
+    BlendLevel { width, height, values: move values }
+}
+
+/// Row `y` of a level with twice the size of `level`, smooth between its pixels.
+priv fn doubled_row(level: BlendLevel, y: u64, width: u64, mut out: Vec<f32>) {
+    let at = (y / 2).to_i64()
+    let a = level_row(level, at - 1)
+    let b = level_row(level, at)
+    let c = level_row(level, at + 1)
+    let mixed: Vec<f32> = Vec.filled(level.width * 4, 0.0)
+    if y % 2 == 0 {
+        for i in 0..level.width * 4 { mixed[i] = 0.125 * (a[i] + c[i]) + 0.75 * b[i] }
+    } else {
+        for i in 0..level.width * 4 { mixed[i] = 0.5 * (b[i] + c[i]) }
+    }
+    out.clear()
+    let last = level.width - 1
+    for x in 0..width {
+        let middle = std.num.min(x / 2, last)
+        let right = std.num.min(middle + 1, last)
+        if x % 2 == 0 {
+            let left = std.num.max(middle, 1) - 1
+            for k in 0..4u64 { out.push(0.125 * (mixed[left * 4 + k] + mixed[right * 4 + k]) + 0.75 * mixed[middle * 4 + k]) }
+        } else {
+            for k in 0..4u64 { out.push(0.5 * (mixed[middle * 4 + k] + mixed[right * 4 + k])) }
+        }
+    }
+}
+
+/// The part of the result where `label` shows, with room to blend, on a grid of `unit` pixels.
+priv fn label_area(labels: [u8], label: u8, width: u64, height: u64, unit: u64) -> Region {
+    let left = width
+    let right: u64 = 0
+    let top = height
+    let bottom: u64 = 0
+    for y in 0..height {
+        let row = labels[y * width..(y + 1) * width]
+        let is_used = false
+        for x in 0..width {
+            if row[x] == label {
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+                is_used = true
+            }
+        }
+        if is_used {
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    if right <= left { return Region {} }
+    let x = (std.num.max(left, 2 * unit) - 2 * unit) / unit * unit
+    let y = (std.num.max(top, 2 * unit) - 2 * unit) / unit * unit
+    Region { x, y, width: std.num.min(right + 2 * unit, width) - x, height: std.num.min(bottom + 2 * unit, height) - y }
+}
+
+/// The root of a light, which spreads differences evenly over dark and bright parts.
+@inline
+priv fn signed_root(x: f32) -> f32 { if x < 0.0 { -std.f32.sqrt(-x) } else { std.f32.sqrt(x) } }
+
+/// `source` as it looks in an area of the view. Beyond its edges, they repeat. The weight is 1 where
+/// the photo shows.
+priv fn drawn_photo(source: Photo, camera: PanoramaCamera, view: PanoramaView, origin: Region, part: Region, labels: [u8], label: u8, stride: u64, gain: [f32; 3]) -> BlendLevel needs { std.tasks.Tasks } {
+    // A photo that is drawn much smaller needs its details averaged first.
+    let reduction = std.num.max((camera.focal / view.scale + 0.3).to_u64(), 1)
+    let small: Option<Photo> = if reduction > 1 { .Some(reduced_photo(source, reduction)) } else { .None }
+    let photo = if small is .Some(s) { s } else { source }
+    let shift = 0.5 / reduction.to_f64() - 0.5
+    let limit_x = (camera.width - 1).to_f64()
+    let limit_y = (camera.height - 1).to_f64()
+    let values: Vec<f32> = Vec.filled(part.width * part.height * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), part.width * 4) { line, mut out =>
+        let row = pixel_row(camera, view, origin.x + part.x, origin.y + part.y + line, part.width)
+        let shown = labels[(part.y + line) * stride + part.x..(part.y + line) * stride + part.x + part.width]
+        for x in 0..part.width {
+            if std.f64.is_nan(row.x[x]) { continue }
+            let u = std.f64.minimum(std.f64.maximum(row.x[x], 0.0), limit_x)
+            let v = std.f64.minimum(std.f64.maximum(row.y[x], 0.0), limit_y)
+            let color = sample_photo(photo.pixels, photo.width, photo.height, u / reduction.to_f64() + shift, v / reduction.to_f64() + shift)
+            let falloff = camera.falloff_at(u, v)
+            for c in 0..3u64 { out[x * 4 + c] = signed_root(color[c] * gain[c] / falloff) }
+            out[x * 4 + 3] = if shown[x] == label { 1.0 } else { 0.0 }
+        }
+    }
+    BlendLevel { width: part.width, height: part.height, values: move values }
+}
+
+/// Adds the details that `level` has over its half size, or all of it without one.
+priv fn add_details(mut total: BlendLevel, level: BlendLevel, coarse: Option<BlendLevel>, left: u64, top: u64) needs { std.tasks.Tasks } {
+    let stride = total.width * 4
+    let rows = std.num.min(level.height, total.height - top)
+    let columns = std.num.min(level.width, total.width - left)
+    std.tasks.par_for_chunks_mut(mut total.values.slice_mut(top * stride, (top + rows) * stride), stride) { row, mut out =>
+        let mine = level.values[row * level.width * 4..(row + 1) * level.width * 4]
+        let smooth: Vec<f32> = Vec.with_capacity(level.width * 4)
+        if coarse is .Some(half) { doubled_row(half, row, level.width, mut smooth) } else { for _ in 0..level.width * 4 { smooth.push(0.0) } }
+        for x in 0..columns {
+            let weight = mine[x * 4 + 3]
+            if weight <= 0.0 { continue }
+            let at = (left + x) * 4
+            for c in 0..3u64 { out[at + c] += weight * (mine[x * 4 + c] - smooth[x * 4 + c]) }
+            out[at + 3] += weight
+        }
+    }
+}
+
+/// Draws `area` of the view from the photos that the labels pick, without visible cuts.
+priv fn blend_photos(sources: [Source], cameras: [PanoramaCamera], view: PanoramaView, area: Region, small: SmallLabels, gains: [[f32; 3]], fills_edges: bool) -> Photo needs { std.tasks.Tasks } {
+    let labels = full_labels(cameras, view, area, small)
+    // The widest band is about a thirtieth of a photo.
+    let depth: u64 = 1
+    while depth < 8 && (std.num.min(sources[0].photo.width, sources[0].photo.height) >> (depth + 5)) > 0 { depth += 1 }
+    let totals: Vec<BlendLevel> = []
+    let width = area.width
+    let height = area.height
+    for _ in 0..depth + 1 {
+        totals.push(BlendLevel { width, height, values: Vec.filled(width * height * 4, 0.0) })
+        width = (width + 1) / 2
+        height = (height + 1) / 2
+    }
+    for i in 0..sources.len() {
+        let part = label_area(labels, i.to_u8(), area.width, area.height, 1 << depth)
+        if part.width == 0 { continue }
+        let level = drawn_photo(sources[i].photo, cameras[i], view, area, part, labels, i.to_u8(), area.width, gains[i])
+        for k in 0..depth {
+            let half = Option.Some(halved(level))
+            add_details(mut totals[k], level, half, part.x >> k, part.y >> k)
+            if half is .Some(h) { level = h.clone() }
+        }
+        add_details(mut totals[depth], level, .None, part.x >> depth, part.y >> depth)
+    }
+    let result = totals.pop() ?? BlendLevel { width: 0, height: 0, values: [] }
+    even_weights(mut result)
+    while totals.len() > 0 {
+        let next = totals.pop() ?? BlendLevel { width: 0, height: 0, values: [] }
+        even_weights(mut next)
+        let stride = next.width * 4
+        let columns = next.width
+        std.tasks.par_for_chunks_mut(mut next.values.view_of_mut(), stride) { row, mut out =>
+            let smooth: Vec<f32> = Vec.with_capacity(stride)
+            doubled_row(result, row, columns, mut smooth)
+            for x in 0..stride { out[x] += smooth[x] }
+        }
+        result = move next
+    }
+    let pixels: Vec<f32> = Vec.filled(area.width * area.height * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), area.width * 3) { row, mut out =>
+        let from = result.values[row * area.width * 4..(row + 1) * area.width * 4]
+        let shown = labels[row * area.width..(row + 1) * area.width]
+        for x in 0..area.width {
+            if shown[x] == NO_PHOTO { continue }
+            for c in 0..3u64 {
+                let v = from[x * 4 + c]
+                out[x * 3 + c] = if v < 0.0 { -v * v } else { v * v }
+            }
+        }
+    }
+    let photo = Photo { width: area.width, height: area.height, pixels: move pixels }
+    if fills_edges { fill_holes(mut photo, labels) }
+    move photo
+}
+
+/// Divides the sums of a level by their weights.
+priv fn even_weights(mut level: BlendLevel) needs { std.tasks.Tasks } {
+    let stride = level.width * 4
+    std.tasks.par_for_chunks_mut(mut level.values.view_of_mut(), stride) { _, mut out =>
+        for x in 0..stride / 4 {
+            let weight = out[x * 4 + 3]
+            if weight > 1e-6 { for c in 0..3u64 { out[x * 4 + c] /= weight } }
+            out[x * 4 + 3] = 0.0
+        }
+    }
+}

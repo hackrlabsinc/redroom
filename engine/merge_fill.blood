@@ -1,0 +1,363 @@
+/// Continues a panorama into the corners that no photo covers.
+///
+/// Every missing part is copied from where its surroundings look the same: PatchMatch in a small
+/// photo finds the places (Barnes et al., Wexler et al.), and the copies come from the full one.
+namespace engine
+
+/// A small photo while its holes are filled.
+struct FillPlane {
+    width: u64
+    height: u64
+    /// The square root of the light, three numbers for each place.
+    colors: Vec<f32>
+    /// 1 for a known place, and less the deeper it is in a hole.
+    certainty: Vec<f32>
+}
+
+/// From which place each place that is close to a hole is copied.
+struct FillMap { from: Vec<u32>, cost: Vec<f32> }
+
+const FILL_RADIUS: i64 = 3
+const FILL_SIZE: u64 = 480
+const NOT_FILLED: u32 = 0xffffffff
+
+/// Reduces the photo. A place with any missing pixel is a hole.
+priv fn small_fill_plane(photo: Photo, labels: [u8], step: u64) -> FillPlane needs { std.tasks.Tasks } {
+    let width = (photo.width + step - 1) / step
+    let height = (photo.height + step - 1) / step
+    // Three colors and the certainty.
+    let values: Vec<f32> = Vec.filled(width * height * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width * 4) { row, mut out =>
+        for x in 0..width {
+            let count = 0.0f32
+            let has_hole = false
+            for line in row * step..std.num.min((row + 1) * step, photo.height) {
+                for k in x * step..std.num.min((x + 1) * step, photo.width) {
+                    if labels[line * photo.width + k] == NO_PHOTO { has_hole = true; continue }
+                    count += 1.0
+                    for c in 0..3u64 { out[x * 4 + c] += photo.pixels[(line * photo.width + k) * 3 + c] }
+                }
+            }
+            for c in 0..3u64 { out[x * 4 + c] = std.f32.sqrt(std.f32.maximum(out[x * 4 + c], 0.0) / std.f32.maximum(count, 1.0)) }
+            out[x * 4 + 3] = if has_hole { 0.0 } else { 1.0 }
+        }
+    }
+    let plane = FillPlane { width, height, colors: [], certainty: [] }
+    for i in 0..width * height {
+        for c in 0..3u64 { plane.colors.push(values[i * 4 + c]) }
+        plane.certainty.push(values[i * 4 + 3])
+    }
+    move plane
+}
+
+priv fn halved_fill_plane(p: FillPlane) -> FillPlane {
+    let width = (p.width + 1) / 2
+    let height = (p.height + 1) / 2
+    let half = FillPlane { width, height, colors: [], certainty: [] }
+    for y in 0..height {
+        for x in 0..width {
+            let sum = [0.0f32; 3]
+            let count = 0.0f32
+            let known = 1.0f32
+            for line in y * 2..std.num.min(y * 2 + 2, p.height) {
+                for k in x * 2..std.num.min(x * 2 + 2, p.width) {
+                    let at = line * p.width + k
+                    known = std.f32.minimum(known, p.certainty[at])
+                    let weight = p.certainty[at] + 1e-6
+                    count += weight
+                    for c in 0..3u64 { sum[c] += weight * p.colors[at * 3 + c] }
+                }
+            }
+            for c in 0..3u64 { half.colors.push(sum[c] / count) }
+            half.certainty.push(if known >= 1.0 { 1.0 } else { 0.0 })
+        }
+    }
+    move half
+}
+
+/// Gives each place in a hole the color of the nearest known one, and a certainty that falls with
+/// the distance to it.
+priv fn spread_colors(mut p: FillPlane) {
+    let queue: Vec<u64> = [at for at in 0..p.certainty.len() if p.certainty[at] >= 1.0]
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        for side in 0..4u64 {
+            let .Some(other) = neighbor_of(at, side, p.width, p.height) else { continue }
+            if p.certainty[other] > 0.0 { continue }
+            p.certainty[other] = std.f32.maximum(p.certainty[at] * 0.93, 0.02)
+            for c in 0..3u64 { p.colors[other * 3 + c] = p.colors[at * 3 + c] }
+            queue.push(other)
+        }
+    }
+}
+
+/// The places whose surroundings include a hole, or all that do not.
+priv fn places_near_holes(p: FillPlane, wants_holes: bool) -> Vec<bool> {
+    let marked: Vec<bool> = Vec.filled(p.width * p.height, false)
+    let width = p.width.to_i64()
+    let height = p.height.to_i64()
+    for y in 0..height {
+        for x in 0..width {
+            let has_hole = false
+            let is_cut = x < FILL_RADIUS || y < FILL_RADIUS || x + FILL_RADIUS >= width || y + FILL_RADIUS >= height
+            for line in std.num.max(y - FILL_RADIUS, 0)..std.num.min(y + FILL_RADIUS + 1, height) {
+                for k in std.num.max(x - FILL_RADIUS, 0)..std.num.min(x + FILL_RADIUS + 1, width) {
+                    if p.certainty[(line * width + k).to_u64()] < 1.0 { has_hole = true }
+                }
+            }
+            marked[(y * width + x).to_u64()] = if wants_holes { has_hole } else { !has_hole && !is_cut }
+        }
+    }
+    move marked
+}
+
+/// How different the surroundings of two places are. Stops early above `limit`.
+priv fn patch_cost(p: FillPlane, target: u64, source: u64, limit: f32) -> f32 {
+    let width = p.width.to_i64()
+    let height = p.height.to_i64()
+    let tx = (target % p.width).to_i64()
+    let ty = (target / p.width).to_i64()
+    let sx = (source % p.width).to_i64()
+    let sy = (source / p.width).to_i64()
+    let total = 0.0f32
+    let weight = 0.0f32
+    let full = 0.0f32
+    for dy in -FILL_RADIUS..FILL_RADIUS + 1 {
+        let y = ty + dy
+        if y < 0 || y >= height { continue }
+        for dx in -FILL_RADIUS..FILL_RADIUS + 1 {
+            let x = tx + dx
+            if x < 0 || x >= width { continue }
+            let a = (y * width + x).to_u64()
+            let b = ((sy + dy) * width + sx + dx).to_u64()
+            let w = p.certainty[a]
+            full += w
+            for c in 0..3u64 {
+                let d = p.colors[a * 3 + c] - p.colors[b * 3 + c]
+                total += w * d * d
+            }
+        }
+        weight = full
+        if total > limit * 49.0 { return std.f32.INFINITY }
+    }
+    // A little against far copies, which rarely have the same light.
+    let far = distance(tx.to_f32(), sx.to_f32()) + distance(ty.to_f32(), sy.to_f32())
+    total / std.f32.maximum(weight, 1e-3) + 1e-6 * far
+}
+
+/// One round of PatchMatch: tries the copies next to those of the neighbors, and random ones.
+priv fn improve_map(p: FillPlane, map: FillMap, targets: [bool], allowed: [bool], choices: [u32], round: u64) -> FillMap needs { std.tasks.Tasks } {
+    let rows = [y for y in 0..p.height]
+    let width = p.width.to_i64()
+    let height = p.height.to_i64()
+    let found = std.tasks.par_map(rows) { row =>
+        let lottery = Lottery { state: round * 1000003 + row * 7919 + 1 }
+        let _ = lottery.below(2)
+        let line: Vec<(u32, f32)> = []
+        for column in 0..p.width {
+            let at = row * p.width + column
+            if !targets[at] { line.push((NOT_FILLED, 0.0)); continue }
+            let best = map.from[at]
+            let cost = patch_cost(p, at, best.to_u64(), std.f32.INFINITY)
+            let x = column.to_i64()
+            let y = row.to_i64()
+            for reach in [1i64, 3, 9] {
+                for (dx, dy) in [(reach, 0i64), (-reach, 0), (0, reach), (0, -reach)] {
+                    let nx = x + dx
+                    let ny = y + dy
+                    if nx < 0 || ny < 0 || nx >= width || ny >= height { continue }
+                    let other = map.from[(ny * width + nx).to_u64()]
+                    if other == NOT_FILLED { continue }
+                    let sx = other.to_i64() % width - dx
+                    let sy = other.to_i64() / width - dy
+                    if sx < 0 || sy < 0 || sx >= width || sy >= height { continue }
+                    let source = (sy * width + sx).to_u64()
+                    if source.to_u32() == best || !allowed[source] { continue }
+                    let price = patch_cost(p, at, source, cost)
+                    if price < cost { cost = price; best = source.to_u32() }
+                }
+            }
+            let reach = std.num.max(width, height)
+            while reach >= 1 {
+                let sx = best.to_i64() % width + lottery.below((2 * reach + 1).to_u64()).to_i64() - reach
+                let sy = best.to_i64() / width + lottery.below((2 * reach + 1).to_u64()).to_i64() - reach
+                reach /= 2
+                if sx < 0 || sy < 0 || sx >= width || sy >= height { continue }
+                let source = (sy * width + sx).to_u64()
+                if !allowed[source] { continue }
+                let price = patch_cost(p, at, source, cost)
+                if price < cost { cost = price; best = source.to_u32() }
+            }
+            let random = choices[lottery.below(choices.len())]
+            let price = patch_cost(p, at, random.to_u64(), cost)
+            if price < cost { cost = price; best = random }
+            line.push((best, cost))
+        }
+        move line
+    }
+    let next = FillMap { from: Vec.with_capacity(targets.len()), cost: Vec.with_capacity(targets.len()) }
+    for line in found { for (from, cost) in line { next.from.push(from); next.cost.push(cost) } }
+    move next
+}
+
+/// Gives each place in a hole the mean of what the copies around it suggest.
+priv fn vote_colors(mut p: FillPlane, map: FillMap) needs { std.tasks.Tasks } {
+    let width = p.width.to_i64()
+    let height = p.height.to_i64()
+    let colors: Vec<f32> = p.colors.clone()
+    std.tasks.par_for_chunks_mut(mut colors.view_of_mut(), p.width * 3) { row, mut out =>
+        for column in 0..p.width {
+            if p.certainty[row * p.width + column] >= 1.0 { continue }
+            let sum = [0.0f32; 3]
+            let total = 0.0f32
+            for dy in -FILL_RADIUS..FILL_RADIUS + 1 {
+                for dx in -FILL_RADIUS..FILL_RADIUS + 1 {
+                    let x = column.to_i64() + dx
+                    let y = row.to_i64() + dy
+                    if x < 0 || y < 0 || x >= width || y >= height { continue }
+                    let at = (y * width + x).to_u64()
+                    let from = map.from[at]
+                    if from == NOT_FILLED { continue }
+                    let source = (from.to_i64() - dy * width - dx).to_u64()
+                    let weight = p.certainty[at] / (map.cost[at] + 1e-4)
+                    total += weight
+                    for c in 0..3u64 { sum[c] += weight * p.colors[source * 3 + c] }
+                }
+            }
+            if total > 0.0 { for c in 0..3u64 { out[column * 3 + c] = sum[c] / total } }
+        }
+    }
+    p.colors = move colors
+}
+
+/// Fills the holes of a plane with the colors of the one of half its size.
+priv fn take_colors(mut planes: Vec<FillPlane>, level: u64) {
+    let width = planes[level].width
+    for at in 0..planes[level].certainty.len() {
+        if planes[level].certainty[at] >= 1.0 { continue }
+        let coarse = at / width / 2 * planes[level + 1].width + at % width / 2
+        for c in 0..3u64 {
+            let color = planes[level + 1].colors[coarse * 3 + c]
+            planes[level].colors[at * 3 + c] = color
+        }
+    }
+}
+
+/// Finds what to copy at each size, from the smallest to `planes[0]`. None if hardly anything is
+/// known.
+priv fn find_copies(mut planes: Vec<FillPlane>) -> Option<FillMap> needs { std.tasks.Tasks } {
+    let result: Option<FillMap> = .None
+    let level = planes.len()
+    while level > 0 {
+        level -= 1
+        spread_colors(mut planes[level])
+        let targets = places_near_holes(planes[level], true)
+        let allowed = places_near_holes(planes[level], false)
+        let choices: Vec<u32> = [at.to_u32() for at in 0..allowed.len() if allowed[at]]
+        if choices.len() < 20 { continue }
+        let width = planes[level].width
+        let map = FillMap { from: Vec.filled(targets.len(), NOT_FILLED), cost: Vec.filled(targets.len(), 0.0) }
+        let lottery = Lottery { state: 11 }
+        for at in 0..targets.len() {
+            if !targets[at] { continue }
+            map.from[at] = choices[lottery.below(choices.len())]
+            if result is .Some(coarse) {
+                let half_width = planes[level + 1].width
+                let from = coarse.from[at / width / 2 * half_width + at % width / 2]
+                if from == NOT_FILLED { continue }
+                let source = (from.to_u64() / half_width * 2 + at / width % 2) * width + from.to_u64() % half_width * 2 + at % width % 2
+                if source < allowed.len() && allowed[source] { map.from[at] = source.to_u32() }
+            }
+        }
+        if level + 1 < planes.len() && result is .Some(_) { take_colors(mut planes, level) }
+        let rounds: u64 = if level + 1 == planes.len() { 12 } else { 5 }
+        for round in 0..rounds {
+            for pass in 0..4u64 { map = improve_map(planes[level], map, targets, allowed, choices, round * 4 + pass) }
+            vote_colors(mut planes[level], map)
+        }
+        result = .Some(move map)
+    }
+    move result
+}
+
+/// Fills every pixel that no photo covers. Nothing happens if there is too little to copy from.
+priv fn fill_holes(mut photo: Photo, labels: [u8]) needs { std.tasks.Tasks } {
+    let has_hole = false
+    for l in labels { if l == NO_PHOTO { has_hole = true; break } }
+    if !has_hole { return }
+    let step = std.num.max((std.num.max(photo.width, photo.height) + FILL_SIZE - 1) / FILL_SIZE, 1)
+    let planes: Vec<FillPlane> = [small_fill_plane(photo, labels, step)]
+    while std.num.min(planes[planes.len() - 1].width, planes[planes.len() - 1].height) > 48 {
+        planes.push(halved_fill_plane(planes[planes.len() - 1]))
+    }
+    let .Some(map) = find_copies(mut planes) else { return }
+    let small = planes[0].width
+    let small_height = planes[0].height
+    let corrections = light_corrections(planes[0], map)
+    let source = photo.pixels.clone()
+    let width = photo.width
+    let height = photo.height
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { y, mut out =>
+        for x in 0..width {
+            if labels[y * width + x] != NO_PHOTO { continue }
+            // Mix the copies of the four closest places, so that their borders are soft.
+            let u = std.f32.maximum((x.to_f32() + 0.5) / step.to_f32() - 0.5, 0.0)
+            let v = std.f32.maximum((y.to_f32() + 0.5) / step.to_f32() - 0.5, 0.0)
+            let sum = [0.0f32; 3]
+            let total = 0.0f32
+            for corner in 0..4u64 {
+                let column = std.num.min(u.to_u64() + corner % 2, small - 1)
+                let row = std.num.min(v.to_u64() + corner / 2, small_height - 1)
+                let at = row * small + column
+                let from = map.from[at]
+                if from == NOT_FILLED { continue }
+                let weight = (1.0 - distance(u, column.to_f32())) * (1.0 - distance(v, row.to_f32()))
+                if weight <= 0.0 { continue }
+                let sx = std.num.min(x + (from.to_u64() % small) * step - column * step, width - 1)
+                let sy = std.num.min(y + (from.to_u64() / small) * step - row * step, height - 1)
+                total += weight
+                for c in 0..3u64 {
+                    let root = signed_root(source[(sy * width + sx) * 3 + c]) + corrections[at * 3 + c]
+                    sum[c] += weight * std.f32.maximum(root, 0.0)
+                }
+            }
+            for c in 0..3u64 {
+                let root = sum[c] / std.f32.maximum(total, 1e-6)
+                out[x * 3 + c] = root * root
+            }
+        }
+    }
+}
+
+/// How much brighter each copy has to be to meet what is around the hole without a step. The
+/// differences along its edge spread smoothly over it.
+priv fn light_corrections(p: FillPlane, map: FillMap) -> Vec<f32> {
+    let count = p.width * p.height
+    let corrections: Vec<f32> = Vec.filled(count * 3, 0.0)
+    let is_fixed: Vec<bool> = Vec.filled(count, true)
+    let holes: Vec<u64> = []
+    for at in 0..count {
+        if p.certainty[at] < 1.0 {
+            is_fixed[at] = false
+            holes.push(at)
+        } else if map.from[at] != NOT_FILLED {
+            for c in 0..3u64 { corrections[at * 3 + c] = p.colors[at * 3 + c] - p.colors[map.from[at].to_u64() * 3 + c] }
+        }
+    }
+    // Relaxation with a boost settles in about as many rounds as holes are wide.
+    for _ in 0..200u64 {
+        for at in holes {
+            let sum = [0.0f32; 3]
+            let near = 0.0f32
+            for side in 0..4u64 {
+                let .Some(other) = neighbor_of(at, side, p.width, p.height) else { continue }
+                near += 1.0
+                for c in 0..3u64 { sum[c] += corrections[other * 3 + c] }
+            }
+            for c in 0..3u64 { corrections[at * 3 + c] += 1.8 * (sum[c] / near - corrections[at * 3 + c]) }
+        }
+    }
+    move corrections
+}
