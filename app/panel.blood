@@ -1,0 +1,42 @@
+/// Shared pieces of the side panels.
+namespace redroom
+
+priv const SECTION: bloodyui.Class = bloodyui.css("w-full")
+priv const SECTION_TITLE: bloodyui.Class = bloodyui.css("w-full h-9 pl-4 pr-2 gap-2 items-center hover:bg-sidebar-accent/60")
+priv const SECTION_LABEL: bloodyui.Class = bloodyui.css("w-full text-xs font-medium")
+priv const SECTION_BODY: bloodyui.Class = bloodyui.css("w-full px-4 pt-1 pb-4 gap-2")
+priv const SECTION_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px] bg-border")
+
+/// A part of a side panel with a title that opens and closes it. Clicking the title sends `toggle`.
+pub fn section(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, is_open: bool, move toggle: Msg, body: (mut ui.View<Msg>) -> (),
+) {
+    section_with(mut v, t, key, title, is_open, move toggle, { mut _v => () }, body)
+}
+
+/// A `section` with small buttons at the end of its title. They get clicks before the title does.
+pub fn section_with(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, is_open: bool, move toggle: Msg
+    actions: (mut ui.View<Msg>) -> (), body: (mut ui.View<Msg>) -> (),
+) {
+    let frame = SECTION.frame(mut v, t)
+    let row = SECTION_TITLE.frame(mut v, t)
+    let line = SECTION_LINE.frame(mut v, t)
+    let content = SECTION_BODY.frame(mut v, t)
+    v.col(key, frame) { mut v =>
+        v.row("title", row) { mut v =>
+            v.on_click(move toggle)
+            v.describe_label(title)
+            v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
+            bloodyui.text(mut v, t, "label", title, SECTION_LABEL)
+            v.decorative()
+            actions(mut v)
+            bloodyui.icon(mut v, "chevron", if is_open { .ChevronDown } else { .ChevronRight }, 14.0, t.muted_foreground)
+        }
+        bloodyui.expandable(mut v, "body", is_open) { mut v =>
+            v.col("content", content) { mut v => body(mut v) }
+        }
+        v.rect("line", line)
+        v.decorative()
+    }
+}
