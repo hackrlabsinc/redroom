@@ -116,7 +116,7 @@ priv fn filter_reach(s: Settings, o: RenderOptions, scale: f32) -> u64 {
     if has_noise { reach += noise_reach(scale) }
     if has_texture || has_clarity || has_dehaze { reach += local_contrast_reach(has_clarity, has_dehaze, scale) }
     if has_sharpening { reach += sharpening_reach(s.sharpening, scale) }
-    if s.panels.lens_blur && s.lens_blur.is_on { reach += std.num.max(o.width, o.height) / 40 }
+    if s.panels.lens_blur && s.lens_blur.is_on { reach += lens_blur_reach(std.num.max(o.width, o.height)) }
     // Steps of 32, so that a small change of a radius doesn't repeat the first steps.
     (reach + 8 + 31) / 32 * 32
 }
@@ -469,7 +469,7 @@ priv fn Developer.finish_colors(
     if s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 {
         if is_encoded { decode_photo(mut d.work) }
         let depth = d.depth_of(g, o, area)
-        lens_blur(mut d.work, s.lens_blur, depth)
+        lens_blur_in(mut d.work, s.lens_blur, depth, o.width, o.height, area)
         if is_encoded { encode_photo(mut d.work) }
     }
     if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, .None, 1.0) }
