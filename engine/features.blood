@@ -109,11 +109,25 @@ priv fn normalizing_map(pairs: [PointPair], of_b: bool) -> Homography {
 }
 
 /// The map from the `a` points to the `b` points with the least squared error. Needs 4 pairs.
-priv fn fit_homography(pairs: [PointPair]) -> Option<Homography> {
+///
+/// `stiffness` is how many pairs' worth of weight speaks for a map that only moves, turns and
+/// scales. It keeps a map of few or crowded pairs from bending where there are none.
+priv fn fit_homography(pairs: [PointPair], stiffness: f64) -> Option<Homography> {
     if pairs.len() < 4 { return .None }
     let from_a = normalizing_map(pairs, false)
     let from_b = normalizing_map(pairs, true)
     let to_b = from_b.inverse()?
+    let along = 0.0f64
+    let across = 0.0f64
+    let size = 1e-12f64
+    for p in pairs {
+        let (x, y) = from_a.apply(p.ax, p.ay)
+        let (u, v) = from_b.apply(p.bx, p.by)
+        along += x * u + y * v
+        across += x * v - y * u
+        size += x * x + y * y
+    }
+    let plain: [f64; 8] = [along / size, -across / size, 0.0, across / size, along / size, 0.0, 0.0, 0.0]
     let current = [0.0f64; 8]
     // The linear equations weigh each pair by its depth, so repeat with the depth divided out.
     let rounds: u64 = if pairs.len() == 4 { 1 } else { 4 }
@@ -133,6 +147,8 @@ priv fn fit_homography(pairs: [PointPair]) -> Option<Homography> {
             }
         }
         for i in 0..8u64 {
+            a[i * 8 + i] += stiffness
+            b[i] += stiffness * plain[i]
             for k in 0..i { a[i * 8 + k] = a[k * 8 + i] }
         }
         if !solve_equations(mut a, mut b, 8) { return .None }
@@ -172,8 +188,9 @@ priv fn is_degenerate(pairs: [PointPair]) -> bool {
     false
 }
 
-/// The map that most pairs agree with, to within `tolerance` pixels.
-pub fn find_homography(pairs: [PointPair], tolerance: f64) -> Option<HomographyFit> {
+/// The map that most pairs agree with, to within `tolerance` pixels. See `fit_homography` for
+/// `stiffness`.
+priv fn find_homography(pairs: [PointPair], tolerance: f64, stiffness: f64) -> Option<HomographyFit> {
     if pairs.len() < 4 { return .None }
     let limit = tolerance * tolerance
     let lottery = Lottery { state: 7 }
@@ -190,7 +207,7 @@ pub fn find_homography(pairs: [PointPair], tolerance: f64) -> Option<HomographyF
         if i == j || i == k || i == l || j == k || j == l || k == l { continue }
         let sample = [pairs[i], pairs[j], pairs[k], pairs[l]]
         if is_degenerate(sample) { continue }
-        let .Some(h) = fit_homography(sample) else { continue }
+        let .Some(h) = fit_homography(sample, 0.0) else { continue }
         let count: u64 = 0
         for p in pairs { if squared_error(h, p) < limit { count += 1 } }
         if count > best_count {
@@ -207,7 +224,7 @@ pub fn find_homography(pairs: [PointPair], tolerance: f64) -> Option<HomographyF
     let inliers: Vec<PointPair> = []
     for _ in 0..5u64 {
         inliers = [p for p in pairs if squared_error(best, p) < limit]
-        let .Some(refined) = fit_homography(inliers) else { break }
+        let .Some(refined) = fit_homography(inliers, stiffness) else { break }
         best = move refined
     }
     inliers = [p for p in pairs if squared_error(best, p) < limit]
@@ -378,7 +395,7 @@ priv fn blur_difference(images: [Plane], level: u64, at: u64) -> f64 {
 
 /// A pixel that differs most from its surroundings among its 26 neighbors in place and scale,
 /// moved to the exact peak. None if the peak is weak or on an edge.
-priv fn refine_keypoint(images: [Plane], octave: u64, scale: u64, column: u64, row: u64) -> Option<Keypoint> {
+priv fn refine_keypoint(images: [Plane], octave: u64, scale: u64, column: u64, row: u64, weakest: f32) -> Option<Keypoint> {
     let width = images[0].width
     let height = images[0].height
     let x = column
@@ -405,7 +422,7 @@ priv fn refine_keypoint(images: [Plane], octave: u64, scale: u64, column: u64, r
             let strength = std.f64.maximum(peak, -peak).to_f32()
             let trace = xx + yy
             let determinant = xx * yy - xy * xy
-            if strength < 0.004 || determinant <= 0.0 || trace * trace > 12.1 * determinant { return .None }
+            if strength < weakest || determinant <= 0.0 || trace * trace > 12.1 * determinant { return .None }
             let grown = std.f64.exp2(octave.to_f64())
             let local_x = x.to_f64() + offset[0]
             let local_y = y.to_f64() + offset[1]
@@ -426,8 +443,8 @@ priv fn refine_keypoint(images: [Plane], octave: u64, scale: u64, column: u64, r
     .None
 }
 
-/// Differences between neighboring blurs of one row, for the pixel and both sides of it.
-priv fn row_keypoints(images: [Plane], octave: u64, row: u64) -> Vec<Keypoint> {
+/// The keypoints of one row that differ from their surroundings by at least `weakest`.
+priv fn row_keypoints(images: [Plane], octave: u64, row: u64, weakest: f32) -> Vec<Keypoint> {
     let found: Vec<Keypoint> = []
     let width = images[0].width
     for scale in 1..SCALES + 1 {
@@ -436,7 +453,7 @@ priv fn row_keypoints(images: [Plane], octave: u64, row: u64) -> Vec<Keypoint> {
         for x in 5..width - 5 {
             let at = row * width + x
             let value = upper[at] - lower[at]
-            if value < 0.003 && value > -0.003 { continue }
+            if value < 0.75 * weakest && value > -0.75 * weakest { continue }
             let sign: f32 = if value > 0.0 { 1.0 } else { -1.0 }
             let size = value * sign
             if (upper[at - 1] - lower[at - 1]) * sign > size || (upper[at + 1] - lower[at + 1]) * sign > size { continue }
@@ -451,7 +468,7 @@ priv fn row_keypoints(images: [Plane], octave: u64, row: u64) -> Vec<Keypoint> {
                 }
                 if !is_peak { break }
             }
-            if is_peak && refine_keypoint(images, octave, scale, x, row) is .Some(p) { found.push(p) }
+            if is_peak && refine_keypoint(images, octave, scale, x, row, weakest) is .Some(p) { found.push(p) }
         }
     }
     move found
@@ -593,10 +610,15 @@ priv fn spread_evenly(move points: Vec<Keypoint>, width: u64, height: u64, count
 pub fn find_features(gray: Plane, count: u64) -> Features needs { std.tasks.Tasks } {
     let octaves = build_octaves(gray)
     let points: Vec<Keypoint> = []
+    // A dark photo has less contrast, but not less to see.
+    let total = 0.0f64
+    for v in gray.values { total += v.to_f64() }
+    let mean = (total / gray.values.len().to_f64()).to_f32()
+    let weakest = std.f32.clamp(0.01 * mean, 0.0008, 0.004)
     for octave in 0..octaves.len() {
         let images: [Plane] = octaves[octave].images
         let rows = [row for row in 5..images[0].height - 5]
-        let found = std.tasks.par_map(rows) { row => row_keypoints(images, octave, row) }
+        let found = std.tasks.par_map(rows) { row => row_keypoints(images, octave, row, weakest) }
         for some in found { for p in some { points.push(p) } }
     }
     let strongest = spread_evenly(move points, gray.width, gray.height, count)
@@ -746,4 +768,76 @@ pub fn refine_pairs(a: Plane, b: Plane, map: Homography, pairs: [PointPair]) -> 
     let kept: Vec<PointPair> = []
     for r in refined { if r is .Some(p) { kept.push(p) } }
     move kept
+}
+
+/// Pairs that were found in reduced planes, in the pixels of the full photos.
+priv fn at_full_size(pairs: [PointPair], step_a: f64, step_b: f64) -> Vec<PointPair> {
+    let shift_a = 0.5 * step_a - 0.5
+    let shift_b = 0.5 * step_b - 0.5
+    [PointPair { ax: p.ax * step_a + shift_a, ay: p.ay * step_a + shift_a, bx: p.bx * step_b + shift_b, by: p.by * step_b + shift_b } for p in pairs]
+}
+
+/// Weights of the four pixels around a place that is `t` after the second, for a Catmull-Rom curve.
+@inline
+priv fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [0.5 * (2.0 * t2 - t3 - t), 0.5 * (3.0 * t3 - 5.0 * t2 + 2.0), 0.5 * (4.0 * t2 - 3.0 * t3 + t), 0.5 * (t3 - t2)]
+}
+
+/// The color between pixels, whose middles are at whole numbers. Edges repeat outwards.
+@inline
+priv fn sample_photo(pixels: [f32], width: u64, height: u64, x: f64, y: f64) -> [f32; 3] {
+    let cx = std.f64.minimum(std.f64.maximum(x, 0.0), (width - 1).to_f64())
+    let cy = std.f64.minimum(std.f64.maximum(y, 0.0), (height - 1).to_f64())
+    let x0 = cx.to_u64()
+    let y0 = cy.to_u64()
+    let across = cubic_weights((cx - x0.to_f64()).to_f32())
+    let down = cubic_weights((cy - y0.to_f64()).to_f32())
+    let sum = [0.0f32; 3]
+    if x0 >= 1 && y0 >= 1 && x0 + 2 < width && y0 + 2 < height {
+        for row in 0..4u64 {
+            let start = ((y0 + row - 1) * width + x0 - 1) * 3
+            let line = pixels[start..start + 12]
+            let w = down[row]
+            for c in 0..3u64 {
+                sum[c] += w * (across[0] * line[c] + across[1] * line[c + 3] + across[2] * line[c + 6] + across[3] * line[c + 9])
+            }
+        }
+        return sum
+    }
+    for row in 0..4u64 {
+        let line = std.num.min(std.num.max(y0 + row, 1) - 1, height - 1)
+        for column in 0..4u64 {
+            let at = (line * width + std.num.min(std.num.max(x0 + column, 1) - 1, width - 1)) * 3
+            for c in 0..3u64 { sum[c] += down[row] * across[column] * pixels[at + c] }
+        }
+    }
+    sum
+}
+
+/// Like `sample_photo` with straight lines between pixels, which is faster and softer.
+@inline
+priv fn sample_photo_linear(pixels: [f32], width: u64, height: u64, x: f64, y: f64) -> [f32; 3] {
+    let cx = std.f64.minimum(std.f64.maximum(x, 0.0), (width - 1).to_f64())
+    let cy = std.f64.minimum(std.f64.maximum(y, 0.0), (height - 1).to_f64())
+    let x0 = std.num.min(cx.to_u64(), width - 2)
+    let y0 = std.num.min(cy.to_u64(), height - 2)
+    let fx = (cx - x0.to_f64()).to_f32()
+    let fy = (cy - y0.to_f64()).to_f32()
+    let upper = pixels[(y0 * width + x0) * 3..(y0 * width + x0 + 2) * 3]
+    let lower = pixels[((y0 + 1) * width + x0) * 3..((y0 + 1) * width + x0 + 2) * 3]
+    let sum = [0.0f32; 3]
+    for c in 0..3u64 {
+        let top = upper[c] * (1.0 - fx) + upper[c + 3] * fx
+        let bottom = lower[c] * (1.0 - fx) + lower[c + 3] * fx
+        sum[c] = top * (1.0 - fy) + bottom * fy
+    }
+    sum
+}
+
+priv fn median_of(mut values: Vec<f32>) -> f32 {
+    if values.is_empty() { return 0.0 }
+    values.sort_by { a, b => descending(b, a) }
+    values[values.len() / 2]
 }

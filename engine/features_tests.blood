@@ -86,7 +86,7 @@ test "a fit finds the map despite wrong pairs" {
             pairs.push(PointPair { ax, ay, bx: lottery.below(2000).to_f64(), by: lottery.below(1500).to_f64() })
         }
     }
-    let .Some(fit) = find_homography(pairs, 2.0) else { assert false; return }
+    let .Some(fit) = find_homography(pairs, 2.0, 0.0) else { assert false; return }
     assert fit.inliers.len() >= 100 && fit.inliers.len() < 106
     let (x, y) = fit.map.apply(1900.0, 1400.0)
     let (u, v) = h.apply(1900.0, 1400.0)
@@ -115,13 +115,13 @@ test "photos turned, scaled and tilted against each other are matched to a tenth
         let (gray_a, _) = gray_plane(a, 1600)
         let (gray_b, _) = gray_plane(b, 1600)
         let pairs = match_features(find_features(gray_a, 1500), find_features(gray_b, 1500))
-        let .Some(fit) = find_homography(pairs, 2.0) else { assert false; return }
+        let .Some(fit) = find_homography(pairs, 2.0, 0.0) else { assert false; return }
         dbg((pairs.len(), fit.inliers.len()))
         assert fit.inliers.len() > 100
         let exact = turned.inverse() ?? Homography.identity()
         assert dbg(largest_distance(fit.map, exact, 900, 700)) < 1.5
         let refined = refine_pairs(gray_a, gray_b, fit.map, fit.inliers)
-        let .Some(better) = find_homography(refined, 1.0) else { assert false; return }
+        let .Some(better) = find_homography(refined, 1.0, 0.0) else { assert false; return }
         assert dbg(largest_distance(better.map, exact, 900, 700)) < 0.15
     }
 }
@@ -133,7 +133,7 @@ test "photos of different things don't match" {
         let (gray_a, _) = gray_plane(a, 1600)
         let (gray_b, _) = gray_plane(b, 1600)
         let pairs = match_features(find_features(gray_a, 1000), find_features(gray_b, 1000))
-        let agreeing = if find_homography(pairs, 2.0) is .Some(fit) { fit.inliers.len() } else { 0 }
+        let agreeing = if find_homography(pairs, 2.0, 0.0) is .Some(fit) { fit.inliers.len() } else { 0 }
         assert dbg(agreeing) < 10
     }
 }
