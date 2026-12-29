@@ -8,6 +8,8 @@ pub enum Pick {
     /// Something gray, for the white balance.
     White
     PointColor
+    /// The part for the window of the Detail panel.
+    Closeup
     /// Two ends of a line that should be level or upright.
     Guide
     /// Dragging up and down on the photo changes the sliders of the color or tone there.
@@ -155,6 +157,10 @@ priv fn App.pick_at(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f3
             if !pointer.mods.shift { app.develop.tools.pick = .None }
             app.ask(.ColorAt { x: sx, y: sy, purpose: .PointColor }, jobs)
         }
+        .Closeup => {
+            app.develop.tools.pick = .None
+            app.develop.view.closeup.show(x * app.previews.fit.full_width.to_f32(), y * app.previews.fit.full_height.to_f32())
+        }
         .Guide => {
             let index = app.develop.work.now.transform.guides.len()
             // Four lines say everything that the correction can use.
@@ -286,7 +292,8 @@ priv fn App.end_drag(mut app: App, move drag: Drag, x: f32, y: f32, mut cmds: ui
 /// The marks of the open tool over the photo.
 pub fn tool_overlay(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
     let tools = app.develop.tools
-    if app.develop.tool != .Crop && (tools.pick == .Guide || app.develop.work.now.transform.upright == .Guided) { guide_marks(app, mut v, space) }
+    let shows_guides = tools.pick == .Guide || (app.develop.work.now.transform.upright == .Guided && app.develop.prefs.open.contains(.Transform))
+    if app.develop.tool != .Crop && shows_guides { guide_marks(app, mut v, space) }
     if !tools.hides_marks {
         match app.develop.tool {
             .None => ()
@@ -492,6 +499,7 @@ pub fn develop_keys(app: App, mut v: ui.View<Msg>) {
     develop_key(mut v, 'z', plain, .View(.ToggleZoom))
     develop_key(mut v, '=', ctrl, .View(.ZoomBy(1.5)))
     develop_key(mut v, '-', ctrl, .View(.ZoomBy(1.0 / 1.5)))
+    develop_key(mut v, 'o', ui.Mods { cmd: true, opt: true }, .View(.ToggleGrid))
     develop_key(mut v, 'h', plain, .Tools(.ToggleMarks))
     develop_key(mut v, '[', plain, .Tools(.Resize(1.0 / 1.15)))
     develop_key(mut v, ']', plain, .Tools(.Resize(1.15)))
@@ -547,7 +555,8 @@ fn App.shown_now(app: App) -> engine.Shown {
 
 /// Whether Alt marks shadows and highlights without detail, for the slider that moves.
 fn DevelopState.warnings(d: DevelopState) -> (bool, bool) {
-    let (shadows, highlights) = (d.view.warns_about_shadows, d.view.warns_about_highlights)
+    let shadows = d.view.warns_about_shadows || d.histogram.hovers_shadows
+    let highlights = d.view.warns_about_highlights || d.histogram.hovers_highlights
     if d.sliding is .Some(slider) && d.sliders.mods().opt {
         return (shadows || slider is .Shadows | .Blacks, highlights || slider is .Exposure | .Highlights | .Whites)
     }

@@ -38,6 +38,10 @@ pub struct ViewState {
     /// Of the reference photo, which has a size of its own.
     pub reference: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
     pub reference_photo: u64 = 0
+    /// Of the window in the Detail panel.
+    pub closeup: bloodyui.ImageViewerState = bloodyui.ImageViewerState { zoom: .Ratio(1.0) }
+    /// Whether a drag in the navigator moves the photo.
+    is_navigating: bool = false
     pub compare: Compare = .Off
     /// Where a split comparison changes, from 0 to 1 across the photo.
     pub split: f32 = 0.5
@@ -68,8 +72,9 @@ pub enum ViewMsg {
     HoldSplit(bool)
     Split(f32)
     ToggleWarnings
-    ToggleShadowWarning
-    ToggleHighlightWarning
+    Closeup(bloodyui.ViewerEvent)
+    /// Shows a point of the photo in the middle, from 0 to 1 across it, or ends the drag that does.
+    Navigate(Option<(f32, f32)>)
     ToggleGrid
     ToggleProof
     ProofSpace(engine.ColorSpace)
@@ -125,8 +130,13 @@ pub fn App.update_view(mut app: App, msg: ViewMsg, mut cmds: ui.Cmds<Msg>, jobs:
             app.develop.view.warns_about_shadows = !is_on
             app.develop.view.warns_about_highlights = !is_on
         }
-        .ToggleShadowWarning => app.develop.view.warns_about_shadows = !app.develop.view.warns_about_shadows
-        .ToggleHighlightWarning => app.develop.view.warns_about_highlights = !app.develop.view.warns_about_highlights
+        .Closeup(event) => app.develop.view.closeup.update(event, app.closeup_options())
+        .Navigate(at) => {
+            app.develop.view.is_navigating = at is .Some(_)
+            let .Some((x, y)) = at else { return }
+            if app.develop.view.viewer.zoom == .Fit { app.develop.view.viewer.set_zoom(.Ratio(1.0)) }
+            app.develop.view.viewer.show(x * options.picture.w, y * options.picture.h)
+        }
         .ToggleGrid => app.develop.view.has_grid = !app.develop.view.has_grid
         .ToggleProof => app.develop.view.proof = if app.develop.view.proof is .Some(_) { .None } else { .Some(engine.Proof {}) }
         .ProofSpace(space) => {
@@ -185,6 +195,8 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     // The part in view goes first. While someone drags, nothing outside of it is worth the time.
     if tile is .Some(options) && has_after { app.previews.request(jobs, .Detail, photo, path, settings, options, longest) }
     if tile is .None || !work.is_live || !has_after { app.previews.request(jobs, .Fit, photo, path, settings, whole, longest) }
+    app.request_trial(jobs, path, longest)
+    app.request_closeup(jobs, path, longest, whole)
     match app.develop.view.compare {
         .Off => ()
         .Reference => {
@@ -199,6 +211,98 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
             app.previews.request(jobs, .Before, photo, path, before, plain, longest)
             if tile is .Some(options) { app.previews.request(jobs, .BeforeDetail, photo, path, before, engine.RenderOptions { is_draft: false, shown: .Photo, ..options }, longest) }
         }
+    }
+}
+
+/// How large the picture in the navigator is, for the longer side.
+priv const TRIAL_SIDE: u64 = 640
+
+/// Asks how the photo would look with the preset, snapshot or step under the pointer.
+priv fn App.request_trial(mut app: App, jobs: Jobs, path: str, longest: u64) {
+    let .Some(origin) = app.develop.trial else { return }
+    let .Some(settings) = app.settings_from(origin) else { return }
+    app.previews.request(jobs, .Try, app.develop.work.photo, path, settings, engine.RenderOptions { width: TRIAL_SIDE, height: TRIAL_SIDE, is_draft: false }, longest)
+}
+
+/// Asks for the part in the window of the Detail panel, while that is open.
+priv fn App.request_closeup(mut app: App, jobs: Jobs, path: str, longest: u64, whole: engine.RenderOptions) {
+    if !app.develop.prefs.open.contains(.Detail) || app.develop.tool == .Crop { return }
+    // During other drags, the large picture needs the time.
+    if app.develop.work.is_live && !(app.develop.sliding is .Some(slider) && slider.is_detail()) { return }
+    let photo = app.develop.work.photo
+    let part = app.develop.view.closeup.visible_part()
+    let .Some(options) = tile_options(app.previews.fit, photo, part, 1.0, engine.RenderOptions { width: 1, height: 1, ..whole }) else { return }
+    app.previews.request(jobs, .Closeup, photo, path, app.develop.work.now, options, longest)
+}
+
+priv fn Slider.is_detail(slider: Slider) -> bool {
+    slider is .SharpenAmount | .SharpenRadius | .SharpenDetail | .SharpenMasking | .Noise | .NoiseDetail | .NoiseContrast | .ColorNoise | .ColorNoiseDetail | .ColorNoiseSmoothness
+}
+
+priv fn App.closeup_options(app: App) -> bloodyui.ViewerOptions {
+    let fit = app.previews.fit
+    bloodyui.ViewerOptions {
+        label: "Detail", picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }, device_scale: app.develop.view.device_scale
+    }
+}
+
+priv const CLOSEUP: bloodyui.Class = bloodyui.css("w-full h-[180px] rounded-md bg-background overflow-hidden")
+
+/// A small part of the photo at full size, to judge noise and sharpness.
+fn detail_window(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if !app.develop.prefs.open.contains(.Detail) { return }
+    let frame = CLOSEUP.frame(mut v, t)
+    v.stack("window", frame) { mut v =>
+        let images = viewer_images(app.previews.fit, app.previews.closeup, true)
+        bloodyui.image_viewer(mut v, t, "closeup", images, app.closeup_options(), app.develop.view.closeup, { mut _v, move _space => () }, { event => .Develop(.View(.Closeup(event))) })
+    }
+}
+
+priv const NAVIGATOR_FRAME: bloodyui.Class = bloodyui.css("w-full items-center justify-center")
+
+/// The whole photo, how it would look with what is under the pointer, and which part of it shows.
+fn navigator_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let title = Panel.Navigator.title()
+    section(mut v, t, title, title, app.develop.prefs.open.contains(.Navigator), .Develop(.TogglePanel(.Navigator))) { mut v =>
+        let p = app.previews
+        let has_trial = app.develop.trial is .Some(_) && p.trial.photo == app.develop.work.photo && p.trial.width > 0
+        let shown = if has_trial { p.trial } else { p.fit }
+        let room = ui.Size { w: app.shell.left.size - 32.0, h: (app.shell.left.size - 32.0) * 0.68 }
+        let frame = NAVIGATOR_FRAME.frame(mut v, t)
+        v.col("photo", ui.Box { h: .Fixed { pt: room.h }, ..frame }) { mut v =>
+            if shown.width == 0 || room.w <= 0.0 { return }
+            let scale = std.num.min(room.w / shown.width.to_f32(), room.h / shown.height.to_f32())
+            let size = ui.Size { w: shown.width.to_f32() * scale, h: shown.height.to_f32() * scale }
+            v.stack("picture", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+                v.image("image", size, shown.image)
+                v.describe_image("The whole photo")
+                if app.develop.view.viewer.zoom != .Fit && p.fit.full_width > 0 { navigator_part(app, mut v, size) }
+                let is_held = app.develop.view.is_navigating
+                v.rect("area", ui.Box { h: .Fill })
+                v.on_input_masked(ui.InputMask.pointer()) { move event =>
+                    let at = (ui.clamp01(event.x / event.rect.w), ui.clamp01(event.y / event.rect.h))
+                    match event.kind {
+                        .Down { button: .Left, .. } => .Send(.Develop(.View(.Navigate(.Some(at)))))
+                        .Move => if is_held { .Send(.Develop(.View(.Navigate(.Some(at))))) } else { .Pass }
+                        .Up { .. } | .Cancel => if is_held { .Send(.Develop(.View(.Navigate(.None)))) } else { .Pass }
+                        _ => .Pass
+                    }
+                }
+                v.describe_label("Move the photo")
+            }
+        }
+    }
+}
+
+/// A frame around the part in view.
+priv fn navigator_part(app: App, mut v: ui.View<Msg>, size: ui.Size) {
+    let part = app.develop.view.viewer.visible_part()
+    let unit = size.w / app.previews.fit.full_width.to_f32()
+    let (left, top) = (part.x * unit + 1.0, part.y * unit + 1.0)
+    let (right, bottom) = (left + part.w * unit - 2.0, top + part.h * unit - 2.0)
+    v.canvas("part", size) { mut c, _ =>
+        let corners = [ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(right, top), ui.canvas.Pt.new(right, bottom), ui.canvas.Pt.new(left, bottom)]
+        for i in 0..4 { mark_line(mut c, corners[i], corners[(i + 1) % 4]) }
     }
 }
 
@@ -391,6 +495,8 @@ pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         bloodyui.select(mut v, t, "select", "Compare", titles, place_of(COMPARES, app.develop.view.compare), app.develop.menu == .Compare, .Develop(.OpenMenu(.Compare)), { index => .Develop(.View(.Compare(COMPARES[index]))) })
     }
     if app.develop.view.compare == .Reference { bloodyui.button(mut v, t, "reference", "Set as reference", SMALL_GHOST, .Develop(.View(.SetReference))) }
+    let grid = bloodyui.ButtonOptions { variant: if app.develop.view.has_grid { .Secondary } else { .Ghost }, size: .Small }
+    bloodyui.icon_button(mut v, t, "grid", "Show grid", .Grid3x3, grid, .Develop(.View(.ToggleGrid)))
     v.row("proof", group) { mut v =>
         bloodyui.checkbox(mut v, t, "proof", "Soft proofing", bloodyui.CheckState.of(app.develop.view.proof is .Some(_)), bloodyui.CheckboxOptions {}, .Develop(.View(.ToggleProof)))
         if app.develop.view.proof is .Some(proof) {

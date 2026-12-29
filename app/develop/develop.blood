@@ -17,6 +17,8 @@ pub struct DevelopState {
     pub tool: Tool = .None
     pub menu: DevelopMenu = .None
     pub has_lens_profile: bool = false
+    /// By photo.
+    known_files: Map<u64, KnownFile> = Map.new()
     pub curve_tab: CurveTab = .Regions
     curve: bloodyui.CurveState = bloodyui.CurveState {}
     pub mixer_view: MixerView = .Hue

@@ -14,6 +14,8 @@ pub enum Slot {
     BeforeDetail
     /// A small one for the navigator, while the pointer is over a preset.
     Try
+    /// The part in the window of the Detail panel, at full size.
+    Closeup
 }
 
 pub struct RenderJob {

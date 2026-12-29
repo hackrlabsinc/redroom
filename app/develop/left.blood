@@ -90,6 +90,7 @@ fn App.set_preset_amount(mut app: App, move event: bloodyui.SliderRowEvent, mut 
 
 pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.develop.work.photo == 0 { return }
+    navigator_panel(app, mut v, t)
     presets_panel(app, mut v, t)
     snapshots_panel(app, mut v, t)
     history_panel(app, mut v, t)
@@ -114,18 +115,19 @@ priv fn origin_row(
     let is_tried = app.develop.trial == .Some(origin)
     v.row("$origin", frame) { mut v =>
         v.on_click(.Develop(.Apply(origin)))
-        v.on_input_masked(ui.InputMask.pointer()) { move event =>
-            match event.kind {
-                .Move => if is_tried { .Pass } else { .Send(.Develop(.Try(.Some(origin)))) }
-                .Leave => if is_tried { .Send(.Develop(.Try(.None))) } else { .Pass }
-                _ => .Pass
-            }
-        }
         v.describe_label(label)
         v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         bloodyui.text(mut v, t, "label", label, ROW_LABEL)
         v.decorative()
         if v.hover_within(v.scope_id()) { buttons(mut v) }
+    }
+    // Only a finished node can have a handler.
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event =>
+        match event.kind {
+            .Move => if is_tried { .Pass } else { .Send(.Develop(.Try(.Some(origin)))) }
+            .Leave => if is_tried { .Send(.Develop(.Try(.None))) } else { .Pass }
+            _ => .Pass
+        }
     }
 }
 

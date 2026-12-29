@@ -122,7 +122,8 @@ priv fn basic_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn detail_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     panel_section(app, mut v, t, .Detail) { mut v =>
-        heading(mut v, t, "Sharpening", { mut _v => () })
+        detail_window(app, mut v, t)
+        heading(mut v, t, "Sharpening") { mut v => tool_button(mut v, t, "closeup", "Pick what the window shows", .Crosshair, app.develop.tools.pick == .Closeup, .Pick(.Closeup)) }
         sliders(app, mut v, t, "sharpening", [.SharpenAmount, .SharpenRadius, .SharpenDetail, .SharpenMasking])
         heading(mut v, t, "Noise reduction", { mut _v => () })
         sliders(app, mut v, t, "noise", [.Noise, .NoiseDetail, .NoiseContrast])

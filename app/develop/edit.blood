@@ -27,6 +27,7 @@ pub fn App.load_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
     }
     let settings = app.catalog.settings(id)?
     app.develop.work.load(id, revision, move settings, is_raw)
+    app.develop.use_known_file()
 }
 
 /// Changes the settings of the open photo, and of the selected ones with auto sync. The history
@@ -131,9 +132,19 @@ priv fn App.apply_answer(mut app: App, move answer: Answer, mut cmds: ui.Cmds<Ms
 }
 
 fn DevelopState.receive_opened(mut d: DevelopState, photo: u64, as_shot: engine.White, has_lens_profile: bool) {
-    if photo != d.work.photo { return }
-    d.work.facts.as_shot = as_shot
-    d.has_lens_profile = has_lens_profile
+    // Another module may have opened it before this one shows it.
+    d.known_files.insert(photo, KnownFile { as_shot, has_lens_profile })
+    d.use_known_file()
+}
+
+/// What opening the file of a photo tells.
+@derive(Copy)
+priv struct KnownFile { as_shot: engine.White, has_lens_profile: bool }
+
+fn DevelopState.use_known_file(mut d: DevelopState) {
+    let known = d.known_files.get(d.work.photo) ?? KnownFile { as_shot: d.work.facts.as_shot, has_lens_profile: false }
+    d.work.facts.as_shot = known.as_shot
+    d.has_lens_profile = known.has_lens_profile
 }
 
 /// The whites of light sources that photographers name, for raw files.
