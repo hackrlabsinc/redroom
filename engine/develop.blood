@@ -308,7 +308,12 @@ priv fn Developer.find_plane(mut d: Developer, mask: Mask, g: Geometry, o: Rende
     if mask.needs_source() {
         let small = d.small_level(SELECTION_SIDE)
         let selections = std.mem.replace(mut d.selections, SelectionCache.new())
-        selections.prepare(d.level(small))
+        let level = d.level(small)
+        let repaired = Photo { width: level.width, height: level.height, pixels: level.pixels.clone() }
+        // The level may still have what the spots remove.
+        let has_repairs = !d.repairs.patches.is_empty() && d.repairs.level == small
+        if d.base.key is .Some(key) && !has_repairs { retouch(mut repaired, key.spots, key.eyes) }
+        selections.prepare(repaired)
         d.selections = move selections
     }
     let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, mut d.selections)
