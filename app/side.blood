@@ -4,6 +4,8 @@ namespace redroom
 
 pub enum SideJob {
     Scan(ScanJob)
+    /// Looks for new photos in the watched folder.
+    Watch(WatchJob)
     /// Puts the files of photos in the trash.
     Trash(Vec<(u64, str)>)
     /// Shows a file in the file manager.
@@ -14,6 +16,8 @@ pub enum SideDone {
     /// Some of the files of a scan. The last batch is empty.
     Scanned { serial: u64, files: Vec<ImportFile>, is_last: bool }
     ScanFailed { serial: u64, why: str }
+    /// New photos in the watched folder.
+    Watched { files: Vec<ImportFile> }
     /// The photos whose files are gone, and how many couldn't be moved.
     Trashed { photos: Vec<u64>, failed: u64 }
 }
@@ -23,6 +27,7 @@ pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.sys.Process, s
         let job = try { jobs.side.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         match move job {
             .Scan(scan) => run_scan(scan, jobs)
+            .Watch(watch) => run_watch(watch, jobs)
             .Trash(files) => run_trash(files, jobs)
             .Reveal(path) => if !jobs.is_scripted { reveal(path) }
         }
@@ -60,13 +65,14 @@ priv fn reveal(path: str) needs { std.sys.Process } {
     let _ = try std.sys.Process.run_status(command)
 }
 
-pub fn App.receive_side(mut app: App, move done: SideDone) needs { std.sys.Clock, std.sys.Fs } {
+pub fn App.receive_side(mut app: App, move done: SideDone, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
     match move done {
         .Scanned { serial, files, is_last } => app.receive_scan(serial, move files, is_last)
         .ScanFailed { serial, why } => if serial == app.import.serial {
             app.import.is_scanning = false
             app.import.scan_error = move why
         }
+        .Watched { files } => app.receive_watched(move files, jobs)
         .Trashed { photos, failed } => {
             if failed > 0 { app.library.dialog = .TrashFailed { count: failed } }
             // A photo that the catalog can't let go of shows up as missing.

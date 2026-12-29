@@ -3,7 +3,7 @@ namespace redroom
 
 @derive(Copy, Eq, Show)
 pub enum LibraryPopup {
-    Sort, Photo, Folder, Collection, Keyword, Preset, White, MetadataPreset, NameToken
+    Sort, Photo, Folder, Collection, Keyword, Preset, White, MetadataPreset, NameToken, ImportPreset, AutoPreset
     /// These are for a rule of a smart collection.
     RuleField { row: u64 }
     RuleOp { row: u64 }
@@ -29,6 +29,8 @@ pub fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         .Preset => preset_menu_items(app)
         .White => white_menu_items(app)
         .MetadataPreset => metadata_preset_items(app)
+        .ImportPreset => import_preset_items(app)
+        .AutoPreset => auto_preset_items(app)
         .NameToken => name_token_items()
         .RuleField { row } => rule_field_items(app, row)
         .RuleOp { row } => rule_op_items(app, row)
@@ -100,6 +102,7 @@ priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     items.push(menu_choice("Paste settings", .PasteSettings, app.copied is .None))
     items.push(menu_choice("Reset settings", .ResetSettings, false))
     items.push(menu_break())
+    if app.catalog.photo(photo) is .Some(found) && found.is_missing { items.push(menu_choice("Find missing photo…", .Library(.Picker(.Open(.FindPhoto { photo }))), false)) }
     items.push(menu_choice("Show in file manager", .Library(.Reveal(photo)), false))
     items.push(menu_choice("Rename…", .Library(.Dialog(.Open(.Rename))), false))
     items.push(menu_choice("Change capture time…", .Library(.Dialog(.Open(.CaptureTime))), false))
@@ -113,6 +116,9 @@ priv fn folder_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     let .Folder { id, .. } = app.browse.source else { return [] }
     [
         menu_choice("Synchronize folder", .Library(.Sources(.SyncFolder)), false)
+        menu_choice("Find missing folder…", .Library(.Picker(.Open(.FindFolder { folder: id }))), false)
+        menu_break()
+        menu_choice("New folder inside", .Library(.Sources(.NewFolder)), false)
         menu_choice("Rename", .Library(.Sources(.RenameOpen)), false)
         bloodyui.MenuItem { label: "Show photos in subfolders", msg: .Some(.Library(.Sources(.ToggleSubfolders))), is_checked: app.library.prefs.shows_subfolders }
         menu_break()

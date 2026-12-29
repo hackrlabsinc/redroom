@@ -20,6 +20,17 @@ pub struct ImportState {
     pub failures: Vec<ImportFailure> = []
     /// Whether an import is running.
     pub is_running: bool = false
+    pub presets: Vec<ImportPreset> = []
+    pub auto: AutoImport = AutoImport {}
+    /// Files of the watched folder that were looked at, as `ImportFile.thumb_id`.
+    watched: Set<u64> = Set.new()
+    is_watching: bool = false
+    next_watch_ns: u64 = 0
+    /// Whether the running import started on its own. It doesn't change what shows.
+    is_auto: bool = false
+    has_loaded: bool = false
+    /// If it isn't empty, a scan checks only these paths.
+    wanted: Set<str> = Set.new()
     serial: u64 = 0
     /// Whether the running import has added photos, so that the next ones join them.
     has_added: bool = false
@@ -39,6 +50,8 @@ pub enum ImportMsg {
     CheckAll(bool)
     Start
     CloseFailures
+    SetAuto(AutoImport)
+    DeletePreset(str)
 }
 
 priv const IMPORT_OPTIONS: str = "import.options"
@@ -69,6 +82,8 @@ pub fn App.update_import(mut app: App, move msg: ImportMsg, mut cmds: ui.Cmds<Ms
         .CheckAll(is_checked) => for file in mut app.import.files { file.is_checked = is_checked && !(file.is_duplicate && app.import.options.skips_duplicates) }
         .Start => app.start_import(jobs)?
         .CloseFailures => app.import.failures = []
+        .SetAuto(auto) => { app.import.auto = move auto; app.save_auto_import()? }
+        .DeletePreset(name) => { app.import.presets.retain { preset => preset.name != name }; app.save_import_presets()? }
     }
 }
 
@@ -83,6 +98,7 @@ priv fn App.saved_import_options(app: App) -> ImportOptions needs { std.sys.Env 
 }
 
 fn App.open_import(mut app: App, jobs: Jobs) needs { std.sys.Env, std.sys.Fs } {
+    app.load_import()
     app.import.options = app.saved_import_options()
     app.import.is_open = true
     app.import.home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
@@ -92,6 +108,7 @@ fn App.open_import(mut app: App, jobs: Jobs) needs { std.sys.Env, std.sys.Fs } {
 }
 
 fn App.go_to(mut app: App, move folder: str, jobs: Jobs) needs { std.sys.Fs } {
+    app.import.wanted = Set.new()
     app.import.folders = folders_in(folder)
     app.import.folder = folder.clone()
     app.import.grid = bloodyui.PhotoGridState {}
@@ -108,7 +125,7 @@ priv fn App.close_import(mut app: App, jobs: Jobs) {
     app.import.scan_error = ""
 }
 
-priv fn App.start_scan(mut app: App, move folders: Vec<str>, jobs: Jobs) {
+fn App.start_scan(mut app: App, move folders: Vec<str>, jobs: Jobs) {
     app.import.serial += 1
     let serial = app.import.serial
     jobs.scan_serial.store(serial, .Release)
@@ -124,15 +141,17 @@ priv fn App.start_scan(mut app: App, move folders: Vec<str>, jobs: Jobs) {
 /// The files that an import would take: the checked ones, with the JPEGs of pairs if they count as
 /// photos of their own.
 pub fn ImportState.chosen(s: ImportState) -> Vec<ImportFile> {
+    chosen_files([file.clone() for file in s.files if file.is_checked], s.options.separates_pairs)
+}
+
+fn chosen_files(files: [ImportFile], separates_pairs: bool) -> Vec<ImportFile> {
     let chosen: Vec<ImportFile> = []
-    for file in s.files {
-        if !file.is_checked { continue }
+    for file in files {
         let one = file.clone()
-        if s.options.separates_pairs && !file.pair.is_empty() {
-            let jpeg = ImportFile { path: file.pair.clone(), pair: "", ..file.clone() }
+        if separates_pairs && !file.pair.is_empty() {
             one.pair = ""
             chosen.push(move one)
-            chosen.push(move jpeg)
+            chosen.push(ImportFile { path: file.pair.clone(), modified_ns: file.modified_ns, needs_reading: true })
         } else { chosen.push(move one) }
     }
     chosen
@@ -158,6 +177,13 @@ priv fn App.start_import(mut app: App, jobs: Jobs) needs { std.sys.Clock, std.sy
     let options = app.import.options.clone()
     app.catalog.set_preference(IMPORT_OPTIONS, std.json.encode(options))?
     app.catalog.set_preference(IMPORT_FOLDER, app.import.folder)?
+    let source: str = if app.import.sources.is_empty() { "" } else { app.import.sources[0].clone() }
+    app.run_import_of(app.import.chosen(), move options, source, false, jobs)
+    app.close_import(jobs)
+}
+
+/// Starts a background task that imports `files`, unless it can't take any more.
+fn App.run_import_of(mut app: App, move files: Vec<ImportFile>, move options: ImportOptions, move source: str, is_auto: bool, jobs: Jobs) {
     let settings: Option<engine.Settings> = .None
     let parts = catalog.SettingsParts {}
     for preset in app.catalog.presets {
@@ -165,15 +191,11 @@ priv fn App.start_import(mut app: App, jobs: Jobs) needs { std.sys.Clock, std.sy
     }
     let metadata: Vec<catalog.MetadataChange> = []
     for preset in app.library.prefs.metadata_presets { if !options.metadata_preset.is_empty() && preset.name == options.metadata_preset { metadata = preset.changes.clone() } }
-    let job = ImportJob {
-        metadata: move metadata
-        source: if app.import.sources.is_empty() { "" } else { app.import.sources[0].clone() }
-        files: app.import.chosen(), options: move options, settings: move settings, parts
-    }
+    let job = ImportJob { source: move source, files: move files, options: move options, settings: move settings, parts, metadata: move metadata }
     app.import.failures = []
     app.import.has_added = false
+    app.import.is_auto = is_auto
     app.import.is_running = jobs.tasks.try_send(.Import(move job)) is .Ok(_)
-    app.close_import(jobs)
 }
 
 /// Runs before each frame while the dialog is open.
@@ -189,7 +211,7 @@ pub fn App.receive_scan(mut app: App, serial: u64, move files: Vec<ImportFile>, 
     for file in move files {
         let found = move file
         found.is_duplicate = app.catalog.find_duplicate(file_name_of(found.path), found.size_bytes, found.metadata.captured) != 0
-        found.is_checked = !(found.is_duplicate && app.import.options.skips_duplicates)
+        found.is_checked = !(found.is_duplicate && app.import.options.skips_duplicates) && (app.import.wanted.is_empty() || app.import.wanted.contains(found.path) || app.import.wanted.contains(found.pair))
         app.import.files.push(move found)
     }
     if is_last { app.import.is_scanning = false }
@@ -214,7 +236,7 @@ priv fn App.add_imported(mut app: App, files: [catalog.NewFile], collection: u64
     let added = if is_first { app.catalog.add_photos(files)? } else { app.catalog.continue_import(files)? }
     app.import.has_added = true
     if collection != 0 && !added.is_empty() { app.catalog.add_to_collection(collection, added)? }
-    if is_first {
+    if is_first && !app.import.is_auto {
         app.module = .Library
         app.browse.source = .Collection(catalog.PREVIOUS_IMPORT)
     }

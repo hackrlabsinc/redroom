@@ -19,6 +19,8 @@ pub enum SourceMsg {
     /// These are about the open folder.
     SyncFolder
     RemoveFolder
+    /// Makes a folder in it on the disk, and edits its name.
+    NewFolder
 }
 
 /// How long a section takes to open.
@@ -102,7 +104,8 @@ pub fn App.update_sources(mut app: App, move msg: SourceMsg, mut cmds: ui.Cmds<M
             app.library.prefs.target = if app.library.prefs.target == one.id { 0 } else { one.id }
             app.save_library()?
         }
-        .SyncFolder => app.sync_open_folder(mut cmds, jobs)?
+        .SyncFolder => app.sync_open_folder(true, mut cmds, jobs)?
+        .NewFolder => app.new_folder(mut cmds)?
         .RemoveFolder => if app.browse.source is .Folder { id, .. } {
             app.catalog.remove_folder(id)?
             app.show_source(.All)
@@ -142,6 +145,22 @@ pub fn App.open_manual(app: App) -> u64 {
     if app.catalog.collection(id) is .Some(one) && one.kind == .Manual && id != catalog.PREVIOUS_IMPORT { id } else { 0 }
 }
 
+priv fn App.new_folder(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Folder { id: parent, .. } = app.browse.source else { return }
+    let .Some(folder) = app.catalog.folder(parent) else { return }
+    let above = folder.path.clone()
+    let path = std.path.join(above, "New folder")
+    let number: u64 = 2
+    while std.sys.Fs.exists(path) ?? false { path = std.path.join(above, "New folder $number"); number += 1 }
+    try { std.sys.Fs.create_dir(path)? } catch { std.sys.IoError { kind, .. } => {
+        app.tell(.Destructive, "The folder can't be made: ${kind.message()}", mut cmds)
+        return
+    } }
+    let id = app.catalog.add_folder(path)?
+    app.show_source(.Folder { id, includes_subfolders: app.library.prefs.shows_subfolders })
+    app.library.folder_tree.start_rename(folder_items(app.catalog.folders), id, app.library.folder_tree_id.get(), mut cmds)
+}
+
 priv fn App.rename_folder(mut app: App, id: u64, name: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let safe = safe_name(name)
     let .Some(folder) = app.catalog.folder(id) else { return }
@@ -174,7 +193,7 @@ priv fn App.move_folder_to(mut app: App, id: u64, from: str, to: str, mut cmds: 
 }
 
 /// Marks photos whose files went away or came back. New files open the import dialog.
-priv fn App.sync_open_folder(mut app: App, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
+fn App.sync_open_folder(mut app: App, tells_unchanged: bool, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
     let .Folder { id, .. } = app.browse.source else { return }
     let .Some(folder) = app.catalog.folder(id) else { return }
     let path = folder.path.clone()
@@ -188,7 +207,7 @@ priv fn App.sync_open_folder(mut app: App, mut cmds: ui.Cmds<Msg>, jobs: Jobs) n
         app.import.options.includes_subfolders = true
         app.go_to(path, jobs)
     } else if changes.missing.is_empty() && changes.returned.is_empty() {
-        app.tell(.Neutral, "The folder is up to date", mut cmds)
+        if tells_unchanged { app.tell(.Neutral, "The folder is up to date", mut cmds) }
     } else if !changes.missing.is_empty() { app.tell(.Warning, "${changes.missing.len()} photos are missing", mut cmds) }
 }
 
@@ -274,16 +293,17 @@ pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             if app.library.counts.rejected > 0 { source_row(app, mut v, t, "Rejected photos", .FlagOff, .Rejected, app.library.counts.rejected) }
         }
     }
-    library_section(app, mut v, t, "folders", "Folders") { mut v =>
+    let small = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+    section_with(mut v, t, "folders", "Folders", app.shows_section("folders"), .Library(.ToggleSection("folders")), SectionActions {}, { mut v =>
+        bloodyui.icon_button(mut v, t, "add", "Add folder", .Plus, small, .Library(.Picker(.Open(.AddFolder))))
+    }) { mut v =>
         app.library.folder_tree_id.set(v.scope_id().child("tree"))
         let items = folder_items(app.catalog.folders)
         bloodyui.tree(mut v, t, "tree", items, bloodyui.TreeOptions { label: "Folders", fits: true }, app.library.folder_tree) { move event =>
             .Library(.Sources(.Folders(event)))
         }
     }
-    let is_open = app.library.prefs.closed_sections.find_index({ other => other == "collections" }) is .None
-    section_with(mut v, t, "collections", "Collections", is_open, .Library(.ToggleSection("collections")), SectionActions {}, { mut v =>
-        let small = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+    section_with(mut v, t, "collections", "Collections", app.shows_section("collections"), .Library(.ToggleSection("collections")), SectionActions {}, { mut v =>
         bloodyui.icon_button(mut v, t, "set", "New collection set", .FolderPlus, small, .Library(.Sources(.NewCollection(.Set))))
         bloodyui.icon_button(mut v, t, "smart", "New smart collection", .Settings2, small, .Library(.Dialog(.Open(.Smart { id: 0 }))))
         bloodyui.icon_button(mut v, t, "new", "New collection", .Plus, small, .Library(.Sources(.NewCollection(.Manual))))

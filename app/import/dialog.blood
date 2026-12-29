@@ -13,6 +13,7 @@ priv const IMPORT_RIGHT: bloodyui.Class = bloodyui.css("w-[300px] h-full bg-side
 priv const IMPORT_CENTER: bloodyui.Class = bloodyui.css("w-full h-full")
 priv const IMPORT_SCROLL: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-4")
 priv const IMPORT_GROUP: bloodyui.Class = bloodyui.css("w-full gap-2")
+priv const FOLDER_OPTION: bloodyui.Class = bloodyui.css("w-full gap-2 items-end")
 priv const GROUP_TITLE: bloodyui.Class = bloodyui.css("w-full pb-1 text-sm font-semibold")
 priv const SMALL_NOTE: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
 priv const PLACE_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center rounded-md hover:bg-accent/60")
@@ -40,7 +41,7 @@ pub fn import_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let page = IMPORT_PAGE.frame_with(mut v, ui.Style { overlay: true, ..IMPORT_PAGE.style(t) })
     let column = IMPORT_PAGE.frame(mut v, t)
     v.stack("import", page) { mut v =>
-        v.key(.Escape, ui.Mods {}, if app.import.menu == .None { .Import(.Close) } else { .Import(.OpenMenu(.None)) })
+        if !app.has_library_dialog() && !app.library.popup.is_open() { v.key(.Escape, ui.Mods {}, if app.import.menu == .None { .Import(.Close) } else { .Import(.OpenMenu(.None)) }) }
         v.col("column", column) { mut v =>
             v.describe_dialog()
             draw_import_top(app, mut v, t)
@@ -74,6 +75,7 @@ priv fn draw_import_top(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         for i in 0..IMPORT_MODES.len() { if IMPORT_MODES[i] == o.mode { active = i } }
         bloodyui.tabs(mut v, t, "mode", [mode.title() for mode in IMPORT_MODES], active, { index => options_with(o, { mut n => n.mode = IMPORT_MODES[index] }) })
         v.space()
+        bloodyui.menu_button(mut v, t, "preset", "Preset", bloodyui.ButtonOptions { variant: .Ghost, size: .Small }) { rect => .Library(.Dialog(.OpenImportPresets(rect))) }
         bloodyui.icon_button(mut v, t, "close", "Close", .X, bloodyui.ButtonOptions { variant: .Ghost, size: .Small }, .Import(.Close))
     }
 }
@@ -164,7 +166,7 @@ priv fn draw_options(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.
         v.col("destination", group) { mut v =>
             bloodyui.text(mut v, t, "title", "Destination", GROUP_TITLE)
             let missing = if o.destination.trim().is_empty() { "Enter a folder" } else { "" }
-            draw_option(mut v, t, "folder", "Folder", o.destination, missing, { text => options_with(o, { mut n => n.destination = text.clone() }) })
+            draw_folder_option(mut v, t, "folder", "Folder", o.destination, missing, .ImportDestination, { text => options_with(o, { mut n => n.destination = text.clone() }) })
             draw_option(mut v, t, "into", "Into subfolder", o.subfolder, "", { text => options_with(o, { mut n => n.subfolder = text.clone() }) })
             let sample = if s.files.is_empty() { 1_767_225_600 } else { s.files[0].date() }
             let active: u64 = 0
@@ -180,7 +182,7 @@ priv fn draw_options(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.
         bloodyui.text(mut v, t, "title", "File handling", GROUP_TITLE)
         bloodyui.checkbox(mut v, t, "duplicates", "Skip suspected duplicates", bloodyui.CheckState.of(o.skips_duplicates), bloodyui.CheckboxOptions {}, options_with(o, { mut n => n.skips_duplicates = !n.skips_duplicates }))
         bloodyui.checkbox(mut v, t, "pairs", "Separate raw and JPEG", bloodyui.CheckState.of(o.separates_pairs), bloodyui.CheckboxOptions {}, options_with(o, { mut n => n.separates_pairs = !n.separates_pairs }))
-        draw_option(mut v, t, "backup", "Second copy in", o.backup, "", { text => options_with(o, { mut n => n.backup = text.clone() }) })
+        draw_folder_option(mut v, t, "backup", "Second copy in", o.backup, "", .ImportBackup, { text => options_with(o, { mut n => n.backup = text.clone() }) })
         if o.mode.has_destination() {
             draw_option(mut v, t, "rename", "Rename files", o.name_template, "", { text => options_with(o, { mut n => n.name_template = text.clone() }) })
             if !o.name_template.trim().is_empty() && !s.files.is_empty() {
@@ -201,6 +203,16 @@ priv fn draw_options(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.
 priv fn draw_option(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, error: str, send: (str) -> Msg) {
     let field = bloodyui.Field { label: label.clone(), value: value.clone(), error: error.clone() }
     bloodyui.input(mut v, t, key, field) { move text => send(text) }
+}
+
+/// A path to type or to choose.
+priv fn draw_folder_option(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, error: str, purpose: FolderPurpose, send: (str) -> Msg) {
+    let row = FOLDER_OPTION.frame(mut v, t)
+    let part = IMPORT_GROUP.frame(mut v, t)
+    v.row(key, row) { mut v =>
+        v.col("part", part) { mut v => draw_option(mut v, t, "path", label, value, error, send) }
+        bloodyui.icon_button(mut v, t, "choose", "Choose folder", .FolderOpen, bloodyui.ButtonOptions { variant: .Outline }, .Library(.Picker(.Open(purpose))))
+    }
 }
 
 /// The folders that this import would fill.

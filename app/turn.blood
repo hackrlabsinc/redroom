@@ -6,9 +6,10 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     let has_changed = false
     app.scale = bloodyui.pixels_per_point(window)
     while jobs.done.try_recv() is .Ok(done) {
-        receive(mut app, mut window, move done)
+        receive(mut app, mut window, move done, jobs)
         has_changed = true
     }
+    app.prepare_watch(jobs)
     app.prepare_strip()
     app.share_images(mut window)
     match app.module {
@@ -29,7 +30,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     has_changed
 }
 
-priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+priv fn receive(mut app: App, mut window: ui.Window, move done: Done, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     match move done {
         .Thumb { photo, revision, width, height, pixels } => app.thumbs.receive(mut window, photo, revision, width, height, pixels)
         .Rendered { photo, slot, serial, picture, width, height } => { let _ = app.previews.receive(mut window, photo, slot, serial, move picture, (width, height)) }
@@ -48,7 +49,7 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui
             .Finished { .. } | .Failed { .. } => app.activity = .None
             .Import(event) => app.receive_import(move event)
         }
-        .Side(done) => app.receive_side(move done)
+        .Side(done) => app.receive_side(move done, jobs)
         .Map(done) => app.receive_map(mut window, move done)
     }
 }

@@ -87,6 +87,8 @@ pub struct ImportFile {
     pub is_checked: bool = true
     /// The catalog seems to have it already.
     pub is_duplicate: bool = false
+    /// Its metadata isn't here yet, so the import reads it.
+    pub needs_reading: bool = false
 }
 
 /// When the photo was taken, or else when its file changed.

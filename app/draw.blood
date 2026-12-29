@@ -24,7 +24,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
         let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open || app.develop.dialog != .None
-            || app.module == .Library && app.library.dialog != .None
+            || app.has_library_dialog()
         if !has_dialog {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
@@ -36,10 +36,13 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             draw_line(app, mut v, t)
             draw_body(app, mut v, t)
         }
-        if app.module == .Library { library_dialog(app, mut v, t); library_menu(app, mut v, t) }
+        if app.module == .Library && !app.import.is_open && app.library.dialog == .None { library_menu(app, mut v, t) }
         if app.module == .Map { map_overlays(app, mut v, t) }
         if !app.shell.is_full { bloodyui.menu_bar_menu(mut v, t, "open-menu", app.bar_menus(), app.menu_bar) { event => .MenuBar(event) } }
         if app.import.is_open { import_dialog(app, mut v, t) }
+        library_dialog(app, mut v, t)
+        folder_picker(app, mut v, t)
+        if app.import.is_open || app.library.dialog != .None { library_menu(app, mut v, t) }
         if app.export.is_open { export_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }
         if app.module == .Develop { develop_dialog(app, mut v, t) }

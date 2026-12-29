@@ -36,7 +36,7 @@ pub fn run_import(job: ImportJob, jobs: Jobs) needs { codec.Native, std.sys.Cloc
         let file = job.files[i]
         let _ = jobs.done.try_send(.Task(.Progress { share: i.to_f32() / count.to_f32(), note: file_name_of(file.path) }))
         try { batch.push(import_file(job, file, job.options.first_number + i)?) } catch {
-            std.sys.IoError { path, kind } => failures.push(ImportFailure { path, why: kind.message() })
+            std.sys.IoError { path, kind } => failures.push(ImportFailure { path: file.path.clone(), why: if path == file.path { kind.message() } else { "$path: ${kind.message()}" } })
             codec.Error.Unreadable { path, why } => failures.push(ImportFailure { path, why })
             codec.Error.Unsupported { path } => failures.push(ImportFailure { path, why: "Redroom can't open this kind of file" })
             codec.Error.Damaged { path } => failures.push(ImportFailure { path, why: "The file is damaged" })
@@ -64,6 +64,10 @@ priv fn import_file(job: ImportJob, file: ImportFile, sequence: u64) -> catalog.
         let folder = std.path.join(o.destination, target_folder(o, job.source, file.path, file.date()))
         std.sys.Fs.make_dir_all(folder)?
         place(o.mode, file, folder, target_name(o, file, sequence))?
+    }
+    if file.needs_reading {
+        let metadata = try { codec.read_metadata(path)? } catch { _ => codec.Metadata {} }
+        return describe_new(job, ImportFile { metadata: move metadata, ..file.clone() }, path)?
     }
     describe_new(job, file, path)?
 }

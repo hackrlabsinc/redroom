@@ -58,6 +58,9 @@ pub fn library_actions(app: App) -> Vec<Action> {
         Action { label: "Expanded cells", msg: .Library(.ToggleExpandedCells), keys: letter('j', PLAIN), is_checked: app.library.prefs.is_expanded }
         Action { label: "Show photos in subfolders", msg: .Library(.Sources(.ToggleSubfolders)), is_checked: app.library.prefs.shows_subfolders }
         Action { label: "Synchronize folder", msg: .Library(.Sources(.SyncFolder)), is_disabled: !is_folder, starts_group: true }
+        Action { label: "Add folder…", msg: .Library(.Picker(.Open(.AddFolder))) }
+        Action { label: "New folder inside", msg: .Library(.Sources(.NewFolder)), is_disabled: !is_folder }
+        Action { label: "Auto import…", msg: .Library(.Dialog(.Open(.AutoImport))) }
         Action { label: "Remove folder from catalog", msg: .Library(.Sources(.RemoveFolder)), is_disabled: !is_folder }
         Action { label: "New smart collection…", msg: .Library(.Dialog(.Open(.Smart { id: 0 }))), starts_group: true }
         Action { label: "Duplicate collection", msg: .Library(.Sources(.DuplicateCollection)), is_disabled: open is .None }
