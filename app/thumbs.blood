@@ -22,6 +22,8 @@ pub struct Thumbs {
     by_photo: Map<u64, Thumb> = Map.new()
     /// The photos that views showed since the last request.
     wanted: Vec<u64> = []
+    /// Files outside of the catalog, with an id for each.
+    wanted_files: Vec<(u64, str)> = []
     waiting: u64 = 0
     turn: u64 = 0
 }
@@ -34,6 +36,9 @@ pub fn Thumbs.get(t: Thumbs, photo: u64) -> Option<view Thumb> { t.by_photo.get_
 /// Asks for the pictures of `photos`, which are in view in this frame. The first ones come first.
 pub fn Thumbs.want(mut t: Thumbs, photos: [u64]) { for photo in photos { t.wanted.push(photo) } }
 
+/// Asks for the pictures of files that aren't in the catalog. Their ids come from `file_thumb_id`.
+pub fn Thumbs.want_files(mut t: Thumbs, move files: Vec<(u64, str)>) { t.wanted_files = move files }
+
 /// Sends jobs for the photos in view that have no current picture.
 pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
     t.send_wanted(c, jobs)
@@ -42,6 +47,7 @@ pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std
 
 priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
     t.turn += 1
+    t.request_files(jobs)
     for i in 0..t.wanted.len() {
         let id = t.wanted[i]
         let .Some(photo) = c.photo(id) else { continue }
@@ -49,6 +55,18 @@ priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs 
         if t.waiting >= MAX_WAITING { return }
         let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some(try { c.settings(id)? } catch { _ => engine.Settings {} }) } else { .None }
         let job = ThumbJob { photo: id, revision: photo.revision, path: c.photo_path(id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
+        if jobs.thumbs.try_send(move job) is .Err(_) { return }
+        t.waiting += 1
+        let turn = t.turn
+        let _ = t.by_photo.update_or_insert(id, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
+    }
+}
+
+priv fn Thumbs.request_files(mut t: Thumbs, jobs: Jobs) {
+    for (id, path) in std.mem.replace(mut t.wanted_files, []) {
+        if t.is_current(id, 0) { continue }
+        if t.waiting >= MAX_WAITING { return }
+        let job = ThumbJob { photo: id, revision: 0, path: path.clone(), settings: .None, longest: THUMB_SIDE, cache: "${t.cache}/import" }
         if jobs.thumbs.try_send(move job) is .Err(_) { return }
         t.waiting += 1
         let turn = t.turn

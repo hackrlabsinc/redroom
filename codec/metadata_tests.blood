@@ -1,0 +1,69 @@
+namespace codec
+
+priv fn sample_metadata() -> Metadata {
+    Metadata {
+        make: "Nikon", model: "D810", serial_number: "123", lens: "50mm f/1.8", exposure_time: 0.004, aperture: 5.6, iso: 102400, focal_length: 50.0,
+        focal_length_35: 75.0, exposure_bias: -0.3333, exposure_program: "Aperture priority", metering: "Spot", captured: 1431546595, captured_fraction: 60,
+        utc_offset: .Some(-210), has_location: true, latitude: -33.8568, longitude: 151.2153, altitude: 12.5, caption: "Überall", creator: "Jo", copyright: "© Jo",
+        rating: 4, software: "Redroom", ..Metadata {}
+    }
+}
+
+test "Exif round trip" {
+    let m = Metadata {}
+    let block = write_exif(sample_metadata(), 300.0)
+    let _ = read_exif(block, mut m)
+    assert std.f64.abs(m.latitude + 33.8568) < 1e-6 && std.f64.abs(m.longitude - 151.2153) < 1e-6
+    m.latitude = -33.8568
+    m.longitude = 151.2153
+    assert m == sample_metadata()
+}
+
+test "IPTC round trip" {
+    let m = Metadata { title: "T", caption: "Ünï", keywords: ["a|b", "c"], city: "Oslo", country_code: "NOR", ..Metadata {} }
+    let read = Metadata {}
+    read_iptc(write_iptc(m), mut read)
+    assert read == Metadata { keywords: ["b", "c"], ..m }
+}
+
+test "Exif that is cut anywhere never traps" {
+    let block = write_exif(sample_metadata(), 300.0)
+    for end in 0..block.len() {
+        let m = Metadata {}
+        let _ = read_exif(block.view_of()[0..end], mut m)
+        // Broken numbers must not trap either.
+        let broken = block.clone()
+        broken[end] = 0xff
+        let _ = read_exif(broken, mut m)
+    }
+}
+
+test "times and offsets" {
+    assert parse_time("1970:01:02 00:00:01") == 86401
+    assert parse_time("0000:00:00 00:00:00") == 0
+    assert parse_time("2024-02-30T25:00:00") == 0
+    assert format_time(1431546595, ":", " ") == "2015:05:13 19:49:55"
+    assert parse_offset("+05:30") == .Some(330)
+    assert parse_offset("-03:30") == .Some(-210)
+    assert parse_offset("nothing") == .None
+}
+
+test "sidecars are named like those of other apps" {
+    assert sidecar_path("/a/b.c/IMG_1.CR3") == "/a/b.c/IMG_1.xmp"
+    assert sidecar_path("/a/b.c/IMG") == "/a/b.c/IMG.xmp"
+}
+
+test "containers that are cut never trap" {
+    let block = write_exif(sample_metadata(), 72.0)
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1]
+    jpeg.push_u16_be((block.len() + 8).to_u16())
+    jpeg.push_bytes(b"Exif\0\0")
+    jpeg.push_bytes(block)
+    jpeg.push_bytes([0xff, 0xc0, 0, 11, 8, 1, 0, 2, 0, 1, 1, 0x11, 0, 0xff, 0xda, 0, 0])
+    let parts = jpeg_parts(jpeg)
+    assert parts.width == 512 && parts.height == 256 && !parts.is_cut
+    let m = Metadata {}
+    let _ = read_exif(parts.exif, mut m)
+    assert m.model == "D810"
+    for end in 0..jpeg.len() { let _ = jpeg_parts(jpeg.view_of()[0..end]) }
+}

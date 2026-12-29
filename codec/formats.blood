@@ -1,0 +1,168 @@
+/// Opens every kind of picture that isn't raw.
+namespace codec
+
+/// Pixels of a file and how to read their colors.
+struct Picked {
+    raster: Raster
+    colors: FileColors
+    orientation: u32
+}
+
+priv const CAPS: image.Caps = image.Caps { max_pixels: 400_000_000 }
+
+/// Decodes `d`. JPEGs may come out smaller, but their longest side is `longest` or more if it was.
+priv fn decode_picture(d: [u8], longest: u64, for_thumbnail: bool) -> Option<Picked> needs { Native, std.tasks.Tasks } {
+    let kind = kind_of(d)
+    match kind {
+        .Heif => return decode_heif(d, if for_thumbnail { longest } else { 0 }),
+        .Jxl => return decode_jxl(d),
+        _ => {},
+    }
+    let parts = parts_of(d, kind)
+    let m = Metadata {}
+    let exif = if kind == .Tiff { read_exif(d, mut m) } else { read_exif(parts.exif, mut m) }
+    let raster = match kind {
+        .Jpeg => decode_jpeg(d, longest)?,
+        .Tiff => match read_tiff(d) { .Some(raster) => raster, .None => decode_common(d)? },
+        .Psd => decode_psd(d)?,
+        .Webp => decode_webp(d)?,
+        .Png => decode_png(d)?,
+        _ => decode_common(d)?,
+    }
+    let fallback: engine.ColorSpace = if exif.is_adobe_rgb { .AdobeRgb } else { .Srgb }
+    let colors = match read_profile(if kind == .Tiff { exif.icc } else { parts.icc }, raster.colors, raster.is_inverted) {
+        .Some(colors) => colors,
+        // Floats without a profile are linear, as renderers write them.
+        .None => if raster.samples is .Floats(_) { FileColors { curves: [.Gamma(1.0)], matrix: space_to_photo(.Srgb) } } else { space_colors(fallback) },
+    }
+    .Some(Picked { raster: move raster, colors: move colors, orientation: m.orientation })
+}
+
+priv fn decode_jpeg(d: [u8], longest: u64) -> Option<Raster> needs { Native } {
+    let width: u32 = 0
+    let height: u32 = 0
+    let is_cmyk: u32 = 0
+    if Native.jpeg_inspect(d, mut width, mut height, mut is_cmyk) == 0 { return decode_common(d) }
+    let eighths: u64 = 8
+    let side = std.num.max(width, height).to_u64()
+    if side * height.to_u64() == 0 || width.to_u64() * height.to_u64() > MAX_PIXELS { return .None }
+    while longest > 0 && eighths > 1 && side * (eighths / 2) >= longest * 8 { eighths /= 2 }
+    let w = (width.to_u64() * eighths + 7) / 8
+    let h = (height.to_u64() * eighths + 7) / 8
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    if Native.jpeg_decode(d, eighths.to_u32(), mut pixels.view_of_mut()) == 0 { return .None }
+    .Some(Raster { width: w, height: h, colors: if is_cmyk != 0 { 4 } else { 3 }, channels: 4, highest: 255, is_inverted: is_cmyk != 0, samples: .Bytes(move pixels) })
+}
+
+priv fn decode_webp(d: [u8]) -> Option<Raster> needs { Native } {
+    let width: u32 = 0
+    let height: u32 = 0
+    if Native.webp_inspect(d, mut width, mut height) == 0 { return decode_common(d) }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    if Native.webp_decode(d, mut pixels.view_of_mut(), width) == 0 { return .None }
+    .Some(Raster { width: w, height: h, colors: 3, channels: 4, highest: 255, has_alpha: true, samples: .Bytes(move pixels) })
+}
+
+priv fn decode_png(d: [u8]) -> Option<Raster> {
+    // The depth is after the size in the first chunk.
+    if d.len() < 25 || d[24] != 16 { return decode_common(d) }
+    let picture = match try image.png_decode_16(d, CAPS) {
+        .Ok(picture) => picture,
+        .Err(_) => return .None,
+    }
+    let channels = picture.color.channels().to_u64()
+    let has_alpha = picture.color.has_alpha()
+    .Some(Raster {
+        width: picture.width.to_u64(), height: picture.height.to_u64(), colors: if has_alpha { channels - 1 } else { channels }, channels, highest: 65535, has_alpha,
+        samples: .Words(move picture.samples),
+    })
+}
+
+/// Everything that Blood's own package reads, in 8 bits.
+priv fn decode_common(d: [u8]) -> Option<Raster> {
+    match try image.decode(d, CAPS) {
+        .Ok(picture) => .Some(Raster {
+            width: picture.w.to_u64(), height: picture.h.to_u64(), colors: 3, channels: 4, highest: 255, has_alpha: true, samples: .Bytes(move picture.pixels),
+        }),
+        .Err(_) => .None,
+    }
+}
+
+/// The merged picture that Photoshop keeps at the end of its files.
+priv fn decode_psd(d: [u8]) -> Option<Raster> {
+    let (_, resources_end) = psd_resources(d)?
+    if resources_end + 4 > d.len() { return .None }
+    let at = resources_end + 4 + std.bytes.load_u32_be(d, resources_end).to_u64()
+    let stored = std.bytes.load_u16_be(d, 12).to_u64()
+    let height = std.bytes.load_u32_be(d, 14).to_u64()
+    let width = std.bytes.load_u32_be(d, 18).to_u64()
+    let bits = std.bytes.load_u16_be(d, 22).to_u64()
+    let colors: u64 = match std.bytes.load_u16_be(d, 24).to_u32() { 1 => 1, 3 => 3, 4 => 4, _ => return .None }
+    if (bits != 8 && bits != 16) || stored < colors || stored > 56 || width == 0 || height == 0 || width > 300_000 || height > 300_000 { return .None }
+    if width * height > MAX_PIXELS || at + 2 > d.len() { return .None }
+    let is_packed = match std.bytes.load_u16_be(d, at).to_u32() { 0 => false, 1 => true, _ => return .None }
+    let row = width * bits / 8
+    let samples: Vec<u16> = Vec.filled(width * height * colors, 0)
+    let from = at + 2 + if is_packed { stored * height * 2 } else { 0 }
+    for i in 0..colors * height {
+        if from >= d.len() { break }
+        let length = row
+        if is_packed { length = std.bytes.load_u16_be(d, at + 2 + i * 2).to_u64() }
+        let end = std.num.min(from + length, d.len())
+        let line = if is_packed { unpack_bits(d[from..end], row) } else { d[from..end].to_vec() }
+        from += length
+        pad(mut line, row)
+        for x in 0..width {
+            samples[(i % height * width + x) * colors + i / height] = if bits == 8 { line[x].to_u16() } else { std.bytes.load_u16_be(line, x * 2) }
+        }
+    }
+    // Photoshop stores 0 for full ink here.
+    .Some(Raster { width, height, colors, channels: colors, highest: if bits == 8 { 255 } else { 65535 }, is_inverted: colors == 4, samples: .Words(move samples) })
+}
+
+/// With a `thumbnail` size, decodes a small version in the file if there is one that big.
+priv fn decode_heif(d: [u8], thumbnail: u64) -> Option<Picked> needs { Native } {
+    let handle = Native.heif_open(d)
+    if handle == 0 { return .None }
+    defer Native.heif_close(handle)
+    let icc = take_blob(Native.heif_part(handle, 0))
+    let info = HeifInfo {}
+    Native.heif_info(handle, mut info)
+    let primaries = info.primaries
+    let transfer = info.transfer
+    if thumbnail > 0 {
+        Native.heif_use_thumbnail(handle, thumbnail.to_u32())
+        Native.heif_info(handle, mut info)
+    }
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    if width == 0 || height == 0 || width * height > MAX_PIXELS || info.bits > 16 { return .None }
+    let samples: Vec<u16> = Vec.filled(width * height * 4, 0)
+    if Native.heif_decode(handle, mut samples.view_of_mut(), info.width, info.height) == 0 { return .None }
+    let highest = (1u32 << info.bits) - 1
+    let raster = Raster { width, height, colors: 3, channels: 4, highest, has_alpha: info.has_alpha != 0, samples: .Words(move samples) }
+    let colors = match read_profile(icc, 3, false) {
+        .Some(colors) => colors,
+        .None => {
+            let space: engine.ColorSpace = match primaries { 9 => .Rec2020, 12 => .DisplayP3, _ => .Srgb }
+            let curve: ToneCurve = match transfer { 8 => .Gamma(1.0), 16 => .Pq, 18 => .Hlg, _ => .Space(.Srgb) }
+            FileColors { curves: [move curve], matrix: space_to_photo(space) }
+        },
+    }
+    // libheif has turned it already.
+    .Some(Picked { raster: move raster, colors: move colors, orientation: 1 })
+}
+
+priv fn decode_jxl(d: [u8]) -> Option<Picked> needs { Native } {
+    let handle = Native.jxl_open(d, 1)
+    if handle == 0 { return .None }
+    defer Native.jxl_close(handle)
+    let parts = jxl_parts(handle)
+    let samples: Vec<u16> = Vec.filled(parts.width * parts.height * 4, 0)
+    Native.jxl_copy(handle, mut samples.view_of_mut())
+    let raster = Raster { width: parts.width, height: parts.height, colors: 3, channels: 4, highest: 65535, has_alpha: true, samples: .Words(move samples) }
+    // libjxl has turned it already.
+    .Some(Picked { raster: move raster, colors: read_profile(parts.icc, 3, false) ?? space_colors(.Srgb), orientation: 1 })
+}

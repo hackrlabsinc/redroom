@@ -14,7 +14,9 @@ pub const RAW_EXTENSIONS: [str; 26] = [
     "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "gpr", "iiq", "k25", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf",
     "raw", "rw2", "rwl", "srw", "x3f",
 ]
-pub const IMAGE_EXTENSIONS: [str; 14] = ["avif", "bmp", "gif", "heic", "heif", "hif", "jpeg", "jpg", "png", "ppm", "qoi", "tif", "tiff", "webp"]
+pub const IMAGE_EXTENSIONS: [str; 16] = [
+    "avif", "bmp", "gif", "heic", "heif", "hif", "jpeg", "jpg", "jxl", "png", "ppm", "psd", "qoi", "tif", "tiff", "webp",
+]
 
 /// The extension of `path`, in lowercase and without a dot.
 pub fn extension(path: str) -> str {
@@ -38,14 +40,31 @@ pub fn open(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs
     open_raw(path, longest)?
 }
 
-/// An upright sRGB picture of `path` whose longest side is `longest` or less, from the preview in
-/// the file if it is big enough.
-pub fn thumbnail(path: str, _longest: u64) -> image.Image needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    fail .Unsupported { path: path.clone() }
+priv fn unreadable(path: str, why: std.sys.IoError) -> Error { .Unreadable { path: path.clone(), why: std.text.show(why.kind) } }
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.read(path) {
+        .Ok(d) => d,
+        .Err(why) => fail unreadable(path, why),
+    }
 }
 
+/// An upright sRGB picture of `path` whose longest side is `longest` or less, from the preview in
+/// the file if it is big enough.
+pub fn thumbnail(path: str, longest: u64) -> image.Image needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if is_raw(path) {
+        if raw_preview(path, longest) is .Some(preview) { return move preview }
+        let source = open_raw(path, longest)?
+        return resized(photo_to_image(source.photo), longest) ?? fail .Damaged { path: path.clone() }
+    }
+    let d = read_file(path)?
+    let .Some(picked) = decode_picture(d, longest, true) else { fail .Damaged { path: path.clone() } }
+    small_picture(move picked, longest) ?? fail .Damaged { path: path.clone() }
+}
+
+/// What the file itself says. A file at `sidecar_path` may know more.
 pub fn read_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
-    fail .Unsupported { path: path.clone() }
+    if is_raw(path) { read_raw_metadata(path)? } else { read_picture_metadata(path)? }
 }
 
 @derive(Copy, Eq, Show, std.Json)

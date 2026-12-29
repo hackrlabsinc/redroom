@@ -1,0 +1,572 @@
+/// Exif, which is a small TIFF file inside other files, and is the start of most raw files.
+namespace codec
+
+/// A TIFF file in memory. Every read checks its bounds, since files lie.
+@derive(Copy)
+struct TiffBytes {
+    is_little: bool
+    /// Where the first directory is.
+    first: u64
+}
+
+/// One tag of a directory, with where its values are.
+@derive(Copy)
+struct TiffEntry {
+    tag: u32
+    kind: u32
+    count: u64
+    at: u64
+}
+
+/// Raw files have their own numbers instead of 42: 0x4f52 and 0x5352 are Olympus, and 0x55 is Panasonic.
+priv fn tiff_header(d: [u8]) -> Option<TiffBytes> {
+    if d.len() < 8 || d[0] != d[1] || (d[0] != 'I' && d[0] != 'M') { return .None }
+    let is_little = d[0] == 'I'
+    let magic = if is_little { std.bytes.load_u16_le(d, 2) } else { std.bytes.load_u16_be(d, 2) }
+    if magic != 42 && magic != 0x4f52 && magic != 0x5352 && magic != 0x55 { return .None }
+    let first = if is_little { std.bytes.load_u32_le(d, 4) } else { std.bytes.load_u32_be(d, 4) }
+    .Some(TiffBytes { is_little, first: first.to_u64() })
+}
+
+@inline
+fn TiffBytes.u16_at(t: TiffBytes, d: [u8], at: u64) -> u32 {
+    if at + 2 > d.len() { return 0 }
+    (if t.is_little { std.bytes.load_u16_le(d, at) } else { std.bytes.load_u16_be(d, at) }).to_u32()
+}
+
+@inline
+fn TiffBytes.u32_at(t: TiffBytes, d: [u8], at: u64) -> u32 {
+    if at + 4 > d.len() { return 0 }
+    if t.is_little { std.bytes.load_u32_le(d, at) } else { std.bytes.load_u32_be(d, at) }
+}
+
+priv fn tiff_kind_size(kind: u32) -> u64 {
+    match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 => 8, _ => 0 }
+}
+
+/// The entries of the directory at `at` whose values are inside `d`, and whether any were not.
+fn TiffBytes.directory(t: TiffBytes, d: [u8], at: u64) -> (Vec<TiffEntry>, bool) {
+    let entries: Vec<TiffEntry> = []
+    if at < 8 { return (move entries, false) }
+    if at + 2 > d.len() { return (move entries, true) }
+    let is_cut = false
+    for i in 0..t.u16_at(d, at).to_u64() {
+        let entry = at + 2 + i * 12
+        if entry + 12 > d.len() { return (move entries, true) }
+        let kind = t.u16_at(d, entry + 2)
+        let count = t.u32_at(d, entry + 4).to_u64()
+        let size = tiff_kind_size(kind) * count
+        if size == 0 { continue }
+        let value = if size <= 4 { entry + 8 } else { t.u32_at(d, entry + 8).to_u64() }
+        if value + size > d.len() {
+            is_cut = true
+            continue
+        }
+        entries.push(TiffEntry { tag: t.u16_at(d, entry), kind, count, at: value })
+    }
+    (move entries, is_cut)
+}
+
+/// The number at `index` of an entry, or 0.
+fn TiffBytes.number(t: TiffBytes, d: [u8], e: TiffEntry, index: u64) -> f64 {
+    if index >= e.count { return 0.0 }
+    let at = e.at + index * tiff_kind_size(e.kind)
+    match e.kind {
+        1 | 7 => d[at].to_f64(),
+        6 => d[at].to_i8().to_f64(),
+        3 => t.u16_at(d, at).to_f64(),
+        8 => t.u16_at(d, at).to_i16().to_f64(),
+        4 | 13 => t.u32_at(d, at).to_f64(),
+        9 => t.u32_at(d, at).to_i32().to_f64(),
+        5 => {
+            let below = t.u32_at(d, at + 4)
+            if below == 0 { 0.0 } else { t.u32_at(d, at).to_f64() / below.to_f64() }
+        },
+        10 => {
+            let below = t.u32_at(d, at + 4).to_i32()
+            if below == 0 { 0.0 } else { t.u32_at(d, at).to_i32().to_f64() / below.to_f64() }
+        },
+        11 => std.f32.from_bits(t.u32_at(d, at)).to_f64(),
+        12 => {
+            let high = t.u32_at(d, if t.is_little { at + 4 } else { at }).to_u64()
+            let low = t.u32_at(d, if t.is_little { at } else { at + 4 }).to_u64()
+            std.f64.from_bits(high << 32 | low)
+        },
+        _ => 0.0,
+    }
+}
+
+/// Text from a file. Old files that aren't UTF-8 are mostly Latin-1.
+priv fn text_of(d: [u8]) -> str {
+    let end = d.find_byte(0, d.len(), 0)
+    let part = d[0..end]
+    if std.bytes.is_valid_utf8(part) { return std.text.from_utf8_lossy(part).trim() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for byte in part {
+        if byte < 0x80 {
+            out.push_byte(byte)
+        } else {
+            out.push_byte(0xc0 | byte >> 6)
+            out.push_byte(0x80 | byte & 0x3f)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+priv fn utf16_text(d: [u8]) -> str {
+    let out = ""
+    for i in 0..d.len() / 2 {
+        let unit = std.bytes.load_u16_le(d, i * 2).to_u32()
+        if unit == 0 { break }
+        if unit >= 0xd800 && unit < 0xe000 { continue }
+        out.push_scalar(unit)
+    }
+    out.trim()
+}
+
+/// Seconds since 1970 of `YYYY:MM:DD HH:MM:SS`, where any separators will do, or 0.
+priv fn parse_time(text: str) -> i64 {
+    let numbers: [i64; 6] = [0, 1, 1, 0, 0, 0]
+    let index: u64 = 0
+    let in_number = false
+    for byte in std.bytes.of_str(text) {
+        if byte >= '0' && byte <= '9' {
+            if !in_number { numbers[index] = 0 }
+            in_number = true
+            if numbers[index] < 100_000 { numbers[index] = numbers[index] * 10 + (byte - '0').to_i64() }
+        } else if in_number {
+            in_number = false
+            index += 1
+            // What follows the seconds is a fraction or an offset.
+            if index == 6 { break }
+        }
+    }
+    if numbers[0] < 1800 || numbers[0] > 9999 || numbers[1] < 1 || numbers[1] > 12 || numbers[2] < 1 || numbers[2] > 31 { return 0 }
+    if numbers[3] > 23 || numbers[4] > 59 || numbers[5] > 60 { return 0 }
+    let date = std.time.Date { year: numbers[0].to_i32(), month: std.time.Month(numbers[1].to_u8()), day: std.time.Day(numbers[2].to_u8()) }
+    std.time.days_from_civil(date) * 86400 + numbers[3] * 3600 + numbers[4] * 60 + numbers[5]
+}
+
+/// Minutes east of UTC, from `+02:00` or `Z` at the end of `text`.
+priv fn parse_offset(text: str) -> Option<i32> {
+    let d: [u8] = text
+    let n = d.len()
+    if n >= 1 && d[n - 1] == 'Z' { return .Some(0) }
+    if n < 6 || (d[n - 6] != '+' && d[n - 6] != '-') || d[n - 3] != ':' { return .None }
+    let total: i32 = 0
+    let digits: [(u64, i32); 4] = [(5, 600), (4, 60), (2, 10), (1, 1)]
+    for (back, unit) in digits {
+        let digit = d[n - back]
+        if digit < '0' || digit > '9' { return .None }
+        total += (digit - '0').to_i32() * unit
+    }
+    .Some(if d[n - 6] == '-' { -total } else { total })
+}
+
+priv fn two_digits(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    std.text.push_i64(mut out, n)
+}
+
+/// `captured` as `YYYY:MM:DD HH:MM:SS`, with these separators.
+priv fn format_time(captured: i64, date_separator: str, middle: str) -> str {
+    let days = std.i64.div_floor(captured, 86400)
+    let seconds = captured - days * 86400
+    let date = std.time.civil_from_days(std.num.clamp(days, -365000, 2932896))
+    let out = ""
+    if date.year < 1000 { out.push("0") }
+    std.text.push_i64(mut out, date.year.to_i64())
+    out.push(date_separator)
+    two_digits(mut out, date.month.to_i64())
+    out.push(date_separator)
+    two_digits(mut out, date.day.to_i64())
+    out.push(middle)
+    two_digits(mut out, seconds / 3600)
+    out.push(":")
+    two_digits(mut out, seconds / 60 % 60)
+    out.push(":")
+    two_digits(mut out, seconds % 60)
+    move out
+}
+
+priv fn format_offset(minutes: i32) -> str {
+    let out = if minutes < 0 { "-" } else { "+" }
+    let size = if minutes < 0 { -minutes } else { minutes }
+    two_digits(mut out, (size / 60).to_i64())
+    out.push(":")
+    two_digits(mut out, (size % 60).to_i64())
+    move out
+}
+
+priv const MAKERS: [(str, str); 22] = [
+    ("NIKON", "Nikon"), ("CANON", "Canon"), ("SONY", "Sony"), ("FUJI", "Fujifilm"), ("OLYMPUS", "Olympus"), ("OM DIGITAL", "OM System"),
+    ("PANASONIC", "Panasonic"), ("PENTAX", "Pentax"), ("RICOH", "Ricoh"), ("LEICA", "Leica"), ("SAMSUNG", "Samsung"), ("SIGMA", "Sigma"),
+    ("HASSELBLAD", "Hasselblad"), ("APPLE", "Apple"), ("GOOGLE", "Google"), ("KODAK", "Kodak"), ("CASIO", "Casio"), ("MINOLTA", "Minolta"),
+    ("PHASE ONE", "Phase One"), ("XIAOMI", "Xiaomi"), ("GOPRO", "GoPro"), ("HUAWEI", "Huawei"),
+]
+
+/// `NIKON CORPORATION` and `NIKON D810` become `Nikon` and `D810`.
+priv fn friendly_camera(mut m: Metadata) {
+    let upper = m.make.upper()
+    for (word, name) in MAKERS {
+        if upper.contains(word) {
+            m.make = name.clone()
+            break
+        }
+    }
+    let first = m.make.upper()
+    if !first.is_empty() && m.model.len() > first.len() + 1 && m.model.is_char_boundary(first.len()) {
+        if m.model[0..first.len()].upper() == first && m.model.byte(first.len()) == ' ' { m.model = m.model[first.len()..m.model.len()].trim() }
+    }
+}
+
+/// `18-55mm f/3.5-5.6` from the four numbers of a lens.
+priv fn describe_lens(numbers: [f64; 4]) -> str {
+    if numbers[0] <= 0.0 { return "" }
+    let out = ""
+    std.text.push_f64_trimmed(mut out, numbers[0], 1)
+    if numbers[1] > numbers[0] {
+        out.push("-")
+        std.text.push_f64_trimmed(mut out, numbers[1], 1)
+    }
+    out.push("mm")
+    if numbers[2] > 0.0 {
+        out.push(" f/")
+        std.text.push_f64_trimmed(mut out, numbers[2], 1)
+        if numbers[3] > numbers[2] {
+            out.push("-")
+            std.text.push_f64_trimmed(mut out, numbers[3], 1)
+        }
+    }
+    move out
+}
+
+/// What a TIFF block has besides plain fields.
+struct ExifParts {
+    xmp: Vec<u8> = []
+    iptc: Vec<u8> = []
+    icc: Vec<u8> = []
+    /// Whether something it points to is after the end of what was read.
+    is_cut: bool = false
+    /// Whether the camera says its colors are Adobe RGB.
+    is_adobe_rgb: bool = false
+}
+
+priv const PROGRAMS: [str; 10] = [
+    "", "Manual", "Program", "Aperture priority", "Shutter priority", "Creative program", "Action program", "Portrait mode", "Landscape mode", "Bulb",
+]
+priv const METERINGS: [str; 7] = ["", "Average", "Center-weighted average", "Spot", "Multi-spot", "Pattern", "Partial"]
+
+/// Reads the main, Exif and GPS directories of the TIFF block `d` into `m`.
+priv fn read_exif(d: [u8], mut m: Metadata) -> ExifParts {
+    let parts = ExifParts {}
+    let .Some(t) = tiff_header(d) else { return move parts }
+    let (entries, is_cut) = t.directory(d, t.first)
+    parts.is_cut = is_cut
+    for e in entries {
+        let bytes = d[e.at..e.at + e.count * tiff_kind_size(e.kind)]
+        match e.tag {
+            0x100 => m.width = t.number(d, e, 0).to_u64(),
+            0x101 => m.height = t.number(d, e, 0).to_u64(),
+            0x10e => m.caption = text_of(bytes),
+            0x10f => m.make = text_of(bytes),
+            0x110 => m.model = text_of(bytes),
+            0x112 => {
+                let orientation = t.number(d, e, 0).to_u32()
+                if orientation >= 1 && orientation <= 8 { m.orientation = orientation }
+            },
+            0x131 => m.software = text_of(bytes),
+            0x132 => if m.captured == 0 { m.captured = parse_time(text_of(bytes)) },
+            0x13b => m.creator = text_of(bytes),
+            0x2bc => parts.xmp = bytes.to_vec(),
+            0x4746 => m.rating = std.num.min(t.number(d, e, 0).to_u32(), 5),
+            0x8298 => m.copyright = text_of(bytes),
+            0x83bb => parts.iptc = bytes.to_vec(),
+            0x8773 => parts.icc = bytes.to_vec(),
+            0x9c9b => m.title = utf16_text(bytes),
+            0x8769 => parts.read_details(d, t, t.number(d, e, 0).to_u64(), mut m),
+            0x8825 => parts.read_location(d, t, t.number(d, e, 0).to_u64(), mut m),
+            // Some raw files have the exposure in the main directory.
+            0x829a | 0x829d | 0x8827 | 0x9003 | 0x920a => parts.read_detail(d, t, e, mut m),
+            _ => {},
+        }
+    }
+    friendly_camera(mut m)
+    // Scanners and editors leave these when the person wrote nothing.
+    if m.caption == "OLYMPUS DIGITAL CAMERA" || m.caption == "SONY DSC" || m.caption == "DCIM" { m.caption = "" }
+    move parts
+}
+
+fn ExifParts.read_details(mut parts: ExifParts, d: [u8], t: TiffBytes, at: u64, mut m: Metadata) {
+    let (entries, is_cut) = t.directory(d, at)
+    if is_cut { parts.is_cut = true }
+    for e in entries { parts.read_detail(d, t, e, mut m) }
+}
+
+priv fn ExifParts.read_detail(mut parts: ExifParts, d: [u8], t: TiffBytes, e: TiffEntry, mut m: Metadata) {
+    let bytes = d[e.at..e.at + e.count * tiff_kind_size(e.kind)]
+    let first = t.number(d, e, 0)
+    match e.tag {
+        0x829a => m.exposure_time = first,
+        0x829d => m.aperture = first.to_f32(),
+        0x8822 => if first > 0.0 && first < 10.0 { m.exposure_program = PROGRAMS[first.to_u64()].clone() },
+        // The short field stops at 65535, and then the longer ones have the rest.
+        0x8827 => if m.iso == 0 && first < 65535.0 { m.iso = first.to_u32() },
+        0x8831 | 0x8832 => if m.iso == 0 || first >= 65535.0 { m.iso = first.to_u32() },
+        0x9003 => {
+            let time = parse_time(text_of(bytes))
+            if time != 0 { m.captured = time }
+        },
+        0x9004 => if m.captured == 0 { m.captured = parse_time(text_of(bytes)) },
+        0x9011 => m.utc_offset = parse_offset(text_of(bytes)),
+        0x9010 => if m.utc_offset is .None { m.utc_offset = parse_offset(text_of(bytes)) },
+        0x9201 => if m.exposure_time == 0.0 { m.exposure_time = std.f64.exp2(-first) },
+        0x9202 => if m.aperture == 0.0 { m.aperture = std.f64.exp2(first * 0.5).to_f32() },
+        0x9204 => m.exposure_bias = first.to_f32(),
+        0x9206 => if first < 100_000.0 { m.subject_distance = first.to_f32() },
+        0x9207 => if first > 0.0 && first < 7.0 { m.metering = METERINGS[first.to_u64()].clone() },
+        0x9209 => m.flash_fired = first.to_u32() & 1 == 1,
+        0x920a => m.focal_length = first.to_f32(),
+        0x9291 => m.captured_fraction = milliseconds(text_of(bytes)),
+        0xa001 => parts.is_adobe_rgb = first == 2.0,
+        0xa405 => m.focal_length_35 = first.to_f32(),
+        0xa431 => m.serial_number = text_of(bytes),
+        0xa432 => if m.lens.is_empty() { m.lens = describe_lens([first, t.number(d, e, 1), t.number(d, e, 2), t.number(d, e, 3)]) },
+        0xa434 => {
+            let lens = text_of(bytes)
+            if !lens.is_empty() && lens != "----" { m.lens = move lens }
+        },
+        0xa005 => {
+            // Cameras name Adobe RGB files `R03` here.
+            let (entries, _) = t.directory(d, first.to_u64())
+            for entry in entries {
+                if entry.tag == 1 && text_of(d[entry.at..entry.at + entry.count * tiff_kind_size(entry.kind)]) == "R03" { parts.is_adobe_rgb = true }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Thousandths of a second from the digits after the point.
+priv fn milliseconds(digits: str) -> u32 {
+    let total: u32 = 0
+    let count: u64 = 0
+    for byte in std.bytes.of_str(digits) {
+        if byte < '0' || byte > '9' || count == 3 { break }
+        total = total * 10 + (byte - '0').to_u32()
+        count += 1
+    }
+    match count { 1 => total * 100, 2 => total * 10, _ => total }
+}
+
+fn ExifParts.read_location(mut parts: ExifParts, d: [u8], t: TiffBytes, at: u64, mut m: Metadata) {
+    let (entries, is_cut) = t.directory(d, at)
+    if is_cut { parts.is_cut = true }
+    let is_south = false
+    let is_west = false
+    let is_below = false
+    let has_latitude = false
+    let has_longitude = false
+    for e in entries {
+        let degrees = t.number(d, e, 0) + t.number(d, e, 1) / 60.0 + t.number(d, e, 2) / 3600.0
+        match e.tag {
+            1 => is_south = d[e.at] == 'S',
+            2 => {
+                m.latitude = degrees
+                has_latitude = e.count >= 1 && degrees <= 90.0
+            },
+            3 => is_west = d[e.at] == 'W',
+            4 => {
+                m.longitude = degrees
+                has_longitude = e.count >= 1 && degrees <= 180.0
+            },
+            5 => is_below = d[e.at] == 1,
+            6 => m.altitude = t.number(d, e, 0),
+            _ => {},
+        }
+    }
+    if is_south { m.latitude = -m.latitude }
+    if is_west { m.longitude = -m.longitude }
+    if is_below { m.altitude = -m.altitude }
+    // Cameras without a fix write zeros.
+    m.has_location = has_latitude && has_longitude && (m.latitude != 0.0 || m.longitude != 0.0)
+    if !m.has_location {
+        m.latitude = 0.0
+        m.longitude = 0.0
+        m.altitude = 0.0
+    }
+}
+
+/// One tag to write, little-endian.
+struct TiffField {
+    tag: u32
+    kind: u32
+    count: u64
+    bytes: Vec<u8>
+}
+
+priv fn text_field(tag: u32, text: str) -> TiffField {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0)
+    let count = bytes.len()
+    TiffField { tag, kind: 2, count, bytes: move bytes }
+}
+
+priv fn bytes_field(tag: u32, kind: u32, bytes: [u8]) -> TiffField { TiffField { tag, kind, count: bytes.len(), bytes: bytes.to_vec() } }
+
+priv fn short_field(tag: u32, numbers: [u32]) -> TiffField {
+    let bytes: Vec<u8> = []
+    for n in numbers { bytes.push_u16_le(n.to_u16()) }
+    TiffField { tag, kind: 3, count: numbers.len(), bytes: move bytes }
+}
+
+priv fn long_field(tag: u32, numbers: [u32]) -> TiffField {
+    let bytes: Vec<u8> = []
+    for n in numbers { bytes.push_u32_le(n) }
+    TiffField { tag, kind: 4, count: numbers.len(), bytes: move bytes }
+}
+
+/// Two whole numbers whose ratio is `x`.
+priv fn ratio_of(x: f64) -> (u32, u32) {
+    if !(x > 0.0) { return (0, 1) }
+    // Exposure times are one over a whole number.
+    let inverse = 1.0 / x
+    if x < 1.0 && inverse < 1e9 && std.f64.abs(inverse - std.f64.round(inverse)) < 1e-3 * std.f64.max(inverse * 1e-3, 1.0) { return (1, std.f64.round(inverse).to_u32()) }
+    for scale in [1u32, 10, 100, 1000, 10000, 100000, 1000000] {
+        let scaled = x * scale.to_f64()
+        if scaled > 4e9 { break }
+        if std.f64.abs(scaled - std.f64.round(scaled)) < 1e-4 { return (std.f64.round(scaled).to_u32(), scale) }
+    }
+    let scale: u32 = if x < 4000.0 { 1000000 } else { 1 }
+    (std.f64.round(std.f64.min(x * scale.to_f64(), 4e9)).to_u32(), scale)
+}
+
+priv fn ratio_field(tag: u32, numbers: [f64]) -> TiffField {
+    let bytes: Vec<u8> = []
+    for n in numbers {
+        let (above, below) = ratio_of(n)
+        bytes.push_u32_le(above)
+        bytes.push_u32_le(below)
+    }
+    TiffField { tag, kind: 5, count: numbers.len(), bytes: move bytes }
+}
+
+priv fn signed_ratio_field(tag: u32, numbers: [f64]) -> TiffField {
+    let bytes: Vec<u8> = []
+    for n in numbers {
+        bytes.push_u32_le(std.f64.round(n * 10000.0).to_i32().to_u32())
+        bytes.push_u32_le(10000)
+    }
+    TiffField { tag, kind: 10, count: numbers.len(), bytes: move bytes }
+}
+
+/// Appends a directory to `out`, whose start is the start of the TIFF file, and returns where it is.
+priv fn push_directory(mut out: Vec<u8>, move fields: Vec<TiffField>) -> u32 {
+    fields.sort_by { a, b => a.tag.cmp(b.tag) }
+    if out.len() % 2 == 1 { out.push(0) }
+    let start = out.len()
+    let rest = start + 2 + fields.len() * 12 + 4
+    out.push_u16_le(fields.len().to_u16())
+    for f in fields {
+        out.push_u16_le(f.tag.to_u16())
+        out.push_u16_le(f.kind.to_u16())
+        out.push_u32_le(f.count.to_u32())
+        if f.bytes.len() <= 4 {
+            for i in 0..4u64 { out.push(if i < f.bytes.len() { f.bytes[i] } else { 0 }) }
+        } else {
+            out.push_u32_le(rest.to_u32())
+            rest += f.bytes.len() + f.bytes.len() % 2
+        }
+    }
+    out.push_u32_le(0)
+    for f in fields {
+        if f.bytes.len() > 4 {
+            out.push_bytes(f.bytes)
+            if f.bytes.len() % 2 == 1 { out.push(0) }
+        }
+    }
+    start.to_u32()
+}
+
+priv fn angle_parts(degrees: f64) -> [f64; 3] {
+    let size = std.f64.abs(degrees)
+    let whole = std.f64.floor(size)
+    let minutes = std.f64.floor((size - whole) * 60.0)
+    let seconds = std.f64.max((size - whole) * 3600.0 - minutes * 60.0, 0.0)
+    [whole, minutes, std.f64.round(seconds * 10000.0) / 10000.0]
+}
+
+/// Appends the Exif and GPS directories of `m` to `out`, and returns the fields of the main one.
+priv fn exif_fields(m: Metadata, resolution: f32, mut out: Vec<u8>) -> Vec<TiffField> {
+    let main: Vec<TiffField> = [
+        short_field(0x112, [1]), ratio_field(0x11a, [resolution.to_f64()]), ratio_field(0x11b, [resolution.to_f64()]), short_field(0x128, [2]),
+        text_field(0x131, "Redroom"),
+    ]
+    if !m.caption.is_empty() { main.push(text_field(0x10e, m.caption)) }
+    if !m.make.is_empty() { main.push(text_field(0x10f, m.make)) }
+    if !m.model.is_empty() { main.push(text_field(0x110, m.model)) }
+    if !m.creator.is_empty() { main.push(text_field(0x13b, m.creator)) }
+    if !m.copyright.is_empty() { main.push(text_field(0x8298, m.copyright)) }
+    if m.rating > 0 { main.push(short_field(0x4746, [m.rating])) }
+
+    let details: Vec<TiffField> = [bytes_field(0x9000, 7, b"0232")]
+    if m.captured != 0 {
+        let time = format_time(m.captured, ":", " ")
+        main.push(text_field(0x132, time))
+        details.push(text_field(0x9003, time))
+        details.push(text_field(0x9004, time))
+        if m.captured_fraction > 0 {
+            let digits = "${m.captured_fraction + 1000}"
+            details.push(text_field(0x9291, digits[1..4]))
+        }
+        if m.utc_offset is .Some(minutes) { details.push(text_field(0x9011, format_offset(minutes))) }
+    }
+    if m.exposure_time > 0.0 { details.push(ratio_field(0x829a, [m.exposure_time])) }
+    if m.aperture > 0.0 { details.push(ratio_field(0x829d, [rounded(m.aperture)])) }
+    if m.iso > 0 {
+        details.push(short_field(0x8827, [std.num.min(m.iso, 65535)]))
+        details.push(short_field(0x8830, [2]))
+        details.push(long_field(0x8832, [m.iso]))
+    }
+    if index_of(PROGRAMS, m.exposure_program) is .Some(i) { details.push(short_field(0x8822, [i])) }
+    if index_of(METERINGS, m.metering) is .Some(i) { details.push(short_field(0x9207, [i])) }
+    if m.exposure_bias != 0.0 { details.push(signed_ratio_field(0x9204, [rounded(m.exposure_bias)])) }
+    if m.subject_distance > 0.0 { details.push(ratio_field(0x9206, [rounded(m.subject_distance)])) }
+    if m.focal_length > 0.0 {
+        details.push(ratio_field(0x920a, [rounded(m.focal_length)]))
+        details.push(short_field(0x9209, [if m.flash_fired { 1 } else { 0 }]))
+    }
+    if m.focal_length_35 > 0.0 { details.push(short_field(0xa405, [m.focal_length_35.to_u32()])) }
+    if !m.serial_number.is_empty() { details.push(text_field(0xa431, m.serial_number)) }
+    if !m.lens.is_empty() { details.push(text_field(0xa434, m.lens)) }
+    main.push(long_field(0x8769, [push_directory(mut out, move details)]))
+
+    if m.has_location {
+        let location: Vec<TiffField> = [
+            bytes_field(0, 1, [2, 3, 0, 0]),
+            text_field(1, if m.latitude < 0.0 { "S" } else { "N" }), ratio_field(2, angle_parts(m.latitude)),
+            text_field(3, if m.longitude < 0.0 { "W" } else { "E" }), ratio_field(4, angle_parts(m.longitude)),
+            bytes_field(5, 1, [if m.altitude < 0.0 { 1 } else { 0 }]), ratio_field(6, [std.f64.round(std.f64.abs(m.altitude) * 100.0) / 100.0]),
+        ]
+        main.push(long_field(0x8825, [push_directory(mut out, move location)]))
+    }
+    move main
+}
+
+/// `x` without the digits that an f32 doesn't really have.
+priv fn rounded(x: f32) -> f64 { std.f64.round(x.to_f64() * 10000.0) / 10000.0 }
+
+priv fn index_of(names: [str], name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    for i in 0..names.len() { if names[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The Exif block of `m`, as a small TIFF file.
+priv fn write_exif(m: Metadata, resolution: f32) -> Vec<u8> {
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let main = exif_fields(m, resolution, mut out)
+    let first = push_directory(mut out, move main)
+    out.put_u32_le(4, first)
+    move out
+}

@@ -8,8 +8,12 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["redroom_*"]
-        common: Link { c_sources: ["native/raw.c"], c_flags: ["-std=c23"] }
-        linux: Link { libs: ["optional=raw_r", "optional=heif", "optional=lensfun"] }
-        macos: Link { libs: ["raw_r", "heif", "lensfun"] }
+        common: Link { c_sources: [
+            "native/blob.c", "native/heif.c", "native/icc.c", "native/jpeg.c", "native/jxl.c", "native/lens.c", "native/raw.c", "native/webp.c",
+        ], c_flags: ["-std=c23"] }
+        linux: Link { libs: [
+            "optional=raw_r", "optional=heif", "optional=lensfun", "optional=turbojpeg", "optional=webp", "optional=lcms2", "optional=jxl", "optional=jxl_cms", "optional=jxl_threads",
+        ] }
+        macos: Link { libs: ["raw_r", "heif", "lensfun", "turbojpeg", "webp", "lcms2", "jxl", "jxl_cms", "jxl_threads"] }
     } }
 }

@@ -1,0 +1,163 @@
+/// Pictures as their files have them, and how they become linear light.
+namespace codec
+
+enum Samples { Bytes(Vec<u8>), Words(Vec<u16>), Floats(Vec<f32>) }
+
+struct Raster {
+    width: u64
+    height: u64
+    /// 1 for gray, 3 for RGB, 4 for CMYK.
+    colors: u64
+    /// Numbers per pixel. One more than `colors` if there is alpha, and any others are skipped.
+    channels: u64
+    /// The highest number. Floats reach 1.0 instead.
+    highest: u32
+    has_alpha: bool = false
+    /// Whether 0 is full ink, as in the CMYK of Photoshop's JPEGs.
+    is_inverted: bool = false
+    samples: Samples
+}
+
+/// Photos bigger than this would need more memory than most computers have.
+priv const MAX_PIXELS: u64 = 400_000_000
+
+/// Linear light for every number up to `highest`.
+priv fn decode_table(curve: ToneCurve, highest: u32) -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity(highest.to_u64() + 1)
+    for i in 0..highest + 1 { table.push(curve.decode(i.to_f64() / highest.to_f64()).to_f32()) }
+    move table
+}
+
+/// Copies `out.len()` numbers from `at` on. Floats become 16 bits.
+fn Raster.read_words(r: Raster, at: u64, mut out: [u16]) {
+    match r.samples {
+        .Bytes(bytes) => {
+            let from = bytes.view_of()[at..at + out.len()]
+            for i in 0..out.len() { out[i] = from[i].to_u16() }
+        },
+        .Words(words) => {
+            let from = words.view_of()[at..at + out.len()]
+            // Files with 10 or 12 bits may lie about it.
+            let highest = r.highest.to_u16()
+            for i in 0..out.len() { out[i] = std.num.min(from[i], highest) }
+        },
+        .Floats(floats) => {
+            let from = floats.view_of()[at..at + out.len()]
+            for i in 0..out.len() { out[i] = (std.f32.clamp(from[i], 0.0, 1.0) * 65535.0 + 0.5).to_u16() }
+        },
+    }
+}
+
+/// Whether floats need no table, since they already are linear light.
+fn FileColors.is_linear(c: FileColors) -> bool {
+    if c.transform != 0 { return false }
+    for curve in c.curves {
+        let .Gamma(g) = curve else { return false }
+        if g != 1.0 { return false }
+    }
+    true
+}
+
+fn Raster.to_photo(r: Raster, colors: FileColors) -> engine.Photo needs { Native, std.tasks.Tasks } {
+    let width = r.width
+    let out: Vec<f32> = Vec.filled(width * r.height * 3, 0.0)
+    let m = colors.matrix.to_f32()
+    let is_linear = colors.is_linear()
+    let highest: u32 = if r.samples is .Floats(_) { 65535 } else { r.highest }
+    let tables: Vec<Vec<f32>> = []
+    if colors.transform == 0 { for curve in colors.curves { tables.push(decode_table(curve, highest)) } }
+    let alpha_scale = 1.0 / highest.to_f32()
+
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), width * 3) { y, mut line =>
+        let words: Vec<u16> = Vec.filled(width * r.channels, 0)
+        let inks: Vec<u16> = Vec.filled(if colors.transform != 0 { width * r.colors } else { 0 }, 0)
+        let from = y * width * r.channels
+        if is_linear && r.samples is .Floats(floats) {
+            let numbers = floats.view_of()[from..from + width * r.channels]
+            for x in 0..width {
+                for c in 0..3u64 { line[x * 3 + c] = numbers[x * r.channels + if r.colors == 1 { 0 } else { c }] }
+            }
+        } else {
+            r.read_words(from, mut words.view_of_mut())
+            if colors.transform != 0 {
+                for x in 0..width {
+                    for c in 0..r.colors { inks[x * r.colors + c] = (words[x * r.channels + c].to_u32() * 65535 / highest).to_u16() }
+                }
+                Native.icc_apply(colors.transform, inks, mut line)
+            } else if r.colors == 4 {
+                paint_inks(words, r.channels, r.is_inverted, highest, tables[0], mut line)
+            } else if r.colors == 1 {
+                let table = tables[0].view_of()
+                for x in 0..width {
+                    let v = table[words[x * r.channels].to_u64()]
+                    for c in 0..3u64 { line[x * 3 + c] = v }
+                }
+            } else {
+                let last = tables.len() - 1
+                let red = tables[0].view_of()
+                let green = tables[std.num.min(1, last)].view_of()
+                let blue = tables[last].view_of()
+                for x in 0..width {
+                    line[x * 3] = red[words[x * r.channels].to_u64()]
+                    line[x * 3 + 1] = green[words[x * r.channels + 1].to_u64()]
+                    line[x * 3 + 2] = blue[words[x * r.channels + 2].to_u64()]
+                }
+            }
+        }
+        if colors.transform == 0 && r.colors != 1 {
+            for x in 0..width {
+                let red = line[x * 3]
+                let green = line[x * 3 + 1]
+                let blue = line[x * 3 + 2]
+                line[x * 3] = m[0] * red + m[1] * green + m[2] * blue
+                line[x * 3 + 1] = m[3] * red + m[4] * green + m[5] * blue
+                line[x * 3 + 2] = m[6] * red + m[7] * green + m[8] * blue
+            }
+        }
+        if r.has_alpha {
+            // Transparent parts become white, like paper.
+            if r.samples is .Floats(_) && is_linear { r.read_words(from, mut words.view_of_mut()) }
+            for x in 0..width {
+                let clear = 1.0 - words[x * r.channels + r.colors].to_f32() * alpha_scale
+                if clear > 0.0 { for c in 0..3u64 { line[x * 3 + c] += (1.0 - line[x * 3 + c]) * clear } }
+            }
+        }
+    }
+    engine.Photo { width, height: r.height, pixels: move out }
+}
+
+/// CMYK without a profile: each ink takes away its part of the light.
+priv fn paint_inks(words: [u16], channels: u64, is_inverted: bool, highest: u32, table: [f32], mut line: [f32]) {
+    for x in 0..line.len() / 3 {
+        let black = words[x * channels + 3].to_u32()
+        if !is_inverted { black = highest - black }
+        for c in 0..3u64 {
+            let ink = words[x * channels + c].to_u32()
+            if !is_inverted { ink = highest - ink }
+            line[x * 3 + c] = table[ink.to_u64() * black.to_u64() / highest.to_u64()]
+        }
+    }
+}
+
+/// Averages whole blocks of pixels, for a photo that may be as small as `longest`.
+priv fn shrunk(move photo: engine.Photo, longest: u64) -> engine.Photo needs { std.tasks.Tasks } {
+    let step = if longest == 0 { 1 } else { std.num.max(photo.width, photo.height) / longest }
+    if step < 2 { return move photo }
+    let width = photo.width / step
+    let height = photo.height / step
+    if width == 0 || height == 0 { return move photo }
+    let out: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    let scale = 1.0 / (step * step).to_f32()
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), width * 3) { y, mut line =>
+        for dy in 0..step {
+            let row = photo.pixels.view_of()[(y * step + dy) * photo.width * 3..(y * step + dy + 1) * photo.width * 3]
+            for x in 0..width {
+                for dx in 0..step {
+                    for c in 0..3u64 { line[x * 3 + c] += row[(x * step + dx) * 3 + c] }
+                }
+            }
+        }
+        for v in mut line { v *= scale }
+    }
+    engine.Photo { width, height, pixels: move out }
+}

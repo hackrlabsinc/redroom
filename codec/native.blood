@@ -1,0 +1,77 @@
+/// The C code of this package, which calls the libraries for each format.
+namespace codec
+
+/// Handles are pointers, which only this package makes and frees.
+pub shareable extern service Native {
+    priv fn raw_open(path: [u8]) -> u64 = "redroom_raw_open"
+    priv fn raw_close(handle: u64) = "redroom_raw_close"
+    priv fn raw_unpack(handle: u64) -> i32 = "redroom_raw_unpack"
+    priv fn raw_info(handle: u64, mut out: RawInfo) = "redroom_raw_info"
+    priv fn raw_text(handle: u64, which: u32, mut out: [u8]) -> u64 = "redroom_raw_text"
+    priv fn raw_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_row"
+    priv fn raw_processed_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_processed_row"
+    priv fn raw_process(handle: u64, multipliers: [f32], half: u32, mut width: u32, mut height: u32) -> i32 = "redroom_raw_process"
+    priv fn raw_preview(handle: u64, longest: u32, mut width: u32, mut height: u32) -> u64 = "redroom_raw_preview"
+    priv fn raw_preview_copy(handle: u64, mut out: [u8]) = "redroom_raw_preview_copy"
+
+    priv fn blob_length(blob: u64) -> u64 = "redroom_blob_length"
+    priv fn blob_take(blob: u64, mut out: [u8]) = "redroom_blob_take"
+
+    priv fn jpeg_inspect(data: [u8], mut width: u32, mut height: u32, mut is_cmyk: u32) -> i32 = "redroom_jpeg_inspect"
+    priv fn jpeg_decode(data: [u8], eighths: u32, mut out: [u8]) -> i32 = "redroom_jpeg_decode"
+    priv fn jpeg_encode(pixels: [u8], width: u32, height: u32, quality: u32) -> u64 = "redroom_jpeg_encode"
+
+    priv fn webp_inspect(data: [u8], mut width: u32, mut height: u32) -> i32 = "redroom_webp_inspect"
+    priv fn webp_decode(data: [u8], mut out: [u8], width: u32) -> i32 = "redroom_webp_decode"
+    priv fn webp_encode(pixels: [u8], width: u32, height: u32, quality: u32) -> u64 = "redroom_webp_encode"
+
+    priv fn icc_open(profile: [u8], channels: u32, is_inverted: u32) -> u64 = "redroom_icc_open"
+    priv fn icc_apply(handle: u64, from: [u16], mut out: [f32]) = "redroom_icc_apply"
+    priv fn icc_close(handle: u64) = "redroom_icc_close"
+
+    priv fn heif_open(data: [u8]) -> u64 = "redroom_heif_open"
+    priv fn heif_close(handle: u64) = "redroom_heif_close"
+    priv fn heif_info(handle: u64, mut out: HeifInfo) = "redroom_heif_info"
+    priv fn heif_use_thumbnail(handle: u64, longest: u32) = "redroom_heif_use_thumbnail"
+    priv fn heif_decode(handle: u64, mut out: [u16], width: u32, height: u32) -> i32 = "redroom_heif_decode"
+    priv fn heif_part(handle: u64, which: u32) -> u64 = "redroom_heif_part"
+    priv fn heif_encode(pixels: [u16], width: u32, height: u32, bits: u32, quality: u32, is_avif: u32, icc: [u8], exif: [u8], xmp: [u8]) -> u64 = "redroom_heif_encode"
+
+    priv fn jxl_open(data: [u8], with_pixels: u32) -> u64 = "redroom_jxl_open"
+    priv fn jxl_size(handle: u64, mut width: u32, mut height: u32) = "redroom_jxl_size"
+    priv fn jxl_copy(handle: u64, mut out: [u16]) = "redroom_jxl_copy"
+    priv fn jxl_part(handle: u64, which: u32) -> u64 = "redroom_jxl_part"
+    priv fn jxl_close(handle: u64) = "redroom_jxl_close"
+    priv fn jxl_encode(pixels: [u16], width: u32, height: u32, bits: u32, quality: u32, icc: [u8], exif: [u8], xmp: [u8]) -> u64 = "redroom_jxl_encode"
+
+    priv fn lens_find(make: [u8], model: [u8], lens: [u8], focal_length: f32, aperture: f32, width: u32, height: u32, mut out: LensAnswer) -> i32 = "redroom_lens_find"
+}
+
+/// `redroom_heif_info_t` in `native/heif.c`.
+@repr(C)
+@derive(Copy)
+priv struct HeifInfo {
+    width: u32 = 0
+    height: u32 = 0
+    bits: u32 = 0
+    has_alpha: u32 = 0
+    primaries: u32 = 0
+    transfer: u32 = 0
+}
+
+/// `redroom_lens_t` in `native/lens.c`.
+@repr(C)
+@derive(Copy)
+priv struct LensAnswer {
+    distortion: [f32; 4] = [0.0; 4]
+    red_scale: f32 = 1.0
+    blue_scale: f32 = 1.0
+    vignetting: [f32; 3] = [0.0; 3]
+}
+
+/// Copies the bytes that a library made, and frees them there. Nothing for 0.
+priv fn take_blob(blob: u64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(Native.blob_length(blob), 0)
+    if blob != 0 { Native.blob_take(blob, mut out.view_of_mut()) }
+    move out
+}

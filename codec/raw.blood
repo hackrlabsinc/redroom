@@ -1,20 +1,6 @@
 /// Raw files, through LibRaw.
 namespace codec
 
-/// The C code of this package. Handles are pointers, which only this package makes and frees.
-pub shareable extern service Native {
-    priv fn raw_open(path: [u8]) -> u64 = "redroom_raw_open"
-    priv fn raw_close(handle: u64) = "redroom_raw_close"
-    priv fn raw_unpack(handle: u64) -> i32 = "redroom_raw_unpack"
-    priv fn raw_info(handle: u64, mut out: RawInfo) = "redroom_raw_info"
-    priv fn raw_text(handle: u64, which: u32, mut out: [u8]) -> u64 = "redroom_raw_text"
-    priv fn raw_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_row"
-    priv fn raw_processed_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_processed_row"
-    priv fn raw_process(handle: u64, multipliers: [f32], half: u32, mut width: u32, mut height: u32) -> i32 = "redroom_raw_process"
-    priv fn raw_preview(handle: u64, longest: u32, mut width: u32, mut height: u32) -> u64 = "redroom_raw_preview"
-    priv fn raw_preview_copy(handle: u64, mut out: [u8]) = "redroom_raw_preview_copy"
-}
-
 /// `redroom_raw_info_t` in `native/raw.c`, which says what the fields mean.
 @repr(C)
 @derive(Copy)

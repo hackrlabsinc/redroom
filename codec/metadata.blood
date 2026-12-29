@@ -71,3 +71,169 @@ pub struct Metadata {
     /// Such as `Red`, or empty.
     pub label: str = ""
 }
+
+/// Where the XMP file of a raw photo belongs, as other apps name it.
+pub fn sidecar_path(path: str) -> str {
+    let length = extension(path).len()
+    let stem = if length == 0 { path.clone() } else { path[0..path.len() - length - 1].clone() }
+    "$stem.xmp"
+}
+
+/// Enough for the start of nearly every file, where the metadata is.
+priv const PREFIX: u64 = 262_144
+
+priv fn read_prefix(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while bytes.len() < PREFIX {
+            if std.sys.Fs.read_at(fd, bytes.len(), PREFIX - bytes.len(), mut bytes)? == 0 { break }
+        }
+    } catch {
+        why => fail unreadable(path, why),
+    }
+    bytes.into_vec()
+}
+
+/// Adds what `parts` says to `m`: first Exif, then IPTC, which people edit.
+priv fn apply_parts(parts: FileParts, mut m: Metadata) {
+    let exif = read_exif(parts.exif, mut m)
+    read_iptc(if parts.iptc.is_empty() { exif.iptc } else { parts.iptc }, mut m)
+}
+
+priv fn read_picture_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
+    let d = read_prefix(path)?
+    let kind = kind_of(d)
+    let is_whole = d.len() < PREFIX
+    if kind == .Jxl && !is_whole {
+        d = read_file(path)?
+        is_whole = true
+    }
+    let parts = parts_of(d, kind)
+    if parts.is_cut && !is_whole {
+        d = read_file(path)?
+        is_whole = true
+        parts = parts_of(d, kind)
+    }
+    let m = Metadata {}
+    if kind == .Tiff {
+        let exif = read_exif(d, mut m)
+        if exif.is_cut && !is_whole {
+            d = read_file(path)?
+            m = Metadata {}
+            exif = read_exif(d, mut m)
+        }
+        read_iptc(exif.iptc, mut m)
+    } else {
+        apply_parts(parts, mut m)
+        m.width = parts.width
+        m.height = parts.height
+        // Their decoders turn the picture.
+        if kind == .Heif || kind == .Jxl { m.orientation = 1 }
+    }
+    if m.width == 0 || m.height == 0 {
+        match try image.inspect(d, CAPS) {
+            .Ok(header) => {
+                m.width = header.w.to_u64()
+                m.height = header.h.to_u64()
+            },
+            .Err(_) => fail .Damaged { path: path.clone() },
+        }
+    }
+    if swaps_sides(m.orientation) { std.mem.swap(mut m.width, mut m.height) }
+    move m
+}
+
+priv const TEXT_MAKE: u32 = 0
+priv const TEXT_MODEL: u32 = 1
+priv const TEXT_LENS: u32 = 2
+priv const TEXT_SERIAL: u32 = 3
+
+priv fn raw_text(handle: u64, which: u32) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    let length = Native.raw_text(handle, which, mut out.view_of_mut())
+    if length > out.len() {
+        out = Vec.filled(length, 0)
+        let _ = Native.raw_text(handle, which, mut out.view_of_mut())
+    }
+    out.truncate(length)
+    move out
+}
+
+/// Reads the Exif of a raw file itself where it can, and asks LibRaw for the rest.
+priv fn read_raw_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
+    let handle = Native.raw_open(std.bytes.of_str(path))
+    if handle == 0 {
+        // Says why, if the file can't be read at all.
+        let _ = read_prefix(path)?
+        fail .Unsupported { path: path.clone() }
+    }
+    defer Native.raw_close(handle)
+    let d = read_prefix(path)?
+    let m = Metadata {}
+    let parts = FileParts {}
+    if starts_with(d, b"FUJIFILM") && d.len() > 100 {
+        // Fuji puts a whole JPEG in front.
+        let start = std.num.min(std.bytes.load_u32_be(d, 84).to_u64(), d.len())
+        parts = jpeg_parts(d[start..d.len()])
+    } else if d.len() > 12 && std.bytes.eq(d[4..8], b"ftyp") {
+        read_canon_boxes(d, mut m)
+    } else {
+        let exif = read_exif(d, mut m)
+        if exif.is_cut && d.len() == PREFIX {
+            m = Metadata {}
+            exif = read_exif(read_file(path)?, mut m)
+        }
+        parts.iptc = move exif.iptc
+    }
+    apply_parts(parts, mut m)
+
+    let info = RawInfo {}
+    Native.raw_info(handle, mut info)
+    m.width = info.width.to_u64()
+    m.height = info.height.to_u64()
+    m.orientation = orientation_of_flip(info.flip)
+    if swaps_sides(m.orientation) { std.mem.swap(mut m.width, mut m.height) }
+    if m.make.is_empty() { m.make = text_of(raw_text(handle, TEXT_MAKE)) }
+    if m.model.is_empty() { m.model = text_of(raw_text(handle, TEXT_MODEL)) }
+    if m.serial_number.is_empty() { m.serial_number = text_of(raw_text(handle, TEXT_SERIAL)) }
+    let lens = text_of(raw_text(handle, TEXT_LENS))
+    let is_only_numbers = m.lens.is_empty() || m.lens.byte(0) >= '0' && m.lens.byte(0) <= '9'
+    if is_only_numbers && !lens.is_empty() { m.lens = move lens }
+    if m.exposure_time == 0.0 { m.exposure_time = info.exposure_time.to_f64() }
+    if m.aperture == 0.0 { m.aperture = info.aperture }
+    if m.focal_length == 0.0 { m.focal_length = info.focal_length }
+    if m.focal_length_35 == 0.0 { m.focal_length_35 = info.focal_length_35.to_f32() }
+    if m.iso == 0 { m.iso = info.iso }
+    move m
+}
+
+/// CR3 files have each directory of Exif in a box of its own.
+priv fn read_canon_boxes(d: [u8], mut m: Metadata) {
+    for name in ["CMT1", "CMT2", "CMT4"] {
+        let at = find_bytes(d, std.bytes.of_str(name)) ?? continue
+        if at < 4 { continue }
+        let end = at - 4 + std.bytes.load_u32_be(d, at - 4).to_u64()
+        if end < at + 4 || end > d.len() { continue }
+        let block = d[at + 4..end]
+        let .Some(t) = tiff_header(block) else { continue }
+        let parts = ExifParts {}
+        match name {
+            "CMT1" => { let _ = read_exif(block, mut m) },
+            "CMT2" => parts.read_details(block, t, t.first, mut m),
+            _ => parts.read_location(block, t, t.first, mut m),
+        }
+    }
+}
+
+priv fn find_bytes(d: [u8], needle: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + needle.len() <= d.len() {
+        let next = d.find_byte(at, d.len(), needle[0])
+        if next + needle.len() > d.len() { break }
+        if std.bytes.eq(d[next..next + needle.len()], needle) { return .Some(next) }
+        at = next + 1
+    }
+    .None
+}

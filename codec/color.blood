@@ -112,6 +112,16 @@ priv fn space_decode(space: engine.ColorSpace, x: f64) -> f64 {
     }
 }
 
+/// The other way around.
+priv fn space_encode(space: engine.ColorSpace, x: f64) -> f64 {
+    match space {
+        .Srgb | .DisplayP3 => if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 },
+        .AdobeRgb => std.f64.pow(x, 256.0 / 563.0),
+        .ProPhoto => if x < 1.0 / 512.0 { x * 16.0 } else { std.f64.pow(x, 1.0 / 1.8) },
+        .Rec2020 => if x < 0.018053968510807 { x * 4.5 } else { 1.09929682680944 * std.f64.pow(x, 0.45) - 0.09929682680944 },
+    }
+}
+
 /// Lines of constant temperature that Robertson measured: mireds, u, v and slope.
 priv const ISOTHERMS: [[f64; 4]; 31] = [
     [0.0, 0.18006, 0.26352, -0.24341], [10.0, 0.18066, 0.26589, -0.25479], [20.0, 0.18133, 0.26846, -0.26876],

@@ -1,0 +1,233 @@
+/// The kinds of files, and the metadata and color profiles that they carry.
+namespace codec
+
+@derive(Copy, Eq, Show)
+priv enum FileKind { Jpeg, Png, Webp, Heif, Jxl, Tiff, Psd, Other }
+
+/// What `d`, the start of a file, is, whatever its name says.
+priv fn kind_of(d: [u8]) -> FileKind {
+    if starts_with(d, b"\xff\xd8\xff") { return .Jpeg }
+    if starts_with(d, b"\x89PNG") { return .Png }
+    if d.len() >= 12 && starts_with(d, b"RIFF") && std.bytes.eq(d[8..12], b"WEBP") { return .Webp }
+    if starts_with(d, b"\xff\x0a") || starts_with(d, b"\0\0\0\x0cJXL ") { return .Jxl }
+    if d.len() >= 12 && std.bytes.eq(d[4..8], b"ftyp") { return .Heif }
+    if starts_with(d, b"II*\0") || starts_with(d, b"MM\0*") { return .Tiff }
+    if starts_with(d, b"8BPS\0\x01") { return .Psd }
+    .Other
+}
+
+priv fn starts_with(d: [u8], prefix: [u8]) -> bool { d.len() >= prefix.len() && std.bytes.eq(d[0..prefix.len()], prefix) }
+
+/// What a file has around its picture.
+struct FileParts {
+    exif: Vec<u8> = []
+    xmp: Vec<u8> = []
+    iptc: Vec<u8> = []
+    icc: Vec<u8> = []
+    /// Of the stored picture, or 0 if the file didn't say.
+    width: u64 = 0
+    height: u64 = 0
+    /// Whether the file goes on after `d` and may have more.
+    is_cut: bool = false
+}
+
+priv fn parts_of(d: [u8], kind: FileKind) -> FileParts needs { Native } {
+    match kind {
+        .Jpeg => jpeg_parts(d),
+        .Png => png_parts(d),
+        .Webp => webp_parts(d),
+        .Psd => psd_parts(d),
+        .Heif => {
+            let handle = Native.heif_open(d)
+            if handle == 0 { return FileParts { is_cut: true } }
+            defer Native.heif_close(handle)
+            let info = HeifInfo {}
+            Native.heif_info(handle, mut info)
+            let exif = take_blob(Native.heif_part(handle, 1))
+            // Four bytes say how far the TIFF header is from here.
+            if exif.len() > 4 {
+                let start = 4 + std.bytes.load_u32_be(exif, 0).to_u64()
+                exif = if start < exif.len() { exif.view_of()[start..exif.len()].to_vec() } else { [] }
+            }
+            FileParts { exif: move exif, icc: take_blob(Native.heif_part(handle, 0)), xmp: take_blob(Native.heif_part(handle, 2)), width: info.width.to_u64(), height: info.height.to_u64() }
+        },
+        .Jxl => {
+            let handle = Native.jxl_open(d, 0)
+            if handle == 0 { return FileParts { is_cut: true } }
+            defer Native.jxl_close(handle)
+            jxl_parts(handle)
+        },
+        .Tiff | .Other => FileParts {},
+    }
+}
+
+priv fn jxl_parts(handle: u64) -> FileParts needs { Native } {
+    let width: u32 = 0
+    let height: u32 = 0
+    Native.jxl_size(handle, mut width, mut height)
+    let exif = take_blob(Native.jxl_part(handle, 1))
+    if exif.len() > 4 {
+        let start = 4 + std.bytes.load_u32_be(exif, 0).to_u64()
+        exif = if start < exif.len() { exif.view_of()[start..exif.len()].to_vec() } else { [] }
+    }
+    FileParts { exif: move exif, icc: take_blob(Native.jxl_part(handle, 0)), xmp: take_blob(Native.jxl_part(handle, 2)), width: width.to_u64(), height: height.to_u64() }
+}
+
+priv const EXIF_HEADER: [u8; 6] = ['E', 'x', 'i', 'f', 0, 0]
+
+priv fn jpeg_parts(d: [u8]) -> FileParts {
+    let parts = FileParts {}
+    // Profiles over 64 KB come in numbered pieces.
+    let pieces: Vec<(u8, u64, u64)> = []
+    let at: u64 = 2
+    loop {
+        while at + 1 < d.len() && d[at] == 0xff && d[at + 1] == 0xff { at += 1 }
+        if at + 4 > d.len() {
+            parts.is_cut = true
+            break
+        }
+        if d[at] != 0xff { break }
+        let marker = d[at + 1]
+        if marker == 0xda || marker == 0xd9 { break }
+        let length = std.bytes.load_u16_be(d, at + 2).to_u64()
+        if length < 2 { break }
+        if at + 2 + length > d.len() {
+            parts.is_cut = true
+            break
+        }
+        let body = d[at + 4..at + 2 + length]
+        if marker == 0xe1 && starts_with(body, EXIF_HEADER) {
+            if parts.exif.is_empty() { parts.exif = body[6..body.len()].to_vec() }
+        } else if marker == 0xe1 && starts_with(body, b"http://ns.adobe.com/xap/1.0/\0") {
+            parts.xmp = body[29..body.len()].to_vec()
+        } else if marker == 0xe2 && starts_with(body, b"ICC_PROFILE\0") && body.len() > 14 {
+            pieces.push((body[12], at + 18, at + 2 + length))
+        } else if marker == 0xed && starts_with(body, b"Photoshop 3.0\0") {
+            parts.iptc = photoshop_resource(body[14..body.len()], 0x404)
+        } else if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc && body.len() >= 5 {
+            parts.height = std.bytes.load_u16_be(body, 1).to_u64()
+            parts.width = std.bytes.load_u16_be(body, 3).to_u64()
+        }
+        at += 2 + length
+    }
+    pieces.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, from, to) in pieces { parts.icc.push_bytes(d[from..to]) }
+    move parts
+}
+
+/// The bytes of one image resource of Photoshop.
+priv fn photoshop_resource(d: [u8], id: u32) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 12 <= d.len() && std.bytes.eq(d[at..at + 4], b"8BIM") {
+        let kind = std.bytes.load_u16_be(d, at + 4).to_u32()
+        // A name follows, padded to an even length with its size.
+        let size_at = at + 6 + (d[at + 6].to_u64() + 2) / 2 * 2
+        if size_at + 4 > d.len() { break }
+        let size = std.bytes.load_u32_be(d, size_at).to_u64()
+        let start = size_at + 4
+        if start + size > d.len() { break }
+        if kind == id { return d[start..start + size].to_vec() }
+        at = start + (size + 1) / 2 * 2
+    }
+    []
+}
+
+priv fn png_parts(d: [u8]) -> FileParts {
+    let parts = FileParts {}
+    let at: u64 = 8
+    loop {
+        if at + 12 > d.len() {
+            parts.is_cut = true
+            break
+        }
+        let length = std.bytes.load_u32_be(d, at).to_u64()
+        let name = d[at + 4..at + 8]
+        let is_pixels = std.bytes.eq(name, b"IDAT")
+        if std.bytes.eq(name, b"IEND") { break }
+        if at + 12 + length > d.len() {
+            parts.is_cut = true
+            break
+        }
+        let body = d[at + 8..at + 8 + length]
+        if !is_pixels {
+            if std.bytes.eq(name, b"IHDR") && body.len() >= 8 {
+                parts.width = std.bytes.load_u32_be(body, 0).to_u64()
+                parts.height = std.bytes.load_u32_be(body, 4).to_u64()
+            } else if std.bytes.eq(name, b"eXIf") {
+                parts.exif = body.to_vec()
+            } else if std.bytes.eq(name, b"iCCP") {
+                let end = body.find_byte(0, body.len(), 0)
+                if end + 2 < body.len() { parts.icc = inflated(body[end + 2..body.len()]) }
+            } else if std.bytes.eq(name, b"iTXt") && starts_with(body, b"XML:com.adobe.xmp\0") && body.len() > 20 {
+                let is_compressed = body[18] == 1
+                // The language and the translated name, which are both empty in files that follow the rules.
+                let language_end = body.find_byte(20, body.len(), 0)
+                let start = if language_end < body.len() { body.find_byte(language_end + 1, body.len(), 0) + 1 } else { body.len() }
+                if start < body.len() { parts.xmp = if is_compressed { inflated(body[start..body.len()]) } else { body[start..body.len()].to_vec() } }
+            }
+        }
+        at += 12 + length
+    }
+    move parts
+}
+
+/// Unpacks a small zlib stream, or returns nothing if it is broken.
+priv fn inflated(d: [u8]) -> Vec<u8> {
+    std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: 16_000_000 }) ?? []
+}
+
+priv fn webp_parts(d: [u8]) -> FileParts needs { Native } {
+    let parts = FileParts {}
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let name = d[at..at + 4]
+        let length = std.bytes.load_u32_le(d, at + 4).to_u64()
+        if at + 8 + length > d.len() {
+            parts.is_cut = true
+            break
+        }
+        let body = d[at + 8..at + 8 + length]
+        if std.bytes.eq(name, b"EXIF") {
+            // Some apps put the header of JPEG here too.
+            parts.exif = (if starts_with(body, EXIF_HEADER) { body[6..body.len()] } else { body }).to_vec()
+        } else if std.bytes.eq(name, b"XMP ") {
+            parts.xmp = body.to_vec()
+        } else if std.bytes.eq(name, b"ICCP") {
+            parts.icc = body.to_vec()
+        }
+        at += 8 + (length + 1) / 2 * 2
+    }
+    let width: u32 = 0
+    let height: u32 = 0
+    if Native.webp_inspect(d, mut width, mut height) == 1 {
+        parts.width = width.to_u64()
+        parts.height = height.to_u64()
+    }
+    move parts
+}
+
+/// Where the image resources of a PSD start and end.
+priv fn psd_resources(d: [u8]) -> Option<(u64, u64)> {
+    if d.len() < 34 { return .None }
+    let at = 30 + std.bytes.load_u32_be(d, 26).to_u64()
+    if at + 4 > d.len() { return .None }
+    let end = at + 4 + std.bytes.load_u32_be(d, at).to_u64()
+    if end > d.len() { .None } else { .Some((at + 4, end)) }
+}
+
+priv fn psd_parts(d: [u8]) -> FileParts {
+    let parts = FileParts {}
+    if d.len() < 26 { return move parts }
+    parts.height = std.bytes.load_u32_be(d, 14).to_u64()
+    parts.width = std.bytes.load_u32_be(d, 18).to_u64()
+    let .Some((from, to)) = psd_resources(d) else {
+        parts.is_cut = true
+        return move parts
+    }
+    let resources = d[from..to]
+    parts.iptc = photoshop_resource(resources, 0x404)
+    parts.icc = photoshop_resource(resources, 0x40f)
+    parts.exif = photoshop_resource(resources, 0x422)
+    parts.xmp = photoshop_resource(resources, 0x424)
+    move parts
+}
