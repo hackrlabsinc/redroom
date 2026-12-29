@@ -16,6 +16,7 @@ pub shareable extern service Native {
 
     priv fn blob_length(blob: u64) -> u64 = "redroom_blob_length"
     priv fn blob_take(blob: u64, mut out: [u8]) = "redroom_blob_take"
+    priv fn pack(data: [u8], level: u32, is_last: u32) -> u64 = "redroom_pack"
 
     priv fn jpeg_inspect(data: [u8], mut width: u32, mut height: u32, mut is_cmyk: u32) -> i32 = "redroom_jpeg_inspect"
     priv fn jpeg_decode(data: [u8], eighths: u32, mut out: [u8]) -> i32 = "redroom_jpeg_decode"

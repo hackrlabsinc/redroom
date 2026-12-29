@@ -1,0 +1,349 @@
+/// Writes photo files, with their metadata and color profile.
+namespace codec
+
+/// What goes around the pixels, in the forms that files want.
+struct Extras {
+    exif: Vec<u8> = []
+    iptc: Vec<u8> = []
+    icc: Vec<u8> = []
+    resolution: f32
+}
+
+/// The metadata that `options` lets through, for a picture of this size.
+priv fn chosen_metadata(options: EncodeOptions, width: u64, height: u64) -> Metadata {
+    let m = options.metadata.clone()
+    match options.choice {
+        .All => {},
+        .AllButCamera => m = Metadata {
+            make: "", model: "", serial_number: "", lens: "", exposure_time: 0.0, aperture: 0.0, iso: 0, focal_length: 0.0, focal_length_35: 0.0,
+            exposure_bias: 0.0, exposure_program: "", metering: "", flash_fired: false, subject_distance: 0.0, ..m
+        },
+        .CopyrightAndContact => m = Metadata {
+            copyright: move m.copyright, usage_terms: move m.usage_terms, creator: move m.creator, creator_title: move m.creator_title,
+            creator_email: move m.creator_email, creator_phone: move m.creator_phone, creator_website: move m.creator_website,
+            creator_address: move m.creator_address, creator_city: move m.creator_city, creator_state: move m.creator_state,
+            creator_postal_code: move m.creator_postal_code, creator_country: move m.creator_country, ..Metadata {}
+        },
+        .Copyright | .None => m = Metadata { copyright: if options.choice == .None { "" } else { move m.copyright }, ..Metadata {} },
+    }
+    if options.removes_location {
+        m = Metadata {
+            has_location: false, latitude: 0.0, longitude: 0.0, altitude: 0.0, sublocation: "", city: "", state: "", country: "", country_code: "", ..m
+        }
+    }
+    m.width = width
+    m.height = height
+    m.orientation = 1
+    move m
+}
+
+priv fn encode_extras(options: EncodeOptions, m: Metadata) -> Extras {
+    let extras = Extras { icc: make_profile(options.space), resolution: std.f32.clamp(options.resolution, 1.0, 65535.0) }
+    if options.choice != .None {
+        extras.exif = write_exif(m, extras.resolution, options.space)
+        extras.iptc = write_iptc(m)
+    }
+    move extras
+}
+
+/// 8-bit RGBA, whatever the picture has.
+fn Picture.bytes(p: Picture) -> Vec<u8> {
+    if p.pixels_16.is_empty() { return p.pixels.clone() }
+    let out: Vec<u8> = Vec.filled(p.width * p.height * 4, 255)
+    for i in 0..p.width * p.height {
+        for c in 0..3u64 { out[i * 4 + c] = ((p.pixels_16[i * 3 + c].to_u32() * 255 + 32767) / 65535).to_u8() }
+    }
+    move out
+}
+
+/// RGB numbers of `bits` each.
+fn Picture.words(p: Picture, bits: u32) -> Vec<u16> {
+    let count = p.width * p.height
+    let highest = (1u32 << bits) - 1
+    let out: Vec<u16> = Vec.with_capacity(count * 3)
+    if p.pixels_16.is_empty() {
+        for i in 0..count { for c in 0..3u64 { out.push(((p.pixels[i * 4 + c].to_u32() * highest + 127) / 255).to_u16()) } }
+    } else {
+        for v in p.pixels_16 { out.push(((v.to_u32() * highest + 32767) / 65535).to_u16()) }
+    }
+    move out
+}
+
+priv fn encode_picture(p: Picture, options: EncodeOptions) -> Option<Vec<u8>> needs { Native, std.tasks.Tasks } {
+    let count = p.width * p.height
+    let is_deep = !p.pixels_16.is_empty()
+    if count == 0 || p.width > 1_000_000 || p.height > 1_000_000 { return .None }
+    if (if is_deep { p.pixels_16.len() < count * 3 } else { p.pixels.len() < count * 4 }) { return .None }
+    let m = chosen_metadata(options, p.width, p.height)
+    let extras = encode_extras(options, m)
+    match options.format {
+        .Jpeg => if is_deep {
+            let smaller = Picture { width: p.width, height: p.height, pixels: p.bytes() }
+            encode_jpeg(smaller, options, extras)
+        } else { encode_jpeg(p, options, extras) },
+        .Png => .Some(encode_png(p, is_deep && options.is_16_bit, extras)),
+        .Tiff => .Some(encode_tiff(p, is_deep && options.is_16_bit, options, m, extras)),
+        _ => .None,
+    }
+}
+
+priv const JPEG_CHUNK: u64 = 65533
+
+priv fn push_segment(mut out: Vec<u8>, marker: u8, header: [u8], body: [u8]) {
+    if body.is_empty() || header.len() + body.len() > JPEG_CHUNK { return }
+    out.push(0xff)
+    out.push(marker)
+    out.push_u16_be((header.len() + body.len() + 2).to_u16())
+    out.push_bytes(header)
+    out.push_bytes(body)
+}
+
+/// Everything in front of the picture data of a JPEG.
+priv fn jpeg_front(extras: Extras) -> Vec<u8> {
+    let out: Vec<u8> = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\x01".to_vec()
+    let resolution = std.f32.round(extras.resolution).to_u16()
+    out.push_u16_be(resolution)
+    out.push_u16_be(resolution)
+    out.push_u16_be(0)
+    push_segment(mut out, 0xe1, EXIF_HEADER, extras.exif)
+    if !extras.iptc.is_empty() {
+        let resource: Vec<u8> = b"Photoshop 3.0\x008BIM\x04\x04\0\0".to_vec()
+        resource.push_u32_be(extras.iptc.len().to_u32())
+        let body = extras.iptc.clone()
+        if body.len() % 2 == 1 { body.push(0) }
+        push_segment(mut out, 0xed, resource, body)
+    }
+    push_segment(mut out, 0xe2, b"ICC_PROFILE\0\x01\x01", extras.icc)
+    move out
+}
+
+/// Where the tables of a JPEG start, after the header that libjpeg wrote.
+priv fn after_jfif(d: [u8]) -> u64 { if d.len() > 6 && d[3] == 0xe0 { 4 + std.bytes.load_u16_be(d, 4).to_u64() } else { 2 } }
+
+priv const TRIES: u64 = 8
+
+priv fn encode_jpeg(p: Picture, options: EncodeOptions, extras: Extras) -> Option<Vec<u8>> needs { Native, std.tasks.Tasks } {
+    let pixels = p.pixels.view_of()[0..p.width * p.height * 4]
+    let width = p.width.to_u32()
+    let height = p.height.to_u32()
+    let front = jpeg_front(extras)
+    let highest = std.num.clamp(options.quality, 1, 100)
+    let best = take_blob(Native.jpeg_encode(pixels, width, height, highest))
+    if best.is_empty() { return .None }
+
+    if options.max_bytes > 0 && best.len() + front.len() > options.max_bytes {
+        // Each round tries several qualities at once between one that fits and one that doesn't.
+        let fits: u32 = 0
+        let too_big = highest
+        best = []
+        while too_big - fits > 1 {
+            let results: Vec<Vec<u8>> = [[] for _ in 0..TRIES]
+            let step = too_big - fits
+            let low = fits
+            std.tasks.par_for_chunks_mut<Vec<u8>>(mut results.view_of_mut(), 1) { i, mut result =>
+                let quality = low + (step * (i.to_u32() + 1)) / (TRIES.to_u32() + 1)
+                if quality > low { result[0] = take_blob(Native.jpeg_encode(pixels, width, height, quality)) }
+            }
+            for i in 0..TRIES {
+                let quality = low + (step * (i.to_u32() + 1)) / (TRIES.to_u32() + 1)
+                if results[i].is_empty() { continue }
+                if results[i].len() + front.len() <= options.max_bytes {
+                    fits = quality
+                    best = results[i].clone()
+                } else {
+                    too_big = std.num.min(too_big, quality)
+                }
+            }
+        }
+        // Even the lowest quality is bigger, so this is as small as it gets.
+        if best.is_empty() { best = take_blob(Native.jpeg_encode(pixels, width, height, 1)) }
+        if best.is_empty() { return .None }
+    }
+    front.push_bytes(best.view_of()[after_jfif(best)..best.len()])
+    .Some(move front)
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8; 4], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// One stream of zlib, made by all threads. `block` is how much each packs.
+priv fn packed(d: [u8], block: u64) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let count = std.num.max((d.len() + block - 1) / block, 1)
+    let pieces: Vec<Vec<u8>> = [[] for _ in 0..count]
+    std.tasks.par_for_chunks_mut<Vec<u8>>(mut pieces.view_of_mut(), 1) { i, mut piece =>
+        let from = d[i * block..std.num.min((i + 1) * block, d.len())]
+        piece[0] = take_blob(Native.pack(from, 6, if i + 1 == count { 1 } else { 0 }))
+    }
+    let out: Vec<u8> = [0x78, 0x9c]
+    for piece in pieces {
+        if piece.is_empty() { return std.compress.deflate.deflate_zlib(d) }
+        out.push_bytes(piece)
+    }
+    out.push_u32_be(std.compress.deflate.adler32(d))
+    move out
+}
+
+/// Writes the row at `y` as RGB with the highest byte first.
+fn Picture.push_row(p: Picture, y: u64, is_deep: bool, mut out: [u8]) {
+    let width = p.width
+    if is_deep {
+        let row = p.pixels_16.view_of()[y * width * 3..(y + 1) * width * 3]
+        for i in 0..width * 3 {
+            out[i * 2] = (row[i] >> 8).to_u8()
+            out[i * 2 + 1] = (row[i] & 255).to_u8()
+        }
+    } else if p.pixels_16.is_empty() {
+        let row = p.pixels.view_of()[y * width * 4..(y + 1) * width * 4]
+        for x in 0..width { for c in 0..3u64 { out[x * 3 + c] = row[x * 4 + c] } }
+    } else {
+        let row = p.pixels_16.view_of()[y * width * 3..(y + 1) * width * 3]
+        for i in 0..width * 3 { out[i] = ((row[i].to_u32() * 255 + 32767) / 65535).to_u8() }
+    }
+}
+
+priv fn distance(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = distance(p - a.to_i32())
+    let pb = distance(p - b.to_i32())
+    let pc = distance(p - c.to_i32())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Filters a row in the three ways that suit photos, and keeps the one with the smallest numbers.
+priv fn filter_png_row(row: [u8], above: [u8], step: u64, mut out: [u8]) {
+    let filters: [u8; 3] = [1, 2, 4]
+    let best: u8 = 1
+    let least: u64 = 18446744073709551615
+    for filter in filters {
+        let sum: u64 = 0
+        for i in 0..row.len() {
+            let left = if i >= step { row[i - step] } else { 0 }
+            let corner = if i >= step { above[i - step] } else { 0 }
+            let guess = if filter == 1 { left } else if filter == 2 { above[i] } else { paeth(left, above[i], corner) }
+            let difference = row[i].wrapping_sub(guess)
+            sum += (if difference < 128 { difference } else { 255 - difference + 1 }).to_u64()
+        }
+        if sum < least {
+            least = sum
+            best = filter
+        }
+    }
+    out[0] = best
+    for i in 0..row.len() {
+        let left = if i >= step { row[i - step] } else { 0 }
+        let corner = if i >= step { above[i - step] } else { 0 }
+        let guess = if best == 1 { left } else if best == 2 { above[i] } else { paeth(left, above[i], corner) }
+        out[i + 1] = row[i].wrapping_sub(guess)
+    }
+}
+
+priv const IDAT_BYTES: u64 = 268_435_456
+
+priv fn encode_png(p: Picture, is_deep: bool, extras: Extras) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let step: u64 = if is_deep { 6 } else { 3 }
+    let stride = p.width * step
+    let rows: Vec<u8> = Vec.filled((stride + 1) * p.height, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut rows.view_of_mut(), stride + 1) { y, mut out =>
+        let row: Vec<u8> = Vec.filled(stride, 0)
+        let above: Vec<u8> = Vec.filled(stride, 0)
+        p.push_row(y, is_deep, mut row.view_of_mut())
+        if y > 0 { p.push_row(y - 1, is_deep, mut above.view_of_mut()) }
+        filter_png_row(row, above, step, mut out)
+    }
+
+    let out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+    let header: Vec<u8> = []
+    header.push_u32_be(p.width.to_u32())
+    header.push_u32_be(p.height.to_u32())
+    header.push_bytes([if is_deep { 16 } else { 8 }, 2, 0, 0, 0])
+    push_chunk(mut out, ['I', 'H', 'D', 'R'], header)
+    let profile: Vec<u8> = b"ICC\0\0".to_vec()
+    profile.push_bytes(std.compress.deflate.deflate_zlib(extras.icc))
+    push_chunk(mut out, ['i', 'C', 'C', 'P'], profile)
+    // Pixels per meter.
+    let density = std.f32.round(extras.resolution / 0.0254).to_u32()
+    let size: Vec<u8> = []
+    size.push_u32_be(density)
+    size.push_u32_be(density)
+    size.push(1)
+    push_chunk(mut out, ['p', 'H', 'Y', 's'], size)
+    if !extras.exif.is_empty() { push_chunk(mut out, ['e', 'X', 'I', 'f'], extras.exif) }
+    let data = packed(rows, 1_048_576)
+    let sent: u64 = 0
+    while sent < data.len() {
+        let end = std.num.min(sent + IDAT_BYTES, data.len())
+        push_chunk(mut out, ['I', 'D', 'A', 'T'], data.view_of()[sent..end])
+        sent = end
+    }
+    push_chunk(mut out, ['I', 'E', 'N', 'D'], [])
+    move out
+}
+
+priv const STRIP_ROWS: u64 = 64
+
+/// Appends pixels in strips to `out`, and returns the fields that say where they are.
+priv fn push_strips(move strips: Vec<Vec<u8>>, rows: u64, mut out: Vec<u8>) -> Vec<TiffField> {
+    let offsets: Vec<u32> = []
+    let lengths: Vec<u32> = []
+    for strip in strips {
+        if out.len() % 2 == 1 { out.push(0) }
+        offsets.push(out.len().to_u32())
+        lengths.push(strip.len().to_u32())
+        out.push_bytes(strip)
+    }
+    [long_field(273, offsets), long_field(278, [rows.to_u32()]), long_field(279, lengths)]
+}
+
+priv fn encode_tiff(p: Picture, is_deep: bool, options: EncodeOptions, m: Metadata, extras: Extras) -> Vec<u8> needs { std.tasks.Tasks } {
+    let width = p.width
+    let stride = width * if is_deep { 6 } else { 3 }
+    let strips: Vec<Vec<u8>> = [[] for _ in 0..(p.height + STRIP_ROWS - 1) / STRIP_ROWS]
+    std.tasks.par_for_chunks_mut<Vec<u8>>(mut strips.view_of_mut(), 1) { index, mut strip =>
+        let rows = std.num.min(STRIP_ROWS, p.height - index * STRIP_ROWS)
+        let bytes: Vec<u8> = Vec.with_capacity(rows * stride)
+        let row: Vec<u8> = Vec.filled(stride, 0)
+        for y in 0..rows {
+            p.push_row(index * STRIP_ROWS + y, is_deep, mut row.view_of_mut())
+            if is_deep {
+                for i in 0..width * 3 {
+                    let v = std.bytes.load_u16_be(row, i * 2)
+                    let left = if i >= 3 { std.bytes.load_u16_be(row, i * 2 - 6) } else { 0 }
+                    bytes.push_u16_le(v.wrapping_sub(left))
+                }
+            } else {
+                for i in 0..width * 3 { bytes.push(row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 })) }
+            }
+        }
+        strip[0] = std.compress.deflate.deflate_zlib(bytes)
+    }
+
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let fields = push_strips(move strips, STRIP_ROWS, mut out)
+    let bits: u32 = if is_deep { 16 } else { 8 }
+    let layout: Vec<TiffField> = [
+        long_field(256, [width.to_u32()]), long_field(257, [p.height.to_u32()]), short_field(258, [bits, bits, bits]), short_field(259, [8]), short_field(262, [2]),
+        short_field(277, [3]), short_field(284, [1]), short_field(317, [2]), bytes_field(34675, 7, extras.icc),
+    ]
+    fields.append_move(move layout)
+    if options.choice == .None {
+        let resolution = extras.resolution.to_f64()
+        fields.push(ratio_field(282, [resolution]))
+        fields.push(ratio_field(283, [resolution]))
+        fields.push(short_field(296, [2]))
+    } else {
+        let exif = exif_fields(m, extras.resolution, options.space, mut out)
+        fields.append_move(move exif)
+    }
+    if !extras.iptc.is_empty() { fields.push(bytes_field(33723, 7, extras.iptc)) }
+    let first = push_directory(mut out, move fields)
+    out.put_u32_le(4, first)
+    move out
+}

@@ -25,7 +25,7 @@
       libraw = pkgs.libraw.overrideAttrs (previous: {
         buildInputs = (previous.buildInputs or []) ++ [pkgs.zlib pkgs.libjpeg];
       });
-      codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp]);
+      codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp zlib]);
       uiLibraries = with pkgs; [
         fontconfig
         freetype
