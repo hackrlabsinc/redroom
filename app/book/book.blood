@@ -294,6 +294,8 @@ pub fn App.prepare_book(mut app: App, mut window: ui.Window, jobs: Jobs) needs {
     if app.book.photo_text.value != photo_text { app.book.photo_text = bloodyui.TextAreaState.of(photo_text) }
     let sheet = app.book.settings.sheet(app.book.view, app.book.page)
     let seen = app.book.viewer.visible_part()
+    // A book with only a few rows would fill the height and lose its sides.
+    if app.book.viewer.zoom == .Fill && seen.h > sheet.height - 1.0 && seen.w < sheet.width - 1.0 { app.book.viewer.set_zoom(.Fit) }
     let shown = Frame { x: seen.x, y: seen.y, width: seen.w, height: seen.h }
     let ratio = app.book.viewer.ratio()
     let count: u64 = 0
