@@ -10,6 +10,10 @@ priv const CELL_BUTTON: bloodyui.Class = bloodyui.css("w-[16px] h-[18px] items-c
 priv const STACK_COUNT: bloodyui.Class = bloodyui.css("w-fit h-4 px-1 items-center justify-center rounded-sm bg-foreground/15")
 priv const EMPTY: bloodyui.Class = bloodyui.css("w-full h-full items-center justify-center gap-3")
 priv const EMPTY_TEXT: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
+priv const COPY_CORNER: bloodyui.Class = bloodyui.css("w-[18px] h-[18px] items-center justify-center bg-card")
+priv const DROP_LINE: bloodyui.Class = bloodyui.css("w-[3px] h-full bg-primary")
+/// Smaller cells have no room for the rotate buttons.
+priv const ROTATE_ROOM: f32 = 130.0
 priv const CELL_BAR_HEIGHT: f32 = 22.0
 
 pub fn App.grid_options(app: App) -> bloodyui.PhotoGridOptions {
@@ -17,6 +21,7 @@ pub fn App.grid_options(app: App) -> bloodyui.PhotoGridOptions {
 }
 
 pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if app.paint_with(event)? { return }
     let has_changed = app.library.grid.update(event, app.browse.photos.len(), app.grid_options())
     if has_changed {
         app.browse.selected = Set.new()
@@ -27,9 +32,9 @@ pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent, mut cmds: u
     match event {
         .Open(_) => app.show_library_view(.Loupe)
         .Menu { index, x, y } => app.open_photo_menu(index, x, y)
-        .DragStart { x, y } | .DragMove { x, y } => app.drag_photos(x, y)
+        .DragStart { x, y } | .DragMove { x, y } => { app.library.drop_place.set(.None); app.drag_photos(x, y) }
         .DragDrop { x, y } => { app.drag_photos(x, y); app.drop_photos(mut cmds)? }
-        .DragCancel => { app.library.folder_tree.drop_target = .None; app.library.collection_tree.drop_target = .None }
+        .DragCancel => app.end_photo_drag()
         _ => ()
     }
 }
@@ -49,7 +54,10 @@ pub fn App.prepare_grid(mut app: App) {
 pub fn draw_grid(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.browse.photos.is_empty() { draw_empty(app, mut v, t); return }
     bloodyui.photo_grid(mut v, t, "photos", app.browse.photos.len(), app.grid_options(), app.library.grid, { mut v, move cell =>
-        if app.catalog.photo(app.browse.photos[cell.index]) is .Some(photo) { draw_cell(app, mut v, t, photo, cell) }
+        if app.catalog.photo(app.browse.photos[cell.index]) is .Some(photo) {
+            draw_cell(app, mut v, t, photo, cell)
+            if app.library.grid.is_dragging() && app.can_reorder() { draw_drop_line(app, mut v, t, cell.index) }
+        }
     }) { event => .Library(.Grid(event)) }
 }
 
@@ -95,9 +103,13 @@ priv fn draw_cell(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catal
                 v.space()
                 bloodyui.text(mut v, t, "size", Fact.Dimensions.read(app.catalog, photo), CELL_NUMBER)
             } else { v.space() }
+            if cell.is_hovered && cell.size >= ROTATE_ROOM {
+                draw_rotate(mut v, t, photo.id, false)
+                draw_rotate(mut v, t, photo.id, true)
+            }
             if photo.stack != 0 && photo.stack_order == 0 && app.browse.collapses_stacks {
                 let count = STACK_COUNT.frame(mut v, t)
-                v.row("stack", count) { mut v => bloodyui.text(mut v, t, "count", "${app.stack_size(photo.stack)}", CELL_NUMBER) }
+                v.row("stack", count) { mut v => bloodyui.text(mut v, t, "count", "${app.library.counts.stacks.get(photo.stack) ?? 0}", CELL_NUMBER) }
             }
         }
         if is_expanded {
@@ -119,8 +131,37 @@ priv fn draw_picture(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: ca
         return
     }
     let (w, h) = fit_shape(thumb.width.to_f32() / std.num.max(thumb.height, 1).to_f32(), width, height)
-    v.image("image", ui.Size { w, h }, thumb.image)
-    v.decorative()
+    v.stack("frame", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.image("image", ui.Size { w, h }, thumb.image)
+        v.decorative()
+        // The folded corner of a virtual copy.
+        if photo.master != 0 {
+            v.col("fold", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                let corner = COPY_CORNER.frame(mut v, t)
+                v.row("corner", corner) { mut v => bloodyui.icon(mut v, "icon", .CornerUpRight, 11.0, t.foreground) }
+            }
+        }
+    }
+}
+
+priv fn draw_rotate(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: u64, is_clockwise: bool) {
+    let button = CELL_BUTTON.frame(mut v, t)
+    v.row(if is_clockwise { "right" } else { "left" }, button) { mut v =>
+        v.on_click(.Library(.RotatePhoto { photo, is_clockwise }))
+        v.describe_label(if is_clockwise { "Rotate right" } else { "Rotate left" })
+        bloodyui.icon(mut v, "icon", if is_clockwise { .RotateCw } else { .RotateCcw }, 12.0, t.muted_foreground)
+    }
+}
+
+/// While photos are dragged in a collection, a line shows where they would go.
+priv fn draw_drop_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64) {
+    let rect = bloodyui.measured_rect(mut v)
+    let (x, y) = (app.library.drag_x, app.library.drag_y)
+    if x < rect.x || x >= rect.x + rect.w || y < rect.y || y >= rect.y + rect.h { return }
+    let is_after = x >= rect.x + rect.w * 0.5
+    app.library.drop_place.set(.Some(if is_after { index + 1 } else { index }))
+    let line = DROP_LINE.frame(mut v, t)
+    v.row("drop", ui.Box { h: .Fill, justify: if is_after { .End } else { .Start } }) { mut v => v.rect("line", line) }
 }
 
 /// The flag, which shows on hover to be set where there is none.
@@ -153,24 +194,9 @@ fn draw_stars(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_h
 priv fn draw_badges(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo) {
     let color = t.muted_foreground
     if photo.is_missing { bloodyui.icon(mut v, "missing", .FileQuestionMark, 12.0, t.destructive_text) }
-    if photo.master != 0 { bloodyui.icon(mut v, "copy", .Copy, 12.0, color) }
     if !photo.keywords.is_empty() { bloodyui.icon(mut v, "keywords", .Tag, 12.0, color) }
     if photo.metadata.has_location { bloodyui.icon(mut v, "location", .MapPin, 12.0, color) }
-    if app.is_collected(photo.id) { bloodyui.icon(mut v, "collected", .Images, 12.0, color) }
+    if app.library.counts.collected.contains(photo.id) { bloodyui.icon(mut v, "collected", .Images, 12.0, color) }
     if photo.is_cropped { bloodyui.icon(mut v, "cropped", .Crop, 12.0, color) }
     if photo.is_edited { bloodyui.icon(mut v, "edited", .SlidersHorizontal, 12.0, color) }
-}
-
-/// Whether the photo is in a collection that a person made.
-priv fn App.is_collected(app: App, photo: u64) -> bool {
-    for collection in app.catalog.collections {
-        if collection.id != catalog.PREVIOUS_IMPORT && collection.kind == .Manual && collection.photos.contains(photo) { return true }
-    }
-    false
-}
-
-priv fn App.stack_size(app: App, stack: u64) -> u64 {
-    let count: u64 = 0
-    for photo in app.catalog.photos { if photo.stack == stack { count += 1 } }
-    count
 }

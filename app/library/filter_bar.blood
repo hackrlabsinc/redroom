@@ -35,6 +35,24 @@ pub fn label_color(label: catalog.Label) -> ui.Color {
     }
 }
 
+/// A filter under a name, with the columns that it needs.
+@derive(Eq, Show, std.Json)
+pub struct FilterPreset { pub name: str, pub filter: catalog.Filter, pub facets: Vec<catalog.Facet> }
+
+fn filter_preset_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let presets = app.library.prefs.filter_presets
+    let items: Vec<bloodyui.MenuItem<Msg>> = [
+        bloodyui.MenuItem { label: presets[i].name.clone(), msg: .Some(.Library(.ApplyFilterPreset(i))), is_checked: presets[i].filter == app.browse.filter } for i in 0..presets.len()
+    ]
+    if !items.is_empty() { items.push(menu_break()) }
+    items.push(menu_choice("Save as preset…", .Library(.Dialog(.Open(.FilterPreset))), app.browse.filter == (catalog.Filter {})))
+    if !presets.is_empty() {
+        let old: Vec<bloodyui.MenuItem<Msg>> = [menu_choice(presets[i].name, .Library(.DeleteFilterPreset(i)), false) for i in 0..presets.len()]
+        items.push(bloodyui.MenuItem { label: "Delete preset", items: move old })
+    }
+    items
+}
+
 /// `list` without `value`, or with it if it wasn't there.
 fn toggled<T: std.Eq + std.Clone>(list: [T], value: T) -> Vec<T> {
     let kept: Vec<T> = [other.clone() for other in list if other != value]
@@ -77,6 +95,7 @@ priv fn draw_text_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
                 filter_with(filter, { mut f => f.text = text.clone() })
             }
         }
+        bloodyui.menu_button(mut v, t, "presets", "Preset", bloodyui.ButtonOptions { variant: .Ghost, size: .Small }) { rect => .Library(.OpenFilterPresets(rect)) }
         let is_locked = app.library.prefs.is_filter_locked
         draw_chip(mut v, t, "lock", "Lock filter", is_locked, .Library(.ToggleFilterLock)) { mut v =>
             bloodyui.icon(mut v, "icon", if is_locked { .Lock } else { .LockOpen }, 14.0, if is_locked { t.foreground } else { t.muted_foreground })

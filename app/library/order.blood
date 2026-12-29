@@ -1,0 +1,36 @@
+/// The order that people give the photos of a collection by dragging them.
+namespace redroom
+
+/// `all` with the photos of `moving` in front of `before`, or at the end if that is 0.
+pub fn moved_before(all: [u64], moving: Set<u64>, before: u64) -> Vec<u64> {
+    let moved: Vec<u64> = [photo for photo in all if moving.contains(photo)]
+    let result: Vec<u64> = []
+    let is_placed = false
+    for photo in all {
+        if photo == before { for one in moved { result.push(one) }; is_placed = true }
+        if !moving.contains(photo) { result.push(photo) }
+    }
+    if !is_placed { for one in moved { result.push(one) } }
+    result
+}
+
+/// Whether dragging in the grid changes an order.
+fn App.can_reorder(app: App) -> bool { app.open_manual() != 0 }
+
+/// Puts the dragged photos where the line in the grid shows.
+fn App.reorder_dragged(mut app: App, place: u64) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let id = app.open_manual()
+    if id == 0 { return }
+    // The first photo from there on that stays where it is.
+    let before: u64 = 0
+    for i in place..app.browse.photos.len() {
+        if !app.browse.selected.contains(app.browse.photos[i]) { before = app.browse.photos[i]; break }
+    }
+    // Photos that a filter or a stack hides keep their places too.
+    let all = app.catalog.find(app.browse.source, catalog.Filter {}, app.browse.sort, false)
+    app.catalog.reorder_collection(id, moved_before(all, app.browse.selected, before))?
+    app.browse.sort = catalog.Sort { by: .Custom }
+    app.library.prefs.sort = app.browse.sort
+    app.save_library()?
+    app.refresh()
+}

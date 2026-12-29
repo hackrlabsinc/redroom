@@ -25,6 +25,12 @@ fn Catalog.save(mut c: Catalog, changes: [Change]) needs { std.sys.Clock, std.sy
         fail storage_error(c.path, e)
     }
     c.show(changes)
+    for change in changes {
+        match change {
+            .Marks { photo, .. } | .Tags { photo, .. } | .Metadata { photo, .. } | .Settings { photo, .. } => { let _ = c.touched.insert(photo) }
+            _ => ()
+        }
+    }
 }
 
 /// Opens the file again after a failure that leaves it unclear whether the last change was saved.

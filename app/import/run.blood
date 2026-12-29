@@ -84,7 +84,7 @@ priv fn place(mode: ImportMode, file: ImportFile, folder: str, name: str) -> str
         keep_time(path, file.modified_ns)
     } else { transfer(file.path, path, mode == .Move)? }
     if !file.pair.is_empty() { transfer(file.pair, sibling(path, suffix_of(file_name_of(file.pair))), mode == .Move)? }
-    if sidecar_of(file.path) is .Some(sidecar) { transfer(sidecar, sibling(path, ".xmp"), mode == .Move)? }
+    if sidecar_of(file.path) is .Some(sidecar) { transfer(sidecar, moved_sidecar(sidecar, file.path, path), mode == .Move)? }
     path
 }
 
@@ -132,11 +132,24 @@ priv fn back_up(backup: str, file: ImportFile) needs { std.sys.Clock, std.sys.Fs
 
 /// The XMP file of a photo: `IMG_1.xmp`, as other apps name it, or `IMG_1.CR3.xmp`.
 pub fn sidecar_of(path: str) -> Option<str> needs { std.sys.Fs } {
-    for candidate in [sibling(path, ".xmp"), sibling(path, ".XMP"), "$path.xmp"] {
-        if std.sys.Fs.exists(candidate) ?? false { return .Some(candidate.clone()) }
+    let exact = "$path.xmp"
+    if std.sys.Fs.exists(exact) ?? false { return .Some(exact) }
+    for candidate in [sibling(path, ".xmp"), sibling(path, ".XMP")] {
+        if std.sys.Fs.exists(candidate) ?? false { return if !codec.is_raw(path) && has_raw_beside(path) { .None } else { .Some(candidate.clone()) } }
     }
     .None
 }
+
+/// Whether a raw file has the same name, which the XMP file then is about.
+priv fn has_raw_beside(path: str) -> bool needs { std.sys.Fs } {
+    let stem = stem_of(file_name_of(path))
+    let entries = try { std.sys.Fs.list(folder_of(path))? } catch { std.sys.IoError { .. } => return false }
+    for entry in entries { if codec.is_raw(entry.name) && stem_of(entry.name) == stem { return true } }
+    false
+}
+
+/// The name of the XMP file `sidecar` after its photo moved from `from` to `to`.
+fn moved_sidecar(sidecar: str, from: str, to: str) -> str { if sidecar == "$from.xmp" { "$to.xmp" } else { sibling(to, ".xmp") } }
 
 /// The record of an imported photo: what its file and its XMP file say, then the choices of the import.
 priv fn describe_new(job: ImportJob, file: ImportFile, path: str) -> catalog.NewFile needs { std.sys.Fs } fails { std.sys.IoError } {

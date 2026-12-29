@@ -11,6 +11,7 @@ priv const LIBRARY_FORM_RULE: bloodyui.Class = bloodyui.css("w-full h-9 gap-1 it
 priv const LIBRARY_FORM_COLUMNS: bloodyui.Class = bloodyui.css("w-full gap-4 items-start")
 priv const LIBRARY_FORM_COLUMN: bloodyui.Class = bloodyui.css("w-full gap-1.5")
 priv const LIBRARY_FORM_LINE: bloodyui.Class = bloodyui.css("w-full h-8 gap-2 items-center")
+priv const LIBRARY_FORM_CHECK: bloodyui.Class = bloodyui.css("w-[170px]")
 priv const LIBRARY_FORM_LABEL: bloodyui.Class = bloodyui.css("w-[118px] text-xs text-muted-foreground")
 
 priv fn typed(field: FormField, move text: str) -> Msg { .Library(.Dialog(.Type { field, text })) }
@@ -32,10 +33,20 @@ pub fn library_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
             v.row("footer", footer) { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Library(.Dialog(.Close))) }
         }
+        .SidecarsFailed { count } => framed(mut v, t, "Can't use XMP files", 420.0) { mut v =>
+            bloodyui.text(mut v, t, "text", if count == 1 { "The XMP file of 1 photo couldn't be saved or read." } else { "The XMP files of $count photos couldn't be saved or read." }, LIBRARY_FORM_TEXT)
+            let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+            v.row("footer", footer) { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Library(.Dialog(.Close))) }
+        }
+        .SyncMetadata => framed(mut v, t, "Synchronize metadata", 720.0) { mut v => draw_sync_metadata(app, mut v, t) }
         .Rename => framed(mut v, t, "Rename $photos", 520.0) { mut v => draw_rename(app, mut v, t) }
         .CaptureTime => framed(mut v, t, "Change capture time", 460.0) { mut v => draw_capture_time(app, mut v, t) }
         .Smart { id } => framed(mut v, t, if id == 0 { "New smart collection" } else { "Edit smart collection" }, 640.0) { mut v => draw_smart(app, mut v, t, id) }
-        .ImportPreset => framed(mut v, t, "New import preset", 420.0) { mut v =>
+        .AutoStack => framed(mut v, t, "Stack by capture time", 420.0) { mut v =>
+            bloodyui.input(mut v, t, "seconds", bloodyui.Field { label: "Seconds between photos", value: app.library.form.seconds.clone() }, { move text => typed(.Seconds, move text) })
+            draw_footer(app, mut v, t, "Stack")
+        }
+        .ImportPreset | .FilterPreset => framed(mut v, t, if app.library.dialog == .ImportPreset { "New import preset" } else { "New filter preset" }, 420.0) { mut v =>
             bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: app.library.form.name.clone() }, { move text => typed(.Name, move text) })
             draw_footer(app, mut v, t, "Create")
         }
@@ -213,6 +224,34 @@ priv fn rule_value_title(app: App, kind: catalog.ValueKind, value: str) -> str {
         .Folder => if app.catalog.folder(id) is .Some(folder) { folder.name.clone() } else { "Choose" }
         _ => if value.is_empty() { "Choose" } else { value.clone() }
     }
+}
+
+/// What the active photo has, with a box for each field to take over.
+priv fn draw_sync_metadata(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let form = app.library.form
+    let columns = LIBRARY_FORM_COLUMNS.frame(mut v, t)
+    let column = LIBRARY_FORM_COLUMN.frame(mut v, t)
+    let line = LIBRARY_FORM_LINE.frame(mut v, t)
+    let name = LIBRARY_FORM_CHECK.frame(mut v, t)
+    let keywords: Vec<str> = if app.catalog.photo(app.browse.active) is .Some(photo) { [app.catalog.keyword_path(id) for id in photo.keywords] } else { [] }
+    let count = form.texts.len() + 1
+    let half = (count + 1) / 2
+    v.row("fields", columns) { mut v =>
+        for side in 0..2 {
+            v.col_ix(side, column) { mut v =>
+                for index in side * half..std.num.min(side * half + half, count) {
+                    let is_keywords = index == form.texts.len()
+                    let title: str = if is_keywords { "Keywords" } else { catalog.METADATA_FIELDS[index].title() }
+                    let value: str = if is_keywords { std.text.join(keywords, ", ") } else { form.texts[index].clone() }
+                    v.row_ix(index, line) { mut v =>
+                        v.col("name", name) { mut v => bloodyui.checkbox(mut v, t, "check", title, bloodyui.CheckState.of(form.checked.contains(index)), bloodyui.CheckboxOptions {}, .Library(.Dialog(.CheckField(index)))) }
+                        bloodyui.fading_text(mut v, t, "value", value, LIBRARY_FORM_NOTE, false)
+                    }
+                }
+            }
+        }
+    }
+    draw_footer(app, mut v, t, "Synchronize")
 }
 
 priv fn draw_metadata_preset(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

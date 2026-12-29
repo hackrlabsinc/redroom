@@ -32,7 +32,7 @@ pub fn Keys.text(k: Keys) -> str {
     if k.mods.shift { text.push(if on_mac { "⇧" } else { "Shift+" }) }
     let name: str = match k.key {
         .Char { ch } => if ch == 32 { "Space" } else { std.text.upper(std.text.from_scalar(ch)) }
-        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", .F { n } => "F$n", _ => ""
+        .Left => "←", .Right => "→", .Tab => "Tab", .Delete => "Delete", .Enter => "Enter", .Escape => "Esc", .Up => "↑", .Down => "↓", .F { n } => "F$n", _ => ""
     }
     "$text$name"
 }

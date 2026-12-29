@@ -40,7 +40,9 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let view = app.library.view
     bloodyui.segmented(mut v, t, "view", "View", view_segments(), place_of(LIBRARY_VIEWS, view), bloodyui.SegmentedOptions {}) { index => .Library(.SetView(LIBRARY_VIEWS[index])) }
     if view == .Grid { toolbar_toggle(mut v, t, "filter", "Filter bar", .ListFilter, app.library.prefs.shows_filter, .Library(.ToggleFilterBar)) }
+    toolbar_toggle(mut v, t, "painter", "Painter", .Paintbrush, app.library.painter.is_on, .Library(.Painter(.Toggle)))
     v.rect("line1", line)
+    if app.library.painter.is_on && view == .Grid { painter_tools(app, mut v, t); return }
     v.row("stars", group) { mut v =>
         for star in 1..=5 {
             let value = star.to_u32()

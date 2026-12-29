@@ -3,7 +3,7 @@ namespace redroom
 
 @derive(Copy, Eq, Show)
 pub enum LibraryPopup {
-    Sort, Photo, Folder, Collection, Keyword, Preset, White, MetadataPreset, NameToken, ImportPreset, AutoPreset
+    Sort, Photo, Folder, Collection, Keyword, Preset, White, MetadataPreset, NameToken, ImportPreset, AutoPreset, FilterPreset, Paint
     /// These are for a rule of a smart collection.
     RuleField { row: u64 }
     RuleOp { row: u64 }
@@ -29,6 +29,8 @@ pub fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         .Preset => preset_menu_items(app)
         .White => white_menu_items(app)
         .MetadataPreset => metadata_preset_items(app)
+        .FilterPreset => filter_preset_items(app)
+        .Paint => paint_items(app)
         .ImportPreset => import_preset_items(app)
         .AutoPreset => auto_preset_items(app)
         .NameToken => name_token_items()
@@ -71,6 +73,7 @@ priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     let labels: Vec<bloodyui.MenuItem<Msg>> = [
         bloodyui.MenuItem { label: one.title(), msg: .Some(.SetLabel(one)), is_checked: one == label } for one in catalog.LABELS
     ]
+    let target: str = if app.catalog.collection(app.target_collection()) is .Some(one) && one.id != catalog.QUICK_COLLECTION { "Add to ${one.name}" } else { "Add to quick collection" }
     let targets: Vec<bloodyui.MenuItem<Msg>> = [
         menu_choice(one.name, .Library(.Sources(.AddTo(one.id))), false)
         for one in app.catalog.collections if one.kind == .Manual && !is_fixed_collection(one.id)
@@ -88,7 +91,7 @@ priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         bloodyui.MenuItem { label: "Rating", items: move ratings }
         bloodyui.MenuItem { label: "Color label", items: move labels }
         menu_break()
-        menu_choice("Add to quick collection", .ToggleQuickCollection, false)
+        menu_choice(target, .ToggleQuickCollection, false)
         bloodyui.MenuItem { label: "Add to collection", is_disabled: !has_targets, items: move targets }
     ]
     if app.open_manual() != 0 { items.push(menu_choice("Remove from collection", .Library(.Sources(.RemoveFromOpen)), false)) }

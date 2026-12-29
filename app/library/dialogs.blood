@@ -8,6 +8,10 @@ pub enum LibraryDialog {
     Delete
     /// Some files are still there after a try to put them in the trash.
     TrashFailed { count: u64 }
+    /// Some XMP files couldn't be written or read.
+    SidecarsFailed { count: u64 }
+    /// Takes metadata of the active photo over to the other selected ones.
+    SyncMetadata
     Rename
     CaptureTime
     /// The rules of a smart collection, or of a new one if `id` is 0.
@@ -15,7 +19,11 @@ pub enum LibraryDialog {
     MetadataPreset
     /// Names the choices of the import dialog.
     ImportPreset
+    /// Names the filter and its columns.
+    FilterPreset
     AutoImport
+    /// Stacks the photos that were taken close together.
+    AutoStack
 }
 
 /// What the open dialog holds so far.
@@ -34,6 +42,8 @@ pub struct LibraryForm {
     pub rules: catalog.RuleSet = catalog.RuleSet {}
     /// One text for each of `METADATA_FIELDS`.
     pub texts: Vec<str> = []
+    /// The fields to take over, as places in `METADATA_FIELDS`. The one after them is for keywords.
+    pub checked: Set<u64> = Set.new()
 }
 
 /// A preset sets the fields that it has, and leaves the others alone.
@@ -67,6 +77,7 @@ pub enum DialogMsg {
     OpenImportPresets(ui.Rect)
     OpenAutoPresets(ui.Rect)
     FindDuplicates
+    CheckField(u64)
 }
 
 /// How much a form moves capture times by, in seconds.
@@ -176,6 +187,7 @@ pub fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Ms
         .OpenPresets(button) => { app.library.popup_kind = .MetadataPreset; app.library.popup.open_under(button) }
         .OpenImportPresets(button) => { app.library.popup_kind = .ImportPreset; app.library.popup.open_under(button) }
         .OpenAutoPresets(button) => { app.library.popup_kind = .AutoPreset; app.library.popup.open_under(button) }
+        .CheckField(index) => if !app.library.form.checked.remove(index) { let _ = app.library.form.checked.insert(index) }
         .FindDuplicates => app.find_duplicates(mut cmds)?
     }
 }
@@ -210,6 +222,8 @@ fn App.open_library_dialog(mut app: App, dialog: LibraryDialog) {
             app.library.form.name = free_collection_name(app.catalog.collections, 0, "Smart collection")
             app.library.form.rules.rules.push(catalog.RuleField.Rating.default_rule())
         }
+        .SyncMetadata => if app.catalog.photo(app.browse.active) is .Some(photo) { app.library.form.texts = [field.read(photo.metadata).to_owned() for field in catalog.METADATA_FIELDS] }
+        .AutoStack => app.library.form.seconds = "60"
         .MetadataPreset => {
             let texts: Vec<str> = []
             for field in catalog.METADATA_FIELDS {
@@ -235,7 +249,9 @@ fn App.library_dialog_obstacle(app: App) -> str {
             .None => if form.is_exact && app.active_time() == 0 { "This photo has no capture time" } else if form.is_exact { "Enter a time such as 2026-12-31 18:30:00" } else { "Enter whole numbers" }
         }
         .Smart { .. } => if form.name.trim().is_empty() { "Enter a name" } else { "" }
-        .ImportPreset => if form.name.trim().is_empty() { "Enter a name" } else { "" }
+        .SyncMetadata => if form.checked.is_empty() { "Choose what to take over" } else { "" }
+        .AutoStack => if (whole_number(form.seconds) ?? 0) == 0 { "Enter a number of seconds" } else { "" }
+        .ImportPreset | .FilterPreset => if form.name.trim().is_empty() { "Enter a name" } else { "" }
         .MetadataPreset => if form.name.trim().is_empty() { "Enter a name" } else if form.texts.find_index({ text => !text.is_empty() }) is .None { "Fill in a field" } else { "" }
         _ => ""
     }
@@ -263,6 +279,26 @@ priv fn App.confirm_library_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs {
                 if app.catalog.collection(id) is .Some(one) && one.name != name { app.catalog.rename_collection(id, name)? }
                 app.refresh()
             }
+        }
+        .SyncMetadata => {
+            let changes: Vec<catalog.MetadataChange> = []
+            for i in 0..app.library.form.texts.len() {
+                if app.library.form.checked.contains(i) { changes.push(catalog.MetadataChange { field: catalog.METADATA_FIELDS[i], value: app.library.form.texts[i].clone() }) }
+            }
+            let others = [photo for photo in app.browse.selection() if photo != app.browse.active]
+            if !changes.is_empty() { app.catalog.set_metadata_fields(others, changes)? }
+            if app.library.form.checked.contains(app.library.form.texts.len()) {
+                let words: Vec<u64> = if app.catalog.photo(app.browse.active) is .Some(photo) { photo.keywords.clone() } else { [] }
+                for word in words { app.catalog.tag(others, word)? }
+            }
+            app.refresh()
+        }
+        .AutoStack => { app.catalog.auto_stack(app.browse.photos, (whole_number(app.library.form.seconds) ?? 0).to_i64())?; app.refresh() }
+        .FilterPreset => {
+            let name = app.library.form.name.trim()
+            app.library.prefs.filter_presets.retain { preset => preset.name != name }
+            app.library.prefs.filter_presets.push(FilterPreset { name, filter: app.browse.filter.clone(), facets: app.library.prefs.facets.clone() })
+            app.save_library()?
         }
         .ImportPreset => {
             let name = app.library.form.name.trim()

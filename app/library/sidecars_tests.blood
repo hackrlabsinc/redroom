@@ -1,0 +1,59 @@
+namespace redroom
+
+test "XMP files of a raw file and the JPEG next to it stay apart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (raw, jpeg) = (dir.join("a.cr3")?, dir.join("a.jpg")?)
+        put(raw, "raw")?
+        put(jpeg, "jpeg")?
+        let files: Vec<SidecarFile> = [
+            SidecarFile { photo: 1, path: raw.clone(), xmp: codec.Xmp { metadata: codec.Metadata { title: "Raw" } }, is_raw: true }
+            SidecarFile { photo: 2, path: jpeg.clone(), xmp: codec.Xmp { metadata: codec.Metadata { title: "Small" } }, is_raw: false }
+        ]
+        assert save_sidecars(files) == 0
+        assert sidecar_of(raw) == .Some(dir.join("a.xmp")?)
+        assert sidecar_of(jpeg) == .Some(dir.join("a.jpg.xmp")?)
+        std.sys.Fs.remove(dir.join("a.jpg.xmp")?)?
+        // The one that is left is about the raw file.
+        assert sidecar_of(jpeg) is .None
+        let _ = save_sidecars(files)
+        move_files([FileMove { photo: 1, from: raw, to: dir.join("b.cr3")? }, FileMove { photo: 2, from: jpeg, to: dir.join("b.jpg")? }])?
+        assert std.sys.Fs.exists(dir.join("b.xmp")?)? && std.sys.Fs.exists(dir.join("b.jpg.xmp")?)?
+    }
+}
+
+test "settings and metadata come back from the XMP file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("x.catalog")?)?
+        let raw = dir.join("a.cr3")?
+        put(raw, "raw")?
+        let id = c.add_photos([catalog.NewFile { path: raw.clone(), size_bytes: 3 }])?[0]
+        let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+        app.refresh()
+        app.library.prefs.writes_xmp = true
+        app.catalog.touched = Set.new()
+        let settings = engine.Settings.initial(true)
+        settings.tone.exposure = 1.5
+        app.catalog.set_settings(id, settings, "Exposure")?
+        app.catalog.set_rating([id], 4)?
+        app.catalog.tag([id], app.catalog.add_keyword("Birds|Heron")?)?
+        assert save_sidecars(app.take_changed_sidecars()) == 0
+        assert app.catalog.touched.is_empty()
+
+        let read = read_sidecar(dir.join("a.xmp")?, engine.Settings.initial(true), codec.Metadata {})
+        let _ = app.catalog.undo()?
+        let _ = app.catalog.undo()?
+        let _ = app.catalog.undo()?
+        // Undoing is a change to write as well.
+        assert app.catalog.touched.contains(id)
+        assert read is .Some(_)
+        if read is .Some(xmp) { app.receive_sidecars([SidecarFound { photo: id, xmp: codec.Xmp { metadata: xmp.metadata.clone(), settings: xmp.settings.clone() } }])? }
+        assert app.catalog.settings(id)?.tone.exposure == 1.5
+        assert rating_of(app, id) == 4
+        assert keyword_counts(app.catalog, [id]).len() == 1
+        app.catalog.close()
+    }
+}

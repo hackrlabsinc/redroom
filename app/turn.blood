@@ -10,6 +10,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
         has_changed = true
     }
     app.prepare_watch(jobs)
+    app.prepare_sidecars(jobs)
     app.prepare_strip()
     app.share_images(mut window)
     match app.module {

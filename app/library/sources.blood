@@ -31,6 +31,10 @@ pub struct SourceCounts {
     pub collections: Map<u64, u64> = Map.new()
     pub missing: u64 = 0
     pub rejected: u64 = 0
+    /// Photos in a collection that a person made.
+    pub collected: Set<u64> = Set.new()
+    /// How many photos each stack has.
+    pub stacks: Map<u64, u64> = Map.new()
 }
 
 pub fn App.update_sources(mut app: App, move msg: SourceMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
@@ -217,6 +221,10 @@ pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
     for photo in app.catalog.photos {
         if photo.is_missing { counts.missing += 1 }
         if photo.flag == .Reject { counts.rejected += 1 }
+        if photo.stack != 0 { counts.stacks.insert(photo.stack, (counts.stacks.get(photo.stack) ?? 0) + 1) }
+    }
+    for one in app.catalog.collections {
+        if one.kind == .Manual && one.id != catalog.PREVIOUS_IMPORT { for photo in one.photos { let _ = counts.collected.insert(photo) } }
     }
     let ids = [one.id for one in app.catalog.collections if one.kind != .Set]
     for id in ids { counts.collections.insert(id, app.catalog.collection_count(id)) }
@@ -225,6 +233,9 @@ pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
 
 /// What the selected photos that someone drags would go into.
 pub fn App.drag_photos(mut app: App, x: f32, y: f32) {
+    app.library.drag_x = x
+    app.library.drag_y = y
+    app.library.keyword_tree.drop_target = app.library.keyword_tree.item_at(app.keyword_tree_items(), x, y)
     let folders = folder_items(app.catalog.folders)
     let collections = collection_items(app.catalog.collections, app.library.counts.collections)
     app.library.folder_tree.drop_target = app.library.folder_tree.item_at(folders, x, y)
@@ -233,14 +244,24 @@ pub fn App.drag_photos(mut app: App, x: f32, y: f32) {
     app.library.collection_tree.drop_target = if takes { over } else { .None }
 }
 
-/// Lets go of dragged photos: a collection gets them, and a folder gets their files.
+/// Lets go of dragged photos: a collection or a keyword gets them, a folder gets their files, and
+/// in the grid they change their order.
 pub fn App.drop_photos(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
-    let (folder, collection) = (app.library.folder_tree.drop_target, app.library.collection_tree.drop_target)
-    app.library.folder_tree.drop_target = .None
-    app.library.collection_tree.drop_target = .None
+    let (folder, collection, keyword) = (app.library.folder_tree.drop_target, app.library.collection_tree.drop_target, app.library.keyword_tree.drop_target)
+    let place = app.library.drop_place.get()
+    app.end_photo_drag()
     let photos = app.browse.selection()
     if collection is .Some(id) { app.catalog.add_to_collection(id, photos)?; app.refresh() }
     if folder is .Some(id) { app.move_photos(photos, id, mut cmds)? }
+    if keyword is .Some(id) { app.catalog.tag(photos, id)?; app.refresh() }
+    if folder is .None && collection is .None && keyword is .None && place is .Some(at) { app.reorder_dragged(at)? }
+}
+
+pub fn App.end_photo_drag(mut app: App) {
+    app.library.folder_tree.drop_target = .None
+    app.library.collection_tree.drop_target = .None
+    app.library.keyword_tree.drop_target = .None
+    app.library.drop_place.set(.None)
 }
 
 priv fn App.move_photos(mut app: App, photos: [u64], folder: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
