@@ -1,0 +1,122 @@
+/// The settings on the screen, between the first move of a drag and the step in the history.
+namespace redroom
+
+/// A copy of one photo's settings that controls change right away. The catalog gets it once a
+/// change is done.
+pub struct Working {
+    /// The photo that this is of, or 0.
+    pub photo: u64 = 0
+    pub now: engine.Settings = engine.Settings {}
+    pub facts: PhotoFacts = PhotoFacts {}
+    /// Whether a drag is going on, so that speed matters more than detail.
+    pub is_live: bool = false
+    /// What the catalog has, and since which revision.
+    saved: engine.Settings = engine.Settings {}
+    revision: u64 = 0
+    /// The name of the step that isn't in the catalog yet, or empty.
+    step: str = ""
+}
+
+/// When a change goes to the catalog.
+@derive(Copy, Eq, Show)
+pub enum Timing {
+    /// Not yet: more of the same drag follows.
+    Live
+    /// After a pause, so that a held key makes one step.
+    Soon
+    Now
+}
+
+/// A finished change.
+pub struct Step {
+    pub name: str
+    /// The groups of settings that differ from before.
+    pub parts: catalog.SettingsParts
+}
+
+/// Starts over with the settings of a photo in the catalog.
+pub fn Working.load(mut w: Working, photo: u64, revision: u64, move settings: engine.Settings, is_raw: bool) {
+    // The white of the file is known once a background task opened it.
+    let as_shot = if photo == w.photo { w.facts.as_shot } else { engine.White {} }
+    w = Working { photo, now: settings.clone(), saved: move settings, facts: PhotoFacts { is_raw, as_shot }, revision }
+}
+
+pub fn Working.is_changed(w: Working) -> bool { !w.step.is_empty() }
+
+/// Changes the settings as `change` says, for a step called `name`.
+pub fn Working.edit(mut w: Working, name: str, timing: Timing, change: (mut engine.Settings) -> ()) {
+    if w.photo == 0 { return }
+    change(mut w.now)
+    w.step = name.clone()
+    w.is_live = timing == .Live
+}
+
+/// Ends the change. Returns its step, unless everything is as before.
+pub fn Working.finish(mut w: Working) -> Option<Step> {
+    let name = std.mem.replace(mut w.step, "")
+    w.is_live = false
+    if name.is_empty() || w.now == w.saved { return .None }
+    let parts = changed_parts(w.saved, w.now)
+    w.saved = w.now.clone()
+    .Some(Step { name: move name, parts })
+}
+
+/// The groups of settings that differ between `a` and `b`.
+pub fn changed_parts(a: engine.Settings, b: engine.Settings) -> catalog.SettingsParts {
+    let (p, q) = (a.panels, b.panels)
+    let is_basic_switched = p.basic != q.basic
+    catalog.SettingsParts {
+        white: a.white != b.white || is_basic_switched
+        exposure: a.tone.exposure != b.tone.exposure
+        contrast: a.tone.contrast != b.tone.contrast
+        highlights: a.tone.highlights != b.tone.highlights
+        shadows: a.tone.shadows != b.tone.shadows
+        whites: a.tone.whites != b.tone.whites
+        blacks: a.tone.blacks != b.tone.blacks
+        texture: a.presence.texture != b.presence.texture
+        clarity: a.presence.clarity != b.presence.clarity
+        dehaze: a.presence.dehaze != b.presence.dehaze
+        vibrance: a.presence.vibrance != b.presence.vibrance
+        saturation: a.presence.saturation != b.presence.saturation
+        profile: a.profile != b.profile || a.profile_amount != b.profile_amount || a.is_monochrome != b.is_monochrome
+        curve: a.curve != b.curve || p.curve != q.curve
+        mixer: a.mixer != b.mixer || p.mixer != q.mixer
+        point_color: a.point_colors != b.point_colors
+        grading: a.grading != b.grading || p.grading != q.grading
+        sharpening: a.sharpening != b.sharpening || p.detail != q.detail
+        noise: a.noise != b.noise
+        lens_profile: has_other_profile(a.lens, b.lens) || p.lens != q.lens
+        chromatic_aberration: a.lens.removes_chromatic_aberration != b.lens.removes_chromatic_aberration
+        lens_manual: has_other_manual(a.lens, b.lens)
+        transform: a.transform != b.transform || p.transform != q.transform
+        crop: a.crop != b.crop
+        vignette: has_other_vignette(a.effects, b.effects) || p.effects != q.effects
+        grain: has_other_grain(a.effects, b.effects)
+        calibration: a.calibration != b.calibration || p.calibration != q.calibration
+        lens_blur: a.lens_blur != b.lens_blur || p.lens_blur != q.lens_blur
+        spots: a.spots != b.spots || a.red_eyes != b.red_eyes || p.spots != q.spots
+        masks: a.masks != b.masks || p.masks != q.masks
+    }
+}
+
+priv fn has_other_profile(a: engine.LensCorrections, b: engine.LensCorrections) -> bool {
+    a.uses_profile != b.uses_profile || a.profile_distortion != b.profile_distortion || a.profile_vignetting != b.profile_vignetting
+}
+
+priv fn has_other_manual(a: engine.LensCorrections, b: engine.LensCorrections) -> bool {
+    a != engine.LensCorrections {
+        uses_profile: a.uses_profile
+        profile_distortion: a.profile_distortion
+        profile_vignetting: a.profile_vignetting
+        removes_chromatic_aberration: a.removes_chromatic_aberration
+        ..b
+    }
+}
+
+priv fn has_other_grain(a: engine.Effects, b: engine.Effects) -> bool {
+    a.grain != b.grain || a.grain_size != b.grain_size || a.grain_roughness != b.grain_roughness
+}
+
+priv fn has_other_vignette(a: engine.Effects, b: engine.Effects) -> bool {
+    a != engine.Effects { grain: a.grain, grain_size: a.grain_size, grain_roughness: a.grain_roughness, ..b }
+}

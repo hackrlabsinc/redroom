@@ -1,0 +1,107 @@
+namespace redroom
+
+const RAW: PhotoFacts = PhotoFacts { is_raw: true, as_shot: engine.White { temperature: 4800.0, tint: 7.0 } }
+
+/// Settings with one of everything that sliders can change.
+fn full_settings() -> engine.Settings {
+    let s = engine.Settings.initial(true)
+    s.point_colors.push(engine.PointColor { hue: 30.0, saturation: 0.5, luminance: 0.5 })
+    s.masks.push(engine.Mask { name: "Mask 1", parts: [] })
+    s.spots.push(engine.Spot { points: [engine.Dab { x: 0.5, y: 0.5 }], size: 0.02 })
+    s.red_eyes.push(engine.RedEye { x: 0.5, y: 0.5, radius: 0.01 })
+    s
+}
+
+fn all_sliders() -> Vec<Slider> {
+    let all: Vec<Slider> = [
+        .ProfileAmount, .Temperature, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Texture, .Clarity, .Dehaze
+        .Vibrance, .Saturation, .CurveHighlights, .CurveLights, .CurveDarks, .CurveShadows, .RefineSaturation, .Blending, .Balance
+        .SharpenAmount, .SharpenRadius, .SharpenDetail, .SharpenMasking, .Noise, .NoiseDetail, .NoiseContrast, .ColorNoise, .ColorNoiseDetail
+        .ColorNoiseSmoothness, .ProfileDistortion, .ProfileVignetting, .Distortion, .LensVignetting, .LensMidpoint, .PurpleAmount, .PurpleFrom
+        .PurpleTo, .GreenAmount, .GreenFrom, .GreenTo, .Vertical, .Horizontal, .Rotate, .Aspect, .Scale, .OffsetX, .OffsetY, .BlurAmount
+        .BlurNear, .BlurFar, .BlurHighlights, .Vignette, .VignetteMidpoint, .VignetteRoundness, .VignetteFeather, .VignetteHighlights
+        .Grain, .GrainSize, .GrainRoughness, .ShadowTint, .RedHue, .RedSaturation, .GreenHue, .GreenSaturation, .BlueHue, .BlueSaturation
+        .CropAngle, .MaskAmount(0), .PupilSize(0), .PupilDarken(0)
+        .Spot { index: 0, part: .Size }, .Spot { index: 0, part: .Feather }, .Spot { index: 0, part: .Opacity }
+        .Point { index: 0, part: .Hue }, .Point { index: 0, part: .Saturation }, .Point { index: 0, part: .Luminance }
+        .Point { index: 0, part: .Variance }, .Point { index: 0, part: .Range }
+    ]
+    let mixer: [MixerPart; 4] = [.Hue, .Saturation, .Luminance, .Gray]
+    for part in mixer { for hue in 0..8 { all.push(.Mixer { part, hue }) } }
+    let tones: [GradePart; 4] = [.Shadows, .Midtones, .Highlights, .Global]
+    for wheel in tones {
+        all.push(.Grade { tones: wheel, part: .Hue })
+        all.push(.Grade { tones: wheel, part: .Saturation })
+        all.push(.Grade { tones: wheel, part: .Luminance })
+    }
+    for part in LOCAL_PARTS { all.push(.Local { mask: 0, part }) }
+    all
+}
+
+test "each slider reads what it wrote, and changes nothing else" {
+    for slider in all_sliders() {
+        let spec = slider.spec(RAW)
+        assert spec.default_value >= spec.min && spec.default_value <= spec.max
+        for other in all_sliders() {
+            let s = full_settings()
+            let before = other.read(s, RAW)
+            let value = spec.min + (spec.max - spec.min) * 0.75
+            slider.write(mut s, value, RAW)
+            if other == slider { assert std.f32.abs(other.read(s, RAW) - value) < 0.001 } else if !is_range_end(slider) { assert other.read(s, RAW) == before }
+        }
+    }
+}
+
+/// The ends of a range may push each other.
+fn is_range_end(slider: Slider) -> bool {
+    slider is .PurpleFrom | .PurpleTo | .GreenFrom | .GreenTo | .BlurNear | .BlurFar
+}
+
+test "defaults are what a photo starts with" {
+    for is_raw in [true, false] {
+        let facts = PhotoFacts { is_raw }
+        let s = engine.Settings.initial(is_raw)
+        for slider in all_sliders() {
+            if slider is .MaskAmount(_) | .Spot { .. } | .Point { .. } | .PupilSize(_) | .PupilDarken(_) { continue }
+            assert slider.read(s, facts) == slider.spec(facts).default_value
+        }
+    }
+}
+
+test "the first change of the temperature keeps the tint of the camera" {
+    let s = engine.Settings {}
+    Slider.Temperature.write(mut s, 6000.0, RAW)
+    assert s.white == engine.White { mode: .Custom, temperature: 6000.0, tint: 7.0 }
+}
+
+test "numbers have a plus only on sliders that go both ways" {
+    assert Slider.Exposure.spec(RAW).format(0.35) == "+0.35"
+    assert Slider.Exposure.spec(RAW).format(-0.001) == "0.00"
+    assert Slider.SharpenAmount.spec(RAW).format(40.0) == "40"
+}
+
+test "a drag makes one step, and one that ends where it began makes none" {
+    let w = Working {}
+    w.load(1, 5, engine.Settings {}, true)
+    for i in 1..4 { w.edit("Exposure", .Live) { mut s => s.tone.exposure = i.to_f32() } }
+    assert w.is_live && w.now.tone.exposure == 3.0
+    let .Some(step) = w.finish() else { assert false; return }
+    assert step.name == "Exposure" && !w.is_live
+    assert step.parts == catalog.SettingsParts { exposure: true, ..catalog.SettingsParts.none() }
+    assert w.finish() is .None
+    w.edit("Exposure", .Now) { mut s => s.tone.exposure = 3.0 }
+    assert w.finish() is .None
+}
+
+test "each group of settings is told apart" {
+    let a = full_settings()
+    let b = full_settings()
+    b.effects.grain = 20.0
+    b.lens.distortion = 5.0
+    b.panels.curve = false
+    b.red_eyes.clear()
+    let expected = catalog.SettingsParts { grain: true, lens_manual: true, curve: true, spots: true, ..catalog.SettingsParts.none() }
+    assert changed_parts(a, b) == expected
+    assert expected.apply(b, a) == b
+    assert changed_parts(a, a) == catalog.SettingsParts.none()
+}

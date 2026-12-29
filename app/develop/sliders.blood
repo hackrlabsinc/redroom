@@ -1,0 +1,478 @@
+/// Every slider of the module in one table: its name, limits, and the setting that it changes.
+namespace redroom
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MixerPart { Hue, Saturation, Luminance, Gray }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradePart { Shadows, Midtones, Highlights, Global }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WheelPart { Hue, Saturation, Luminance }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PointPart { Hue, Saturation, Luminance, Variance, Range }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SpotPart { Size, Feather, Opacity }
+
+/// The sliders of a mask.
+@derive(Copy, Eq, Hash, Show)
+pub enum LocalPart {
+    Temperature, Tint, Exposure, Contrast, Highlights, Shadows, Whites, Blacks
+    Texture, Clarity, Dehaze, Hue, Saturation, Sharpness, Noise, Moire, Defringe, Grain
+    ColorHue, ColorStrength
+}
+
+pub const LOCAL_PARTS: [LocalPart; 20] = [
+    .Temperature, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks,
+    .Texture, .Clarity, .Dehaze, .Hue, .Saturation, .Sharpness, .Noise, .Moire, .Defringe, .Grain,
+    .ColorHue, .ColorStrength,
+]
+
+/// Numbers in payloads are indices into the lists of `engine.Settings`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Slider {
+    ProfileAmount
+    Temperature, Tint
+    Exposure, Contrast, Highlights, Shadows, Whites, Blacks
+    Texture, Clarity, Dehaze, Vibrance, Saturation
+    CurveHighlights, CurveLights, CurveDarks, CurveShadows, RefineSaturation
+    Mixer { part: MixerPart, hue: u64 }
+    Point { index: u64, part: PointPart }
+    Grade { tones: GradePart, part: WheelPart }
+    Blending, Balance
+    SharpenAmount, SharpenRadius, SharpenDetail, SharpenMasking
+    Noise, NoiseDetail, NoiseContrast, ColorNoise, ColorNoiseDetail, ColorNoiseSmoothness
+    ProfileDistortion, ProfileVignetting, Distortion, LensVignetting, LensMidpoint
+    PurpleAmount, PurpleFrom, PurpleTo, GreenAmount, GreenFrom, GreenTo
+    Vertical, Horizontal, Rotate, Aspect, Scale, OffsetX, OffsetY
+    BlurAmount, BlurNear, BlurFar, BlurHighlights
+    Vignette, VignetteMidpoint, VignetteRoundness, VignetteFeather, VignetteHighlights
+    Grain, GrainSize, GrainRoughness
+    ShadowTint, RedHue, RedSaturation, GreenHue, GreenSaturation, BlueHue, BlueSaturation
+    CropAngle
+    MaskAmount(u64)
+    Local { mask: u64, part: LocalPart }
+    Spot { index: u64, part: SpotPart }
+    PupilSize(u64), PupilDarken(u64)
+}
+
+/// What the sliders need to know about the open photo.
+@derive(Copy, Eq, Show)
+pub struct PhotoFacts {
+    pub is_raw: bool = false
+    pub as_shot: engine.White = engine.White {}
+}
+
+/// The numbers of the white in use. `AsShot` has them in the file and not in the settings.
+pub fn PhotoFacts.white(f: PhotoFacts, s: engine.Settings) -> engine.White {
+    if s.white.mode != .AsShot { return s.white }
+    if f.is_raw { engine.White { mode: .AsShot, ..f.as_shot } } else { engine.White { mode: .AsShot, temperature: 0.0, tint: 0.0 } }
+}
+
+/// The limits of a slider and how it shows its number.
+@derive(Copy)
+pub struct SliderSpec {
+    pub min: f32 = -100.0
+    pub max: f32 = 100.0
+    pub step: f32 = 1.0
+    pub decimals: u64 = 0
+    pub default_value: f32 = 0.0
+}
+
+priv fn from_zero(default_value: f32) -> SliderSpec { SliderSpec { min: 0.0, default_value } }
+
+pub fn Slider.spec(slider: Slider, facts: PhotoFacts) -> SliderSpec {
+    match slider {
+        .Temperature => if facts.is_raw { SliderSpec { min: 2000.0, max: 50000.0, step: 10.0, default_value: facts.as_shot.temperature } } else { SliderSpec {} }
+        .Tint => if facts.is_raw { SliderSpec { min: -150.0, max: 150.0, default_value: facts.as_shot.tint } } else { SliderSpec {} }
+        .Exposure | .Local { part: .Exposure, .. } => SliderSpec { min: -5.0, max: 5.0, step: 0.01, decimals: 2 }
+        .ProfileAmount | .ProfileDistortion | .ProfileVignetting | .MaskAmount(_) => SliderSpec { min: 0.0, max: 200.0, default_value: 100.0 }
+        .RefineSaturation => from_zero(100.0)
+        .Point { part: .Range, .. } | .Blending => from_zero(50.0)
+        .Grade { part: .Hue, .. } | .Local { part: .ColorHue, .. } => SliderSpec { min: 0.0, max: 360.0 }
+        .Grade { part: .Saturation, .. } | .Local { part: .ColorStrength, .. } => from_zero(0.0)
+        .SharpenAmount => SliderSpec { min: 0.0, max: 150.0, default_value: if facts.is_raw { 40.0 } else { 0.0 } }
+        .SharpenRadius => SliderSpec { min: 0.5, max: 3.0, step: 0.1, decimals: 1, default_value: 1.0 }
+        .SharpenDetail => from_zero(25.0)
+        .ColorNoise => from_zero(if facts.is_raw { 25.0 } else { 0.0 })
+        .SharpenMasking | .Noise | .NoiseContrast | .VignetteHighlights | .Grain => from_zero(0.0)
+        .NoiseDetail | .ColorNoiseDetail | .ColorNoiseSmoothness | .LensMidpoint => from_zero(50.0)
+        .PurpleAmount | .GreenAmount => SliderSpec { min: 0.0, max: 20.0 }
+        .PurpleFrom => SliderSpec { min: 200.0, max: 350.0, default_value: 270.0 }
+        .PurpleTo => SliderSpec { min: 200.0, max: 350.0, default_value: 310.0 }
+        .GreenFrom => SliderSpec { min: 40.0, max: 200.0, default_value: 80.0 }
+        .GreenTo => SliderSpec { min: 40.0, max: 200.0, default_value: 150.0 }
+        .Rotate => SliderSpec { min: -10.0, max: 10.0, step: 0.1, decimals: 1 }
+        .Scale => SliderSpec { min: 50.0, max: 150.0, default_value: 100.0 }
+        .OffsetX | .OffsetY => SliderSpec { step: 0.1, decimals: 1 }
+        .BlurAmount | .BlurHighlights => from_zero(50.0)
+        .BlurNear => from_zero(0.0)
+        .BlurFar => from_zero(30.0)
+        .VignetteMidpoint | .VignetteFeather | .GrainRoughness => from_zero(50.0)
+        .GrainSize => from_zero(25.0)
+        .CropAngle => SliderSpec { min: -45.0, max: 45.0, step: 0.01, decimals: 2 }
+        // Sizes are fractions of the longer side in the settings, and percents here.
+        .Spot { part: .Size, .. } => SliderSpec { min: 0.1, max: 25.0, step: 0.1, decimals: 1, default_value: 2.0 }
+        .Spot { part: .Feather, .. } => from_zero(0.0)
+        .Spot { part: .Opacity, .. } => from_zero(100.0)
+        .PupilSize(_) => SliderSpec { min: 0.1, max: 15.0, step: 0.1, decimals: 1, default_value: 1.0 }
+        .PupilDarken(_) => from_zero(50.0)
+        _ => SliderSpec {}
+    }
+}
+
+priv fn MixerPart.title(part: MixerPart) -> str {
+    match part { .Hue => "hue", .Saturation => "saturation", .Luminance => "luminance", .Gray => "in black and white" }
+}
+
+pub fn GradePart.title(tones: GradePart) -> str {
+    match tones { .Shadows => "Shadows", .Midtones => "Midtones", .Highlights => "Highlights", .Global => "Global" }
+}
+
+priv fn LocalPart.title(part: LocalPart) -> str {
+    match part {
+        .Temperature => "Temp", .Tint => "Tint", .Exposure => "Exposure", .Contrast => "Contrast"
+        .Highlights => "Highlights", .Shadows => "Shadows", .Whites => "Whites", .Blacks => "Blacks"
+        .Texture => "Texture", .Clarity => "Clarity", .Dehaze => "Dehaze", .Hue => "Hue", .Saturation => "Saturation"
+        .Sharpness => "Sharpness", .Noise => "Noise", .Moire => "Moiré", .Defringe => "Defringe", .Grain => "Grain"
+        .ColorHue => "Color", .ColorStrength => "Strength"
+    }
+}
+
+/// The label of the slider's row.
+pub fn Slider.title(slider: Slider) -> str {
+    match slider {
+        .ProfileAmount | .SharpenAmount | .PurpleAmount | .GreenAmount | .BlurAmount | .Vignette | .Grain | .MaskAmount(_) => "Amount"
+        .Temperature => "Temp"
+        .Tint => "Tint"
+        .Exposure => "Exposure"
+        .Contrast | .NoiseContrast => "Contrast"
+        .Highlights | .CurveHighlights | .VignetteHighlights | .BlurHighlights => "Highlights"
+        .Shadows | .CurveShadows => "Shadows"
+        .Whites => "Whites"
+        .Blacks => "Blacks"
+        .Texture => "Texture"
+        .Clarity => "Clarity"
+        .Dehaze => "Dehaze"
+        .Vibrance => "Vibrance"
+        .Saturation => "Saturation"
+        .CurveLights => "Lights"
+        .CurveDarks => "Darks"
+        .RefineSaturation => "Refine saturation"
+        .Mixer { hue, .. } => engine.MIXER_HUES[hue]
+        .Point { part, .. } => match part { .Hue => "Hue", .Saturation => "Saturation", .Luminance => "Luminance", .Variance => "Variance", .Range => "Range" }
+        .Grade { part, .. } => match part { .Hue => "Hue", .Saturation => "Saturation", .Luminance => "Luminance" }
+        .Blending => "Blending"
+        .Balance => "Balance"
+        .SharpenRadius => "Radius"
+        .SharpenDetail | .NoiseDetail | .ColorNoiseDetail => "Detail"
+        .SharpenMasking => "Masking"
+        .Noise => "Luminance"
+        .ColorNoise => "Color"
+        .ColorNoiseSmoothness => "Smoothness"
+        .ProfileDistortion | .Distortion => "Distortion"
+        .ProfileVignetting | .LensVignetting => "Vignetting"
+        .LensMidpoint | .VignetteMidpoint => "Midpoint"
+        .PurpleFrom | .GreenFrom => "Hue from"
+        .PurpleTo | .GreenTo => "Hue to"
+        .Vertical => "Vertical"
+        .Horizontal => "Horizontal"
+        .Rotate => "Rotate"
+        .Aspect => "Aspect"
+        .Scale => "Scale"
+        .OffsetX => "X offset"
+        .OffsetY => "Y offset"
+        .BlurNear => "Focus from"
+        .BlurFar => "Focus to"
+        .VignetteRoundness => "Roundness"
+        .VignetteFeather => "Feather"
+        .GrainSize => "Size"
+        .GrainRoughness => "Roughness"
+        .ShadowTint => "Tint"
+        .RedHue | .GreenHue | .BlueHue => "Hue"
+        .RedSaturation | .GreenSaturation | .BlueSaturation => "Saturation"
+        .CropAngle => "Angle"
+        .Local { part, .. } => part.title()
+        .Spot { part, .. } => match part { .Size => "Size", .Feather => "Feather", .Opacity => "Opacity" }
+        .PupilSize(_) => "Pupil size"
+        .PupilDarken(_) => "Darken"
+    }
+}
+
+/// The name in the history, where no panel around it says what the slider belongs to.
+pub fn Slider.step_title(slider: Slider) -> str {
+    let title = slider.title()
+    let lower = std.text.lower(title)
+    match slider {
+        .ProfileAmount => "Profile amount"
+        .CurveHighlights | .CurveLights | .CurveDarks | .CurveShadows => "Curve $lower"
+        .Mixer { part, .. } => "$title ${part.title()}"
+        .Point { .. } => "Point color $lower"
+        .Grade { tones, .. } => "${tones.title()} grading $lower"
+        .Blending | .Balance => "Grading $lower"
+        .SharpenAmount | .SharpenRadius | .SharpenDetail | .SharpenMasking => "Sharpening $lower"
+        .Noise => "Noise reduction"
+        .NoiseDetail | .NoiseContrast => "Noise reduction $lower"
+        .ColorNoise => "Color noise reduction"
+        .ColorNoiseDetail | .ColorNoiseSmoothness => "Color noise $lower"
+        .ProfileDistortion | .ProfileVignetting => "Lens profile $lower"
+        .Distortion | .LensVignetting | .LensMidpoint => "Lens $lower"
+        .PurpleAmount | .PurpleFrom | .PurpleTo => "Defringe purple $lower"
+        .GreenAmount | .GreenFrom | .GreenTo => "Defringe green $lower"
+        .Vertical | .Horizontal | .Rotate | .Aspect | .Scale | .OffsetX | .OffsetY => "Transform $lower"
+        .BlurAmount | .BlurNear | .BlurFar | .BlurHighlights => "Lens blur $lower"
+        .Vignette | .VignetteMidpoint | .VignetteRoundness | .VignetteFeather | .VignetteHighlights => "Vignette $lower"
+        .Grain | .GrainSize | .GrainRoughness => "Grain $lower"
+        .ShadowTint => "Shadow tint"
+        .RedHue | .RedSaturation => "Red primary $lower"
+        .GreenHue | .GreenSaturation => "Green primary $lower"
+        .BlueHue | .BlueSaturation => "Blue primary $lower"
+        .CropAngle => "Crop angle"
+        .MaskAmount(_) | .Local { .. } => "Mask $lower"
+        .Spot { .. } => "Spot $lower"
+        .PupilDarken(_) => "Pupil darken"
+        _ => title
+    }
+}
+
+/// `value` as text, with a plus where a slider goes both ways.
+pub fn SliderSpec.format(spec: SliderSpec, value: f32) -> str {
+    let shown = std.text.fmt_f32_fixed(value, spec.decimals)
+    if (std.num.parse_f32(shown) ?? 0.0) == 0.0 { return std.text.fmt_f32_fixed(0.0, spec.decimals) }
+    if value > 0.0 && spec.min < 0.0 { "+$shown" } else { shown }
+}
+
+priv fn MixerPart.band(part: MixerPart, m: engine.Mixer) -> engine.Band {
+    match part { .Hue => m.hue, .Saturation => m.saturation, .Luminance => m.luminance, .Gray => m.gray }
+}
+
+pub fn GradePart.wheel(tones: GradePart, g: engine.Grading) -> engine.GradeWheel {
+    match tones { .Shadows => g.shadows, .Midtones => g.midtones, .Highlights => g.highlights, .Global => g.global }
+}
+
+/// The value of the slider in `s`, or 0 if its mask, spot or color is gone.
+pub fn Slider.read(slider: Slider, s: engine.Settings, facts: PhotoFacts) -> f32 {
+    match slider {
+        .ProfileAmount => s.profile_amount
+        .Temperature => facts.white(s).temperature
+        .Tint => facts.white(s).tint
+        .Exposure => s.tone.exposure
+        .Contrast => s.tone.contrast
+        .Highlights => s.tone.highlights
+        .Shadows => s.tone.shadows
+        .Whites => s.tone.whites
+        .Blacks => s.tone.blacks
+        .Texture => s.presence.texture
+        .Clarity => s.presence.clarity
+        .Dehaze => s.presence.dehaze
+        .Vibrance => s.presence.vibrance
+        .Saturation => s.presence.saturation
+        .CurveHighlights => s.curve.highlights
+        .CurveLights => s.curve.lights
+        .CurveDarks => s.curve.darks
+        .CurveShadows => s.curve.shadows
+        .RefineSaturation => s.curve.refine_saturation
+        .Mixer { part, hue } => part.band(s.mixer).to_array()[hue]
+        .Point { index, part } => if index < s.point_colors.len() { read_point(s.point_colors[index], part) } else { 0.0 }
+        .Grade { tones, part } => read_wheel(tones.wheel(s.grading), part)
+        .Blending => s.grading.blending
+        .Balance => s.grading.balance
+        .SharpenAmount => s.sharpening.amount
+        .SharpenRadius => s.sharpening.radius
+        .SharpenDetail => s.sharpening.detail
+        .SharpenMasking => s.sharpening.masking
+        .Noise => s.noise.luminance
+        .NoiseDetail => s.noise.luminance_detail
+        .NoiseContrast => s.noise.luminance_contrast
+        .ColorNoise => s.noise.color
+        .ColorNoiseDetail => s.noise.color_detail
+        .ColorNoiseSmoothness => s.noise.color_smoothness
+        .ProfileDistortion => s.lens.profile_distortion
+        .ProfileVignetting => s.lens.profile_vignetting
+        .Distortion => s.lens.distortion
+        .LensVignetting => s.lens.vignetting
+        .LensMidpoint => s.lens.vignetting_midpoint
+        .PurpleAmount => s.lens.defringe_purple
+        .PurpleFrom => s.lens.defringe_purple_from
+        .PurpleTo => s.lens.defringe_purple_to
+        .GreenAmount => s.lens.defringe_green
+        .GreenFrom => s.lens.defringe_green_from
+        .GreenTo => s.lens.defringe_green_to
+        .Vertical => s.transform.vertical
+        .Horizontal => s.transform.horizontal
+        .Rotate => s.transform.rotate
+        .Aspect => s.transform.aspect
+        .Scale => s.transform.scale
+        .OffsetX => s.transform.offset_x
+        .OffsetY => s.transform.offset_y
+        .BlurAmount => s.lens_blur.amount
+        .BlurNear => s.lens_blur.focus_near
+        .BlurFar => s.lens_blur.focus_far
+        .BlurHighlights => s.lens_blur.highlights
+        .Vignette => s.effects.vignette
+        .VignetteMidpoint => s.effects.vignette_midpoint
+        .VignetteRoundness => s.effects.vignette_roundness
+        .VignetteFeather => s.effects.vignette_feather
+        .VignetteHighlights => s.effects.vignette_highlights
+        .Grain => s.effects.grain
+        .GrainSize => s.effects.grain_size
+        .GrainRoughness => s.effects.grain_roughness
+        .ShadowTint => s.calibration.shadow_tint
+        .RedHue => s.calibration.red_hue
+        .RedSaturation => s.calibration.red_saturation
+        .GreenHue => s.calibration.green_hue
+        .GreenSaturation => s.calibration.green_saturation
+        .BlueHue => s.calibration.blue_hue
+        .BlueSaturation => s.calibration.blue_saturation
+        .CropAngle => s.crop.angle
+        .MaskAmount(mask) => if mask < s.masks.len() { s.masks[mask].amount } else { 0.0 }
+        .Local { mask, part } => if mask < s.masks.len() { part.read(s.masks[mask].adjustments) } else { 0.0 }
+        .Spot { index, part } => {
+            if index >= s.spots.len() { return 0.0 }
+            match part { .Size => s.spots[index].size * 100.0, .Feather => s.spots[index].feather, .Opacity => s.spots[index].opacity }
+        }
+        .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius * 100.0 } else { 0.0 }
+        .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken } else { 0.0 }
+    }
+}
+
+/// Sets the slider in `s`. A slider whose mask, spot or color is gone changes nothing.
+pub fn Slider.write(slider: Slider, mut s: engine.Settings, value: f32, facts: PhotoFacts) {
+    match slider {
+        .ProfileAmount => s.profile_amount = value
+        .Temperature => s.white = engine.White { mode: .Custom, temperature: value, tint: facts.white(s).tint }
+        .Tint => s.white = engine.White { mode: .Custom, temperature: facts.white(s).temperature, tint: value }
+        .Exposure => s.tone.exposure = value
+        .Contrast => s.tone.contrast = value
+        .Highlights => s.tone.highlights = value
+        .Shadows => s.tone.shadows = value
+        .Whites => s.tone.whites = value
+        .Blacks => s.tone.blacks = value
+        .Texture => s.presence.texture = value
+        .Clarity => s.presence.clarity = value
+        .Dehaze => s.presence.dehaze = value
+        .Vibrance => s.presence.vibrance = value
+        .Saturation => s.presence.saturation = value
+        .CurveHighlights => s.curve.highlights = value
+        .CurveLights => s.curve.lights = value
+        .CurveDarks => s.curve.darks = value
+        .CurveShadows => s.curve.shadows = value
+        .RefineSaturation => s.curve.refine_saturation = value
+        .Mixer { part, hue } => match part {
+            .Hue => s.mixer.hue = s.mixer.hue.with(hue, value)
+            .Saturation => s.mixer.saturation = s.mixer.saturation.with(hue, value)
+            .Luminance => s.mixer.luminance = s.mixer.luminance.with(hue, value)
+            .Gray => s.mixer.gray = s.mixer.gray.with(hue, value)
+        }
+        .Point { index, part } => if index < s.point_colors.len() { write_point(mut s.point_colors[index], part, value) }
+        .Grade { tones, part } => match tones {
+            .Shadows => write_wheel(mut s.grading.shadows, part, value)
+            .Midtones => write_wheel(mut s.grading.midtones, part, value)
+            .Highlights => write_wheel(mut s.grading.highlights, part, value)
+            .Global => write_wheel(mut s.grading.global, part, value)
+        }
+        .Blending => s.grading.blending = value
+        .Balance => s.grading.balance = value
+        .SharpenAmount => s.sharpening.amount = value
+        .SharpenRadius => s.sharpening.radius = value
+        .SharpenDetail => s.sharpening.detail = value
+        .SharpenMasking => s.sharpening.masking = value
+        .Noise => s.noise.luminance = value
+        .NoiseDetail => s.noise.luminance_detail = value
+        .NoiseContrast => s.noise.luminance_contrast = value
+        .ColorNoise => s.noise.color = value
+        .ColorNoiseDetail => s.noise.color_detail = value
+        .ColorNoiseSmoothness => s.noise.color_smoothness = value
+        .ProfileDistortion => s.lens.profile_distortion = value
+        .ProfileVignetting => s.lens.profile_vignetting = value
+        .Distortion => s.lens.distortion = value
+        .LensVignetting => s.lens.vignetting = value
+        .LensMidpoint => s.lens.vignetting_midpoint = value
+        .PurpleAmount => s.lens.defringe_purple = value
+        // The ends of a range push each other along.
+        .PurpleFrom => { s.lens.defringe_purple_from = value; s.lens.defringe_purple_to = std.num.max(s.lens.defringe_purple_to, value) }
+        .PurpleTo => { s.lens.defringe_purple_to = value; s.lens.defringe_purple_from = std.num.min(s.lens.defringe_purple_from, value) }
+        .GreenAmount => s.lens.defringe_green = value
+        .GreenFrom => { s.lens.defringe_green_from = value; s.lens.defringe_green_to = std.num.max(s.lens.defringe_green_to, value) }
+        .GreenTo => { s.lens.defringe_green_to = value; s.lens.defringe_green_from = std.num.min(s.lens.defringe_green_from, value) }
+        .Vertical => s.transform.vertical = value
+        .Horizontal => s.transform.horizontal = value
+        .Rotate => s.transform.rotate = value
+        .Aspect => s.transform.aspect = value
+        .Scale => s.transform.scale = value
+        .OffsetX => s.transform.offset_x = value
+        .OffsetY => s.transform.offset_y = value
+        .BlurAmount => s.lens_blur.amount = value
+        .BlurNear => { s.lens_blur.focus_near = value; s.lens_blur.focus_far = std.num.max(s.lens_blur.focus_far, value) }
+        .BlurFar => { s.lens_blur.focus_far = value; s.lens_blur.focus_near = std.num.min(s.lens_blur.focus_near, value) }
+        .BlurHighlights => s.lens_blur.highlights = value
+        .Vignette => s.effects.vignette = value
+        .VignetteMidpoint => s.effects.vignette_midpoint = value
+        .VignetteRoundness => s.effects.vignette_roundness = value
+        .VignetteFeather => s.effects.vignette_feather = value
+        .VignetteHighlights => s.effects.vignette_highlights = value
+        .Grain => s.effects.grain = value
+        .GrainSize => s.effects.grain_size = value
+        .GrainRoughness => s.effects.grain_roughness = value
+        .ShadowTint => s.calibration.shadow_tint = value
+        .RedHue => s.calibration.red_hue = value
+        .RedSaturation => s.calibration.red_saturation = value
+        .GreenHue => s.calibration.green_hue = value
+        .GreenSaturation => s.calibration.green_saturation = value
+        .BlueHue => s.calibration.blue_hue = value
+        .BlueSaturation => s.calibration.blue_saturation = value
+        .CropAngle => s.crop.angle = value
+        .MaskAmount(mask) => if mask < s.masks.len() { s.masks[mask].amount = value }
+        .Local { mask, part } => if mask < s.masks.len() { part.write(mut s.masks[mask].adjustments, value) }
+        .Spot { index, part } => {
+            if index >= s.spots.len() { return }
+            match part { .Size => s.spots[index].size = value / 100.0, .Feather => s.spots[index].feather = value, .Opacity => s.spots[index].opacity = value }
+        }
+        .PupilSize(index) => if index < s.red_eyes.len() { s.red_eyes[index].radius = value / 100.0 }
+        .PupilDarken(index) => if index < s.red_eyes.len() { s.red_eyes[index].darken = value }
+    }
+}
+
+priv fn read_point(p: engine.PointColor, part: PointPart) -> f32 {
+    match part { .Hue => p.hue_shift, .Saturation => p.saturation_shift, .Luminance => p.luminance_shift, .Variance => p.variance, .Range => p.range }
+}
+
+priv fn write_point(mut p: engine.PointColor, part: PointPart, value: f32) {
+    match part {
+        .Hue => p.hue_shift = value
+        .Saturation => p.saturation_shift = value
+        .Luminance => p.luminance_shift = value
+        .Variance => p.variance = value
+        .Range => p.range = value
+    }
+}
+
+priv fn read_wheel(w: engine.GradeWheel, part: WheelPart) -> f32 {
+    match part { .Hue => w.hue, .Saturation => w.saturation, .Luminance => w.luminance }
+}
+
+priv fn write_wheel(mut w: engine.GradeWheel, part: WheelPart, value: f32) {
+    match part { .Hue => w.hue = value, .Saturation => w.saturation = value, .Luminance => w.luminance = value }
+}
+
+pub fn LocalPart.read(part: LocalPart, a: engine.LocalAdjustments) -> f32 {
+    match part {
+        .Temperature => a.temperature, .Tint => a.tint, .Exposure => a.exposure, .Contrast => a.contrast
+        .Highlights => a.highlights, .Shadows => a.shadows, .Whites => a.whites, .Blacks => a.blacks
+        .Texture => a.texture, .Clarity => a.clarity, .Dehaze => a.dehaze, .Hue => a.hue, .Saturation => a.saturation
+        .Sharpness => a.sharpness, .Noise => a.noise, .Moire => a.moire, .Defringe => a.defringe, .Grain => a.grain
+        .ColorHue => a.color_hue, .ColorStrength => a.color_strength
+    }
+}
+
+pub fn LocalPart.write(part: LocalPart, mut a: engine.LocalAdjustments, value: f32) {
+    match part {
+        .Temperature => a.temperature = value, .Tint => a.tint = value, .Exposure => a.exposure = value, .Contrast => a.contrast = value
+        .Highlights => a.highlights = value, .Shadows => a.shadows = value, .Whites => a.whites = value, .Blacks => a.blacks = value
+        .Texture => a.texture = value, .Clarity => a.clarity = value, .Dehaze => a.dehaze = value, .Hue => a.hue = value, .Saturation => a.saturation = value
+        .Sharpness => a.sharpness = value, .Noise => a.noise = value, .Moire => a.moire = value, .Defringe => a.defringe = value, .Grain => a.grain = value
+        .ColorHue => a.color_hue = value, .ColorStrength => a.color_strength = value
+    }
+}
