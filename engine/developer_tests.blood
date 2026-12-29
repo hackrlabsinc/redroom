@@ -268,10 +268,12 @@ test "exposure means the same for a mask as for the whole photo" {
 
 test "the size follows crops and turns" {
     let d = Developer.new(Source { photo: flat(0.1, 0.1, 0.1) })
-    assert d.size(Settings {}) == (48, 32)
-    assert d.size(Settings { crop: Crop { turns: 1 } }) == (32, 48)
-    assert d.size(Settings { crop: Crop { left: 0.25, right: 0.75, top: 0.5, turns: 1 } }) == (16, 24)
-    assert d.uncropped_size(Settings { crop: Crop { left: 0.25, turns: 3 } }) == (32, 48)
+    provide { std.tasks.PoolTasks } {
+        assert d.size(Settings {}) == (48, 32)
+        assert d.size(Settings { crop: Crop { turns: 1 } }) == (32, 48)
+        assert d.size(Settings { crop: Crop { left: 0.25, right: 0.75, top: 0.5, turns: 1 } }) == (16, 24)
+        assert d.uncropped_size(Settings { crop: Crop { left: 0.25, turns: 3 } }) == (32, 48)
+    }
 }
 
 test "what is outside the photo is white" {
@@ -385,6 +387,44 @@ test "vignettes darken the corners only" {
             assert r.pixels[0] < plain.pixels[0] - 30 && r.pixels[middle] == plain.pixels[middle]
             let lighter = d.render(Settings { effects: Effects { vignette: 70.0, vignette_style: style } }, o)
             assert lighter.pixels[0] > plain.pixels[0] + 20
+        }
+    }
+}
+
+test "the size counts upright and a constrained crop before any render" {
+    provide { std.tasks.PoolTasks } {
+        let guides: Vec<Guide> = [Guide { x0: 0.2, y0: 0.1, x1: 0.3, y1: 0.9 }, Guide { x0: 0.8, y0: 0.1, x1: 0.7, y1: 0.9 }]
+        let s = Settings { transform: Transform { upright: .Guided, guides: move guides, constrains_crop: true } }
+        let d = Developer.new(Source { photo: chart(120, 80) })
+        let first = d.size(s)
+        assert first.0 < 120 && first.1 < 80
+        let r = d.render(s, RenderOptions { width: first.0, height: first.1 })
+        assert !r.geometry.has_outside
+        assert d.size(s) == first
+    }
+}
+
+test "a picked color is the same before and after a render" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: chart(120, 80), is_raw: true })
+        let s = Settings { white: White { mode: .Auto }, tone: Tone { highlights: -50.0, shadows: 60.0 } }
+        let before = d.color_at(s, 0.3, 0.6)
+        let _ = d.render(s, RenderOptions { width: 120, height: 80 })
+        assert d.color_at(s, 0.3, 0.6) == before
+    }
+}
+
+test "guides become upright with a lens profile too" {
+    provide { std.tasks.PoolTasks } {
+        let lens = LensModel { distortion: [0.0, 0.05, 0.0, 0.0] }
+        let guides: Vec<Guide> = [Guide { x0: 0.15, y0: 0.1, x1: 0.25, y1: 0.9 }, Guide { x0: 0.85, y0: 0.1, x1: 0.78, y1: 0.9 }]
+        let d = Developer.new(Source { photo: chart(300, 200), lens: .Some(lens) })
+        let s = Settings { lens: LensCorrections { uses_profile: true }, transform: Transform { upright: .Guided, guides: guides.clone() } }
+        let r = d.render(s, RenderOptions { width: 300, height: 200 })
+        for guide in guides {
+            let (top, _) = r.geometry.to_result(guide.x0, guide.y0)
+            let (bottom, _) = r.geometry.to_result(guide.x1, guide.y1)
+            assert std.f32.abs(top - bottom) < 0.0005
         }
     }
 }

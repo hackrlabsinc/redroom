@@ -76,3 +76,13 @@ test "the crop shows where it is in the uncropped photo" {
     let (ux, uy) = Geometry.new(600, 400, s, .None, IDENTITY, true).to_result(x, y)
     assert near(ux, 0.7, 0.0001) && near(uy, 0.1, 0.0001)
 }
+
+test "a constrained crop keeps most of what there is" {
+    // The photo moves to the right by a fifth, so the left tenth of the frame is empty.
+    let moved = Settings { transform: Transform { offset_x: 20.0, constrains_crop: true } }
+    let crop = constrained_crop(600, 400, moved, .None, IDENTITY)
+    assert std.f32.abs(crop.left - 0.1) < 0.002 && std.f32.abs(crop.right - 1.0) < 0.002
+    assert std.f32.abs((crop.right - crop.left) - (crop.bottom - crop.top)) < 0.0001
+    let turned = Settings { transform: Transform { vertical: -50.0, horizontal: 30.0, constrains_crop: true }, crop: Crop { angle: 7.0, left: 0.1, right: 0.9, turns: 1 } }
+    assert !Geometry.new(600, 400, turned, .None, IDENTITY, false).has_outside
+}

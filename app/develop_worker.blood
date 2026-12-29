@@ -45,7 +45,7 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
             let needs_full = longest > PREVIEW_SIDE
             if !open_photo(mut open, render.photo, render.path, needs_full, jobs) { return }
             let last = open.len() - 1
-            let size = shown_size(open[last].developer, render.settings, render.options)
+            let size = shown_size(mut open[last].developer, render.settings, render.options)
             let options = render.options
             if options.area.width == 0 {
                 let (width, height) = fit_size(size, options.width, options.height)
@@ -66,10 +66,8 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
 }
 
 /// The size of what a render shows, in pixels of the open photo.
-priv fn shown_size(developer: engine.Developer, settings: engine.Settings, options: engine.RenderOptions) -> (u64, u64) {
-    if !options.ignores_crop { return developer.size(settings) }
-    let photo = developer.source.photo
-    if settings.crop.turns % 2 == 1 { (photo.height, photo.width) } else { (photo.width, photo.height) }
+priv fn shown_size(mut developer: engine.Developer, settings: engine.Settings, options: engine.RenderOptions) -> (u64, u64) needs { std.tasks.Tasks } {
+    if options.ignores_crop { developer.uncropped_size(settings) } else { developer.size(settings) }
 }
 
 /// `size` in pixels of the file, whose longer side is `longest`. The open photo may be smaller.

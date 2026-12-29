@@ -13,10 +13,12 @@ priv struct Frame {
     is_encoded: bool
 }
 
-/// The upright matrix of the last render that needed one.
-struct KnownUpright { mode: Upright, guides: Vec<Guide>, matrix: [f32; 9] }
+/// The upright matrix of the last render that needed one. `lens` has nothing but the lens corrections.
+struct KnownUpright { mode: Upright, guides: Vec<Guide>, lens: Geometry, matrix: [f32; 9] }
 
-pub fn KnownUpright.fits(k: KnownUpright, t: Transform) -> bool { k.mode == t.upright && (k.mode != .Guided || k.guides == t.guides) }
+pub fn KnownUpright.fits(k: KnownUpright, t: Transform, lens: Geometry) -> bool {
+    k.mode == t.upright && k.lens == lens && (k.mode != .Guided || k.guides == t.guides)
+}
 
 /// What the pixels of `Base` depend on.
 @derive(Eq)
@@ -85,14 +87,39 @@ priv struct SceneKey { tone: ToneKey, locals: u64, texture: f32, clarity: f32, d
 /// The light after the exposure and `local_contrast`, which is slow enough to keep.
 priv struct Scene { key: Option<SceneKey> = .None, photo: Photo = Photo { width: 0, height: 0, pixels: [] } }
 
-/// The matrix that makes lines upright. It is slow to find, so it stays.
-priv fn Developer.find_upright(mut d: Developer, t: Transform) -> [f32; 9] needs { std.tasks.Tasks } {
-    if t.upright is .Off || (t.upright is .Guided && t.guides.is_empty()) { return IDENTITY }
-    if d.upright is .Some(known) { if known.fits(t) { return known.matrix } }
+/// The matrix that makes lines upright. It is slow to find, so it stays. Lines are only straight
+/// after the lens corrections, so it looks at the photo with those.
+fn Developer.find_upright(mut d: Developer, s: Settings) -> [f32; 9] needs { std.tasks.Tasks } {
+    let t = s.transform
+    if !s.panels.transform || t.upright is .Off || (t.upright is .Guided && t.guides.is_empty()) { return IDENTITY }
+    let corrections = Settings { lens: s.lens, panels: Panels { lens: s.panels.lens } }
+    let lens = Geometry.new(d.source.photo.width, d.source.photo.height, corrections, d.source.lens, IDENTITY, false)
+    if d.upright is .Some(known) { if known.fits(t, lens) { return known.matrix } }
     let index = d.small_level(1200)
-    let matrix = upright_matrix(luminance_plane(d.level(index)), t.upright, t.guides)
-    d.upright = .Some(KnownUpright { mode: t.upright, guides: t.guides.clone(), matrix })
+    let luminance = luminance_plane(d.level(index))
+    let guides = t.guides.clone()
+    if lens.is_distorted() {
+        luminance = corrected_plane(luminance, lens)
+        for guide in mut guides {
+            let (x0, y0) = lens.to_result(guide.x0, guide.y0)
+            let (x1, y1) = lens.to_result(guide.x1, guide.y1)
+            guide = Guide { x0, y0, x1, y1 }
+        }
+    }
+    let matrix = upright_matrix(luminance, t.upright, guides)
+    d.upright = .Some(KnownUpright { mode: t.upright, guides: t.guides.clone(), lens, matrix })
     matrix
+}
+
+/// A plane of the source as `g` shows it, at the same size.
+priv fn corrected_plane(p: Plane, g: Geometry) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(p.width, p.height) { row, mut out =>
+        let y = (row.to_f32() + 0.5) / p.height.to_f32()
+        for x in 0..out.len() {
+            let (sx, sy) = g.to_source((x.to_f32() + 0.5) / p.width.to_f32(), y)
+            out[x] = bilinear(p, sx, sy)
+        }
+    }
 }
 
 /// How many pixels around an area the filters of `s` read.
@@ -134,7 +161,7 @@ priv fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Regio
 
 /// Goes through all steps but the last one, and leaves the photo in `work`.
 fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame needs { std.tasks.Tasks } {
-    let upright = if s.panels.transform { d.find_upright(s.transform) } else { IDENTITY }
+    let upright = d.find_upright(s)
     let source_width = d.source.photo.width
     let geometry = Geometry.new(source_width, d.source.photo.height, s, d.source.lens, upright, o.ignores_crop)
     let (full_width, full_height) = if o.ignores_crop { d.uncropped_size(s) } else { d.size(s) }
@@ -217,13 +244,17 @@ priv fn Developer.color_scales_for(mut d: Developer, s: Settings, ratio: f32) ->
     if shift < LEAST_COLOR_SHIFT { ColorScales {} } else { scales }
 }
 
+/// Prepares the surroundings of the whole source, once.
+fn Developer.fit_source_tones(mut d: Developer) needs { std.tasks.Tasks } {
+    if d.tone_fit is .Some(_) { return }
+    let index = d.small_level(TONE_FIT_SIDE)
+    d.tone_fit = .Some(fit_tones(d.level(index)))
+}
+
 /// Finds the surroundings of each pixel of the base, for highlights and shadows.
 priv fn Developer.find_tones(mut d: Developer, o: RenderOptions, g: Geometry, area: Region) needs { std.tasks.Tasks } {
     if !d.base.tones.is_empty() { return }
-    if d.tone_fit is .None {
-        let index = d.small_level(TONE_FIT_SIDE)
-        d.tone_fit = .Some(fit_tones(d.level(index)))
-    }
+    d.fit_source_tones()
     if d.tone_fit is .Some(fit) { d.base.tones = surrounding_tones(d.base.photo, fit, g, o.width, o.height, area) }
 }
 
