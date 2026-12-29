@@ -50,8 +50,9 @@ pub enum PageItem {
     Fill(PageFill)
     Photo(PagePhoto)
     Text(PageText)
-    /// A watermark or an identity plate, placed in `frame` as on a photo.
-    Mark { mark: Watermark, frame: Frame }
+    /// A watermark or an identity plate, placed in `frame` as on a photo. Only the part inside
+    /// `clip` shows.
+    Mark { mark: Watermark, frame: Frame, clip: Option<Frame> = .None }
 }
 
 /// One color, or two that blend into each other.

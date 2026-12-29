@@ -29,6 +29,10 @@ test "saved settings can be added once, replaced and deleted" {
     assert own[0].name == "Mine"
     assert update_saved(mut list, mut own, .Replace, 7, [3]) == .Store
     assert own[0].settings == 7
+    assert update_saved(mut list, mut own, .Rename, 7, []) == .None
+    assert update_saved(mut list, mut own, .NewName(.Some("Renamed")), 7, []) == .None
+    assert update_saved(mut list, mut own, .Add, 9, []) == .Store
+    assert own.len() == 1 && own[0].name == "Renamed" && own[0].settings == 7 && list.picked == "Renamed"
     assert update_saved(mut list, mut own, .Delete, 7, []) == .Store
     assert own.is_empty()
 }

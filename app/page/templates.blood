@@ -13,12 +13,16 @@ pub struct Saved<T> {
 pub struct SavedList {
     pub picked: str = ""
     pub new_name: Option<str> = .None
+    /// Whether the new name is for the picked one.
+    pub is_renaming: bool = false
 }
 
 pub enum SavedMsg {
     Pick(str)
     NewName(Option<str>)
-    /// Keeps the current settings under the new name.
+    /// Asks for a new name for the picked one.
+    Rename
+    /// Keeps the current settings under the new name, or gives that name to the picked one.
     Add
     /// Replaces the picked one with the current settings.
     Replace
@@ -34,11 +38,23 @@ pub enum SavedChange { None, Load, Store }
 pub fn update_saved<T: std.Clone>(mut list: SavedList, mut own: Vec<Saved<T>>, move msg: SavedMsg, now: T, photos: [u64]) -> SavedChange {
     match move msg {
         .Pick(name) => { list.picked = move name; .Load }
-        .NewName(name) => { list.new_name = move name; .None }
+        .NewName(name) => {
+            if name.is_none() { list.is_renaming = false }
+            list.new_name = move name
+            .None
+        }
+        .Rename => {
+            list.new_name = .Some(list.picked.clone())
+            list.is_renaming = true
+            .None
+        }
         .Add => {
             let name = (list.new_name ?? "").trim()
             if name.is_empty() || own.any({ saved => saved.name == name }) { return .None }
-            own.push(Saved { name: name.clone(), settings: now.clone(), photos: photos.to_vec() })
+            if list.is_renaming { for saved in mut own { if saved.name == list.picked { saved.name = name.clone() } } } else {
+                own.push(Saved { name: name.clone(), settings: now.clone(), photos: photos.to_vec() })
+            }
+            list.is_renaming = false
             list.picked = move name
             list.new_name = .None
             .Store
@@ -81,12 +97,13 @@ pub fn saved_list(
         }
         v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
         if list.new_name is .Some(name) {
-            let is_taken = name_is_in(built_in, name.trim()) || name_is_in(own, name.trim())
+            let is_same = list.is_renaming && name.trim() == list.picked
+            let is_taken = !is_same && (name_is_in(built_in, name.trim()) || name_is_in(own, name.trim()))
             bare_input(mut v, t, "name", "Name of the $noun", name, "Name", { move typed => send(.NewName(.Some(move typed))) })
             v.key(.Enter, ui.Mods {}, send(.Add))
             if is_taken { form_error(mut v, t, "taken", "This name is taken") }
             v.row("buttons", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                bloodyui.button(mut v, t, "add", "Save", bloodyui.ButtonOptions { size: .Small, is_disabled: is_taken || name.trim().is_empty() }, send(.Add))
+                bloodyui.button(mut v, t, "add", "Save", bloodyui.ButtonOptions { size: .Small, is_disabled: is_taken || is_same || name.trim().is_empty() }, send(.Add))
                 bloodyui.button(mut v, t, "stop", "Cancel", bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, send(.NewName(.None)))
             }
             return
@@ -96,6 +113,7 @@ pub fn saved_list(
             bloodyui.button(mut v, t, "new", "New $noun", small, send(.NewName(.Some(""))))
             if name_is_in(own, list.picked) {
                 bloodyui.button(mut v, t, "replace", "Update", small, send(.Replace))
+                bloodyui.icon_button(mut v, t, "rename", "Rename $noun", .Pencil, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, send(.Rename))
                 bloodyui.icon_button(mut v, t, "delete", "Delete $noun", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, send(.Delete))
             }
         }

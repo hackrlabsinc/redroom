@@ -150,7 +150,7 @@ pub fn Stamp.with_shadow(coverage: lettering.Coverage, ink: Ink, shadow: Shadow,
 }
 
 /// The part of a stamp at `(x, y)` that is inside a picture.
-priv struct Overlap { left: u64, top: u64, right: u64, bottom: u64 }
+struct Overlap { left: u64, top: u64, right: u64, bottom: u64 }
 
 priv fn Overlap.of(stamp: Stamp, x: i64, y: i64, width: u64, height: u64) -> Overlap {
     Overlap {
@@ -163,7 +163,16 @@ priv fn inside(at: i64, limit: u64) -> u64 { std.num.clamp(at, 0, limit.to_i64()
 
 /// Draws `stamp` with its corner at `(x, y)` onto RGBA pixels. `opacity` goes from 0 to 1.
 pub fn Stamp.draw_onto(stamp: Stamp, mut pixels: Vec<u8>, width: u64, height: u64, x: i64, y: i64, opacity: f32) {
-    let part = Overlap.of(stamp, x, y, width, height)
+    stamp.draw_part_onto(mut pixels, width, height, x, y, opacity, Overlap { left: 0, top: 0, right: width, bottom: height })
+}
+
+/// Like `draw_onto`, but only inside `shown`.
+fn Stamp.draw_part_onto(stamp: Stamp, mut pixels: Vec<u8>, width: u64, height: u64, x: i64, y: i64, opacity: f32, shown: Overlap) {
+    let all = Overlap.of(stamp, x, y, width, height)
+    let part = Overlap {
+        left: std.num.max(all.left, shown.left), top: std.num.max(all.top, shown.top)
+        right: std.num.min(all.right, shown.right), bottom: std.num.min(all.bottom, shown.bottom)
+    }
     for row in part.top..part.bottom {
         for column in part.left..part.right {
             let from = (((row.to_i64() - y) * stamp.width.to_i64() + column.to_i64() - x) * 4).to_u64()
