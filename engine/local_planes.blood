@@ -1,0 +1,34 @@
+/// What all masks together add to the sliders of each pixel.
+namespace engine
+
+/// The sums of the masks' adjustments, multiplied by how much each mask covers a pixel. A plane is
+/// empty while no mask uses it. Numbers have the units of `LocalAdjustments`.
+pub struct LocalPlanes {
+    pub width: u64
+    pub height: u64
+    pub temperature: Vec<f32> = []
+    pub tint: Vec<f32> = []
+    pub exposure: Vec<f32> = []
+    pub contrast: Vec<f32> = []
+    pub highlights: Vec<f32> = []
+    pub shadows: Vec<f32> = []
+    pub whites: Vec<f32> = []
+    pub blacks: Vec<f32> = []
+    pub texture: Vec<f32> = []
+    pub clarity: Vec<f32> = []
+    pub dehaze: Vec<f32> = []
+    pub hue: Vec<f32> = []
+    pub saturation: Vec<f32> = []
+    pub sharpness: Vec<f32> = []
+    pub noise: Vec<f32> = []
+    pub moire: Vec<f32> = []
+    pub defringe: Vec<f32> = []
+    pub grain: Vec<f32> = []
+    /// The color that masks lay over the photo: `strength` times the direction of its hue.
+    pub color_a: Vec<f32> = []
+    pub color_b: Vec<f32> = []
+}
+
+/// The number at `index`, or 0 for a plane that no mask uses.
+@inline
+pub fn local_at(plane: [f32], index: u64) -> f32 { if index < plane.len() { plane[index] } else { 0.0 } }
