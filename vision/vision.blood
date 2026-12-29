@@ -2,10 +2,13 @@
 namespace vision
 
 /// Finds things in one photo. Keep it next to the `Developer` of the photo, so that changing the
-/// rectangle around an object is fast.
-pub struct Finder { priv view: Option<View> }
+/// rectangle around an object or the part of a person is fast.
+pub struct Finder {
+    priv view: Option<View>
+    priv people: Option<People>
+}
 
-pub fn Finder.new() -> Finder { Finder { view: .None } }
+pub fn Finder.new() -> Finder { Finder { view: .None, people: .None } }
 
 /// Finds what `s` needs in the photo of `d` and it doesn't know yet. Call it before a render with
 /// the same settings, away from the thread of the window: the first time takes a second or more.
@@ -13,7 +16,7 @@ pub fn Finder.new() -> Finder { Finder { view: .None } }
 pub fn Finder.supply(mut f: Finder, mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
     let wanted = [selection for selection in d.wanted_selections(s, o) if has_models_for(selection)]
     if wanted.is_empty() || is_too_small(d.selection_photo()) { return }
-    // Only finding an object in a known view doesn't need it.
+    // Empty as long as everything comes from what an earlier call found.
     let shown: Option<engine.Photo> = .None
     for selection in wanted {
         if shown is .None && !f.has_view_for(d, selection) { shown = .Some(as_shown(d.selection_photo())) }
@@ -43,6 +46,7 @@ priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } {
         .Sky => has_model("sky") && has_model("scene")
         .Subject => has_model("subject")
         .Object { .. } => has_model("object-view") && has_model("object")
+        .People(_) => has_model("faces") && has_model("face") && has_model("person") && has_model("scene")
         .Depth => has_model("depth")
     }
 }
@@ -52,6 +56,10 @@ priv fn Finder.find(mut f: Finder, d: engine.Developer, shown: Option<engine.Pho
         .Sky => find_sky(shown?)
         .Subject => find_subject(shown?)
         .Depth => find_depth(shown?)
+        .People(part) => {
+            if !f.has_view_for(d, selection) { f.people = find_people(shown?, d.selection_version()) }
+            match f.people { .Some(people) => .Some(plane_of_people(people, part)), .None => .None }
+        }
         .Object { x0, y0, x1, y1 } => {
             let photo = d.selection_photo()
             let sides = sorted_sides([x0, y0, x1, y1])
@@ -62,8 +70,9 @@ priv fn Finder.find(mut f: Finder, d: engine.Developer, shown: Option<engine.Pho
     }
 }
 
-/// Whether the encoded view is the right one to find an object in.
+/// Whether what an earlier call found is enough for this one.
 priv fn Finder.has_view_for(f: Finder, d: engine.Developer, selection: engine.Selection) -> bool {
+    if selection is .People(_) { return match f.people { .Some(people) => people.version == d.selection_version(), .None => false } }
     let .Object { x0, y0, x1, y1 } = selection else { return false }
     let photo = d.selection_photo()
     let area = view_area(sorted_sides([x0, y0, x1, y1]), photo.width, photo.height)

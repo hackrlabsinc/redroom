@@ -129,7 +129,7 @@ priv fn mask_part_node(part: engine.MaskPart, frame: PhotoFrame) -> Option<XmpNo
             n.add("crs:MaskValue", "1")
             n.add("crs:MaskSubType", if part.shape is .Subject { "1" } else if part.shape is .Sky { "2" } else { "0" })
         },
-        .ColorRange { .. } | .Object { .. } => return .None,
+        .ColorRange { .. } | .Object { .. } | .People(_) => return .None,
     }
     .Some(move n)
 }

@@ -1,0 +1,202 @@
+/// Where faces are, with YuNet, and the outlines of their eyes, eyebrows and lips, with the face mesh
+/// of MediaPipe.
+namespace vision
+
+/// The photo lies in the corner of a square with this side.
+priv const FACES_SIDE: u64 = 640
+/// The model looks for faces in three grids, whose cells have these sides.
+priv const FACE_CELLS: [u64; 3] = [8, 16, 32]
+priv const LEAST_FACE_SCORE: f32 = 0.6
+/// Finding the parts of more people would take too long.
+priv const MOST_FACES: u64 = 24
+
+priv const MESH_SIDE: u64 = 256
+priv const MESH_POINTS: u64 = 478
+/// The outer corners of the eyes, as points of the mesh.
+priv const LEFT_CORNER: u64 = 33
+priv const RIGHT_CORNER: u64 = 263
+
+priv const EYES: [[u64; 16]; 2] = [
+    [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466], [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+]
+priv const EYEBROWS: [[u64; 10]; 2] = [[70, 63, 105, 66, 107, 55, 65, 52, 53, 46], [300, 293, 334, 296, 336, 285, 295, 282, 283, 276]]
+/// Around the lips, and around the gap between them.
+priv const LIPS: [[u64; 20]; 2] = [
+    [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185], [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191],
+]
+
+/// A face, in pixels of the photo.
+priv struct Face {
+    x: f32
+    y: f32
+    /// The longer side of a rectangle around it.
+    side: f32
+    score: f32
+    /// How far it is turned clockwise, in radians.
+    turn: f32
+    /// The mesh, two numbers for each point.
+    points: Vec<f32> = []
+}
+
+/// The faces in a photo, the clearest first. Animals and things that only look like one are left out.
+priv fn find_faces(shown: engine.Photo) -> Option<Vec<Face>> needs { Native, std.tasks.Tasks } {
+    let scale = FACES_SIDE.to_f32() / std.num.max(shown.width, shown.height).to_f32()
+    let (width, height) = fitted_size(engine.Region { x: 0, y: 0, width: shown.width, height: shown.height }, FACES_SIDE)
+    let small = resized(shown, width, height)
+    let values: Vec<f32> = Vec.filled(3 * FACES_SIDE * FACES_SIDE, 0.0)
+    for y in 0..height {
+        for x in 0..width {
+            // From blue to red, up to 255.
+            for c in 0..3u64 { values[(c * FACES_SIDE + y) * FACES_SIDE + x] = small.pixels[(y * width + x) * 3 + 2 - c] * 255.0 }
+        }
+    }
+    let inputs = Inputs {}
+    add_input(mut inputs, values, [1, 3, FACES_SIDE, FACES_SIDE])
+    let wanted: Vec<(u32, u64)> = []
+    for (kind, length) in [(0u64, 1u64), (1u64, 1u64), (2u64, 4u64), (3u64, 10u64)] {
+        for i in 0..3u64 { wanted.push(((kind * 3 + i).to_u32(), length * cells_across(i) * cells_across(i))) }
+    }
+    let results = run_model("faces", inputs, wanted)?
+    let found: Vec<Face> = []
+    for i in 0..3u64 { add_faces(mut found, [results[i].view_of(), results[3 + i].view_of(), results[6 + i].view_of(), results[9 + i].view_of()], i, scale) }
+    found.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let faces: Vec<Face> = []
+    for face in move found {
+        if faces.len() == MOST_FACES { break }
+        if faces.any({ other => is_same_face(face, other) }) { continue }
+        if with_mesh(shown, face) is .Some(complete) { faces.push(move complete) }
+    }
+    .Some(move faces)
+}
+
+priv fn cells_across(grid: u64) -> u64 { FACES_SIDE / FACE_CELLS[grid] }
+
+/// Reads one grid. `results` has two scores for each cell, then a rectangle and five points.
+priv fn add_faces(mut found: Vec<Face>, results: [[f32]; 4], grid: u64, scale: f32) {
+    let across = cells_across(grid)
+    let cell = FACE_CELLS[grid].to_f32() / scale
+    for i in 0..across * across {
+        let score = std.f32.sqrt(std.f32.clamp(results[0][i], 0.0, 1.0) * std.f32.clamp(results[1][i], 0.0, 1.0))
+        if !(score > LEAST_FACE_SCORE) { continue }
+        let (column, row) = ((i % across).to_f32(), (i / across).to_f32())
+        let box = results[2][i * 4..i * 4 + 4]
+        let marks = results[3][i * 10..i * 10 + 10]
+        found.push(Face {
+            x: (column + box[0]) * cell, y: (row + box[1]) * cell, side: std.f32.exp(std.f32.clamp(std.f32.max(box[2], box[3]), -10.0, 10.0)) * cell, score
+            // The first two points are the eyes.
+            turn: std.f32.atan2(marks[3] - marks[1], marks[2] - marks[0])
+        })
+    }
+}
+
+priv fn is_same_face(a: Face, b: Face) -> bool {
+    let reach = std.f32.max(a.side, b.side) * 0.5
+    std.f32.abs(a.x - b.x) < reach && std.f32.abs(a.y - b.y) < reach
+}
+
+/// `face` with its mesh, or nothing if the mesh doesn't fit, as for the face of a dog.
+priv fn with_mesh(shown: engine.Photo, face: Face) -> Option<Face> needs { Native, std.tasks.Tasks } {
+    let (x, y, side, turn) = (face.x, face.y, face.side * 1.5, face.turn)
+    let points: Vec<f32> = Vec.filled(MESH_POINTS * 2, 0.0)
+    // The first mesh shows better where to look for the second.
+    for _ in 0..2 {
+        let (sin, cos) = std.f32.sin_cos(turn)
+        let step = side / MESH_SIDE.to_f32()
+        let inputs = Inputs {}
+        add_input(mut inputs, turned_part(shown, x, y, step, sin, cos), [1, MESH_SIDE, MESH_SIDE, 3])
+        let results = run_model("face", inputs, [(0, MESH_POINTS * 3), (1, 1)])?
+        if !(sigmoid(results[1][0]) > 0.5) { return .None }
+        let (left, top, right, bottom) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+        for i in 0..MESH_POINTS {
+            let across = (results[0][i * 3] - MESH_SIDE.to_f32() * 0.5) * step
+            let down = (results[0][i * 3 + 1] - MESH_SIDE.to_f32() * 0.5) * step
+            points[i * 2] = x + across * cos - down * sin
+            points[i * 2 + 1] = y + across * sin + down * cos
+            left = std.f32.min(left, points[i * 2])
+            right = std.f32.max(right, points[i * 2])
+            top = std.f32.min(top, points[i * 2 + 1])
+            bottom = std.f32.max(bottom, points[i * 2 + 1])
+        }
+        x = (left + right) * 0.5
+        y = (top + bottom) * 0.5
+        side = std.f32.max(std.f32.max(right - left, bottom - top) * 1.4, 1.0)
+        turn = std.f32.atan2(points[RIGHT_CORNER * 2 + 1] - points[LEFT_CORNER * 2 + 1], points[RIGHT_CORNER * 2] - points[LEFT_CORNER * 2])
+    }
+    .Some(Face { x: face.x, y: face.y, side: face.side, score: face.score, turn, points: move points })
+}
+
+/// A square around a point, turned upright. Each of its pixels covers `step` of the photo.
+priv fn turned_part(shown: engine.Photo, x: f32, y: f32, step: f32, sin: f32, cos: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    // Large faces need more than one sample for each pixel.
+    let samples = std.f32.clamp(std.f32.ceil(step), 1.0, 4.0).to_u64()
+    let share = 1.0 / (samples * samples).to_f32()
+    let pixels: Vec<f32> = Vec.filled(MESH_SIDE * MESH_SIDE * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), MESH_SIDE * 3) { row, mut out =>
+        for i in 0..MESH_SIDE * samples * samples {
+            let column = i / (samples * samples)
+            let across = (column.to_f32() + ((i % samples).to_f32() + 0.5) / samples.to_f32() - MESH_SIDE.to_f32() * 0.5) * step
+            let down = (row.to_f32() + ((i / samples % samples).to_f32() + 0.5) / samples.to_f32() - MESH_SIDE.to_f32() * 0.5) * step
+            let color = color_between(shown, x + across * cos - down * sin, y + across * sin + down * cos)
+            for c in 0..3u64 { out[column * 3 + c] += color[c] * share }
+        }
+    }
+    pixels
+}
+
+/// The color at a point, in pixels. Black outside of the photo.
+priv fn color_between(shown: engine.Photo, x: f32, y: f32) -> [f32; 3] {
+    let (px, py) = (x - 0.5, y - 0.5)
+    if !(px >= 0.0 && py >= 0.0 && px < (shown.width - 1).to_f32() && py < (shown.height - 1).to_f32()) { return [0.0; 3] }
+    let (left, top) = (px.to_u64(), py.to_u64())
+    let (right, down) = (px - left.to_f32(), py - top.to_f32())
+    let at = (top * shown.width + left) * 3
+    let below = at + shown.width * 3
+    let color: [f32; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let upper = shown.pixels[at + c] * (1.0 - right) + shown.pixels[at + 3 + c] * right
+        let lower = shown.pixels[below + c] * (1.0 - right) + shown.pixels[below + 3 + c] * right
+        color[c] = upper * (1.0 - down) + lower * down
+    }
+    color
+}
+
+/// Fills outlines of the mesh in `plane`, for a photo of `width` by `height`. Where two of them
+/// overlap, such as the lips and the gap between them, stays empty.
+priv fn fill_outlines(mut plane: engine.Plane, face: Face, outlines: [[u64]], width: u64, height: u64) {
+    // Rows of samples in a pixel.
+    let samples: u64 = 4
+    let scale_x = plane.width.to_f32() / width.to_f32()
+    let scale_y = plane.height.to_f32() / height.to_f32()
+    let (top, bottom) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for point in outlines[0] {
+        top = std.f32.min(top, face.points[point * 2 + 1] * scale_y)
+        bottom = std.f32.max(bottom, face.points[point * 2 + 1] * scale_y)
+    }
+    let first = std.f32.max(top, 0.0).to_u64()
+    let end = std.num.min(std.f32.max(std.f32.ceil(bottom), 0.0).to_u64(), plane.height)
+    let share = 1.0 / samples.to_f32()
+    for row in first * samples..end * samples {
+        let y = (row.to_f32() + 0.5) * share
+        // Where the row goes in and out.
+        let crossings: Vec<f32> = []
+        for outline in outlines {
+            for i in 0..outline.len() {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()])
+                let (ay, by) = (face.points[a * 2 + 1] * scale_y, face.points[b * 2 + 1] * scale_y)
+                if (ay <= y) == (by <= y) { continue }
+                let (ax, bx) = (face.points[a * 2] * scale_x, face.points[b * 2] * scale_x)
+                crossings.push(ax + (bx - ax) * (y - ay) / (by - ay))
+            }
+        }
+        crossings.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for i in 0..crossings.len() / 2 {
+            let from = std.f32.clamp(crossings[i * 2], 0.0, plane.width.to_f32())
+            let to = std.f32.clamp(crossings[i * 2 + 1], 0.0, plane.width.to_f32())
+            for x in from.to_u64()..std.num.min(std.f32.ceil(to).to_u64(), plane.width) {
+                let covered = std.f32.min(to, (x + 1).to_f32()) - std.f32.max(from, x.to_f32())
+                let at = row / samples * plane.width + x
+                plane.values[at] = std.f32.min(plane.values[at] + std.f32.max(covered, 0.0) * share, 1.0)
+            }
+        }
+    }
+}

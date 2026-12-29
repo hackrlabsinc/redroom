@@ -2,15 +2,16 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum NewShape { Subject, Sky, Background, Object, Brush, Linear, Radial, ColorRange, LuminanceRange }
+pub enum NewShape { Subject, Sky, Background, People, Object, Brush, Linear, Radial, ColorRange, LuminanceRange }
 
-pub const NEW_SHAPES: [NewShape; 9] = [.Subject, .Sky, .Background, .Object, .Brush, .Linear, .Radial, .ColorRange, .LuminanceRange]
+pub const NEW_SHAPES: [NewShape; 10] = [.Subject, .Sky, .Background, .People, .Object, .Brush, .Linear, .Radial, .ColorRange, .LuminanceRange]
 
 fn NewShape.title(shape: NewShape) -> str {
     match shape {
         .Subject => "Subject"
         .Sky => "Sky"
         .Background => "Background"
+        .People => "People"
         .Object => "Object"
         .Brush => "Brush"
         .Linear => "Linear gradient"
@@ -25,6 +26,7 @@ priv fn NewShape.icon(shape: NewShape) -> bloodyui.Icon {
         .Subject => .UserRound
         .Sky => .Cloud
         .Background => .Image
+        .People => .Users
         .Object => .SquareDashed
         .Brush => .Brush
         .Linear => .Blend
@@ -44,7 +46,23 @@ fn kind_of_shape(shape: engine.MaskShape) -> NewShape {
         .Subject => .Subject
         .Sky => .Sky
         .Background => .Background
+        .People(_) => .People
         .Object { .. } => .Object
+    }
+}
+
+priv const PERSON_PARTS: [engine.PersonPart; 8] = [.Everything, .FaceSkin, .BodySkin, .Hair, .Eyebrows, .Eyes, .Lips, .Clothes]
+
+priv fn person_part_title(part: engine.PersonPart) -> str {
+    match part {
+        .Everything => "Whole person"
+        .FaceSkin => "Face skin"
+        .BodySkin => "Body skin"
+        .Hair => "Hair"
+        .Eyebrows => "Eyebrows"
+        .Eyes => "Eyes"
+        .Lips => "Lips"
+        .Clothes => "Clothes"
     }
 }
 
@@ -114,6 +132,7 @@ pub enum MaskMsg {
     Invert(u64)
     InvertPart { mask: u64, part: u64 }
     PickOp { mask: u64, part: u64, op: engine.MaskOp }
+    PickPersonPart { mask: u64, part: u64, covers: engine.PersonPart }
     Duplicate(u64)
     Delete(u64)
     DeletePart { mask: u64, part: u64 }
@@ -162,6 +181,10 @@ fn App.update_masks(mut app: App, move msg: MaskMsg, mut cmds: ui.Cmds<Msg>, _jo
         .Invert(mask) => app.change_mask("Invert mask", mask, mut cmds) { mut m => m.is_inverted = !m.is_inverted }?
         .InvertPart { mask, part } => app.change_mask("Invert mask", mask, mut cmds) { mut m => if part < m.parts.len() { m.parts[part].is_inverted = !m.parts[part].is_inverted } }?
         .PickOp { mask, part, op } => app.change_mask("Change mask", mask, mut cmds) { mut m => if part < m.parts.len() { m.parts[part].op = op } }?
+        .PickPersonPart { mask, part, covers } => {
+            app.develop.menu = .None
+            app.change_mask("Change mask", mask, mut cmds) { mut m => if part < m.parts.len() { m.parts[part].shape = .People(covers) } }?
+        }
         .Duplicate(mask) => {
             let masks = app.develop.work.now.masks
             if mask >= masks.len() { return }
@@ -228,6 +251,7 @@ priv fn App.start_part(mut app: App, next: NextPart, mut cmds: ui.Cmds<Msg>) nee
         .Subject => .Subject
         .Sky => .Sky
         .Background => .Background
+        .People => .People(.Everything)
         .LuminanceRange => .LuminanceRange { low: 50.0, high: 100.0, low_fade: 20.0, high_fade: 0.0 }
         _ => { app.develop.tools.next = .Some(next); return }
     }
@@ -609,6 +633,9 @@ priv fn mask_adjustments(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, mask:
     let part = app.develop.tools.part
     if app.selected_shape() is .Some(shape) {
         match shape {
+            .People(covers) => menu_line(app, mut v, t, .PersonPart, "Part", [person_part_title(one) for one in PERSON_PARTS], place_of(PERSON_PARTS, covers), { index =>
+                .Develop(.Tools(.Mask(.PickPersonPart { mask, part, covers: PERSON_PARTS[index] })))
+            })
             .Radial { .. } => sliders(app, mut v, t, "shape", [.Shape { mask, part, of: .Feather }])
             .ColorRange { .. } => sliders(app, mut v, t, "shape", [.Shape { mask, part, of: .Refine }])
             .LuminanceRange { .. } => sliders(app, mut v, t, "shape", [

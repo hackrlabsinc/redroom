@@ -73,7 +73,7 @@
         REDROOM_MODELS = models pkgs;
       };
 
-    # The trained models that find skies, subjects and objects, and tell depth. docs/models.md has their sources,
+    # The trained models that find skies, subjects, people and objects, and tell depth. docs/models.md has their sources,
     # licenses and sizes.
     models = pkgs: let
       model = name: repository: revision: file: hash: {
@@ -92,6 +92,9 @@
         (model "object-view" "Acly/MobileSAM" "0d3b403339b4674a82493d5e97964dd78089ddc8" "mobile_sam_image_encoder.onnx" "sha256-WA9ftkjqEGLAqrwmIXrtVpIZhfA/DLvYUruoHXYMx0k=")
         (model "object" "Acly/MobileSAM" "0d3b403339b4674a82493d5e97964dd78089ddc8" "sam_mask_decoder_single.onnx" "sha256-k5Ffx8mTq51Zq4yczTvON/dQnIGrQVCnSr1NKrvYVw0=")
         (model "depth" "onnx-community/depth-anything-v2-small" "4472b7362082ad9968fee890ca0f1e5aca36b93d" "onnx/model_fp16.onnx" "sha256-LfYiPyBrUWTiH2ZKzmHavrm7akm4taPgBRC0gH0PWwQ=")
+        (model "faces" "opencv/face_detection_yunet" "3cc26e7f1014a5ee5d74a42acee58bafc9d0a310" "face_detection_yunet_2023mar.onnx" "sha256-jyOD5N08+7RVPqhxgQf8BCMhDclk+fQoBgSATtJVL6Q=")
+        (model "face" "senty-au/face_landmarks_detector-ONNX" "337d58218b5b1cc597ca3c67360880b920f6ce7b" "onnx/model.onnx" "sha256-fW6C3ugqHcpfvdsoKzzHRXGDOlMN4xf8Iq4yXDNYvus=")
+        (model "person" "senty-au/selfie_multiclass_256x256-ONNX" "6db8421a7150ac20558f2c24675078eb3a1a04d0" "onnx/model.onnx" "sha256-NewezZ7n+FBzyZwAAgt/Z1G2lQburPaDvIZl9hF/hbA=")
       ];
 
     # Draws `sans-serif` as Inter and `monospace` as Geist Mono on Linux.
