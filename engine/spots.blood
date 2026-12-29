@@ -1,0 +1,373 @@
+/// Covers spots and strokes with other parts of the photo, and darkens red pupils.
+namespace engine
+
+/// The longer side of the photo that sources are searched in, so that every zoom level finds the
+/// same one.
+priv const SEARCH_SIDE: f32 = 1600.0
+/// How large a spot is there, if the photo has the pixels for it.
+priv const SEARCH_SPOT: f32 = 72.0
+/// Differences above this around the best source of a larger spot mean that no single source fits.
+priv const POOR_MATCH: f32 = 0.004
+
+/// The pixels around a spot. `beyond` is how far each one is outside of it, and negative inside.
+priv struct SpotArea {
+    left: u64
+    top: u64
+    width: u64
+    height: u64
+    radius: f32
+    beyond: Vec<f32>
+}
+
+/// Repairs `photo`, which is the uncropped source at any size, in place. Spots apply in order, so
+/// later ones can copy what earlier ones repaired.
+pub fn retouch(mut photo: Photo, spots: [Spot], eyes: [RedEye]) needs { std.tasks.Tasks } {
+    if photo.width == 0 || photo.height == 0 { return }
+    for spot in spots { repair(mut photo, spot) }
+    for eye in eyes { darken_pupil(mut photo, eye) }
+}
+
+/// `spot` with the source that hides it best. A `Remove` that no single source would hide gets
+/// none: `retouch` then puts it together from many.
+pub fn find_spot_source(photo: Photo, spot: Spot) -> Spot needs { std.tasks.Tasks } {
+    let result = spot.clone()
+    result.has_source = false
+    if photo.width == 0 || photo.height == 0 || spot.points.is_empty() { return result }
+    let .Some(found) = search_source(photo, spot) else { return result }
+    let is_large = found.extent > 0.025
+    if spot.kind == .Remove && is_large && found.cost > POOR_MATCH { return result }
+    result.has_source = true
+    result.source_dx = found.dx
+    result.source_dy = found.dy
+    result
+}
+
+priv fn repair(mut photo: Photo, spot: Spot) needs { std.tasks.Tasks } {
+    if spot.opacity <= 0.0 { return }
+    let area = area_around(spot, photo.width, photo.height, 2.0)
+    if area.width == 0 || area.height == 0 { return }
+    let placed = if spot.has_source { spot.clone() } else { find_spot_source(photo, spot) }
+    let patch = if placed.has_source { copied_patch(photo, area, placed) } else if spot.kind == .Remove {
+        let .Some(filled) = filled_patch(photo, spot, area) else { return }
+        filled
+    } else { return }
+    // A filling already looks like what is around it. Where the spot cuts through something, a
+    // large change would only smear its color.
+    if spot.kind != .Clone { meet_surroundings(mut patch, photo, area, !placed.has_source) }
+    lay_patch(mut photo, area, patch, spot)
+}
+
+/// The area that `spot` covers and `margin` more pixels on each side, without what is outside of
+/// the photo.
+priv fn area_around(spot: Spot, width: u64, height: u64, margin: f32) -> SpotArea needs { std.tasks.Tasks } {
+    let longer = std.num.max(width, height).to_f32()
+    let radius = std.f32.max(spot.size * longer * 0.5, 0.5)
+    let nothing = SpotArea { left: 0, top: 0, width: 0, height: 0, radius, beyond: [] }
+    if spot.points.is_empty() { return nothing }
+    let points = [Dab { x: p.x * width.to_f32(), y: p.y * height.to_f32() } for p in spot.points]
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        low = Dab { x: std.f32.min(low.x, p.x), y: std.f32.min(low.y, p.y) }
+        high = Dab { x: std.f32.max(high.x, p.x), y: std.f32.max(high.y, p.y) }
+    }
+    let reach = radius + margin
+    let left = std.f32.clamp(std.f32.floor(low.x - reach), 0.0, width.to_f32()).to_u64()
+    let top = std.f32.clamp(std.f32.floor(low.y - reach), 0.0, height.to_f32()).to_u64()
+    let right = std.f32.clamp(std.f32.ceil(high.x + reach), 0.0, width.to_f32()).to_u64()
+    let bottom = std.f32.clamp(std.f32.ceil(high.y + reach), 0.0, height.to_f32()).to_u64()
+    if right <= left || bottom <= top { return nothing }
+    let columns = right - left
+    let beyond = plane_by_rows(columns, bottom - top) { row, mut out =>
+        let y = (top + row).to_f32() + 0.5
+        for x in 0..out.len() { out[x] = std.f32.MAX }
+        for i in 0..std.num.max(points.len() - 1, 1) {
+            let from = points[i]
+            let to = points[std.num.min(i + 1, points.len() - 1)]
+            let far = y - std.f32.clamp(y, std.f32.min(from.y, to.y), std.f32.max(from.y, to.y))
+            if std.f32.abs(far) > reach + 1.0 { continue }
+            let dx = to.x - from.x
+            let dy = to.y - from.y
+            let scale = 1.0 / std.f32.max(dx * dx + dy * dy, 0.000001)
+            for x in 0..out.len() {
+                let px = (left + x).to_f32() + 0.5 - from.x
+                let py = y - from.y
+                let along = clamp_unit((px * dx + py * dy) * scale)
+                let ox = px - along * dx
+                let oy = py - along * dy
+                out[x] = std.f32.min(out[x], ox * ox + oy * oy)
+            }
+        }
+        for x in 0..out.len() { out[x] = std.f32.sqrt(out[x]) - radius }
+    }
+    SpotArea { left, top, width: columns, height: bottom - top, radius, beyond: move beyond.values }
+}
+
+/// Mirrors a position at the edges of the photo.
+priv fn mirrored(at: i64, count: u64) -> u64 {
+    let last = count.to_i64() - 1
+    let inside = if at < 0 { -at } else if at > last { 2 * last - at } else { at }
+    std.num.clamp(inside, 0, last).to_u64()
+}
+
+/// The pixels that the source of `spot` has for `area`, as square roots.
+priv fn copied_patch(photo: Photo, area: SpotArea, spot: Spot) -> Photo {
+    let dx = std.f32.round(spot.source_dx * photo.width.to_f32()).to_i64()
+    let dy = std.f32.round(spot.source_dy * photo.height.to_f32()).to_i64()
+    let pixels: Vec<f32> = Vec.with_capacity(area.width * area.height * 3)
+    for y in 0..area.height {
+        let row = photo_row(photo, mirrored((area.top + y).to_i64() + dy, photo.height))
+        for x in 0..area.width {
+            let from = mirrored((area.left + x).to_i64() + dx, photo.width) * 3
+            for c in 0..3u64 { pixels.push(std.f32.sqrt(std.f32.max(row[from + c], 0.0))) }
+        }
+    }
+    Photo { width: area.width, height: area.height, pixels: move pixels }
+}
+
+/// Changes the light and color of `patch` smoothly, so that it meets the pixels around the spot.
+/// `ignores_edges` leaves out places where the two have nothing in common.
+priv fn meet_surroundings(mut patch: Photo, photo: Photo, area: SpotArea, ignores_edges: bool) needs { std.tasks.Tasks } {
+    let count = area.width * area.height
+    let membrane = Membrane { width: area.width, height: area.height, kinds: Vec.filled(count, ABSENT_PIXEL), values: Vec.filled(count * 3, 0.0) }
+    for i in 0..count {
+        if area.beyond[i] < 0.0 { membrane.kinds[i] = OPEN_PIXEL; continue }
+        let x = i % area.width
+        let y = i / area.width
+        let is_rim = (x > 0 && area.beyond[i - 1] < 0.0) || (x + 1 < area.width && area.beyond[i + 1] < 0.0)
+            || (y > 0 && area.beyond[i - area.width] < 0.0) || (y + 1 < area.height && area.beyond[i + area.width] < 0.0)
+        if !is_rim { continue }
+        membrane.kinds[i] = KNOWN_PIXEL
+        let at = ((area.top + y) * photo.width + area.left + x) * 3
+        for c in 0..3u64 {
+            let difference = std.f32.sqrt(std.f32.max(photo.pixels[at + c], 0.0)) - patch.pixels[i * 3 + c]
+            let excess = difference * difference * 25.0
+            membrane.values[i * 3 + c] = if ignores_edges { difference / (1.0 + excess * excess) } else { difference }
+        }
+    }
+    stretch_membrane(mut membrane)
+    for i in 0..patch.pixels.len() { patch.pixels[i] += membrane.values[i] }
+}
+
+/// Blends `patch` over the spot by its feather and opacity.
+priv fn lay_patch(mut photo: Photo, area: SpotArea, patch: Photo, spot: Spot) {
+    let opacity = clamp_unit(spot.opacity / 100.0)
+    // The edge is at least a pixel wide, to look smooth.
+    let soft = std.f32.max(area.radius * clamp_unit(spot.feather / 100.0), 1.0)
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let i = y * area.width + x
+            if area.beyond[i] >= 0.0 { continue }
+            let cover = opacity * ramp(0.0, 1.0, -area.beyond[i] / soft)
+            let at = ((area.top + y) * photo.width + area.left + x) * 3
+            for c in 0..3u64 {
+                let root = std.f32.max(patch.pixels[i * 3 + c], 0.0)
+                photo.pixels[at + c] = mix(photo.pixels[at + c], root * root, cover)
+            }
+        }
+    }
+}
+
+// Search
+
+/// A source: how far away it is, in fractions of the photo, and how badly it fits. `extent` is the
+/// longer side of the spot, as a fraction of that of the photo.
+@derive(Copy)
+priv struct FoundSource { dx: f32, dy: f32, cost: f32, extent: f32 }
+
+/// A part of a photo around a spot, reduced, as square roots.
+priv struct SpotWindow {
+    colors: Photo
+    /// How far each pixel is outside of the spot.
+    beyond: Vec<f32>
+    /// Where the window starts in the photo of `full_width` by `full_height` that it is a part of.
+    left: u64
+    top: u64
+    full_width: u64
+    full_height: u64
+    extent: f32
+}
+
+/// Looks at `reach` times the size of the spot on each side.
+priv fn window_around(photo: Photo, spot: Spot, reach: f32) -> SpotWindow needs { std.tasks.Tasks } {
+    let longer = std.num.max(photo.width, photo.height).to_f32()
+    let whole = area_around(spot, photo.width, photo.height, 0.0)
+    let extent = std.f32.max(std.num.max(whole.width, whole.height).to_f32() / longer, 1.0 / longer)
+    let scale = std.f32.min(std.f32.clamp(SEARCH_SPOT / extent, 200.0, SEARCH_SIDE) / longer, 1.0)
+    let width = std.num.max(std.f32.round(photo.width.to_f32() * scale).to_u64(), 1)
+    let height = std.num.max(std.f32.round(photo.height.to_f32() * scale).to_u64(), 1)
+    let margin = extent * longer * scale * reach + 16.0
+    let area = area_around(spot, width, height, margin)
+    let pixels: Vec<f32> = Vec.filled(area.width * area.height * 3, 0.0)
+    if !pixels.is_empty() {
+        std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), area.width * 3) { row, mut out =>
+            let from_y = (area.top + row) * photo.height / height
+            let to_y = std.num.max((area.top + row + 1) * photo.height / height, from_y + 1)
+            for x in 0..area.width {
+                let from_x = (area.left + x) * photo.width / width
+                let to_x = std.num.max((area.left + x + 1) * photo.width / width, from_x + 1)
+                for y in from_y..to_y {
+                    for i in y * photo.width + from_x..y * photo.width + to_x {
+                        for c in 0..3u64 { out[x * 3 + c] += photo.pixels[i * 3 + c] }
+                    }
+                }
+                let count = ((to_x - from_x) * (to_y - from_y)).to_f32()
+                for c in 0..3u64 { out[x * 3 + c] = std.f32.sqrt(std.f32.max(out[x * 3 + c] / count, 0.0)) }
+            }
+        }
+    }
+    SpotWindow {
+        colors: Photo { width: area.width, height: area.height, pixels: move pixels }
+        beyond: move area.beyond, left: area.left, top: area.top, full_width: width, full_height: height, extent
+    }
+}
+
+/// Finds the place whose surroundings look most like those of `spot`. None if there is no room.
+priv fn search_source(photo: Photo, spot: Spot) -> Option<FoundSource> needs { std.tasks.Tasks } {
+    let window = window_around(photo, spot, 3.0)
+    let width = window.colors.width.to_i64()
+    let height = window.colors.height.to_i64()
+    if width == 0 || height == 0 { return .None }
+    let spot_side = window.extent * std.num.max(window.full_width, window.full_height).to_f32()
+    let band = std.f32.max(spot_side * 0.25, 3.0)
+    let rim = thinned([i for i in 0..window.beyond.len() if window.beyond[i] >= 0.0 && window.beyond[i] < band], 320)
+    let inner = thinned([i for i in 0..window.beyond.len() if window.beyond[i] < 0.0], 160)
+    if rim.is_empty() || inner.is_empty() { return .None }
+    let variety = variety_at(window.colors, rim, 0)
+    let step = std.num.max((spot_side / 14.0).to_i64(), 1)
+    let rows = height / step
+    let found = std.tasks.par_map([row for row in 0..(rows * 2 + 1).to_u64()]) { row =>
+        let dy = (row.to_i64() - rows) * step
+        let best = (std.f32.MAX, 0i64, dy)
+        for column in -(width / step)..=width / step {
+            let cost = source_cost(window, rim, inner, variety, column * step, dy)
+            if cost < best.0 { best = (cost, column * step, dy) }
+        }
+        best
+    }
+    let best = (std.f32.MAX, 0i64, 0i64)
+    for candidate in found { if candidate.0 < best.0 { best = candidate } }
+    if best.0 == std.f32.MAX { return .None }
+    let middle = best
+    for dy in middle.2 - step..=middle.2 + step {
+        for dx in middle.1 - step..=middle.1 + step {
+            let cost = source_cost(window, rim, inner, variety, dx, dy)
+            if cost < best.0 { best = (cost, dx, dy) }
+        }
+    }
+    .Some(FoundSource {
+        dx: best.1.to_f32() / window.full_width.to_f32(), dy: best.2.to_f32() / window.full_height.to_f32(),
+        cost: best.0, extent: window.extent
+    })
+}
+
+/// About `count` of `items`, evenly spread.
+priv fn thinned(items: [u64], count: u64) -> Vec<u64> {
+    if items.len() <= count { return items.to_vec() }
+    [items[i * items.len() / count] for i in 0..count]
+}
+
+/// How much the colors at `places`, moved by `offset`, differ from each other.
+priv fn variety_at(colors: Photo, places: [u64], offset: i64) -> f32 {
+    let sum = [0.0f32; 3]
+    let squares: f32 = 0.0
+    for place in places {
+        let color = color_at_index(colors, (place.to_i64() + offset).to_u64())
+        for c in 0..3u64 { sum[c] += color[c]; squares += color[c] * color[c] }
+    }
+    let count = places.len().to_f32()
+    std.f32.max(squares / count - (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) / (count * count), 0.0)
+}
+
+/// How badly the place at (`dx`, `dy`) fits, or the largest number if it can't be used.
+priv fn source_cost(window: SpotWindow, rim: [u64], inner: [u64], variety: f32, dx: i64, dy: i64) -> f32 {
+    let colors = window.colors
+    let width = colors.width.to_i64()
+    let height = colors.height.to_i64()
+    let offset = dy * width + dx
+    for places in [rim, inner] {
+        for place in places {
+            let x = place.to_i64() % width + dx
+            let y = place.to_i64() / width + dy
+            if x < 0 || y < 0 || x >= width || y >= height { return std.f32.MAX }
+            if window.beyond[(y * width + x).to_u64()] < 1.0 { return std.f32.MAX }
+        }
+    }
+    let squares: f32 = 0.0
+    let sum = [0.0f32; 3]
+    for place in rim {
+        let here = color_at_index(colors, place)
+        let there = color_at_index(colors, (place.to_i64() + offset).to_u64())
+        for c in 0..3u64 {
+            let difference = here[c] - there[c]
+            squares += difference * difference
+            sum[c] += difference
+        }
+    }
+    let count = rim.len().to_f32()
+    let shift = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) / (count * count)
+    // Healing evens out most of a difference in light. A source with more in it than there is
+    // around the spot would add something new.
+    let extra = std.f32.max(variety_at(colors, inner, offset) - variety, 0.0)
+    let distance = std.f32.sqrt((dx * dx + dy * dy).to_f32()) / std.num.max(width, height).to_f32()
+    squares / count - shift * 0.6 + extra + distance * 0.00004
+}
+
+// Eyes
+
+/// Makes the red part of a pupil gray and darker, or the glowing part of a pet's eye.
+priv fn darken_pupil(mut photo: Photo, eye: RedEye) needs { std.tasks.Tasks } {
+    let spot = Spot { points: [Dab { x: eye.x, y: eye.y }], size: eye.radius * 2.0 }
+    let area = area_around(spot, photo.width, photo.height, 1.0)
+    let count = area.width * area.height
+    if count == 0 { return }
+    let glow = blank_plane(area.width, area.height)
+    let colors: Vec<f32> = Vec.with_capacity(count * 3)
+    for y in 0..area.height {
+        let start = ((area.top + y) * photo.width + area.left) * 3
+        for i in start..start + area.width * 3 { colors.push(std.f32.max(photo.pixels[i], 0.0)) }
+    }
+    let part = Photo { width: area.width, height: area.height, pixels: move colors }
+    let limit = if eye.is_pet { glow_limit(part, area) } else { 0.0 }
+    for i in 0..count {
+        if area.beyond[i] >= 0.0 { continue }
+        let color = color_at_index(part, i)
+        glow.values[i] = if eye.is_pet {
+            ramp(limit * 0.7, limit * 1.2, std.f32.max(color[0], std.f32.max(color[1], color[2])))
+        } else {
+            ramp(1.5, 2.3, color[0] / std.f32.max(std.f32.max(color[1], color[2]), 0.0001)) * ramp(0.004, 0.015, color[0])
+        }
+    }
+    let soft = blur(glow, gaussian(std.f32.min(area.radius * 0.05, 3.0)))
+    let keep = 1.0 - 0.9 * clamp_unit(eye.darken / 100.0)
+    for i in 0..count {
+        let cover = std.f32.max(soft.values[i], glow.values[i]) * ramp(0.0, 1.0, -area.beyond[i] / std.f32.max(area.radius * 0.12, 1.0))
+        if cover <= 0.0 { continue }
+        let color = color_at_index(part, i)
+        // Green and blue still show the shape of the pupil below a red glow.
+        let gray = if eye.is_pet { luminance_of(color[0], color[1], color[2]) * 0.12 } else { (color[1] + color[2]) * 0.5 }
+        let at = ((area.top + i / area.width) * photo.width + area.left + i % area.width) * 3
+        for c in 0..3u64 { photo.pixels[at + c] = mix(photo.pixels[at + c], gray * keep, cover) }
+    }
+}
+
+/// The light that separates a glowing pupil from the rest of the eye.
+priv fn glow_limit(part: Photo, area: SpotArea) -> f32 {
+    let roots: Vec<f32> = []
+    for i in 0..area.beyond.len() {
+        if area.beyond[i] >= 0.0 { continue }
+        let color = color_at_index(part, i)
+        roots.push(std.f32.sqrt(clamp_unit(std.f32.max(color[0], std.f32.max(color[1], color[2])))))
+    }
+    if roots.is_empty() { return 1.0 }
+    let split = splitting_value(roots)
+    let dark = mean_of([root for root in roots if root < split])
+    let bright = mean_of([root for root in roots if root >= split])
+    (dark + bright) * (dark + bright) * 0.25
+}
+
+priv fn mean_of(values: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for value in values { sum += value }
+    sum / std.num.max(values.len(), 1).to_f32()
+}

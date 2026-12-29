@@ -332,7 +332,7 @@ pub fn LocalPlanes.add(mut l: LocalPlanes, mask: Mask, plane: Plane) needs { std
 priv fn add_scaled(mut sums: Vec<f32>, plane: Plane, by: f32) needs { std.tasks.Tasks } {
     if by == 0.0 || plane.width == 0 { return }
     if sums.is_empty() { sums = Vec.filled(plane.values.len(), 0.0) }
-    std.tasks.par_for_chunks_mut<f32>(mut sums.view_of_mut(), plane.width) { y, mut out =>
+    std.tasks.par_for_chunks_mut(mut sums.view_of_mut(), plane.width) { y, mut out =>
         let row = row_of(plane, y)
         for x in 0..out.len() { out[x] += row[x] * by }
     }
@@ -349,7 +349,7 @@ priv fn Developer.find_look(
     resize_photo(mut photo, area.width, area.height)
     let tones = d.base.tones.view_of()
     let base = d.base.photo
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
         recipe.expose_row(photo_row(base, y), row_or_nothing(tones, y, area.width), .None, 0, mut out)
         recipe.finish_row(mut out, .None, 0)
     }
@@ -398,7 +398,7 @@ priv fn Developer.is_touched(d: Developer) -> bool {
 /// Moves `photo` toward `other` by `amounts * by`, which counts from 0 to 1.
 priv fn blend_photo(mut photo: Photo, other: Photo, amounts: [f32], by: f32) needs { std.tasks.Tasks } {
     let width = photo.width
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
         let others = photo_row(other, y)
         for x in 0..width {
             let share = std.f32.clamp(amounts[y * width + x] * by, 0.0, 1.0)
@@ -428,7 +428,7 @@ priv fn Developer.finish_colors(
     let from = if has_contrast { d.scene.photo } else if d.is_touched() { d.touched.photo } else { d.base.photo }
     let tones = d.base.tones.view_of()
     let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
-    std.tasks.par_for_chunks_mut<f32>(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+    std.tasks.par_for_chunks_mut(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out =>
         let row = photo_row(from, y)
         if has_contrast { std.slice.copy_from(mut out, row) } else {
             recipe.expose_row(row, row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
@@ -473,7 +473,7 @@ priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move
     let from = if d.is_touched() { d.touched.photo } else { d.base.photo }
     let tones = d.base.tones.view_of()
     let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
         recipe.expose_row(photo_row(from, y), row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
     }
     let airlight = transform_color(recipe.matrix, d.airlight ?? [1.0, 1.0, 1.0])
@@ -487,7 +487,7 @@ priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mu
 priv fn encode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, Table.new({ x => encode_srgb(x) })) }
 
 priv fn bend_photo(mut photo: Photo, table: Table) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
         for i in 0..row.len() { row[i] = table.at(row[i]) }
     }
 }

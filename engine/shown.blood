@@ -27,7 +27,7 @@ fn Developer.plane_to_show(mut d: Developer, s: Settings, o: RenderOptions, fram
 priv fn spot_edges(photo: Photo, is_encoded: bool) -> Plane needs { std.tasks.Tasks } {
     let light = luminance_plane(photo)
     if !is_encoded {
-        std.tasks.par_for_chunks_mut<f32>(mut light.values.view_of_mut(), std.num.max(light.width, 1)) { _, mut row =>
+        std.tasks.par_for_chunks_mut(mut light.values.view_of_mut(), std.num.max(light.width, 1)) { _, mut row =>
             for i in 0..row.len() { row[i] = std.f32.sqrt(row[i]) }
         }
     }
@@ -46,7 +46,7 @@ priv fn index_in(has: Region, area: Region, row: u64, column: u64) -> u64 { (are
 
 priv fn gray_pixels(plane: Plane, has: Region, area: Region) -> Vec<u8> needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.filled(area.width * area.height * 4, 255)
-    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), area.width * 4) { row, mut line =>
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), area.width * 4) { row, mut line =>
         for i in 0..area.width {
             let level = (std.f32.clamp(plane.values[index_in(has, area, row, i)], 0.0, 1.0) * 255.0 + 0.5).to_u8()
             for k in 0..3u64 { line[i * 4 + k] = level }
@@ -58,7 +58,7 @@ priv fn gray_pixels(plane: Plane, has: Region, area: Region) -> Vec<u8> needs { 
 /// Colors the photo red where `plane` covers it.
 priv fn lay_mask_over(mut pixels: [u8], plane: Plane, has: Region, area: Region) needs { std.tasks.Tasks } {
     let red: [f32; 3] = [235.0, 30.0, 40.0]
-    std.tasks.par_for_chunks_mut<u8>(mut pixels, area.width * 4) { row, mut line =>
+    std.tasks.par_for_chunks_mut(mut pixels, area.width * 4) { row, mut line =>
         for i in 0..area.width {
             let share = std.f32.clamp(plane.values[index_in(has, area, row, i)], 0.0, 1.0) * 0.55
             for k in 0..3u64 {

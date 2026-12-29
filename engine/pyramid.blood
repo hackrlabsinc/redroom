@@ -15,7 +15,7 @@ pub fn halve(photo: Photo) -> Photo needs { std.tasks.Tasks } {
     let width = std.num.max(photo.width / 2, 1)
     let height = std.num.max(photo.height / 2, 1)
     let half = blank_photo(width, height)
-    std.tasks.par_for_chunks_mut<f32>(mut half.pixels.view_of_mut(), width * 3) { y, mut out =>
+    std.tasks.par_for_chunks_mut(mut half.pixels.view_of_mut(), width * 3) { y, mut out =>
         let above = photo_row(photo, std.num.min(y * 2, photo.height - 1))
         let below = photo_row(photo, std.num.min(y * 2 + 1, photo.height - 1))
         for x in 0..width {
