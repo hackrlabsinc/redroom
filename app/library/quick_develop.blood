@@ -111,7 +111,6 @@ priv const QUICK_LINE: bloodyui.Class = bloodyui.css("w-full h-7 items-center ga
 priv const QUICK_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-foreground/80")
 priv const QUICK_BUTTON: bloodyui.Class = bloodyui.css("w-[30px] h-[24px] items-center justify-center rounded-sm border hover:bg-accent")
 priv const QUICK_LIST: bloodyui.Class = bloodyui.css("w-full")
-priv const LIBRARY_HISTOGRAM: bloodyui.Class = bloodyui.css("w-full h-[96px] rounded-md bg-background overflow-hidden")
 priv const LIBRARY_FACTS: bloodyui.Class = bloodyui.css("w-full h-5 items-center justify-between")
 priv const LIBRARY_FACT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
 
@@ -160,11 +159,7 @@ priv fn quick_button(mut v: ui.View<Msg>, t: bloodyui.Theme, tone: QuickTone, am
 /// The colors of the active photo, and how it was taken.
 pub fn library_histogram(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let .Some(photo) = app.catalog.photo(app.browse.active) else { return }
-    let frame = LIBRARY_HISTOGRAM.frame(mut v, t)
-    v.stack("histogram", frame) { mut v =>
-        draw_histogram(app, mut v, app.shell.right.size - 32.0)
-        v.describe_label("Histogram")
-    }
+    plain_histogram(app, mut v, t)
     let m = photo.metadata
     let facts: Vec<str> = []
     if m.iso > 0 { facts.push("ISO ${m.iso}") }

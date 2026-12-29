@@ -27,6 +27,10 @@ priv const LOOK: SettingsParts = SettingsParts {
     ..SettingsParts.none()
 }
 
+/// The vignettes of looks fade over most of the photo, so that no edge shows on a plain sky.
+priv const LOOK_MIDPOINT: f32 = 45.0
+priv const LOOK_FEATHER: f32 = 95.0
+
 /// A look with a name for its group. Fields that aren't given change nothing.
 priv struct Look {
     name: str
@@ -57,7 +61,10 @@ priv fn push_looks(mut presets: Vec<Preset>, group: str, is_monochrome: bool, lo
             curve: look.curve.clone()
             mixer: look.mixer
             grading: look.grading
-            effects: engine.Effects { vignette: look.vignette, grain: look.grain[0], grain_size: look.grain[1], grain_roughness: look.grain[2] }
+            effects: engine.Effects {
+                vignette: look.vignette, vignette_midpoint: LOOK_MIDPOINT, vignette_feather: LOOK_FEATHER
+                grain: look.grain[0], grain_size: look.grain[1], grain_roughness: look.grain[2]
+            }
         }
         presets.push(built_in_preset(group, look.name, settings, LOOK))
     }
@@ -75,6 +82,11 @@ priv fn faded(black: f32, white: f32) -> engine.Curve {
 /// An S-shaped curve. A `strength` of 10 is mild, and 25 is strong.
 priv fn steep(strength: f32) -> engine.Curve {
     engine.Curve { rgb: points([(0.0, 0.0), (64.0, 64.0 - strength), (128.0, 128.0), (192.0, 192.0 + strength * 0.8), (255.0, 255.0)]) }
+}
+
+/// Makes the middle tones brighter by `amount`, or darker if it is below 0. Black and white stay.
+priv fn shifted(amount: f32) -> engine.Curve {
+    engine.Curve { rgb: points([(0.0, 0.0), (64.0, 64.0 + amount * 0.8), (128.0, 128.0 + amount), (192.0, 192.0 + amount * 0.7), (255.0, 255.0)]) }
 }
 
 fn built_in_presets() -> Vec<Preset> {
@@ -98,13 +110,14 @@ priv fn color_looks() -> Vec<Look> {
     [
         Look {
             name: "Natural"
-            tone: engine.Tone { contrast: 6.0, highlights: -20.0, shadows: 14.0, whites: 6.0, blacks: -6.0 }
-            presence: engine.Presence { vibrance: 8.0 }
+            tone: engine.Tone { contrast: 10.0, highlights: -28.0, shadows: 20.0, whites: 8.0, blacks: -8.0 }
+            presence: engine.Presence { vibrance: 14.0 }
         }
         Look {
             name: "Bright"
             tone: engine.Tone { contrast: -4.0, highlights: -28.0, shadows: 34.0, whites: 18.0, blacks: 6.0 }
-            presence: engine.Presence { vibrance: 12.0 }
+            presence: engine.Presence { vibrance: 14.0 }
+            curve: shifted(14.0)
         }
         Look {
             name: "Punchy"
@@ -144,7 +157,7 @@ priv fn cinematic_looks() -> Vec<Look> {
             tone: engine.Tone { contrast: 14.0, highlights: -26.0, shadows: 10.0, blacks: -8.0 }
             presence: engine.Presence { clarity: 6.0, vibrance: 8.0 }
             mixer: greens_down
-            grading: engine.Grading { shadows: wheel(195.0, 18.0), highlights: wheel(38.0, 14.0) }
+            grading: engine.Grading { shadows: wheel(195.0, 30.0), highlights: wheel(36.0, 24.0) }
         }
         Look {
             name: "Night city"
@@ -200,7 +213,7 @@ priv fn vintage_looks() -> Vec<Look> {
             presence: engine.Presence { saturation: -6.0 }
             curve: faded(26.0, 240.0)
             mixer: engine.Mixer { hue: engine.Band { green: -18.0, blue: -12.0 }, saturation: engine.Band { blue: -22.0, orange: 8.0 } }
-            grading: engine.Grading { shadows: wheel(35.0, 12.0), highlights: wheel(42.0, 14.0) }
+            grading: engine.Grading { shadows: wheel(32.0, 18.0), highlights: wheel(42.0, 24.0) }
             grain: [18.0, 30.0, 55.0]
         }
         Look {
@@ -221,7 +234,7 @@ priv fn vintage_looks() -> Vec<Look> {
                 saturation: engine.Band { green: -20.0 }
                 luminance: engine.Band { orange: 8.0 }
             }
-            grading: engine.Grading { shadows: wheel(200.0, 6.0), highlights: wheel(40.0, 8.0) }
+            grading: engine.Grading { shadows: wheel(195.0, 12.0), highlights: wheel(40.0, 14.0) }
             grain: [12.0, 24.0, 45.0]
         }
         Look {
@@ -247,7 +260,7 @@ priv fn cross_process() -> engine.Curve {
     engine.Curve {
         red: points([(0.0, 0.0), (64.0, 52.0), (192.0, 204.0), (255.0, 255.0)])
         green: points([(0.0, 0.0), (64.0, 60.0), (192.0, 202.0), (255.0, 255.0)])
-        blue: points([(0.0, 24.0), (128.0, 124.0), (255.0, 226.0)])
+        blue: points([(0.0, 10.0), (64.0, 68.0), (128.0, 124.0), (192.0, 178.0), (255.0, 234.0)])
     }
 }
 
@@ -270,13 +283,15 @@ priv fn gray_looks() -> Vec<Look> {
             profile: .Monochrome
             tone: engine.Tone { contrast: 20.0, highlights: -36.0, shadows: -28.0, blacks: -18.0 }
             presence: engine.Presence { clarity: 12.0 }
+            curve: shifted(-30.0)
             vignette: -22.0
         }
         Look {
             name: "High key"
             profile: .Monochrome
-            tone: engine.Tone { contrast: -6.0, highlights: 10.0, shadows: 38.0, whites: 24.0, blacks: 12.0 }
+            tone: engine.Tone { contrast: -6.0, highlights: 4.0, shadows: 34.0, whites: 24.0, blacks: 12.0 }
             presence: engine.Presence { clarity: -6.0 }
+            curve: shifted(42.0)
         }
         Look {
             name: "Red filter"
@@ -324,6 +339,7 @@ priv fn portrait_looks() -> Vec<Look> {
             profile: .Portrait
             tone: engine.Tone { contrast: 4.0, highlights: -24.0, shadows: 18.0, whites: 6.0 }
             presence: engine.Presence { texture: -6.0, vibrance: 6.0 }
+            curve: shifted(8.0)
             mixer: skin
         }
         Look {
@@ -372,7 +388,7 @@ priv fn landscape_looks() -> Vec<Look> {
             profile: .Landscape
             tone: engine.Tone { contrast: 8.0, highlights: -36.0, shadows: 24.0 }
             presence: engine.Presence { clarity: 8.0, vibrance: 14.0 }
-            grading: engine.Grading { shadows: wheel(255.0, 8.0), highlights: wheel(40.0, 20.0) }
+            grading: engine.Grading { shadows: wheel(255.0, 8.0), midtones: wheel(38.0, 8.0), highlights: wheel(40.0, 28.0) }
         }
         Look {
             name: "Forest"
@@ -407,14 +423,15 @@ priv fn food_looks() -> Vec<Look> {
         Look {
             name: "Fresh"
             tone: engine.Tone { contrast: 8.0, highlights: -22.0, shadows: 22.0, whites: 16.0 }
-            presence: engine.Presence { texture: 8.0, clarity: 6.0, vibrance: 18.0 }
+            presence: engine.Presence { texture: 8.0, clarity: 6.0, vibrance: 22.0 }
+            curve: shifted(12.0)
             mixer: engine.Mixer { luminance: engine.Band { green: 8.0, yellow: 6.0 } }
         }
         Look {
             name: "Rich"
-            tone: engine.Tone { contrast: 16.0, highlights: -26.0, shadows: 8.0, blacks: -10.0 }
-            presence: engine.Presence { texture: 12.0, clarity: 8.0, vibrance: 12.0 }
-            mixer: engine.Mixer { saturation: engine.Band { red: 8.0, orange: 10.0, yellow: 6.0, blue: -20.0 } }
+            tone: engine.Tone { contrast: 22.0, highlights: -26.0, shadows: 8.0, blacks: -10.0 }
+            presence: engine.Presence { texture: 12.0, clarity: 8.0, vibrance: 18.0 }
+            mixer: engine.Mixer { saturation: engine.Band { red: 12.0, orange: 14.0, yellow: 8.0, blue: -20.0 } }
         }
         Look {
             name: "Dark table"
@@ -437,21 +454,22 @@ priv fn travel_looks() -> Vec<Look> {
         Look {
             name: "Beach"
             tone: engine.Tone { contrast: -4.0, highlights: -30.0, shadows: 28.0, whites: 14.0 }
-            presence: engine.Presence { vibrance: 14.0 }
+            presence: engine.Presence { vibrance: 18.0 }
+            curve: shifted(10.0)
             mixer: engine.Mixer { hue: engine.Band { blue: -14.0, aqua: 4.0 }, luminance: engine.Band { aqua: 10.0, blue: 8.0 } }
-            grading: engine.Grading { highlights: wheel(45.0, 8.0) }
+            grading: engine.Grading { highlights: wheel(45.0, 12.0) }
         }
         Look {
             name: "Desert"
             tone: engine.Tone { contrast: 10.0, highlights: -32.0, shadows: 14.0 }
             presence: engine.Presence { texture: 10.0, clarity: 10.0, vibrance: 4.0 }
-            mixer: engine.Mixer { hue: engine.Band { yellow: -12.0 }, saturation: engine.Band { blue: -14.0 } }
-            grading: engine.Grading { midtones: wheel(30.0, 6.0), highlights: wheel(42.0, 12.0) }
+            mixer: engine.Mixer { hue: engine.Band { yellow: -12.0 }, saturation: engine.Band { blue: -24.0 } }
+            grading: engine.Grading { midtones: wheel(30.0, 12.0), highlights: wheel(42.0, 22.0) }
         }
         Look {
             name: "Street"
-            tone: engine.Tone { contrast: 20.0, highlights: -30.0, shadows: 18.0, blacks: -12.0 }
-            presence: engine.Presence { texture: 10.0, clarity: 16.0, vibrance: -6.0, saturation: -10.0 }
+            tone: engine.Tone { contrast: 30.0, highlights: -30.0, shadows: 6.0, blacks: -16.0 }
+            presence: engine.Presence { texture: 10.0, clarity: 24.0, vibrance: -12.0, saturation: -22.0 }
             grain: [10.0, 25.0, 50.0]
         }
     ]
@@ -484,8 +502,8 @@ priv fn push_details(mut presets: Vec<Preset>) {
     let reductions: [(str, engine.NoiseReduction); 4] = [
         ("Color only", engine.NoiseReduction { color: 25.0 })
         ("Light", engine.NoiseReduction { luminance: 18.0, color: 25.0 })
-        ("Medium", engine.NoiseReduction { luminance: 36.0, luminance_detail: 45.0, color: 32.0 })
-        ("Strong", engine.NoiseReduction { luminance: 60.0, luminance_detail: 35.0, luminance_contrast: 10.0, color: 45.0, color_smoothness: 65.0 })
+        ("Medium", engine.NoiseReduction { luminance: 28.0, luminance_detail: 60.0, color: 32.0 })
+        ("Strong", engine.NoiseReduction { luminance: 46.0, luminance_detail: 50.0, luminance_contrast: 25.0, color: 45.0, color_smoothness: 65.0 })
     ]
     for noise in reductions { presets.push(built_in_preset("Noise reduction", noise.0, engine.Settings { noise: noise.1 }, denoises)) }
 }
@@ -503,9 +521,9 @@ priv fn push_effects(mut presets: Vec<Preset>) {
     let vignettes = SettingsParts { vignette: true, ..SettingsParts.none() }
     let vignette_effects: [(str, engine.Effects); 4] = [
         ("None", engine.Effects {})
-        ("Subtle", engine.Effects { vignette: -12.0, vignette_midpoint: 45.0, vignette_feather: 70.0, vignette_highlights: 20.0 })
-        ("Strong", engine.Effects { vignette: -32.0, vignette_midpoint: 35.0, vignette_feather: 65.0, vignette_highlights: 20.0 })
-        ("White", engine.Effects { vignette: 28.0, vignette_midpoint: 40.0, vignette_feather: 70.0 })
+        ("Subtle", engine.Effects { vignette: -12.0, vignette_midpoint: 45.0, vignette_feather: 90.0, vignette_highlights: 20.0 })
+        ("Strong", engine.Effects { vignette: -32.0, vignette_midpoint: 42.0, vignette_feather: 95.0, vignette_highlights: 20.0 })
+        ("White", engine.Effects { vignette: 28.0, vignette_midpoint: 45.0, vignette_feather: 95.0 })
     ]
     for vignette in vignette_effects { presets.push(built_in_preset("Vignette", vignette.0, engine.Settings { effects: vignette.1 }, vignettes)) }
 }

@@ -116,3 +116,13 @@ test "each part has its own field" {
     }
     assert count == 30
 }
+
+test "a file that opened before the module shows it still tells its white" {
+    let d = DevelopState {}
+    let white = engine.White { temperature: 4200.0, tint: 6.0 }
+    d.receive_opened(7, white, true)
+    assert d.work.facts.as_shot != white
+    d.work.load(7, 1, engine.Settings {}, true)
+    d.use_known_file()
+    assert d.work.facts.as_shot == white && d.has_lens_profile
+}

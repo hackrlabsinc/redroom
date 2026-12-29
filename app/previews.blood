@@ -23,7 +23,11 @@ pub struct Previews {
     pub before: Preview = Preview {}
     pub before_detail: Preview = Preview {}
     pub trial: Preview = Preview {}
+    /// The part of the photo in the window of the Detail panel.
+    pub closeup: Preview = Preview {}
     pub histogram: engine.Histogram = engine.Histogram {}
+    /// The histogram as it is drawn.
+    pub bins: bloodyui.HistogramBins = bloodyui.HistogramBins {}
     /// The pixels of `fit`, to read colors from.
     pixels: Vec<u8> = []
     /// The photo that is opening, for a spinner.
@@ -37,11 +41,11 @@ pub struct Previews {
 priv struct Sent { photo: u64, options: engine.RenderOptions, settings: engine.Settings, serial: u64 }
 
 pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
-    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial }
+    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup }
 }
 
 priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
-    match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview }
+    match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview, .Closeup => p.closeup = preview }
 }
 
 /// Asks for a render, unless the last one for the slot was the same.
@@ -60,7 +64,7 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     if serial < old.serial { return false }
     let .Some(sent) = p.sent.get_view(slot) else { return false }
     let is_last = serial == sent.serial
-    let has_area = slot == .Detail || slot == .BeforeDetail
+    let has_area = slot == .Detail || slot == .BeforeDetail || slot == .Closeup
     // Only the last job says which part of the photo its picture is.
     if !is_last && has_area { return false }
     let whole = engine.Region { width: picture.width, height: picture.height }
@@ -73,6 +77,7 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
         if is_last { p.is_working = false }
         p.pixels = std.mem.replace(mut picture.pixels, [])
         p.histogram = std.mem.replace(mut picture.histogram, engine.Histogram {})
+        p.bins = bloodyui.HistogramBins.of(p.histogram.red, p.histogram.green, p.histogram.blue, [])
     }
     true
 }

@@ -49,11 +49,11 @@ fn App.save_draft(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { cata
     app.refresh()
 }
 
-priv const FACT_ROW: bloodyui.Class = bloodyui.css("w-full min-h-6 gap-3 items-center")
-priv const FACT_NAME: bloodyui.Class = bloodyui.css("w-[102px] text-xs text-muted-foreground")
+const FACT_ROW: bloodyui.Class = bloodyui.css("w-full min-h-6 gap-3 items-center")
+const FACT_NAME: bloodyui.Class = bloodyui.css("w-[102px] text-xs text-muted-foreground")
 priv const FACT_VALUE: bloodyui.Class = bloodyui.css("w-full text-xs")
-priv const FIELD_TEXT: bloodyui.Class = bloodyui.css("text-xs rounded-md border border-input bg-background")
-priv const FIELD_GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
+const FIELD_TEXT: bloodyui.Class = bloodyui.css("text-xs rounded-md border border-input bg-background")
+const FIELD_GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
 
 pub fn metadata_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let set = app.library.prefs.metadata_set
@@ -80,7 +80,7 @@ pub fn metadata_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
 }
 
-priv fn draw_fact(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Shared) {
+fn draw_fact(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Shared) {
     let row = FACT_ROW.frame(mut v, t)
     let text: str = if value == .Mixed { "Mixed" } else { value.text() }
     v.row(title, row) { mut v =>
@@ -96,7 +96,7 @@ fn metadata_field_style(mut v: ui.View<Msg>, t: bloodyui.Theme, is_empty: bool) 
     })
 }
 
-priv fn draw_metadata_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: catalog.MetadataField) {
+fn draw_metadata_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: catalog.MetadataField) {
     let saved = shared_of(app.catalog, photos, { photo => field.read(photo.metadata).to_owned() })
     let value = saved.text()
     if app.library.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }

@@ -32,17 +32,18 @@ pub fn section_with(
     v.col(key, frame) { mut v =>
         v.row("title", row) { mut v =>
             v.on_click(move toggle)
-            if extra.double_click is .Some(reset) {
-                v.on_input_masked(ui.InputMask.of(.Down)) { move event =>
-                    if event.kind is .Down { button: .Left, clicks: 2 } { .Send(reset.clone()) } else { .Pass }
-                }
-            }
             v.describe_label(title)
             v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
             bloodyui.text(mut v, t, "label", title, SECTION_LABEL)
             v.decorative()
             buttons(mut v)
             bloodyui.icon(mut v, "chevron", if is_open { .ChevronDown } else { .ChevronRight }, 14.0, t.muted_foreground)
+        }
+        // Only a finished node can have a handler.
+        if extra.double_click is .Some(reset) {
+            v.on_input_masked(ui.InputMask.of(.Down)) { move event =>
+                if event.kind is .Down { button: .Left, clicks: 2 } { .Send(reset.clone()) } else { .Pass }
+            }
         }
         bloodyui.expandable(mut v, "body", is_open) { mut v =>
             v.col("content", content) { mut v => body(mut v) }
