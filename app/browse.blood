@@ -105,6 +105,8 @@ pub fn Browse.refresh(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock }
     b.selected = move kept
     if b.photos.is_empty() { b.active = 0; return }
     if !shown.contains(b.active) { b.active = b.photos[std.num.min(was_at, b.photos.len() - 1)] }
+    // Shift extends the selection from the anchor, so it has to be in the list.
+    if !shown.contains(b.anchor) { b.anchor = b.active }
     let _ = b.selected.insert(b.active)
 }
 

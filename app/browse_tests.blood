@@ -48,3 +48,19 @@ test "a size keeps its shape when it is fitted" {
     assert fit_size((4000, 6000), 300, 300) == (200, 300)
     assert fit_size((0, 10), 300, 300) == (1, 1)
 }
+
+test "a range after a new list starts at the active photo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-list")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("r.catalog")?)?
+        defer c.close()
+        let ids = c.add_photos([catalog.NewFile { path: "/p/${i}.jpg", size_bytes: i + 1, modified_ns: 0 } for i in 0..4])?
+        let b = Browse {}
+        b.refresh(c)
+        assert b.active == b.photos[0]
+        b.step(1, true)
+        b.step(1, true)
+        assert b.selected.len() == 3 && ids.len() == 4
+    }
+}
