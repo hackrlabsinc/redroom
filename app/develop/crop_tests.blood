@@ -1,0 +1,68 @@
+namespace redroom
+
+const FRAME: CropFrame = CropFrame { width: 600.0, height: 400.0 }
+
+fn is_close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.002 }
+
+fn is_same_part(a: engine.Crop, b: engine.Crop) -> bool { is_close(a.left, b.left) && is_close(a.right, b.right) && is_close(a.top, b.top) && is_close(a.bottom, b.bottom) }
+
+test "a corner moves its two edges, and stops at the photo" {
+    let crop = engine.Crop { left: 0.2, top: 0.2, right: 0.8, bottom: 0.8 }
+    let moved = FRAME.drag(crop, .BottomRight, 0.1, -0.1, false)
+    assert is_same_part(moved, engine.Crop { left: 0.2, top: 0.2, right: 0.9, bottom: 0.7 })
+    assert is_close(FRAME.drag(crop, .Right, 0.5, 0.0, false).right, 1.0)
+    assert is_same_part(FRAME.drag(crop, .Left, -0.1, 0.0, true), engine.Crop { left: 0.1, top: 0.2, right: 0.9, bottom: 0.8 })
+}
+
+test "a crop can't be turned inside out" {
+    let crop = FRAME.drag(engine.Crop {}, .Right, -2.0, 0.0, false)
+    assert crop.right > crop.left
+}
+
+test "a locked shape stays" {
+    let crop = FRAME.shape(engine.Crop {}, 1.0)
+    assert is_close(FRAME.aspect_of(crop), 1.0) && is_close(crop.bottom - crop.top, 1.0)
+    for handle in [CropHandle.TopLeft, CropHandle.Right, CropHandle.Bottom, CropHandle.BottomLeft] {
+        assert is_close(FRAME.aspect_of(FRAME.drag(crop, handle, 0.05, -0.07, false)), 1.0)
+    }
+}
+
+test "moving slides along the edge of the photo" {
+    let crop = engine.Crop { left: 0.0, top: 0.2, right: 0.5, bottom: 0.7 }
+    assert is_same_part(FRAME.drag(crop, .Inside, -0.2, 0.1, false), engine.Crop { left: 0.0, top: 0.3, right: 0.5, bottom: 0.8 })
+}
+
+test "a turned crop shows only photo" {
+    for angle in [-45.0f32, -7.5, 3.0, 45.0] {
+        let crop = FRAME.turn_to(engine.Crop {}, angle)
+        assert FRAME.contains(FRAME.box_of(crop), angle)
+        assert is_close(FRAME.aspect_of(crop), 1.5) && crop.right - crop.left > 0.3
+        let dragged = FRAME.drag(crop, .TopLeft, -0.3, -0.3, false)
+        assert FRAME.contains(FRAME.box_of(dragged), angle)
+    }
+}
+
+test "a line decides the angle" {
+    // Falls by 60 pixels over 600.
+    let falling = FRAME.straighten(engine.Crop {}, (0.0, 0.0), (1.0, 0.15))
+    assert std.f32.abs(falling + 5.71) < 0.01
+    assert std.f32.abs(FRAME.straighten(engine.Crop {}, (1.0, 0.15), (0.0, 0.0)) + 5.71) < 0.01
+    assert std.f32.abs(FRAME.straighten(engine.Crop { angle: 2.0 }, (0.5, 0.0), (0.5, 1.0)) - 2.0) < 0.01
+}
+
+test "four quarter turns and two flips change nothing" {
+    let crop = engine.Crop { left: 0.1, top: 0.2, right: 0.5, bottom: 0.9, angle: 3.0, flips_horizontally: true, aspect: 1.5 }
+    let turned = crop
+    for _ in 0..4 { turned = turn_crop(turned, true) }
+    assert is_same_part(turned, crop) && turned.turns == 0 && turned.flips_horizontally && !turned.flips_vertically
+    assert is_same_part(turn_crop(turn_crop(crop, true), false), crop)
+    assert is_same_part(flip_crop(flip_crop(crop, false), false), crop)
+}
+
+test "handles are at the edges" {
+    let crop = engine.Crop { left: 0.25, top: 0.25, right: 0.75, bottom: 0.75 }
+    assert FRAME.handle_at(crop, 0.25, 0.25, 8.0) == .TopLeft
+    assert FRAME.handle_at(crop, 0.75, 0.5, 8.0) == .Right
+    assert FRAME.handle_at(crop, 0.5, 0.5, 8.0) == .Inside
+    assert FRAME.handle_at(crop, 0.1, 0.5, 8.0) == .Outside
+}

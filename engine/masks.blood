@@ -1,0 +1,372 @@
+/// How much a mask covers each pixel of a result.
+namespace engine
+
+/// How many brushes and objects `SelectionCache` remembers.
+priv const REMEMBERED: u64 = 24
+/// Positions in the source are worked out at a grid of pixels, and are straight lines between.
+priv const GRID_STEP: u64 = 16
+
+/// Selections and brush strokes of one photo, which are slow to make and don't depend on the
+/// other settings.
+pub struct SelectionCache {
+    /// The photo that selections are made from. Linear.
+    priv source: Photo
+    /// The same in Oklab.
+    priv colors: Photo
+    /// Changes when the pixels of the source do.
+    priv version: u64
+    priv sky: Option<Plane>
+    priv subject: Option<Plane>
+    priv objects: Vec<ObjectSelection>
+    priv drawings: Vec<BrushDrawing>
+    /// Counts uses, to know what is oldest.
+    priv uses: u64
+}
+
+priv struct ObjectSelection { sides: [f32; 4], plane: Plane, used: u64 }
+
+pub fn SelectionCache.new() -> SelectionCache {
+    SelectionCache {
+        source: Photo { width: 0, height: 0, pixels: [] }
+        colors: Photo { width: 0, height: 0, pixels: [] }
+        version: 0
+        sky: .None
+        subject: .None
+        objects: []
+        drawings: []
+        uses: 0
+    }
+}
+
+/// Sets the photo to select from: all of the source, linear and without settings, about 1024
+/// pixels on its longer side. Calling it again with the same pixels does nothing.
+pub fn SelectionCache.prepare(mut c: SelectionCache, source: Photo) needs { std.tasks.Tasks } {
+    let version = version_of(source)
+    if version == c.version && c.source.width == source.width && c.source.height == source.height { return }
+    c = SelectionCache.new()
+    c.colors = oklab_photo(source)
+    c.source = Photo { width: source.width, height: source.height, pixels: source.pixels.clone() }
+    c.version = version
+}
+
+/// A number that changes if any of about 4000 pixels does.
+@overflow(wrap)
+priv fn version_of(photo: Photo) -> u64 {
+    let result: u64 = 0xcbf2_9ce4_8422_2325
+    let step = std.num.max(photo.pixels.len() / 4093, 1)
+    let i: u64 = 0
+    while i < photo.pixels.len() {
+        result = (result ^ std.f32.to_bits(photo.pixels[i]).to_u64()) * 0x100_0000_01b3
+        i += step
+    }
+    result
+}
+
+/// Where the pixels of an area are in the source, at the corners of a grid.
+priv struct SourceGrid { columns: u64, places: Vec<(f32, f32)> }
+
+priv fn source_grid(g: Geometry, width: u64, height: u64, area: Region) -> SourceGrid {
+    let columns = area.width / GRID_STEP + 2
+    let rows = area.height / GRID_STEP + 2
+    let places: Vec<(f32, f32)> = Vec.with_capacity(columns * rows)
+    for row in 0..rows {
+        for column in 0..columns {
+            let x = ((area.x + column * GRID_STEP).to_f32() + 0.5) / width.to_f32()
+            let y = ((area.y + row * GRID_STEP).to_f32() + 0.5) / height.to_f32()
+            places.push(g.to_source(x, y))
+        }
+    }
+    SourceGrid { columns, places: move places }
+}
+
+/// Writes where the pixels of row `y` are, from 0 to 1 across the source.
+priv fn locate_row(grid: SourceGrid, y: u64, mut xs: [f32], mut ys: [f32]) {
+    let row = y / GRID_STEP * grid.columns
+    let down = (y % GRID_STEP).to_f32() / GRID_STEP.to_f32()
+    for cell in 0..(xs.len() + GRID_STEP - 1) / GRID_STEP {
+        let above_left = grid.places[row + cell]
+        let above_right = grid.places[row + cell + 1]
+        let below_left = grid.places[row + grid.columns + cell]
+        let below_right = grid.places[row + grid.columns + cell + 1]
+        let from_x = mix(above_left.0, below_left.0, down)
+        let from_y = mix(above_left.1, below_left.1, down)
+        let step_x = (mix(above_right.0, below_right.0, down) - from_x) / GRID_STEP.to_f32()
+        let step_y = (mix(above_right.1, below_right.1, down) - from_y) / GRID_STEP.to_f32()
+        let start = cell * GRID_STEP
+        for i in 0..std.num.min(GRID_STEP, xs.len() - start) {
+            xs[start + i] = from_x + step_x * i.to_f32()
+            ys[start + i] = from_y + step_y * i.to_f32()
+        }
+    }
+}
+
+/// How much `mask` covers each pixel of `area`, from 0 to 1, in a whole result of `width` by
+/// `height` pixels. `look` is the developed photo of the area, linear, for ranges of colors and
+/// tones, and to find edges.
+pub fn mask_plane(
+    mask: Mask, g: Geometry, width: u64, height: u64, area: Region, look: Photo, mut cache: SelectionCache,
+) -> Plane needs { std.tasks.Tasks } {
+    let result = blank_plane(area.width, area.height)
+    if area.width == 0 || area.height == 0 { return result }
+    let grid = source_grid(g, width, height, area)
+    // How large a pixel of the result is, as a fraction of the longer side of the source.
+    let pixel = pixel_size(g, grid)
+    for i in 0..mask.parts.len() {
+        let part = mask.parts[i]
+        let covered = shape_plane(part.shape, g, grid, area, pixel, look, mut cache)
+        // The first part has nothing before it to take away from.
+        let op = if i == 0 { MaskOp.Add } else { part.op }
+        combine(mut result, covered, op, part.is_inverted)
+    }
+    if mask.is_inverted {
+        std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), area.width) { _, mut row =>
+            for x in 0..row.len() { row[x] = 1.0 - row[x] }
+        }
+    }
+    result
+}
+
+priv fn pixel_size(g: Geometry, grid: SourceGrid) -> f32 {
+    let longer = std.f32.max(g.source_width, g.source_height)
+    let middle = grid.places.len() / grid.columns / 2 * grid.columns + grid.columns / 2
+    let a = grid.places[middle - 1]
+    let b = grid.places[middle]
+    let dx = (b.0 - a.0) * g.source_width / longer
+    let dy = (b.1 - a.1) * g.source_height / longer
+    std.f32.max(std.f32.sqrt(dx * dx + dy * dy) / GRID_STEP.to_f32(), 0.000001)
+}
+
+priv fn combine(mut result: Plane, part: Plane, op: MaskOp, is_inverted: bool) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), result.width) { y, mut out =>
+        let row = row_of(part, y)
+        for x in 0..out.len() {
+            let covered = if is_inverted { 1.0 - row[x] } else { row[x] }
+            out[x] = match op {
+                .Add => out[x] + covered - out[x] * covered
+                .Subtract => out[x] * (1.0 - covered)
+                .Intersect => out[x] * covered
+            }
+        }
+    }
+}
+
+priv fn shape_plane(
+    shape: MaskShape, g: Geometry, grid: SourceGrid, area: Region, pixel: f32, look: Photo, mut cache: SelectionCache,
+) -> Plane needs { std.tasks.Tasks } {
+    match shape {
+        .Linear { x0, y0, x1, y1 } => linear_plane(g, grid, area, [x0, y0, x1, y1])
+        .Radial { x, y, radius_x, radius_y, angle, feather } => radial_plane(g, grid, area, pixel, [x, y, radius_x, radius_y, angle, feather])
+        .ColorRange { samples, refine } => color_range_plane(look, area, samples, refine)
+        .LuminanceRange { low, high, low_fade, high_fade } => luminance_range_plane(look, area, [low, high, low_fade, high_fade])
+        .Brush { strokes } => {
+            let index = cache.draw(strokes, g)
+            let has_edges = strokes.any { s => s.auto_mask }
+            place_selection(cache.drawings[index].plane, grid, area, pixel, look, has_edges)
+        }
+        .Subject => {
+            cache.find_subject()
+            if cache.subject is .Some(plane) { place_selection(plane, grid, area, pixel, look, true) } else { blank_plane(area.width, area.height) }
+        }
+        .Background => {
+            cache.find_subject()
+            if cache.subject is .Some(plane) {
+                let covered = place_selection(plane, grid, area, pixel, look, true)
+                plane_by_rows(area.width, area.height) { y, mut out =>
+                    let row = row_of(covered, y)
+                    for x in 0..out.len() { out[x] = 1.0 - row[x] }
+                }
+            } else { blank_plane(area.width, area.height) }
+        }
+        .Sky => {
+            cache.find_sky()
+            if cache.sky is .Some(plane) { place_selection(plane, grid, area, pixel, look, true) } else { blank_plane(area.width, area.height) }
+        }
+        .Object { x0, y0, x1, y1 } => {
+            let index = cache.find_object([x0, y0, x1, y1])
+            place_selection(cache.objects[index].plane, grid, area, pixel, look, true)
+        }
+    }
+}
+
+priv fn linear_plane(g: Geometry, grid: SourceGrid, area: Region, ends: [f32; 4]) -> Plane needs { std.tasks.Tasks } {
+    let dx = (ends[2] - ends[0]) * g.source_width
+    let dy = (ends[3] - ends[1]) * g.source_height
+    let length = std.f32.max(dx * dx + dy * dy, 0.000001)
+    // How far along the line a point is, from 0 to 1, is `x * across + y * down + start`.
+    let across = dx * g.source_width / length
+    let down = dy * g.source_height / length
+    let start = -(ends[0] * across + ends[1] * down)
+    plane_by_rows(area.width, area.height) { y, mut out =>
+        let xs: Vec<f32> = Vec.filled(out.len(), 0.0)
+        let ys: Vec<f32> = Vec.filled(out.len(), 0.0)
+        locate_row(grid, y, mut xs, mut ys)
+        for x in 0..out.len() { out[x] = 1.0 - ramp(0.0, 1.0, xs[x] * across + ys[x] * down + start) }
+    }
+}
+
+/// `r` has the middle, the two radii, the angle and the feather.
+priv fn radial_plane(g: Geometry, grid: SourceGrid, area: Region, pixel: f32, r: [f32; 6]) -> Plane needs { std.tasks.Tasks } {
+    let longer = std.f32.max(g.source_width, g.source_height)
+    let (sin, cos) = std.f32.sin_cos(r[4] * std.f32.PI / 180.0)
+    let radius_x = std.f32.max(r[2], 0.00001)
+    let radius_y = std.f32.max(r[3], 0.00001)
+    // Even a hard edge is about a pixel wide.
+    let edge = pixel * 1.5 / std.f32.min(radius_x, radius_y)
+    let inner = std.f32.max(std.f32.min(1.0 - clamp_unit(r[5] / 100.0), 1.0 - edge), 0.0)
+    plane_by_rows(area.width, area.height) { y, mut out =>
+        let xs: Vec<f32> = Vec.filled(out.len(), 0.0)
+        let ys: Vec<f32> = Vec.filled(out.len(), 0.0)
+        locate_row(grid, y, mut xs, mut ys)
+        for x in 0..out.len() {
+            let dx = (xs[x] - r[0]) * g.source_width / longer
+            let dy = (ys[x] - r[1]) * g.source_height / longer
+            let u = (dx * cos + dy * sin) / radius_x
+            let v = (dy * cos - dx * sin) / radius_y
+            let square = u * u + v * v
+            out[x] = if square >= 1.0 { 0.0 } else { 1.0 - ramp(inner, 1.0, std.f32.sqrt(square)) }
+        }
+    }
+}
+
+priv fn has_look(look: Photo, area: Region) -> bool { look.width == area.width && look.height == area.height }
+
+priv fn color_range_plane(look: Photo, area: Region, samples: [ColorSample], refine: f32) -> Plane needs { std.tasks.Tasks } {
+    if samples.is_empty() || !has_look(look, area) { return blank_plane(area.width, area.height) }
+    let cube_root = Table.new(std.f32.cbrt)
+    let targets: Vec<[f32; 3]> = []
+    for sample in samples {
+        let color = sample.to_linear()
+        let (light, red, yellow) = to_oklab(cube_root, std.f32.max(color[0], 0.0), std.f32.max(color[1], 0.0), std.f32.max(color[2], 0.0))
+        targets.push([light, red, yellow])
+    }
+    let share = clamp_unit(refine / 100.0)
+    let near = 0.008 + 0.09 * share * share
+    let far = near * 2.0 + 0.02
+    plane_by_rows(area.width, area.height) { y, mut out =>
+        let row = photo_row(look, y)
+        for x in 0..out.len() {
+            let (light, red, yellow) = to_oklab(cube_root, std.f32.max(row[x * 3], 0.0), std.f32.max(row[x * 3 + 1], 0.0), std.f32.max(row[x * 3 + 2], 0.0))
+            let nearest = std.f32.MAX
+            for target in targets { nearest = std.f32.min(nearest, color_distance([light, red, yellow], target)) }
+            out[x] = 1.0 - ramp(near, far, nearest)
+        }
+    }
+}
+
+/// `range` has the two ends and how wide each fades, from 0 to 100.
+priv fn luminance_range_plane(look: Photo, area: Region, range: [f32; 4]) -> Plane needs { std.tasks.Tasks } {
+    if !has_look(look, area) { return blank_plane(area.width, area.height) }
+    let encoded = Table.new(encode_srgb)
+    let low = std.f32.min(range[0], range[1]) / 100.0
+    let high = std.f32.max(range[0], range[1]) / 100.0
+    let low_fade = std.f32.max(range[2] / 100.0, 0.004)
+    let high_fade = std.f32.max(range[3] / 100.0, 0.004)
+    plane_by_rows(area.width, area.height) { y, mut out =>
+        let row = photo_row(look, y)
+        for x in 0..out.len() {
+            let light = clamp_unit(encoded.at(luminance_of(row[x * 3], row[x * 3 + 1], row[x * 3 + 2])))
+            // At the ends of the scale there is nothing to fade to.
+            let from_low = if light >= low { 1.0 } else { ramp(low - low_fade, low, light) }
+            let from_high = if light <= high { 1.0 } else { 1.0 - ramp(high, high + high_fade, light) }
+            out[x] = from_low * from_high
+        }
+    }
+}
+
+/// Puts a selection of the whole source where the area shows it. With `has_edges`, a selection
+/// that is coarser than the area follows the edges of `look`.
+priv fn place_selection(selection: Plane, grid: SourceGrid, area: Region, pixel: f32, look: Photo, has_edges: bool) -> Plane needs { std.tasks.Tasks } {
+    let coarseness = 1.0 / (std.num.max(selection.width, selection.height).to_f32() * pixel)
+    if !has_edges || coarseness < 1.5 || !has_look(look, area) { return sample_selection(selection, grid, area, 1) }
+    let by = std.num.clamp(std.f32.round(coarseness).to_u64(), 2, 12)
+    let coarse = sample_selection(selection, grid, area, by)
+    let fit = fit_to_colors(coarse, rooted(shrink_photo(look, by)), 2, 0.0001)
+    plane_by_rows(area.width, area.height) { y, mut out =>
+        let count = out.len()
+        let row = photo_row(look, y)
+        let slopes: [Vec<f32>; 3] = [Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0)]
+        for c in 0..3u64 { enlarge_row(fit.slopes[c], by, y, mut slopes[c]) }
+        enlarge_row(fit.offset, by, y, mut out)
+        for x in 0..count {
+            let value = out[x]
+            for c in 0..3u64 { value += slopes[c][x] * std.f32.sqrt(std.f32.clamp(row[x * 3 + c], 0.0, 4.0)) }
+            out[x] = clamp_unit(value * 1.06 - 0.03)
+        }
+    }
+}
+
+/// The selection at each square of `by` pixels of the area.
+priv fn sample_selection(selection: Plane, grid: SourceGrid, area: Region, by: u64) -> Plane needs { std.tasks.Tasks } {
+    let width = (area.width + by - 1) / by
+    let height = (area.height + by - 1) / by
+    plane_by_rows(width, height) { y, mut out =>
+        let xs: Vec<f32> = Vec.filled(area.width, 0.0)
+        let ys: Vec<f32> = Vec.filled(area.width, 0.0)
+        locate_row(grid, std.num.min(y * by + by / 2, area.height - 1), mut xs, mut ys)
+        for x in 0..out.len() {
+            let i = std.num.min(x * by + by / 2, area.width - 1)
+            out[x] = value_between(selection, xs[i], ys[i])
+        }
+    }
+}
+
+priv fn SelectionCache.find_sky(mut c: SelectionCache) needs { std.tasks.Tasks } {
+    if c.sky is .None && c.source.width > 0 { c.sky = .Some(select_sky(c.source)) }
+}
+
+priv fn SelectionCache.find_subject(mut c: SelectionCache) needs { std.tasks.Tasks } {
+    if c.subject is .Some(_) || c.source.width == 0 { return }
+    c.find_sky()
+    let subject = if c.sky is .Some(sky) { select_subject(c.source, sky) } else { return }
+    c.subject = .Some(move subject)
+}
+
+/// Selects the object in a rectangle, and returns its index.
+priv fn SelectionCache.find_object(mut c: SelectionCache, sides: [f32; 4]) -> u64 needs { std.tasks.Tasks } {
+    c.uses += 1
+    for i in 0..c.objects.len() { if c.objects[i].sides == sides { c.objects[i].used = c.uses; return i } }
+    let plane = if c.source.width > 0 { select_object(c.source, sides) } else { blank_plane(1, 1) }
+    let entry = ObjectSelection { sides, plane: move plane, used: c.uses }
+    if c.objects.len() < REMEMBERED { c.objects.push(move entry); return c.objects.len() - 1 }
+    let oldest: u64 = 0
+    for i in 0..c.objects.len() { if c.objects[i].used < c.objects[oldest].used { oldest = i } }
+    c.objects[oldest] = move entry
+    oldest
+}
+
+/// Draws the strokes, or what is new in them, and returns the index of the drawing.
+priv fn SelectionCache.draw(mut c: SelectionCache, strokes: [Stroke], g: Geometry) -> u64 {
+    c.uses += 1
+    let empty = new_drawing(g.source_width, g.source_height)
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..c.drawings.len() {
+        let d = c.drawings[i]
+        let is_same_size = d.plane.width == empty.plane.width && d.plane.height == empty.plane.height
+        if is_same_size && !d.strokes.is_empty() && d.strokes.len() >= most && can_continue(d, strokes) { best = .Some(i); most = d.strokes.len() }
+    }
+    let index = if best is .Some(i) { i } else if c.drawings.len() < REMEMBERED {
+        c.drawings.push(move empty)
+        c.drawings.len() - 1
+    } else {
+        let oldest: u64 = 0
+        for i in 0..c.drawings.len() { if c.drawings[i].used < c.drawings[oldest].used { oldest = i } }
+        c.drawings[oldest] = move empty
+        oldest
+    }
+    continue_drawing(mut c.drawings[index], strokes, c.colors)
+    c.drawings[index].used = c.uses
+    index
+}
+
+/// Whether a mask looks at the source, which `SelectionCache.prepare` has to set first.
+pub fn Mask.needs_source(mask: Mask) -> bool {
+    for part in mask.parts {
+        match part.shape {
+            .Subject | .Sky | .Background | .Object { .. } => return true
+            .Brush { strokes } => if strokes.any({ stroke => stroke.auto_mask }) { return true }
+            .Linear { .. } | .Radial { .. } | .ColorRange { .. } | .LuminanceRange { .. } => ()
+        }
+    }
+    false
+}

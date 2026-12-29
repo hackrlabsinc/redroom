@@ -17,6 +17,8 @@ pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs } {
             let _ = jobs.done.try_send(.Side(.ScanFailed { serial: job.serial, why: e.message() }))
             return
         } }
+        // The JPEG of a pair comes with its raw file.
+        found.retain { entry => entry.pair.is_empty() || codec.is_raw(entry.path) }
         let from: u64 = 0
         while from < found.len() {
             if jobs.scan_serial.load(.Acquire) != job.serial { return }

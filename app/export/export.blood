@@ -4,26 +4,255 @@ namespace redroom
 pub struct ExportState {
     pub is_open: bool = false
     pub settings: ExportSettings = ExportSettings {}
-    /// The person's own, after the built-in ones.
+    /// The person's own, after `built_in_export_presets`.
     pub presets: Vec<ExportPreset> = []
+    pub picked: str = ""
+    /// Names of the presets to export with at once. Empty exports with `settings`.
+    pub checked: Set<str> = Set.new()
+    /// The name of a new preset while someone types it.
+    pub new_name: Option<str> = .None
+    pub menu: str = ""
+    pub folded: Set<str> = Set.new()
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    /// Files that the last export couldn't write, shown until someone closes the list.
     pub failures: Vec<ExportFailure> = []
+    pub watermarks: Vec<Watermark> = []
+    pictures: str = ""
+    home: str = ""
 }
 
-pub enum ExportMsg { Open, Close }
+/// The numbers of the dialog.
+@derive(Copy, Eq, Show)
+pub enum ExportNumber { Quality, MaxKilobytes, Start, Width, Height, Edge, Megapixels, Percent, Resolution }
+
+pub enum ExportMsg {
+    Open
+    Close
+    /// Exports again with the last settings, without the dialog.
+    Repeat
+    Change(ExportSettings)
+    Slide { number: ExportNumber, event: bloodyui.SliderRowEvent }
+    /// Opens or closes the menu with this key.
+    Menu(str)
+    Fold(str)
+    Pick(str)
+    Check(str)
+    NamePreset(Option<str>)
+    SavePreset
+    /// Replaces the settings of the picked preset with the current ones.
+    UpdatePreset
+    DeletePreset
+    Start
+    CloseFailures
+}
+
+priv const EXPORT_SETTINGS: str = "export.settings"
+priv const EXPORT_PRESETS: str = "export.presets"
+priv const EXPORT_CHECKED: str = "export.checked"
+pub const WATERMARKS: str = "watermarks"
 
 pub fn App.update_export(mut app: App, move msg: ExportMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
     match move msg {
-        .Open => app.export.is_open = true
-        .Close => app.export.is_open = false
+        .Open => {
+            if app.targets().is_empty() { return }
+            app.load_export()
+            app.export.is_open = true
+        }
+        .Close => app.close_export()
+        .Repeat => {
+            if app.targets().is_empty() { return }
+            app.load_export()
+            app.start_export(jobs, mut cmds)?
+        }
+        .Change(settings) => {
+            app.export.settings = move settings
+            app.export.menu = ""
+        }
+        .Slide { number, event } => if app.export.sliders.update(move event, mut cmds) is .Some(change) { app.export.settings.set_number(number, change.value) }
+        .Menu(key) => app.export.menu = if app.export.menu == key { "" } else { move key }
+        .Fold(key) => toggle_in(mut app.export.folded, key)
+        .Pick(name) => {
+            if app.export.preset(name) is .Some(preset) { app.export.settings = move preset.settings }
+            app.export.picked = move name
+        }
+        .Check(name) => toggle_in(mut app.export.checked, name)
+        .NamePreset(name) => app.export.new_name = move name
+        .SavePreset => app.save_export_preset()?
+        .UpdatePreset => {
+            for preset in mut app.export.presets { if preset.name == app.export.picked { preset.settings = app.export.settings.clone() } }
+            app.store_export_presets()?
+        }
+        .DeletePreset => {
+            let gone = app.export.picked.clone()
+            app.export.presets.retain { preset => preset.name != gone }
+            let _ = app.export.checked.remove(gone)
+            app.export.picked = ""
+            app.store_export_presets()?
+        }
+        .Start => app.start_export(jobs, mut cmds)?
+        .CloseFailures => app.export.failures = []
     }
 }
 
-pub fn App.receive_export(mut app: App, move event: ExportEvent) needs { std.sys.Clock, std.sys.Fs } {}
+pub fn toggle_in(mut set: Set<str>, key: str) { if !set.remove(key) { let _ = set.insert(key.clone()) } }
+
+priv fn App.close_export(mut app: App) {
+    app.export.is_open = false
+    app.export.menu = ""
+    app.export.new_name = .None
+}
+
+/// A preference that was saved as JSON, or `otherwise` if there is none or it can't be read.
+pub fn App.saved<T: std.Json>(app: App, key: str, move otherwise: T) -> T {
+    let .Some(text) = app.catalog.preference(key) else { return otherwise }
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => otherwise }
+}
+
+/// Reads the settings and presets of the last time.
+priv fn App.load_export(mut app: App) needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+    let pictures = std.path.join(home, "Pictures")
+    app.export.settings = app.saved(EXPORT_SETTINGS, ExportSettings { folder: std.path.join(pictures, "Exports") })
+    app.export.presets = app.saved(EXPORT_PRESETS, [])
+    app.export.watermarks = app.saved(WATERMARKS, [])
+    app.export.checked = Set.new()
+    for name in app.saved<Vec<str>>(EXPORT_CHECKED, []) { if app.export.preset(name) is .Some(_) { let _ = app.export.checked.insert(name.clone()) } }
+    app.export.pictures = pictures
+    app.export.home = home
+}
+
+/// The built-in presets, then the person's.
+pub fn ExportState.all_presets(s: ExportState) -> Vec<ExportPreset> {
+    let presets = built_in_export_presets(s.pictures)
+    for preset in s.presets { presets.push(preset.clone()) }
+    presets
+}
+
+pub fn ExportState.preset(s: ExportState, name: str) -> Option<ExportPreset> {
+    for preset in s.all_presets() { if preset.name == name { return .Some(preset.clone()) } }
+    .None
+}
+
+/// Whether the person made the picked preset, and so can change it.
+pub fn ExportState.owns_picked(s: ExportState) -> bool { s.presets.any { preset => preset.name == s.picked } }
+
+/// Why the new preset can't have its name, or empty.
+pub fn ExportState.name_error(s: ExportState) -> str {
+    let name = (s.new_name ?? "").trim()
+    if s.preset(name) is .Some(_) { "This name is taken" } else { "" }
+}
+
+priv fn App.save_export_preset(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let name = (app.export.new_name ?? "").trim()
+    if name.is_empty() || !app.export.name_error().is_empty() { return }
+    app.export.presets.push(ExportPreset { name: name.clone(), settings: app.export.settings.clone() })
+    app.export.picked = move name
+    app.export.new_name = .None
+    app.store_export_presets()?
+}
+
+priv fn App.store_export_presets(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(EXPORT_PRESETS, std.json.encode(app.export.presets))?
+}
+
+fn ExportSettings.number(s: ExportSettings, number: ExportNumber) -> f32 {
+    match number {
+        .Quality => s.quality.to_f32()
+        .MaxKilobytes => s.max_kilobytes.to_f32()
+        .Start => s.start_number.to_f32()
+        .Width => s.width
+        .Height => s.height
+        .Edge => s.edge
+        .Megapixels => s.megapixels
+        .Percent => s.percent
+        .Resolution => s.resolution
+    }
+}
+
+fn ExportSettings.set_number(mut s: ExportSettings, number: ExportNumber, value: f32) {
+    match number {
+        .Quality => s.quality = value.to_u32()
+        .MaxKilobytes => s.max_kilobytes = value.to_u64()
+        .Start => s.start_number = value.to_u64()
+        .Width => s.width = value
+        .Height => s.height = value
+        .Edge => s.edge = value
+        .Megapixels => s.megapixels = value
+        .Percent => s.percent = value
+        .Resolution => s.resolution = value
+    }
+}
+
+/// The settings to export with: those of the checked presets, or the ones in the dialog.
+pub fn ExportState.batches(s: ExportState) -> Vec<ExportSettings> {
+    let batches = [preset.settings.clone() for preset in s.all_presets() if s.checked.contains(preset.name)]
+    if batches.is_empty() { [s.settings.clone()] } else { batches }
+}
+
+/// Why the export can't start, or empty.
+pub fn ExportState.obstacle(s: ExportState) -> str {
+    for settings in s.batches() { if settings.place == .Folder && settings.folder.trim().is_empty() { return "Choose a folder" } }
+    ""
+}
+
+priv fn App.start_export(mut app: App, jobs: Jobs, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let obstacle = app.export.obstacle()
+    if !obstacle.is_empty() { app.tell(.Destructive, obstacle, mut cmds); return }
+    app.catalog.set_preference(EXPORT_SETTINGS, std.json.encode(app.export.settings))?
+    app.catalog.set_preference(EXPORT_CHECKED, std.json.encode(app.export.checked.items_view().to_vec()))?
+    app.export.failures = []
+    let job = app.export_job(app.targets(), app.export.batches())
+    let _ = jobs.tasks.try_send(.Export(move job))
+    app.close_export()
+}
+
+/// Gathers what the background task needs to know about `ids`.
+pub fn App.export_job(app: App, ids: [u64], move settings: Vec<ExportSettings>) -> ExportJob needs { std.sys.Fs } {
+    let photos: Vec<ExportPhoto> = []
+    for id in ids {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        let sequence = photos.len()
+        photos.push(ExportPhoto {
+            path: app.catalog.photo_path(id), settings: app.settings_of(id), metadata: app.catalog.export_metadata(id)
+            names: [s.base_name(photo, sequence) for s in settings]
+        })
+    }
+    let batches: Vec<ExportBatch> = []
+    for s in move settings {
+        s.folder = expand_home(s.folder, app.export.home)
+        let watermark = app.export.watermark(s.watermark)
+        batches.push(ExportBatch { settings: move s, watermark: move watermark })
+    }
+    let count = photos.len()
+    ExportJob { title: if count == 1 { "Exporting 1 photo" } else { "Exporting $count photos" }, batches: move batches, photos: move photos }
+}
+
+pub fn ExportState.watermark(s: ExportState, name: str) -> Option<Watermark> {
+    for watermark in s.watermarks { if watermark.name == name { return .Some(watermark.clone()) } }
+    .None
+}
+
+/// The name of a photo without its extension. `sequence` counts from 0.
+pub fn ExportSettings.base_name(s: ExportSettings, photo: catalog.Photo, sequence: u64) -> str {
+    let name = if s.renames && !s.template.trim().is_empty() {
+        catalog.expand_name(s.template, photo, s.start_number + sequence, s.custom_text)
+    } else { photo.file_name.clone() }
+    let extension = codec.extension(name)
+    if !extension.is_empty() && extension == codec.extension(photo.file_name) { name[0..name.len() - extension.len() - 1].clone() } else { move name }
+}
+
+/// Adds the new files to the catalog, or keeps what went wrong for the list of failures.
+pub fn App.receive_export(mut app: App, move event: ExportEvent) needs { std.sys.Clock, std.sys.Fs } {
+    match move event {
+        .Exported { files } => {
+            try { let _ = app.catalog.add_photos(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
+            app.refresh()
+        }
+        .Done { failures, .. } => for failure in move failures { app.export.failures.push(move failure) }
+    }
+}
 
 /// Runs before each frame while the dialog is open.
 pub fn App.prepare_export(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
-
-/// Draws over the whole window while it is open.
-pub fn export_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

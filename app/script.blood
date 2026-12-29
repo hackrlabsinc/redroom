@@ -7,6 +7,7 @@
 /// - `type TEXT` types into the focused field
 /// - `wait` lets the background tasks finish, and `wait MS` waits that long
 /// - `shot PATH` saves a PNG, at two pixels per point
+/// - `import FOLDER` adds the photos of a folder to the catalog, where they are
 /// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
 namespace redroom
 
@@ -23,6 +24,14 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
             "" | "#" => continue
             "wait" => settle(mut turns, mut window, mut scene, mut app, jobs, if rest.is_empty() { 1500 } else { std.num.parse_u64(rest) ?? 0 })
             "shot" => if !window.screenshot(rest) { std.sys.Stdio.eprintln("Can't save $rest") }
+            "import" => {
+                tell(mut scene, mut app, jobs, .Import(.Open))
+                tell(mut scene, mut app, jobs, .Import(.SetOptions(ImportOptions { mode: .Add })))
+                tell(mut scene, mut app, jobs, .Import(.Look([rest.clone()])))
+                settle(mut turns, mut window, mut scene, mut app, jobs, 1500)
+                tell(mut scene, mut app, jobs, .Import(.Start))
+                settle(mut turns, mut window, mut scene, mut app, jobs, 3000)
+            }
             "nodes" => print_nodes(scene, rest)
             _ => if !act(mut scene, mut app, jobs, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
@@ -42,6 +51,12 @@ priv fn settle(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Sc
         if std.perf.now_ns() >= end { return }
         try { std.tasks.sleep(std.time.millis(8))? } catch { _ => return }
     }
+}
+
+/// Handles `msg` as if a control had sent it.
+priv fn tell(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, move msg: Msg) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let _ = on(mut app, move msg, ui.Cmds.new<Msg>(), jobs)
+    scene.invalidate()
 }
 
 priv fn send(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, move input: ui.Input) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {

@@ -1,34 +1,9 @@
 /// Stand-ins for the parts of the engine that are written elsewhere.
 namespace engine
 
-pub struct SelectionCache {}
-
-pub fn SelectionCache.new() -> SelectionCache { SelectionCache {} }
-
 pub fn retouch(mut _photo: Photo, _spots: [Spot], _eyes: [RedEye]) needs { std.tasks.Tasks } {}
 
 pub fn find_spot_source(_photo: Photo, spot: Spot) -> Spot needs { std.tasks.Tasks } { spot.clone() }
-
-/// A straight fade for `Linear`, for the tests of what masks do. Everything else covers it all.
-pub fn mask_plane(
-    mask: Mask, g: Geometry, width: u64, height: u64, area: Region, _look: Photo, mut _cache: SelectionCache,
-) -> Plane needs { std.tasks.Tasks } {
-    let ends: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-    let is_linear = false
-    if !mask.parts.is_empty() && mask.parts[0].shape is .Linear { x0, y0, x1, y1 } {
-        ends = [x0, y0, x1, y1]
-        is_linear = true
-    }
-    plane_by_rows(area.width, area.height) { row, mut out =>
-        for i in 0..out.len() {
-            let (x, y) = g.to_source(((i + area.x).to_f32() + 0.5) / width.to_f32(), ((row + area.y).to_f32() + 0.5) / height.to_f32())
-            let dx = ends[2] - ends[0]
-            let dy = ends[3] - ends[1]
-            let along = if is_linear { ((x - ends[0]) * dx + (y - ends[1]) * dy) / (dx * dx + dy * dy) } else { 0.0 }
-            out[i] = 1.0 - std.f32.clamp(along, 0.0, 1.0)
-        }
-    }
-}
 
 pub fn lens_blur(mut _photo: Photo, _b: LensBlur, _depth: Plane) needs { std.tasks.Tasks } {}
 

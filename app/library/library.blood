@@ -20,6 +20,10 @@ pub struct LibraryPrefs {
     pub closed_sections: Vec<str> = []
     pub writes_xmp: bool = false
     pub metadata_set: MetadataSet = .Default
+    pub recent_keywords: Vec<str> = []
+    pub keyword_sets: Vec<KeywordSet> = default_keyword_sets()
+    /// The open keyword set. 0 has the recent keywords.
+    pub keyword_set: u64 = 0
 }
 
 pub const CELL_SIZES: (f32, f32) = (96.0, 420.0)
@@ -30,7 +34,8 @@ pub struct LibraryState {
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
     pub draft: Option<FieldDraft> = .None
-    /// The open menu of the filter bar.
+    pub typed_keywords: str = ""
+    /// The open menu of the filter bar or a panel.
     pub menu: FilterMenu = .None
     /// The values and counts of each column of the filter bar.
     pub facet_values: Vec<Vec<(str, u64)>> = []
@@ -66,6 +71,7 @@ pub enum LibraryMsg {
     ToggleStacks
     Reveal(u64)
     Metadata(MetadataMsg)
+    Keywords(KeywordMsg)
     OpenMenu(FilterMenu)
 }
 
@@ -112,6 +118,7 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .ToggleStacks => { app.browse.collapses_stacks = !app.browse.collapses_stacks; app.refresh() }
         .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
         .OpenMenu(menu) => app.library.menu = if app.library.menu == menu { .None } else { menu }
+        .Keywords(msg) => app.update_keywords(move msg)?
         .Metadata(msg) => app.update_metadata(move msg)?
     }
 }
@@ -227,7 +234,16 @@ pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    library_section(app, mut v, t, "keywording", "Keywording", { mut v => keyword_panel(app, mut v, t) })
     library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
+}
+
+/// The shortcuts of this module. Call it in the root of the window while the module is open.
+pub fn library_shortcuts(app: App, mut v: ui.View<Msg>) {
+    for i in 0..std.num.min(app.open_keyword_set().len(), SET_SIZE) {
+        v.key(.Char { ch: 49 + i.to_u32() }, ui.Mods { opt: true }, .Library(.Keywords(.UseSet(i))))
+    }
+    v.key(.Char { ch: '\\' }, ui.Mods {}, .Library(.ToggleFilterBar))
 }
 
 /// A section that stays open or closed after a restart.

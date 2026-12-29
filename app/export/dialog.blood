@@ -1,0 +1,324 @@
+/// The export dialog: presets on the left, and the settings in sections.
+namespace redroom
+
+priv const PRESETS_COLUMN: bloodyui.Class = bloodyui.css("w-60 h-full bg-sidebar")
+priv const PRESET_LIST: bloodyui.Class = bloodyui.css("w-full h-full p-2 gap-0.5")
+priv const PRESET_ROW: bloodyui.Class = bloodyui.css("w-full h-8 px-2 gap-2 items-center rounded-md hover:bg-sidebar-accent")
+priv const PRESET_LABEL: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const PRESET_ACTIONS: bloodyui.Class = bloodyui.css("w-full p-3 gap-2")
+priv const SETTINGS_COLUMN: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const ROWS: bloodyui.Class = bloodyui.css("w-full gap-2")
+priv const TOKENS: bloodyui.Class = bloodyui.css("w-full gap-1")
+priv const TOKEN: bloodyui.Class = bloodyui.css("w-fit h-6 px-2 items-center rounded-md border hover:bg-accent")
+priv const TOKEN_LABEL: bloodyui.Class = bloodyui.css("text-[11px] text-foreground/90")
+
+/// Titles and what they put into a template.
+priv const TOKEN_ROWS: [[(str, str); 4]; 3] = [
+    [("Name", "{name}"), ("Sequence", "{seq:001}"), ("Date", "{date}"), ("Time", "{time}")]
+    [("Title", "{title}"), ("Creator", "{creator}"), ("Camera", "{camera}"), ("Lens", "{lens}")]
+    [("Rating", "{rating}"), ("ISO", "{iso}"), ("Original name", "{original}"), ("Custom text", "{custom}")]
+]
+
+/// Draws over the whole window while it is open.
+pub fn export_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let count = app.targets().len()
+    let title = if count == 1 { "Export 1 photo" } else { "Export $count photos" }
+    let obstacle = app.export.obstacle()
+    large_dialog(mut v, t, "export", title, 860.0, 680.0, .Export(.Close), { mut v =>
+        draw_export_presets(mut v, t, app.export)
+        column_line(mut v, t, "between")
+        let column = SETTINGS_COLUMN.frame(mut v, t)
+        v.stack("settings", column) { mut v =>
+            bloodyui.scroll_area(mut v, t, "sections", SETTINGS_COLUMN) { mut v => draw_export_sections(mut v, t, app) }
+        }
+    }, { mut v =>
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Export(.Close))
+        bloodyui.button(mut v, t, "start", "Export", bloodyui.ButtonOptions { is_disabled: !obstacle.is_empty() }, .Export(.Start))
+    })
+}
+
+priv fn draw_export_presets(mut v: ui.View<Msg>, t: bloodyui.Theme, s: ExportState) {
+    let column = PRESETS_COLUMN.frame(mut v, t)
+    v.col("presets", column) { mut v =>
+        bloodyui.scroll_area(mut v, t, "list", PRESET_LIST) { mut v =>
+            let presets = s.all_presets()
+            for i in 0..presets.len() { draw_preset_row(mut v, t, i, presets[i].name, s) }
+        }
+        line(mut v, t, "line")
+        let actions = PRESET_ACTIONS.frame(mut v, t)
+        v.col("actions", actions) { mut v =>
+            if s.new_name is .Some(name) {
+                let field = bloodyui.Field { label: "Preset name", value: name.clone(), error: s.name_error() }
+                bloodyui.input(mut v, t, "name", field, { move typed => .Export(.NamePreset(.Some(move typed))) })
+                v.key(.Enter, ui.Mods {}, .Export(.SavePreset))
+                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                    let can_save = !name.trim().is_empty() && s.name_error().is_empty()
+                    bloodyui.button(mut v, t, "save", "Save", bloodyui.ButtonOptions { size: .Small, is_disabled: !can_save }, .Export(.SavePreset))
+                    bloodyui.button(mut v, t, "stop", "Cancel", bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Export(.NamePreset(.None)))
+                }
+            } else {
+                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+                    bloodyui.button(mut v, t, "new", "New preset", small, .Export(.NamePreset(.Some(""))))
+                    if s.owns_picked() {
+                        bloodyui.button(mut v, t, "update", "Update", small, .Export(.UpdatePreset))
+                        bloodyui.icon_button(mut v, t, "delete", "Delete preset", .Trash, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .Export(.DeletePreset))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_preset_row(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, name: str, s: ExportState) {
+    let is_picked = s.picked == name
+    let base = PRESET_ROW.style(t)
+    let row = PRESET_ROW.frame_with(mut v, ui.Style { bg: if is_picked { .Some(t.sidebar_accent) } else { base.bg }, ..base })
+    v.row_ix(index, row) { mut v =>
+        v.on_click(.Export(.Pick(name.clone())))
+        v.describe_label(name)
+        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.bare_checkbox(mut v, t, "check", "Export with $name", .of(s.checked.contains(name)), .Export(.Check(name.clone())))
+        bloodyui.text(mut v, t, "label", name, PRESET_LABEL)
+        v.decorative()
+    }
+}
+
+/// A section of the dialog, which is open until someone folds it.
+priv fn export_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: ExportState, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    section(mut v, t, key, title, !s.folded.contains(key), .Export(.Fold(key.clone())), body)
+}
+
+/// A slider for one of the numbers.
+priv fn number_row(mut v: ui.View<Msg>, t: bloodyui.Theme, s: ExportState, key: str, label: str, number: ExportNumber, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Export(.Slide { number, event: move event }) })
+}
+
+priv fn change(move settings: ExportSettings) -> Msg { .Export(.Change(move settings)) }
+
+priv fn draw_export_sections(mut v: ui.View<Msg>, t: bloodyui.Theme, app: App) {
+    let e = app.export
+    let s = e.settings
+    let rows = ROWS.frame(mut v, t)
+    let count = e.checked.len()
+    v.col("rows", ui.Box { gap: 0.0, ..rows }) { mut v =>
+        if count > 0 {
+            draw_checked_presets(mut v, t, e)
+            return
+        }
+        export_section(mut v, t, e, "location", "Location") { mut v => draw_location(mut v, t, e) }
+        export_section(mut v, t, e, "names", "File naming") { mut v => draw_names(mut v, t, app) }
+        export_section(mut v, t, e, "format", "Format") { mut v => draw_format(mut v, t, e) }
+        if s.format.is_developed() {
+            export_section(mut v, t, e, "size", "Size") { mut v => draw_sizing(mut v, t, e) }
+            export_section(mut v, t, e, "sharpening", "Output sharpening") { mut v => draw_sharpening(mut v, t, e) }
+        }
+        export_section(mut v, t, e, "metadata", "Metadata") { mut v => draw_metadata(mut v, t, e) }
+        if s.format.is_developed() { export_section(mut v, t, e, "watermark", "Watermark") { mut v => draw_watermark_choice(mut v, t, e) } }
+        export_section(mut v, t, e, "after", "After export") { mut v => draw_after(mut v, t, e) }
+    }
+}
+
+priv const SUMMARY: bloodyui.Class = bloodyui.css("w-full p-4 gap-3")
+priv const SUMMARY_NAME: bloodyui.Class = bloodyui.css("text-[13px] font-medium")
+
+/// What each checked preset writes, and where.
+priv fn draw_checked_presets(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let frame = SUMMARY.frame(mut v, t)
+    v.col("checked", frame) { mut v =>
+        let presets = e.all_presets()
+        for i in 0..presets.len() {
+            if !e.checked.contains(presets[i].name) { continue }
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                bloodyui.text(mut v, t, "name", presets[i].name, SUMMARY_NAME)
+                form_note(mut v, t, "summary", presets[i].settings.summary())
+            }
+        }
+    }
+}
+
+/// Such as `JPEG, long edge 2048 px, in /photos/web`.
+pub fn ExportSettings.summary(s: ExportSettings) -> str {
+    let unit = s.unit.title()
+    let size: str = if !s.format.is_developed() { "" } else {
+        match s.resize {
+            .None => ""
+            .WidthHeight | .Dimensions => ", ${short_number(s.width)} × ${short_number(s.height)} $unit"
+            .LongEdge => ", long edge ${short_number(s.edge)} $unit"
+            .ShortEdge => ", short edge ${short_number(s.edge)} $unit"
+            .Megapixels => ", ${short_number(s.megapixels)} megapixels"
+            .Percent => ", ${short_number(s.percent)}%"
+        }
+    }
+    let folder = if s.place == .SameFolder { "the folder of the original" } else { s.folder.clone() }
+    let below = if s.uses_subfolder && !s.subfolder.trim().is_empty() { "/${s.subfolder.trim()}" } else { "" }
+    "${s.format.title()}$size, in $folder$below"
+}
+
+/// Without decimals if they are 0.
+pub fn short_number(value: f32) -> str { if value == std.f32.round(value) { "${value.to_i64()}" } else { std.text.fmt_f32_fixed(value, 1) } }
+
+priv fn draw_location(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    choice_row(mut v, t, "place", "Export to", ["Specific folder", "Same folder as original"], if s.place == .Folder { 0 } else { 1 }, e.menu, .Export(.Menu("place"))) { index =>
+        change(ExportSettings { place: if index == 0 { .Folder } else { .SameFolder }, ..s.clone() })
+    }
+    if s.place == .Folder {
+        text_row(mut v, t, "folder", "Folder", s.folder, "/photos/exports") { move typed => change(ExportSettings { folder: move typed, ..s.clone() }) }
+    }
+    check_row(mut v, t, "uses-subfolder", "Put in subfolder", s.uses_subfolder, change(ExportSettings { uses_subfolder: !s.uses_subfolder, ..s.clone() }))
+    if s.uses_subfolder {
+        text_row(mut v, t, "subfolder", "Subfolder", s.subfolder, "Web") { move typed => change(ExportSettings { subfolder: move typed, ..s.clone() }) }
+    }
+    check_row(mut v, t, "adds", "Add to catalog", s.adds_to_catalog, change(ExportSettings { adds_to_catalog: !s.adds_to_catalog, ..s.clone() }))
+    choice_row(mut v, t, "existing", "Existing files", [choice.title() for choice in EXISTING_CHOICES], index_in(EXISTING_CHOICES, s.existing), e.menu, .Export(.Menu("existing"))) { index =>
+        change(ExportSettings { existing: EXISTING_CHOICES[index], ..s.clone() })
+    }
+}
+
+priv fn draw_names(mut v: ui.View<Msg>, t: bloodyui.Theme, app: App) {
+    let e = app.export
+    let s = e.settings
+    check_row(mut v, t, "renames", "Rename", s.renames, change(ExportSettings { renames: !s.renames, ..s.clone() }))
+    if s.renames {
+        text_row(mut v, t, "template", "Template", s.template, "{name}") { move typed => change(ExportSettings { template: move typed, ..s.clone() }) }
+        form_row(mut v, t, "tokens", "") { mut v => draw_tokens(mut v, t, { token => change(ExportSettings { template: "${s.template}$token", ..s.clone() }) }) }
+        if s.template.contains("{custom}") {
+            text_row(mut v, t, "custom", "Custom text", s.custom_text, "") { move typed => change(ExportSettings { custom_text: move typed, ..s.clone() }) }
+        }
+        if s.template.contains("{seq") { number_row(mut v, t, e, "start", "Start number", .Start, number_options(0.0, 9999.0, 1.0, 0)) }
+    }
+    check_row(mut v, t, "uppercase", "Uppercase extension", s.has_uppercase_extension, change(ExportSettings { has_uppercase_extension: !s.has_uppercase_extension, ..s.clone() }))
+    if app.catalog.photo(app.browse.active) is .Some(photo) {
+        form_row(mut v, t, "example", "Example") { mut v => form_note(mut v, t, "name", s.file_name(s.base_name(photo, 0), photo.file_name)) }
+    }
+}
+
+/// Buttons that add a token to a template.
+priv fn draw_tokens(mut v: ui.View<Msg>, t: bloodyui.Theme, add: (str) -> Msg) {
+    let rows = TOKENS.frame(mut v, t)
+    let token = TOKEN.frame(mut v, t)
+    v.col("tokens", rows) { mut v =>
+        for i in 0..TOKEN_ROWS.len() {
+            v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                for j in 0..TOKEN_ROWS[i].len() {
+                    let (title, text) = TOKEN_ROWS[i][j]
+                    v.row_ix(j, token) { mut v =>
+                        v.on_click(add(text))
+                        v.describe_label("Add ${std.text.lower(title)}")
+                        bloodyui.text(mut v, t, "label", title, TOKEN_LABEL)
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_format(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    choice_row(mut v, t, "format", "Image format", [format.title() for format in EXPORT_FORMATS], index_in(EXPORT_FORMATS, s.format), e.menu, .Export(.Menu("format"))) { index =>
+        change(ExportSettings { format: EXPORT_FORMATS[index], ..s.clone() })
+    }
+    if !s.format.is_developed() { return }
+    choice_row(mut v, t, "space", "Color space", [color_space_title(space) for space in COLOR_SPACES], index_in(COLOR_SPACES, s.space), e.menu, .Export(.Menu("space"))) { index =>
+        change(ExportSettings { space: COLOR_SPACES[index], ..s.clone() })
+    }
+    if s.format.has_depth() {
+        choice_row(mut v, t, "depth", "Bit depth", ["8 bits", "16 bits"], if s.is_16_bit { 1 } else { 0 }, e.menu, .Export(.Menu("depth"))) { index =>
+            change(ExportSettings { is_16_bit: index == 1, ..s.clone() })
+        }
+    }
+    if s.format.has_quality() && !(s.format == .Jpeg && s.limits_size) { number_row(mut v, t, e, "quality", "Quality", .Quality, number_options(1.0, 100.0, 1.0, 0)) }
+    if s.format == .Jpeg {
+        check_row(mut v, t, "limits", "Limit file size", s.limits_size, change(ExportSettings { limits_size: !s.limits_size, ..s.clone() }))
+        if s.limits_size { number_row(mut v, t, e, "kilobytes", "Limit in KB", .MaxKilobytes, bloodyui.SliderRowOptions { middle: .Some(1000.0), groups_digits: true, ..number_options(50.0, 20000.0, 50.0, 0) }) }
+    }
+}
+
+priv fn draw_sizing(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    choice_row(mut v, t, "resize", "Resize to", [resize.title() for resize in RESIZES], index_in(RESIZES, s.resize), e.menu, .Export(.Menu("resize"))) { index =>
+        change(ExportSettings { resize: RESIZES[index], ..s.clone() })
+    }
+    let has_length = s.resize is .WidthHeight | .Dimensions | .LongEdge | .ShortEdge
+    if has_length {
+        choice_row(mut v, t, "unit", "Unit", [unit.title() for unit in LENGTH_UNITS], index_in(LENGTH_UNITS, s.unit), e.menu, .Export(.Menu("unit"))) { index => change(s.with_unit(LENGTH_UNITS[index])) }
+    }
+    let length = if s.unit == .Pixels {
+        bloodyui.SliderRowOptions { middle: .Some(3000.0), groups_digits: true, ..number_options(16.0, 20000.0, 1.0, 0) }
+    } else { bloodyui.SliderRowOptions { middle: .Some(20.0), ..number_options(0.1, 200.0, 0.1, 1) } }
+    match s.resize {
+        .None => ()
+        .WidthHeight | .Dimensions => {
+            number_row(mut v, t, e, "width", "Width", .Width, length)
+            number_row(mut v, t, e, "height", "Height", .Height, length)
+        }
+        .LongEdge | .ShortEdge => number_row(mut v, t, e, "edge", s.resize.title(), .Edge, length)
+        .Megapixels => number_row(mut v, t, e, "megapixels", "Megapixels", .Megapixels, bloodyui.SliderRowOptions { middle: .Some(12.0), ..number_options(0.1, 200.0, 0.1, 1) })
+        .Percent => number_row(mut v, t, e, "percent", "Percentage", .Percent, number_options(1.0, 200.0, 1.0, 0))
+    }
+    if s.resize != .None { check_row(mut v, t, "enlarges", "Don't enlarge", !s.enlarges, change(ExportSettings { enlarges: !s.enlarges, ..s.clone() })) }
+    number_row(mut v, t, e, "resolution", "Pixels per inch", .Resolution, number_options(72.0, 1200.0, 1.0, 0))
+}
+
+priv fn LengthUnit.per_inch(u: LengthUnit, resolution: f32) -> f32 { match u { .Pixels => resolution, .Inches => 1.0, .Centimeters => 2.54 } }
+
+/// `s` with its lengths in another unit.
+pub fn ExportSettings.with_unit(s: ExportSettings, unit: LengthUnit) -> ExportSettings {
+    let scale = unit.per_inch(s.resolution) / s.unit.per_inch(s.resolution)
+    let round = if unit == .Pixels { 1.0f32 } else { 10.0f32 }
+    ExportSettings {
+        unit
+        width: std.f32.round(s.width * scale * round) / round
+        height: std.f32.round(s.height * scale * round) / round
+        edge: std.f32.round(s.edge * scale * round) / round
+        ..s.clone()
+    }
+}
+
+priv fn draw_sharpening(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    choice_row(mut v, t, "sharpening", "Sharpen for", [sharpening_title(choice) for choice in OUTPUT_SHARPENINGS], index_in(OUTPUT_SHARPENINGS, s.sharpening), e.menu, .Export(.Menu("sharpening"))) { index =>
+        change(ExportSettings { sharpening: OUTPUT_SHARPENINGS[index], ..s.clone() })
+    }
+    if s.sharpening == .None { return }
+    choice_row(mut v, t, "amount", "Amount", [amount_title(choice) for choice in SHARPENING_AMOUNTS], index_in(SHARPENING_AMOUNTS, s.sharpening_amount), e.menu, .Export(.Menu("amount"))) { index =>
+        change(ExportSettings { sharpening_amount: SHARPENING_AMOUNTS[index], ..s.clone() })
+    }
+}
+
+priv fn draw_metadata(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    if s.format != .Original {
+        choice_row(mut v, t, "metadata", "Include", [metadata_title(choice) for choice in METADATA_CHOICES], index_in(METADATA_CHOICES, s.metadata), e.menu, .Export(.Menu("metadata"))) { index =>
+            change(ExportSettings { metadata: METADATA_CHOICES[index], ..s.clone() })
+        }
+    }
+    check_row(mut v, t, "people", "Remove people", s.removes_people, change(ExportSettings { removes_people: !s.removes_people, ..s.clone() }))
+    check_row(mut v, t, "place", "Remove location", s.removes_location, change(ExportSettings { removes_location: !s.removes_location, ..s.clone() }))
+    if s.format == .Original && (s.removes_location || s.removes_people) { form_note(mut v, t, "original", "The copied file itself keeps its metadata.") }
+}
+
+priv fn draw_watermark_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    let names: Vec<str> = ["None"]
+    let selected: u64 = 0
+    for watermark in e.watermarks {
+        if watermark.name == s.watermark { selected = names.len() }
+        names.push(watermark.name.clone())
+    }
+    choice_row(mut v, t, "watermark", "Watermark", names, selected, e.menu, .Export(.Menu("watermark"))) { index =>
+        change(ExportSettings { watermark: if index == 0 { "" } else { names[index].clone() }, ..s.clone() })
+    }
+}
+
+priv fn draw_after(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
+    let s = e.settings
+    choice_row(mut v, t, "after", "Afterwards", [choice.title() for choice in AFTER_EXPORTS], index_in(AFTER_EXPORTS, s.after), e.menu, .Export(.Menu("after"))) { index =>
+        change(ExportSettings { after: AFTER_EXPORTS[index], ..s.clone() })
+    }
+    if s.after == .OpenFiles {
+        text_row(mut v, t, "command", "Command", s.command, "gimp") { move typed => change(ExportSettings { command: move typed, ..s.clone() }) }
+    }
+}

@@ -18,7 +18,7 @@ fn thumb_path(cache: str, photo: u64, revision: u64, longest: u64) -> str {
 priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
     if read_cached(path) is .Some(kept) { return kept }
-    let made = if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { codec.thumbnail(job.path, job.longest)? }
+    let made = if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
     write_cached(path, made)
     move made
 }
@@ -39,6 +39,11 @@ priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
         std.sys.Fs.write(partial, bytes)?
         std.sys.Fs.rename(partial, path)?
     } catch { std.sys.IoError { .. } => () }
+}
+
+/// The preview in a file, or the photo itself if there is none that can be used.
+priv fn preview_of(path: str, longest: u64) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+    try { codec.thumbnail(path, longest)? } catch { _ => develop_thumb(path, engine.Settings.initial(codec.is_raw(path)), longest)? }
 }
 
 /// The photo with its settings, so that its longest side is `longest`.

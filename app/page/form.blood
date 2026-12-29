@@ -1,0 +1,129 @@
+/// Rows of settings, with a label on the left and a control on the right.
+namespace redroom
+
+pub const FORM_LABEL_WIDTH: f32 = 104.0
+
+priv const FORM_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-center")
+priv const FORM_LABEL: bloodyui.Class = bloodyui.css("text-xs text-foreground/90")
+priv const FORM_FIELD: bloodyui.Class = bloodyui.css("w-full h-8 px-2.5 py-[7px] rounded-md border border-input bg-background text-[13px]")
+priv const FORM_NOTE: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
+
+/// `body` next to `label`, which only sighted people get: give the control its own.
+pub fn form_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
+    let row = FORM_ROW.frame(mut v, t)
+    v.row(key, row) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: FORM_LABEL_WIDTH } }) { mut v =>
+            bloodyui.text(mut v, t, "text", label, FORM_LABEL)
+            v.decorative()
+        }
+        v.col("control", ui.Box {}) { mut v => body(mut v) }
+    }
+}
+
+/// One of `options`. `menu` is the key of the open menu, and `toggle` opens or closes this one.
+pub fn choice_row(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, options: [str], selected: u64, menu: str, move toggle: Msg, pick: (u64) -> Msg,
+) {
+    form_row(mut v, t, key, label) { mut v =>
+        bloodyui.select(mut v, t, "select", label, options, std.num.min(selected, options.len() - 1), menu == key, toggle.clone(), pick)
+    }
+}
+
+/// A line of text.
+pub fn text_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, placeholder: str, send: (move str) -> Msg) {
+    form_row(mut v, t, key, label) { mut v => bare_input(mut v, t, "input", label, value, placeholder, send) }
+}
+
+/// A text field whose label only screen readers get.
+pub fn bare_input(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, placeholder: str, send: (move str) -> Msg) {
+    let style = v.style(ui.Style {
+        color: .Some(if value.is_empty() { t.muted_foreground } else { t.foreground })
+        caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring)
+        ..FORM_FIELD.style(t)
+    })
+    v.field(key, placeholder, value, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style }, send)
+    v.describe_label(label)
+}
+
+pub fn check_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, is_checked: bool, move msg: Msg) {
+    bloodyui.checkbox(mut v, t, key, label, .of(is_checked), bloodyui.CheckboxOptions {}, move msg)
+}
+
+/// Something that can't be seen from the controls, under them.
+pub fn form_note(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, value: str) { bloodyui.text(mut v, t, key, value, FORM_NOTE) }
+
+/// A slider whose label is as wide as those of the other rows.
+pub fn number_options(min: f32, max: f32, step: f32, decimals: u64) -> bloodyui.SliderRowOptions {
+    bloodyui.SliderRowOptions { min, max, step, decimals, origin: min, label_width: FORM_LABEL_WIDTH }
+}
+
+/// The place of `value` in `options`, or 0.
+pub fn index_in<T: std.Eq>(options: [T], value: T) -> u64 {
+    for i in 0..options.len() { if options[i] == value { return i } }
+    0
+}
+
+/// A color as text, next to what it looks like.
+pub fn ink_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, ink: Ink, send: (Ink) -> Msg) {
+    let swatch = v.style(ui.Style { bg: .Some(ink.color()), radius: 6.0, border_w: 1.0, border: .Some(t.input) })
+    form_row(mut v, t, key, label) { mut v =>
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.rect("swatch", ui.Box { style: swatch, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } })
+            v.decorative()
+            // A color that is still being typed keeps the last one.
+            bare_input(mut v, t, "input", label, ink.to_hex(), "#ffffff", { move typed => send(Ink.from_hex(typed) ?? ink) })
+        }
+    }
+}
+
+priv const WINDOW: bloodyui.Class = bloodyui.css("rounded-xl border bg-popover shadow-lg overflow-hidden")
+priv const WINDOW_TITLE: bloodyui.Class = bloodyui.css("w-full h-12 px-5 items-center")
+priv const WINDOW_TITLE_TEXT: bloodyui.Class = bloodyui.css("text-sm font-semibold text-popover-foreground")
+priv const WINDOW_BODY: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const WINDOW_FOOTER: bloodyui.Class = bloodyui.css("w-full h-14 px-5 gap-2 items-center justify-end")
+priv const LINE: bloodyui.Class = bloodyui.css("w-full h-[1px] bg-border")
+priv const COLUMN_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-full bg-border")
+
+/// A large dialog with a row of buttons at the bottom. Draw it last, in a stack that fills the
+/// window. Escape sends `close`.
+pub fn large_dialog(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, title: str, width: f32, height: f32, move close: Msg
+    body: (mut ui.View<Msg>) -> (), footer: (mut ui.View<Msg>) -> (),
+) {
+    let layer = v.style(ui.Style { overlay: true })
+    let dim = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, bg: .Some(BLACK.color().with_alpha(if t.is_dark { 0.6 } else { 0.32 })) })
+    let panel = WINDOW.frame_with(mut v, ui.Style { overlay: true, ..WINDOW.style(t) })
+    v.stack(key, ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, move close)
+        v.rect("dim", ui.Box { style: dim, h: .Fill })
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, ..panel }) { mut v =>
+                v.describe_dialog()
+                let bar = WINDOW_TITLE.frame(mut v, t)
+                v.row("title", bar) { mut v =>
+                    bloodyui.text(mut v, t, "text", title, WINDOW_TITLE_TEXT)
+                    v.describe_heading()
+                }
+                line(mut v, t, "above")
+                let middle = WINDOW_BODY.frame(mut v, t)
+                v.row("body", middle) { mut v => body(mut v) }
+                line(mut v, t, "below")
+                let buttons = WINDOW_FOOTER.frame(mut v, t)
+                v.row("footer", buttons) { mut v => footer(mut v) }
+            }
+        }
+    }
+}
+
+pub fn line(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str) {
+    let frame = LINE.frame(mut v, t)
+    v.rect(key, frame)
+    v.decorative()
+}
+
+pub fn column_line(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str) {
+    let frame = COLUMN_LINE.frame(mut v, t)
+    v.rect(key, frame)
+    v.decorative()
+}

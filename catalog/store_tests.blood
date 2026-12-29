@@ -1,0 +1,135 @@
+/// The file itself: crashes, locks, versions and backups.
+namespace catalog
+
+/// Copies the files of an open catalog, which is what a crash or a power cut leaves behind.
+fn copy_as_crashed(path: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["", "-wal"] { let _ = std.sys.Fs.copy_file("$path$suffix", "$to$suffix")? }
+}
+
+fn read_from(path: str, migrations: [str], sql: str) -> i64 needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let db = open_database(path, migrations)?
+    defer bsqlite.Database.close(move db)
+    read_number(mut db, sql)?
+}
+
+/// A database of another app.
+fn make_other(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE theirs(id)")?
+}
+
+test "a crash loses nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-crash")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let ids = [photo.id for photo in c.photos]
+        c.set_rating(ids, 2)?
+        c.set_settings(ids[0], engine.Settings { is_monochrome: true }, "Black and white")?
+        let crashed = dir.join("crashed.redroom")?
+        copy_as_crashed(c.path, crashed)?
+        let copy = Catalog.open(crashed)?
+        std.r#test.assert_eq("after the crash", picture(copy)?, picture(c)?)
+        copy.set_rating(ids, 3)?
+        copy.reopen()?
+        assert copy.photos[0].metadata.rating == 3
+        copy.close()
+
+        // A torn write at the end of the log only loses the change that it was for.
+        let torn = dir.join("torn.redroom")?
+        c.set_rating(ids, 5)?
+        copy_as_crashed(c.path, torn)?
+        let log = std.sys.Fs.read("$torn-wal")?
+        log.truncate(log.len() - 100)
+        std.sys.Fs.write("$torn-wal", log)?
+        copy = Catalog.open(torn)?
+        assert copy.photos.len() == 4 && copy.photos[0].metadata.rating == 2
+        copy.close()
+        c.close()
+    }
+}
+
+test "only one window can open a catalog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-lock")?
+        defer (move dir).close()?
+        let path = dir.join("new/folder/library.redroom")?
+        let c = Catalog.open(path)?
+        match try Catalog.open(path) {
+            .Err(e) => assert e == Error.InUse { path: path.clone() }
+            .Ok(_) => assert false
+        }
+        c.close()
+        c.close()
+        c = Catalog.open(path)?
+        c.close()
+    }
+}
+
+test "files of other versions, apps and kinds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-versions")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let path = c.path.clone()
+        let before = picture(c)?
+        c.close()
+
+        // A newer version of the app adds a table.
+        let newer: [str; 2] = [MIGRATIONS[0], "CREATE TABLE extra(id INTEGER PRIMARY KEY); INSERT INTO extra VALUES(7);"]
+        assert read_from(path, newer, "SELECT id FROM extra")? == 7
+        assert read_from(path, newer, "PRAGMA user_version")? == 2
+        assert read_from(path, newer, "SELECT count(*) FROM photos")? == 4
+        assert (try Catalog.open(path)) is .Err(.TooNew { .. })
+
+        // A migration that fails leaves the file at its version.
+        let broken: [str; 3] = [MIGRATIONS[0], "", "CREATE TABLE more(id); INSERT INTO nowhere VALUES(1);"]
+        let answer: Option<i64> = try read_from(path, broken, "PRAGMA user_version")
+        assert answer is .None
+        assert read_from(path, newer, "SELECT count(*) FROM sqlite_schema WHERE name = 'more'")? == 0
+        assert read_from(path, newer, "PRAGMA user_version")? == 2
+        let _ = read_from(path, newer, "PRAGMA user_version = 1")?
+        c = Catalog.open(path)?
+        std.r#test.assert_eq("same photos", picture(c)?, before)
+        c.close()
+
+        let other = dir.join("other.db")?
+        make_other(other)?
+        let bytes = std.sys.Fs.read(other)?
+        assert (try Catalog.open(other)) is .Err(.Refused { .. })
+        assert std.sys.Fs.read(other)? == bytes
+
+        let text = dir.join("text.redroom")?
+        std.sys.write_text(text, "This is not a database, but it is long enough to look at. It says nothing about photos at all, really.")?
+        assert (try Catalog.open(text)).is_err()
+        assert (try Catalog.open("/proc/nowhere/library.redroom")) is .Err(.Unreadable { .. })
+    }
+}
+
+test "a backup is a whole catalog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-backup")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let before = picture(c)?
+        let backup = c.backup(dir.join("backups")?)?
+        assert backup.ends_with(".redroom") && std.sys.Fs.exists(backup)? && !std.sys.Fs.exists("$backup.part")?
+        c.set_rating([c.photos[0].id], 1)?
+        let copy = Catalog.open(backup)?
+        std.r#test.assert_eq("backup", picture(copy)?, before)
+        copy.close()
+        c.reopen()?
+        assert c.photos[0].metadata.rating == 1
+        c.close()
+    }
+}
+
+test "compact JSON leaves out what is the default" {
+    let defaults = std.json.encode(codec.Metadata {})
+    assert compact_json(defaults, defaults) == "{}"
+    let m = codec.Metadata { title: "a \"b\" \\ \n ø", iso: 200, utc_offset: .Some(-90), latitude: -33.123456789 }
+    let json = compact_json(std.json.encode(m), defaults)
+    assert json.len() < 120
+    assert std.json.decode<codec.Metadata>(json)? == m
+}

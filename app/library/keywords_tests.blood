@@ -1,0 +1,50 @@
+namespace redroom
+
+/// Two photos of the sea a minute apart, and forty of a night long after.
+fn keyword_sample(path: str) -> catalog.Catalog needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let c = catalog.Catalog.open(path)?
+    let files: Vec<catalog.NewFile> = [
+        catalog.NewFile { path: "/photos/1.jpg", metadata: codec.Metadata { captured: 1_000_000, keywords: ["Sea"] } }
+        catalog.NewFile { path: "/photos/2.jpg", metadata: codec.Metadata { captured: 1_000_060, keywords: ["Sea", "Boat"] } }
+    ]
+    for i in 3..43 { files.push(catalog.NewFile { path: "/photos/$i.jpg", metadata: codec.Metadata { captured: 9_000_000, keywords: ["Night"] } }) }
+    let _ = c.add_photos(files)?
+    for id in [keyword.id for keyword in c.keywords if keyword.name == "Boat"] { c.set_synonyms(id, ["Seacraft"])? }
+    c
+}
+
+priv fn keyword_names(c: catalog.Catalog, ids: [u64]) -> Vec<str> {
+    let names: Vec<str> = []
+    for id in ids { if c.keyword(id) is .Some(keyword) { names.push(keyword.name.clone()) } }
+    names
+}
+
+test "typed keywords can be lists and hierarchies" {
+    assert typed_keywords(" sea, sun ,, sea") == ["sea", "sun"]
+    assert typed_keywords("Heron < Birds < Animals") == ["Animals|Birds|Heron"]
+    assert typed_keywords("Animals|Birds") == ["Animals|Birds"]
+    assert typed_keywords(" , ").is_empty()
+}
+
+test "recent keywords stay short and don't repeat" {
+    let recent: Vec<str> = []
+    for i in 0..12 { remember_keyword(mut recent, "k$i") }
+    remember_keyword(mut recent, "k8")
+    assert recent.len() == 9
+    assert recent[0] == "k8"
+    assert recent[1] == "k11"
+}
+
+test "completion finds names first, then synonyms, and nearby photos suggest theirs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-keywords")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = keyword_sample(dir.join("t.catalog")?)?
+        assert keyword_names(c, matching_keywords(c, "sea", 5)) == ["Sea", "Boat"]
+        assert keyword_names(c, matching_keywords(c, "sea", 1)) == ["Sea"]
+        assert matching_keywords(c, " ", 5).is_empty()
+        // The first photo has "Sea" already, and "Night" is popular but from another day.
+        assert keyword_names(c, suggested_keywords(c, [c.photos[0].id])) == ["Boat", "Night"]
+        c.close()
+    }
+}

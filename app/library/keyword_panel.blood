@@ -1,0 +1,178 @@
+/// Puts keywords on the selected photos and takes them off.
+namespace redroom
+
+pub enum KeywordMsg {
+    Type(str)
+    /// Adds what someone typed.
+    Add
+    /// Adds a keyword of the catalog.
+    Tag(u64)
+    TagPath(str)
+    Untag(u64)
+    /// Adds the keyword at this place of the open set, or takes it off if all photos have it.
+    UseSet(u64)
+    PickSet(u64)
+}
+
+pub fn App.update_keywords(mut app: App, move msg: KeywordMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Type(text) => app.library.typed_keywords = move text
+        .Add => {
+            let paths = typed_keywords(app.library.typed_keywords)
+            app.library.typed_keywords = ""
+            for path in paths { app.tag_path(path)? }
+        }
+        .Tag(id) => { app.library.typed_keywords = ""; app.tag_path(app.catalog.keyword_path(id))? }
+        .TagPath(path) => app.tag_path(path)?
+        .Untag(id) => { app.catalog.untag(app.browse.selection(), id)?; app.refresh() }
+        .UseSet(place) => {
+            let words = app.open_keyword_set()
+            if place < words.len() { app.toggle_path(words[place])? }
+        }
+        .PickSet(index) => { app.library.menu = .None; app.library.prefs.keyword_set = index; app.save_library()? }
+    }
+}
+
+priv fn App.tag_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let photos = app.browse.selection()
+    if photos.is_empty() || path.is_empty() { return }
+    let id = app.catalog.add_keyword(path)?
+    app.catalog.tag(photos, id)?
+    remember_keyword(mut app.library.prefs.recent_keywords, path)
+    app.save_library()?
+    app.refresh()
+}
+
+priv fn App.toggle_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let photos = app.browse.selection()
+    let id = app.keyword_at(path)
+    if id != 0 && !photos.is_empty() && (keyword_counts(app.catalog, photos).get(id) ?? 0) == photos.len() {
+        app.catalog.untag(photos, id)?
+        app.refresh()
+    } else { app.tag_path(path)? }
+}
+
+/// The keyword with this path, or 0.
+priv fn App.keyword_at(app: App, path: str) -> u64 {
+    let wanted = std.text.lower(path)
+    for keyword in app.catalog.keywords { if std.text.lower(app.catalog.keyword_path(keyword.id)) == wanted { return keyword.id } }
+    0
+}
+
+/// The keywords of the open set. The first set has the recent ones.
+fn App.open_keyword_set(app: App) -> Vec<str> {
+    let index = app.library.prefs.keyword_set
+    if index == 0 || index > app.library.prefs.keyword_sets.len() { return app.library.prefs.recent_keywords.clone() }
+    app.library.prefs.keyword_sets[index - 1].words.clone()
+}
+
+priv const KEYWORD_ROW: bloodyui.Class = bloodyui.css("w-full h-7 pl-2 pr-1 gap-2 items-center rounded-md hover:bg-accent/60")
+priv const KEYWORD_NAME: bloodyui.Class = bloodyui.css("w-full text-xs")
+priv const KEYWORD_NOTE: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const KEYWORD_REMOVE: bloodyui.Class = bloodyui.css("w-[22px] h-[22px] items-center justify-center rounded-sm hover:bg-accent")
+priv const KEYWORD_MATCHES: bloodyui.Class = bloodyui.css("w-full p-1 rounded-md border bg-popover")
+priv const KEYWORD_LIST: bloodyui.Class = bloodyui.css("w-full")
+priv const KEYWORD_GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
+priv const KEYWORD_LINE: bloodyui.Class = bloodyui.css("w-full gap-1")
+priv const KEYWORD_CELL: bloodyui.Class = bloodyui.css("w-full h-7 px-2 items-center justify-center rounded-md border hover:bg-accent/60")
+priv const KEYWORD_CELL_ON: bloodyui.Class = KEYWORD_CELL.with("bg-accent")
+priv const CELL_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-center")
+
+pub fn keyword_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let photos = app.browse.selection()
+    if photos.is_empty() { return }
+    let counts = keyword_counts(app.catalog, photos)
+    draw_adding(app, mut v, t, counts, photos.len())
+    let list = KEYWORD_LIST.frame(mut v, t)
+    v.col("list", list) { mut v =>
+        for keyword in app.catalog.keywords {
+            let count = counts.get(keyword.id) ?? 0
+            if count > 0 { draw_keyword(mut v, t, keyword, count, photos.len()) }
+        }
+    }
+    let suggested = [app.catalog.keyword_path(id) for id in suggested_keywords(app.catalog, photos)]
+    if !suggested.is_empty() {
+        let group = KEYWORD_GROUP.frame(mut v, t)
+        v.col("suggested", group) { mut v =>
+            bloodyui.text(mut v, t, "title", "Suggestions", KEYWORD_NOTE)
+            draw_words(app, mut v, t, suggested, counts, photos.len(), { i => .Library(.Keywords(.TagPath(suggested[i].clone()))) })
+        }
+    }
+    draw_set(app, mut v, t, counts, photos.len())
+}
+
+priv fn draw_adding(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, counts: Map<u64, u64>, total: u64) {
+    let text = app.library.typed_keywords
+    let list = KEYWORD_LINE.frame(mut v, t)
+    v.col("add", list) { mut v =>
+        let field = bloodyui.Field { placeholder: "Add keywords", value: text.clone() }
+        v.key(.Enter, ui.Mods {}, .Library(.Keywords(.Add)))
+        bloodyui.input(mut v, t, "field", field) { move typed => .Library(.Keywords(.Type(move typed))) }
+        // Only the part after the last comma is still being typed.
+        let parts = text.split(",")
+        let matches = [id for id in matching_keywords(app.catalog, parts[parts.len() - 1], 6) if (counts.get(id) ?? 0) < total]
+        if matches.is_empty() { return }
+        let menu = KEYWORD_MATCHES.frame(mut v, t)
+        v.col("matches", menu) { mut v =>
+            for id in matches {
+                let .Some(keyword) = app.catalog.keyword(id) else { continue }
+                let row = KEYWORD_ROW.frame(mut v, t)
+                v.row("match-$id", row) { mut v =>
+                    v.on_click(.Library(.Keywords(.Tag(id))))
+                    v.describe_label("Add ${keyword.name}")
+                    bloodyui.text(mut v, t, "name", keyword.name, KEYWORD_NAME)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_keyword(mut v: ui.View<Msg>, t: bloodyui.Theme, keyword: catalog.Keyword, count: u64, total: u64) {
+    let row = KEYWORD_ROW.frame(mut v, t)
+    v.row("keyword-${keyword.id}", row) { mut v =>
+        bloodyui.text(mut v, t, "name", keyword.name, KEYWORD_NAME)
+        if count < total { bloodyui.text(mut v, t, "count", "$count of $total", KEYWORD_NOTE) }
+        let button = KEYWORD_REMOVE.frame(mut v, t)
+        v.row("remove", button) { mut v =>
+            v.on_click(.Library(.Keywords(.Untag(keyword.id))))
+            v.describe_label("Remove ${keyword.name}")
+            bloodyui.icon(mut v, "icon", .X, 12.0, t.muted_foreground)
+        }
+    }
+}
+
+priv fn draw_set(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, counts: Map<u64, u64>, total: u64) {
+    let words = app.open_keyword_set()
+    let titles: Vec<str> = ["Recent keywords"]
+    for set in app.library.prefs.keyword_sets { titles.push(set.name.clone()) }
+    let group = KEYWORD_GROUP.frame(mut v, t)
+    v.col("set", group) { mut v =>
+        bloodyui.select(mut v, t, "pick", "Keyword set", titles, std.num.min(app.library.prefs.keyword_set, titles.len() - 1), app.library.menu == .KeywordSet, .Library(.OpenMenu(.KeywordSet))) { index =>
+            .Library(.Keywords(.PickSet(index)))
+        }
+        draw_words(app, mut v, t, words, counts, total, { i => .Library(.Keywords(.UseSet(i))) })
+    }
+}
+
+/// Three buttons to a line. Those that all photos have are lit.
+priv fn draw_words(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, words: [str], counts: Map<u64, u64>, total: u64, pick: (u64) -> Msg) {
+    let line = KEYWORD_LINE.frame(mut v, t)
+    for start in 0..(words.len() + 2) / 3 {
+        v.row_ix(start, line) { mut v =>
+            for i in start * 3..start * 3 + 3 {
+                if i >= words.len() { v.spacer("empty-$i", .Fill, .Fixed { pt: 28.0 }); continue }
+                let is_on = (counts.get(app.keyword_at(words[i])) ?? 0) == total
+                let frame = if is_on { KEYWORD_CELL_ON.frame(mut v, t) } else { KEYWORD_CELL.frame(mut v, t) }
+                let names = words[i].split("|")
+                v.row_ix(i, frame) { mut v =>
+                    v.on_click(pick(i))
+                    v.describe_label(names[names.len() - 1])
+                    v.describe_switch(is_on)
+                    bloodyui.fading_text(mut v, t, "name", names[names.len() - 1], CELL_NAME, false)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}

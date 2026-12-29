@@ -1,0 +1,81 @@
+namespace engine
+
+/// A blue sky over green ground, with a gray tower and a red ball that lies on the ground.
+priv fn scene() -> Photo {
+    let pixels: Vec<f32> = Vec.with_capacity(480 * 320 * 3)
+    for y in 0..320u64 {
+        for x in 0..480u64 {
+            let grain = ((x * 7919 + y * 104729) % 101).to_f32() / 101.0
+            let color = if is_ball(x, y) { [0.45f32 + grain * 0.05, 0.05, 0.04] } else if is_tower(x, y) {
+                [0.08f32 + grain * 0.03, 0.07, 0.06]
+            } else if y < 160 {
+                [0.2f32 + y.to_f32() * 0.0006, 0.35 + y.to_f32() * 0.0005, 0.75]
+            } else {
+                [0.07f32, 0.14 + grain * 0.06, 0.03]
+            }
+            for value in color { pixels.push(value) }
+        }
+    }
+    Photo { width: 480, height: 320, pixels: move pixels }
+}
+
+priv fn is_ball(x: u64, y: u64) -> bool {
+    let dx = x.to_f32() - 240.0
+    let dy = y.to_f32() - 230.0
+    dx * dx + dy * dy < 50.0 * 50.0
+}
+
+priv fn is_tower(x: u64, y: u64) -> bool { x >= 400 && x < 430 && y >= 80 && y < 160 }
+
+/// The part of the pixels where `plane` agrees with `expected`.
+priv fn agreement(plane: Plane, expected: |u64, u64| -> bool) -> f32 {
+    let right: u64 = 0
+    for y in 0..plane.height {
+        for x in 0..plane.width { if (plane.values[y * plane.width + x] > 0.5) == expected(x, y) { right += 1 } }
+    }
+    right.to_f32() / (plane.width * plane.height).to_f32()
+}
+
+test "the sky ends at the ground and around a tower" {
+    provide { std.tasks.PoolTasks } {
+        let sky = select_sky(scene())
+        assert agreement(sky) { x, y => y < 160 && !is_tower(x, y) } > 0.99
+    }
+}
+
+test "a photo without a sky has none" {
+    provide { std.tasks.PoolTasks } {
+        let pixels = Vec.from_fn(300 * 200 * 3) { i =>
+            let light = 0.05 + (i / 3 * 31 % 13).to_f32() * 0.01
+            if i % 3 == 1 { light * 2.0 } else { light * 0.5 }
+        }
+        let grass = Photo { width: 300, height: 200, pixels: move pixels }
+        for value in select_sky(grass).values { assert value == 0.0 }
+    }
+}
+
+test "the subject is what stands out" {
+    provide { std.tasks.PoolTasks } {
+        let photo = scene()
+        let subject = select_subject(photo, select_sky(photo))
+        assert agreement(subject) { x, y => is_ball(x, y) } > 0.98
+    }
+}
+
+test "an object is found inside a loose rectangle, and nothing outside of it" {
+    provide { std.tasks.PoolTasks } {
+        let object = select_object(scene(), [160.0 / 480.0, 165.0 / 320.0, 315.0 / 480.0, 295.0 / 320.0])
+        assert agreement(object) { x, y => is_ball(x, y) } > 0.99
+        assert value_at(object, 100, 230) == 0.0
+        assert value_at(object, 415, 120) == 0.0
+    }
+}
+
+test "tiny photos have nothing to select" {
+    provide { std.tasks.PoolTasks } {
+        let dot = gray_photo(3, 2) { _, _ => 0.5 }
+        assert select_sky(dot).values.len() == 6
+        assert select_subject(dot, blank_plane(3, 2)).values.len() == 6
+        assert select_object(dot, [0.0, 0.0, 1.0, 1.0]).values.len() == 6
+    }
+}

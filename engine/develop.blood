@@ -278,12 +278,21 @@ fn Developer.plane_index(d: Developer, mask: Mask) -> Option<u64> {
     .None
 }
 
+/// The longest side of the photo that the sky, subjects and objects are looked for in.
+priv const SELECTION_SIDE: u64 = 1024
+
 priv fn Developer.find_plane(mut d: Developer, mask: Mask, g: Geometry, o: RenderOptions, area: Region) needs { std.tasks.Tasks } {
     if d.plane_index(mask) is .Some(index) {
         d.planes[index].is_used = true
         return
     }
     let look = d.look_for(mask)
+    if mask.needs_source() {
+        let small = d.small_level(SELECTION_SIDE)
+        let selections = std.mem.replace(mut d.selections, SelectionCache.new())
+        selections.prepare(d.level(small))
+        d.selections = move selections
+    }
     let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, mut d.selections)
     d.planes.push(KnownPlane { parts: mask.parts.clone(), is_inverted: mask.is_inverted, base: d.base.revision, look, plane: move plane, is_used: true })
 }

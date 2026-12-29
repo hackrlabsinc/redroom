@@ -2,6 +2,8 @@
 namespace redroom
 
 pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: Jobs) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    // Everything else works with the saved settings, so what the Develop module still holds goes first.
+    if !(msg is .Develop(_) | .Toasts(_)) { try { app.save_develop()? } catch { e => app.fail_with(e, mut cmds) } }
     try { update(mut app, move msg, mut cmds, jobs)? } catch { e => app.fail_with(e, mut cmds) }
     move cmds
 }
