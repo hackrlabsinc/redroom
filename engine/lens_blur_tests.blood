@@ -1,0 +1,89 @@
+namespace engine
+
+priv fn even_depth(depth: f32) -> Plane { Plane { width: 320, height: 200, values: Vec.filled(320 * 200, depth) } }
+
+priv fn strong_blur() -> LensBlur { LensBlur { is_on: true, amount: 100.0, highlights: 0.0 } }
+
+test "what is in focus stays exactly the same" {
+    provide { std.tasks.PoolTasks } {
+        let before = gray_photo(320, 200) { x, y => ((x * 31 + y * 17) % 97).to_f32() / 97.0 }
+        let after = copy_photo(before)
+        lens_blur(mut after, strong_blur(), even_depth(0.2))
+        assert largest_difference(after.pixels, before.pixels) < 0.00001
+        lens_blur(mut after, LensBlur { amount: 100.0 }, even_depth(1.0))
+        assert largest_difference(after.pixels, before.pixels) < 0.00001
+    }
+}
+
+test "every shape keeps the light of an even photo" {
+    provide { std.tasks.PoolTasks } {
+        for bokeh in [Bokeh.Circle, Bokeh.Bubble, Bokeh.Blade, Bokeh.Ring, Bokeh.CatEye] {
+            for depth in [0.0f32, 0.5, 1.0] {
+                let photo = gray_photo(320, 200) { _, _ => 0.4 }
+                lens_blur(mut photo, LensBlur { focus_near: 20.0, focus_far: 30.0, bokeh, ..strong_blur() }, even_depth(depth))
+                for value in photo.pixels { assert std.f32.abs(value - 0.4) < 0.001 }
+            }
+        }
+    }
+}
+
+test "a light becomes a disc with the same total light" {
+    provide { std.tasks.PoolTasks } {
+        let photo = gray_photo(320, 200) { x, y => if x == 160 && y == 100 { 1.0 } else { 0.0 } }
+        lens_blur(mut photo, strong_blur(), even_depth(1.0))
+        let sum: f32 = 0.0
+        for i in 0..320 * 200 { sum += photo.pixels[i * 3] }
+        assert std.f32.abs(sum - 1.0) < 0.02
+        // The radius is 8 pixels.
+        assert photo.pixels[(100 * 320 + 166) * 3] > 0.003
+        assert photo.pixels[(100 * 320 + 171) * 3] == 0.0
+    }
+}
+
+test "a sharp subject doesn't bleed into the background" {
+    provide { std.tasks.PoolTasks } {
+        let photo = gray_photo(320, 200) { x, _ => if x < 160 { 1.0 } else { 0.1 } }
+        let depth = Plane { width: 320, height: 200, values: Vec.from_fn(320 * 200) { i => if i % 320 < 160 { 0.1 } else { 1.0 } } }
+        lens_blur(mut photo, strong_blur(), depth)
+        assert std.f32.abs(photo.pixels[(100 * 320 + 150) * 3] - 1.0) < 0.01
+        assert std.f32.abs(photo.pixels[(100 * 320 + 164) * 3] - 0.1) < 0.02
+    }
+}
+
+test "a blurred foreground covers the edge of what is behind it" {
+    provide { std.tasks.PoolTasks } {
+        let photo = gray_photo(320, 200) { x, _ => if x < 160 { 1.0 } else { 0.1 } }
+        let depth = Plane { width: 320, height: 200, values: Vec.from_fn(320 * 200) { i => if i % 320 < 160 { 0.0 } else { 0.9 } } }
+        lens_blur(mut photo, LensBlur { focus_near: 80.0, focus_far: 100.0, ..strong_blur() }, depth)
+        let near_edge = photo.pixels[(100 * 320 + 162) * 3]
+        assert near_edge > 0.25 && near_edge < 0.7
+    }
+}
+
+test "a blurred area shows the same as that part of the whole" {
+    provide { std.tasks.PoolTasks } {
+        let whole = gray_photo(320, 200) { x, y => 0.2 + 0.6 * ((x / 7 + y / 5) % 2).to_f32() }
+        let area = Region { x: 96, y: 48, width: 128, height: 96 }
+        let part = part_of(whole, area.x, area.y, area.width, area.height)
+        let settings = LensBlur { bokeh: .CatEye, ..strong_blur() }
+        lens_blur(mut whole, settings, even_depth(1.0))
+        lens_blur_in(mut part, settings, Plane { width: 128, height: 96, values: Vec.filled(128 * 96, 1.0) }, 320, 200, area)
+        let reach = lens_blur_reach(320)
+        for y in reach..96 - reach {
+            for x in reach..128 - reach {
+                assert std.f32.abs(part.pixels[(y * 128 + x) * 3] - whole.pixels[((y + 48) * 320 + x + 96) * 3]) < 0.01
+            }
+        }
+    }
+}
+
+test "depth grows up the ground to the sky" {
+    provide { std.tasks.PoolTasks } {
+        let depth = estimate_depth(scene())
+        assert value_at(depth, 100, 40) > 0.97
+        assert value_at(depth, 60, 310) < value_at(depth, 60, 240)
+        assert value_at(depth, 60, 240) < value_at(depth, 60, 180)
+        // The ball has one depth: that of the ground below it.
+        assert std.f32.abs(value_at(depth, 240, 200) - value_at(depth, 240, 260)) < 0.03
+    }
+}

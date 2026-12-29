@@ -1,0 +1,375 @@
+/// Blurs what is out of focus, like a lens with a wide aperture.
+///
+/// The photo is split into layers by how blurred they are. Each layer is blurred by itself, with
+/// how much of it there is, and then they go on top of each other from far to near. So nothing in
+/// focus bleeds into the background, and a blurred foreground covers what is behind it.
+namespace engine
+
+/// The largest radius of the blur, as a part of the longer side of the photo.
+priv const LARGEST_BLUR: f32 = 0.025
+/// The radius that a layer is reduced to before it is blurred.
+priv const WORKING_RADIUS: f32 = 5.0
+/// The depth away from the focus where the blur is at its largest.
+priv const FULL_BLUR_DEPTH: f32 = 0.55
+/// Pixels across a block that shares one shape of the lens, where that changes.
+priv const BLOCK_SIDE: u64 = 8
+/// Pixels across a block otherwise. Its rows fit the fastest memory.
+priv const WIDE_BLOCK: u64 = 64
+
+/// Pixels with four numbers: a color multiplied by how much there is of it, and that amount.
+/// `margin` more pixels are on the left and right. `pixels` may have room for more.
+priv struct Layer { width: u64, height: u64, margin: u64 = 0, pixels: Vec<f32> }
+
+priv fn row_length(l: Layer) -> u64 { (l.width + l.margin * 2) * 4 }
+
+/// The numbers of row `y`, with those of the margins.
+priv fn layer_row(l: Layer, y: u64) -> [f32] { l.pixels.view_of()[y * row_length(l)..(y + 1) * row_length(l)] }
+
+/// Memory for one layer after the other, because getting new memory takes longer than blurring.
+priv struct BlurRoom { sharp: Layer, blurred: Layer }
+
+/// What the lens lets through: rows of weights for the pixels up to `reach` away.
+priv struct Aperture { reach: u64, weights: Vec<f32> }
+
+/// Where a photo is in a whole one: the middle of that, and half of its diagonal.
+@derive(Copy)
+priv struct LensView { middle_x: f32, middle_y: f32, half_diagonal: f32 }
+
+/// Blurs a whole photo. `depth` goes from 0, near, to 1, far, and has the size of `photo`, which
+/// is linear.
+pub fn lens_blur(mut photo: Photo, b: LensBlur, depth: Plane) needs { std.tasks.Tasks } {
+    let area = Region { width: photo.width, height: photo.height }
+    lens_blur_in(mut photo, b, depth, photo.width, photo.height, area)
+}
+
+/// How far a pixel can spread in a result whose longer side is `side`.
+pub fn lens_blur_reach(side: u64) -> u64 { std.f32.ceil(side.to_f32() * LARGEST_BLUR).to_u64() + 2 }
+
+/// Blurs `photo`, which is `area` of a result with `width` by `height` pixels.
+pub fn lens_blur_in(mut photo: Photo, b: LensBlur, depth: Plane, width: u64, height: u64, area: Region) needs { std.tasks.Tasks } {
+    if !b.is_on || b.amount <= 0.0 || photo.width == 0 || photo.height == 0 { return }
+    let largest = std.num.max(width, height).to_f32() * LARGEST_BLUR * clamp_unit(b.amount / 100.0)
+    if largest < 0.7 { return }
+    let half_width = width.to_f32() * 0.5
+    let half_height = height.to_f32() * 0.5
+    let view = LensView {
+        middle_x: half_width - area.x.to_f32(), middle_y: half_height - area.y.to_f32()
+        half_diagonal: std.f32.sqrt(half_width * half_width + half_height * half_height)
+    }
+    let blurs = blur_radii(photo, depth, b, largest)
+    let (nearest, farthest) = extremes(blurs)
+    let boosts = highlight_boosts(photo, b.highlights, largest)
+    let radii = layer_radii(largest)
+
+    // The sum of the layers so far, from far to near.
+    let result = Layer { width: photo.width, height: photo.height, pixels: Vec.filled(photo.width * photo.height * 4, 0.0) }
+    let most = (photo.width + 32) * photo.height * 4
+    let room = BlurRoom {
+        sharp: Layer { width: 0, height: 0, pixels: Vec.filled(most, 0.0) }
+        blurred: Layer { width: 0, height: 0, pixels: Vec.filled(most, 0.0) }
+    }
+    for i in 0..radii.len() {
+        let index = radii.len() - 1 - i
+        if index > 0 && farthest > radii[index - 1] { add_layer_of_blur(mut result, mut room, photo, blurs, boosts, radii, index, 1.0, b.bokeh, view) }
+    }
+    add_sharp_layer(mut result, photo, blurs, radii[1])
+    for index in 1..radii.len() {
+        if -nearest > radii[index - 1] { add_layer_of_blur(mut result, mut room, photo, blurs, boosts, radii, index, -1.0, b.bokeh, view) }
+    }
+
+    let columns = photo.width
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), columns * 3) { y, mut row =>
+        let sums = result.pixels.view_of()[y * columns * 4..(y + 1) * columns * 4]
+        for x in 0..columns {
+            // Where hardly anything arrived, the photo itself fills in.
+            let scale = 1.0 / (sums[x * 4 + 3] + 0.001)
+            for c in 0..3u64 { row[x * 3 + c] = (sums[x * 4 + c] + row[x * 3 + c] * 0.001) * scale }
+        }
+    }
+}
+
+/// The radius that each pixel spreads over: positive behind the focus, and negative before it.
+priv fn blur_radii(photo: Photo, depth: Plane, b: LensBlur, largest: f32) -> Plane needs { std.tasks.Tasks } {
+    let near = std.f32.min(b.focus_near, b.focus_far) / 100.0
+    let far = std.f32.max(b.focus_near, b.focus_far) / 100.0
+    let sharper = sharpened_depth(photo, depth)
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let depths = row_of(sharper, y)
+        for x in 0..out.len() {
+            let away = if depths[x] > far { depths[x] - far } else if depths[x] < near { depths[x] - near } else { 0.0 }
+            let size = clamp_unit(std.f32.abs(away) / FULL_BLUR_DEPTH)
+            // Eases in, so that the end of the focus doesn't show.
+            let eased = size * size * (3.0 - 2.0 * size) * 0.5 + size * 0.5
+            out[x] = if away < 0.0 { -eased * largest } else { eased * largest }
+        }
+    }
+}
+
+/// `depth` with its edges at those of `photo`.
+priv fn sharpened_depth(photo: Photo, depth: Plane) -> Plane needs { std.tasks.Tasks } {
+    let by = std.num.max(std.num.max(photo.width, photo.height) / 900, 1)
+    let small = rooted(shrink_photo(photo, by))
+    let fit = fit_to_colors(shrink(depth, by), small, 5, 0.0008)
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        let slopes: [Vec<f32>; 3] = [Vec.filled(out.len(), 0.0), Vec.filled(out.len(), 0.0), Vec.filled(out.len(), 0.0)]
+        for c in 0..3u64 { enlarge_row(fit.slopes[c], by, y, mut slopes[c]) }
+        enlarge_row(fit.offset, by, y, mut out)
+        for x in 0..out.len() {
+            for c in 0..3u64 { out[x] += slopes[c][x] * std.f32.sqrt(std.f32.clamp(row[x * 3 + c], 0.0, 4.0)) }
+        }
+    }
+}
+
+priv fn extremes(plane: Plane) -> (f32, f32) {
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    for value in plane.values { low = std.f32.min(low, value); high = std.f32.max(high, value) }
+    (low, high)
+}
+
+/// From 0, which is sharp, to `largest`.
+priv fn layer_radii(largest: f32) -> Vec<f32> {
+    let result: Vec<f32> = []
+    let radius = largest
+    while radius > 1.0 { result.push(radius); radius *= 0.55 }
+    result.push(0.0)
+    result.reverse()
+    result
+}
+
+/// How much brighter small lights get. A camera cuts them off, and blurring what is left would
+/// make them too dim.
+priv fn highlight_boosts(photo: Photo, highlights: f32, radius: f32) -> Plane needs { std.tasks.Tasks } {
+    if highlights <= 0.0 { return blank_plane(0, 0) }
+    let light = luminance_plane(photo)
+    let around = box_blur(light, std.num.max(radius.to_u64(), 1))
+    let strength = highlights / 100.0 * 8.0
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let lights = row_of(light, y)
+        let means = row_of(around, y)
+        for x in 0..out.len() { out[x] = strength * ramp(0.15, 0.7, lights[x] - means[x]) }
+    }
+}
+
+/// How much of a pixel that spreads over `blur` belongs to the layer at `index`.
+@inline
+priv fn share_of(blur: f32, radii: [f32], index: u64) -> f32 {
+    let radius = radii[index]
+    if blur >= radius {
+        if index + 1 == radii.len() { return 1.0 }
+        return std.f32.max(1.0 - (blur - radius) / (radii[index + 1] - radius), 0.0)
+    }
+    if index == 0 { return 0.0 }
+    std.f32.max((blur - radii[index - 1]) / (radius - radii[index - 1]), 0.0)
+}
+
+/// Puts the pixels in focus over `result`. They don't spread. `next` is the first radius above 0.
+priv fn add_sharp_layer(mut result: Layer, photo: Photo, blurs: Plane, next: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut result.pixels.view_of_mut(), photo.width * 4) { y, mut out =>
+        let row = photo_row(photo, y)
+        let sizes = row_of(blurs, y)
+        for x in 0..photo.width {
+            let share = std.f32.max(1.0 - std.f32.abs(sizes[x]) / next, 0.0)
+            for c in 0..3u64 { out[x * 4 + c] = out[x * 4 + c] * (1.0 - share) + row[x * 3 + c] * share }
+            out[x * 4 + 3] = out[x * 4 + 3] * (1.0 - share) + share
+        }
+    }
+}
+
+/// Blurs the layer at `index`, behind the focus if `side` is 1 and before it if it is -1, and puts
+/// it over `result`.
+priv fn add_layer_of_blur(
+    mut result: Layer, mut room: BlurRoom, photo: Photo, blurs: Plane, boosts: Plane, radii: [f32], index: u64, side: f32, bokeh: Bokeh, view: LensView,
+) needs { std.tasks.Tasks } {
+    let by = std.num.max((radii[index] / WORKING_RADIUS).to_u64(), 1)
+    let radius = radii[index] / by.to_f32()
+    reduce_layer(mut room.sharp, photo, blurs, boosts, radii, index, side, by, std.f32.ceil(radius).to_u64())
+    spread_layer(room.sharp, mut room.blurred, radius, bokeh, view, by)
+    let blurred = room.blurred
+    let width = photo.width
+    std.tasks.par_for_chunks_mut<f32>(mut result.pixels.view_of_mut(), width * 4) { y, mut out =>
+        let vertical = between(y, by, blurred.height)
+        let above = layer_row(blurred, vertical.first)
+        let below = layer_row(blurred, vertical.second)
+        for x in 0..width {
+            let across = between(x, by, blurred.width)
+            let first = across.first * 4
+            let second = across.second * 4
+            let values = [0.0f32; 4]
+            for c in 0..4u64 {
+                values[c] = mix(mix(above[first + c], above[second + c], across.part), mix(below[first + c], below[second + c], across.part), vertical.part)
+            }
+            if values[3] == 0.0 { continue }
+            let rest = 1.0 - std.f32.min(values[3], 1.0)
+            for c in 0..4u64 { out[x * 4 + c] = out[x * 4 + c] * rest + values[c] }
+        }
+    }
+}
+
+/// Writes the layer at `index`, `by` times smaller, to `layer`.
+priv fn reduce_layer(
+    mut layer: Layer, photo: Photo, blurs: Plane, boosts: Plane, radii: [f32], index: u64, side: f32, by: u64, margin: u64,
+) needs { std.tasks.Tasks } {
+    let width = (photo.width + by - 1) / by
+    layer.width = width
+    layer.height = (photo.height + by - 1) / by
+    layer.margin = margin
+    let length = row_length(layer)
+    let count = length * layer.height
+    std.tasks.par_for_chunks_mut<f32>(mut layer.pixels[0..count], length) { row, mut whole =>
+        for i in 0..whole.len() { whole[i] = 0.0 }
+        let bottom = std.num.min((row + 1) * by, photo.height)
+        for y in row * by..bottom {
+            let colors = photo_row(photo, y)
+            let sizes = row_of(blurs, y)
+            for x in 0..photo.width {
+                let share = share_of(sizes[x] * side, radii, index)
+                if share <= 0.0 { continue }
+                let light = if boosts.width == 0 { share } else { share * (1.0 + boosts.values[y * photo.width + x]) }
+                let to = (margin + x / by) * 4
+                for c in 0..3u64 { whole[to + c] += colors[x * 3 + c] * light }
+                whole[to + 3] += share
+            }
+        }
+        for x in 0..width {
+            let columns = std.num.min((x + 1) * by, photo.width) - x * by
+            let scale = 1.0 / (columns * (bottom - row * by)).to_f32()
+            for c in 0..4u64 { whole[(margin + x) * 4 + c] *= scale }
+        }
+        // Past its edges, the layer goes on with its last pixels.
+        for x in 0..margin {
+            for c in 0..4u64 {
+                whole[x * 4 + c] = whole[margin * 4 + c]
+                whole[(margin + width + x) * 4 + c] = whole[(margin + width - 1) * 4 + c]
+            }
+        }
+    }
+}
+
+/// Spreads each pixel of `layer` over the shape of the lens, and writes that to `result`.
+priv fn spread_layer(layer: Layer, mut result: Layer, radius: f32, bokeh: Bokeh, view: LensView, by: u64) needs { std.tasks.Tasks } {
+    result.width = layer.width
+    result.height = layer.height
+    let reach = layer.margin
+    let same = new_aperture(radius, bokeh, 0.0, 0.0)
+    let is_even = bokeh != .CatEye
+    let block = if is_even { WIDE_BLOCK } else { BLOCK_SIDE }
+    let used = used_cells(layer)
+    let scale = by.to_f32() / view.half_diagonal
+    std.tasks.par_for_chunks_mut<f32>(mut result.pixels[0..layer.width * layer.height * 4], layer.width * 4 * BLOCK_SIDE) { band, mut rows =>
+        for i in 0..rows.len() { rows[i] = 0.0 }
+        let top = band * BLOCK_SIDE
+        let count = rows.len() / (layer.width * 4)
+        let left: u64 = 0
+        while left < layer.width {
+            let right = std.num.min(left + block, layer.width)
+            if !is_used(used, layer, left, right, top, top + count, reach) { left = right; continue }
+            let turned = if is_even { Aperture { reach: 0, weights: [] } } else {
+                let x = (left.to_f32() + block.to_f32() * 0.5) * scale - view.middle_x / view.half_diagonal
+                let y = (top.to_f32() + BLOCK_SIDE.to_f32() * 0.5) * scale - view.middle_y / view.half_diagonal
+                new_aperture(radius, bokeh, x, y)
+            }
+            let aperture = if is_even { same.weights.view_of() } else { turned.weights.view_of() }
+            for i in 0..count {
+                let start = i * layer.width * 4
+                gather(mut rows[start + left * 4..start + right * 4], layer, aperture, left, top + i)
+            }
+            left = right
+        }
+    }
+}
+
+/// Which cells of `BLOCK_SIDE` pixels have anything in them.
+priv fn used_cells(layer: Layer) -> Vec<bool> needs { std.tasks.Tasks } {
+    let columns = layer.width / BLOCK_SIDE + 1
+    let result: Vec<bool> = Vec.filled(columns * (layer.height / BLOCK_SIDE + 1), false)
+    std.tasks.par_for_chunks_mut<bool>(mut result.view_of_mut(), columns) { band, mut cells =>
+        for y in band * BLOCK_SIDE..std.num.min((band + 1) * BLOCK_SIDE, layer.height) {
+            let row = layer_row(layer, y)
+            for x in 0..layer.width { if row[(layer.margin + x) * 4 + 3] > 0.0 { cells[x / BLOCK_SIDE] = true } }
+        }
+    }
+    result
+}
+
+/// Whether anything is close enough to reach a block.
+priv fn is_used(used: [bool], layer: Layer, left: u64, right: u64, top: u64, bottom: u64, reach: u64) -> bool {
+    let columns = layer.width / BLOCK_SIDE + 1
+    for row in top.saturating_sub(reach) / BLOCK_SIDE..=std.num.min(bottom + reach, layer.height - 1) / BLOCK_SIDE {
+        for column in left.saturating_sub(reach) / BLOCK_SIDE..=std.num.min(right + reach, layer.width - 1) / BLOCK_SIDE {
+            if used[row * columns + column] { return true }
+        }
+    }
+    false
+}
+
+/// Adds up the pixels around each one of `out`, which starts at (`left`, `y`) of the layer.
+priv fn gather(mut out: [f32], layer: Layer, weights: [f32], left: u64, y: u64) {
+    let reach = layer.margin
+    let side = reach * 2 + 1
+    let count = out.len()
+    for row in 0..side {
+        let from_y = std.num.clamp((y + row).to_i64() - reach.to_i64(), 0, layer.height.to_i64() - 1).to_u64()
+        let pixels = layer_row(layer, from_y)
+        for column in 0..side {
+            let weight = weights[row * side + column]
+            if weight == 0.0 { continue }
+            let from = pixels[(left + column) * 4..(left + column) * 4 + count]
+            let factor = std.simd.f32x8.splat(weight)
+            let i: u64 = 0
+            while i + 8 <= count {
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(from, i), factor, std.simd.f32x8.load_slice(out, i)), mut out, i)
+                i += 8
+            }
+            while i < count { out[i] += from[i] * weight; i += 1 }
+        }
+    }
+}
+
+/// The shape of the lens at (`x`, `y`), where the middle of the photo is 0 and its corners are 1
+/// away. All weights add up to 1.
+priv fn new_aperture(radius: f32, bokeh: Bokeh, x: f32, y: f32) -> Aperture {
+    let reach = std.f32.ceil(radius).to_u64()
+    let side = reach * 2 + 1
+    let total: f32 = 0.0
+    let weights = Vec.from_fn(side * side) { i =>
+        let sum: f32 = 0.0
+        // Four samples each way make the edge smooth.
+        for part in 0..16u64 {
+            let u = ((i % side).to_f32() - reach.to_f32() + (part % 4).to_f32() * 0.25 - 0.375) / radius
+            let v = ((i / side).to_f32() - reach.to_f32() + (part / 4).to_f32() * 0.25 - 0.375) / radius
+            sum += light_through(bokeh, u, v, x, y)
+        }
+        sum
+    }
+    for weight in weights { total += weight }
+    if total <= 0.0 { weights[reach * side + reach] = 1.0; total = 1.0 }
+    Aperture { reach, weights: [weight / total for weight in weights] }
+}
+
+/// How much light passes the lens at (`u`, `v`), whose edge is 1 away from its middle.
+priv fn light_through(bokeh: Bokeh, u: f32, v: f32, x: f32, y: f32) -> f32 {
+    let square = u * u + v * v
+    if square > 1.0 { return 0.0 }
+    match bokeh {
+        .Circle => 1.0
+        // A bright rim, as from an old lens.
+        .Bubble => 0.45 + 1.4 * ramp(0.55, 0.95, square)
+        .Ring => if square < 0.3 { 0.0 } else { 1.0 }
+        .Blade => {
+            // Five straight blades.
+            for i in 0..5u64 {
+                let angle = (i.to_f32() * 0.4 + 0.5) * std.f32.PI
+                if u * std.f32.cos(angle) + v * std.f32.sin(angle) > 0.84 { return 0.0 }
+            }
+            1.0
+        }
+        // The barrel of the lens cuts off light from the side.
+        .CatEye => {
+            let du = u + x * 0.95
+            let dv = v + y * 0.95
+            if du * du + dv * dv > 1.0 { 0.0 } else { 1.0 }
+        }
+    }
+}

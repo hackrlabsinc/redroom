@@ -1,10 +1,4 @@
 /// Stand-ins for the parts of the engine that are written elsewhere.
 namespace engine
 
-pub fn lens_blur(mut _photo: Photo, _b: LensBlur, _depth: Plane) needs { std.tasks.Tasks } {}
-
-pub fn estimate_depth(photo: Photo) -> Plane needs { std.tasks.Tasks } {
-    Plane { width: photo.width, height: photo.height, values: Vec.filled(photo.width * photo.height, 0.5) }
-}
-
 pub fn upright_matrix(_luminance: Plane, _mode: Upright, _guides: [Guide]) -> [f32; 9] needs { std.tasks.Tasks } { IDENTITY }
