@@ -23,7 +23,7 @@ pub enum TaskEvent {
 }
 
 pub fn run_tasks(jobs: Jobs) needs {
-    codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    codec.Native, vision.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     loop {
         let job = try { jobs.tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }

@@ -1,0 +1,44 @@
+namespace engine
+
+priv fn gray_source(width: u64, height: u64) -> Source {
+    Source { photo: Photo { width, height, pixels: Vec.filled(width * height * 3, 0.2) } }
+}
+
+priv fn masked_by(shape: MaskShape) -> Settings { Settings { masks: [Mask { name: "", parts: [MaskPart { shape: shape.clone() }] }] } }
+
+/// The left half of the photo.
+priv fn left_half() -> Plane { Plane { width: 8, height: 8, values: Vec.from_fn(64) { i => if i % 8 < 4 { 1.0 } else { 0.0 } } } }
+
+test "a mask uses the selection that someone supplied" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(gray_source(120, 80))
+        let s = masked_by(.Subject)
+        let o = RenderOptions { width: 120, height: 80, shown: .Mask(0) }
+        assert d.wanted_selections(s, o) == [.Subject]
+        assert d.selection_photo().width == 120
+        d.supply(.Subject, left_half())
+        assert d.wanted_selections(s, o).is_empty()
+        let shown = d.render(s, o)
+        assert shown.pixels[(40 * 120 + 10) * 4] > 240
+        assert shown.pixels[(40 * 120 + 110) * 4] < 15
+        // The background is the rest of the subject, so it is known too.
+        assert d.wanted_selections(masked_by(.Background), o).is_empty()
+        // A new spot changes the photo, and what is in it.
+        s.spots = [Spot { points: [Dab { x: 0.5, y: 0.5 }], size: 0.05 }]
+        assert d.wanted_selections(s, o) == [.Subject]
+    }
+}
+
+test "only what a render shows is wanted" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(gray_source(60, 40))
+        let o = RenderOptions { width: 60, height: 40 }
+        assert d.wanted_selections(Settings {}, o).is_empty()
+        let s = masked_by(.Sky)
+        s.masks[0].is_hidden = true
+        assert d.wanted_selections(s, o).is_empty()
+        s.masks[0].is_hidden = false
+        s.lens_blur = LensBlur { is_on: true, amount: 50.0 }
+        assert d.wanted_selections(s, o) == [.Sky, .Depth]
+    }
+}

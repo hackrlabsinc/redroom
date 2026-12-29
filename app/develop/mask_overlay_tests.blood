@@ -1,0 +1,22 @@
+namespace redroom
+
+test "older preferences keep their choices and get the default overlay" {
+    let p = std.json.decode<DevelopPrefs>("{\"is_solo\":true}")?
+    assert p.is_solo && p.overlay() == engine.Overlay {}
+    p.mask_view = .PhotoOnWhite
+    assert std.json.decode<DevelopPrefs>(std.json.encode(p))?.overlay().style == .PhotoOnWhite
+}
+
+test "the next overlay color goes round" {
+    let color = OVERLAY_COLORS[0]
+    for _ in OVERLAY_COLORS { color = next_overlay_color(color) }
+    assert color == OVERLAY_COLORS[0] && next_overlay_color(0x123456) == OVERLAY_COLORS[0]
+}
+
+test "the color under the pointer is in the space of the histogram" {
+    let white = histogram_color([1.0, 1.0, 1.0], .None)
+    let red = histogram_color([1.0, 0.0, 0.0], .None)
+    assert std.f32.abs(white[0] - 1.0) < 0.001 && red[0] < 0.85 && red[1] > 0.2
+    let proofed = histogram_color([1.0, 0.0, 0.0], .Some(engine.Proof {}))
+    assert std.f32.abs(proofed[0] - 1.0) < 0.001 && proofed[1] < 0.01
+}

@@ -63,7 +63,8 @@ pub struct Tools {
     pub list: ShapeList = .Closed
     pub brush: MaskBrush = MaskBrush {}
     pub shows_overlay: bool = true
-    pub overlay_is_gray: bool = false
+    /// Picks the color of the overlay.
+    pub overlay_picker: bloodyui.ColorPickerState = bloodyui.ColorPickerState {}
 }
 
 @derive(Copy)
@@ -498,7 +499,8 @@ pub fn develop_keys(app: App, mut v: ui.View<Msg>) {
     }
     if app.develop.tool == .Mask {
         develop_key(mut v, 'o', plain, .Tools(.Mask(.ToggleOverlay)))
-        develop_key(mut v, 'O', shift, .Tools(.Mask(.ToggleOverlayMode)))
+        develop_key(mut v, 'O', shift, .Tools(.Mask(.NextOverlayColor)))
+        develop_key(mut v, 'o', ui.Mods { opt: true }, .Tools(.Mask(.NextView)))
     }
     if app.develop.takes_pointer() {
         v.key(.Enter, plain, .Develop(.Tools(.Finish)))
@@ -520,7 +522,7 @@ fn App.shown_now(app: App) -> engine.Shown {
     if app.develop.tool == .Heal && app.develop.tools.shows_spots { return .Spots }
     let masks = app.develop.work.now.masks
     if app.develop.tool == .Mask && app.develop.tools.shows_overlay && app.develop.tools.mask is .Some(mask) && mask < masks.len() {
-        return if app.develop.tools.overlay_is_gray { .Mask(mask) } else { .MaskOverlay(mask) }
+        return if app.develop.prefs.mask_view == .WhiteOnBlack { .Mask(mask) } else { .MaskOverlay(mask) }
     }
     .Photo
 }

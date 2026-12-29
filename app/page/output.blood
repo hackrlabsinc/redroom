@@ -27,7 +27,7 @@ pub struct PageOutput {
     pub opens: bool = false
 }
 
-pub fn run_page_output(o: PageOutput, jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn run_page_output(o: PageOutput, jobs: Jobs) needs { codec.Native, vision.Native, lettering.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let _ = jobs.done.try_send(.Task(.Started { title: o.title.clone() }))
     let failures: Vec<ExportFailure> = []
     let count = o.pages.len()
@@ -90,7 +90,7 @@ fn numbered_page(base: str, index: u64, count: u64) -> str {
 }
 
 /// Draws a page in full size, with each photo developed at the size that it has there.
-fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -> Canvas needs { codec.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
+fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -> Canvas needs { codec.Native, vision.Native, lettering.Native, std.sys.Fs, std.tasks.Tasks } {
     let scale = o.resolution / POINTS_PER_INCH
     let pictures: Vec<image.Image> = []
     for item in page.items {
@@ -103,7 +103,7 @@ fn draw_full_page(page: Page, o: PageOutput, mut failures: Vec<ExportFailure>) -
     page.draw(scale, pictures)
 }
 
-priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failures: Vec<ExportFailure>) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     let .Some(source) = o.sources.get_view(photo.photo) else { return no_picture() }
     let (width, height) = photo.pixel_size(scale)
     try {
@@ -114,6 +114,7 @@ priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failur
         // Twice the size leaves enough for a crop.
         let developer = engine.Developer.new(codec.open(source.path, std.num.max(width, height) * 2)?)
         let options = engine.RenderOptions { width, height, sharpening: o.sharpening, sharpening_amount: o.sharpening_amount }
+        vision.supply(mut developer, source.settings, options)
         let engine.Rendered { pixels, .. } = developer.render(source.settings, options)
         image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
     } catch { e => { failures.push(ExportFailure { path: source.path.clone(), why: describe(e) }); no_picture() } }

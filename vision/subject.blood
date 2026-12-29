@@ -1,0 +1,11 @@
+/// The subject, with BiRefNet lite.
+namespace vision
+
+priv const SUBJECT_SIDE: u64 = 1024
+
+priv fn find_subject(shown: engine.Photo) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+    let inputs = Inputs {}
+    add_input(mut inputs, usual_planes(resized(shown, SUBJECT_SIDE, SUBJECT_SIDE)), [1, 3, SUBJECT_SIDE, SUBJECT_SIDE])
+    let results = run_model("subject", inputs, [(0, SUBJECT_SIDE * SUBJECT_SIDE)])?
+    .Some(engine.Plane { width: SUBJECT_SIDE, height: SUBJECT_SIDE, values: [sigmoid(value) for value in results[0]] })
+}

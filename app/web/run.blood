@@ -18,7 +18,7 @@ pub struct WebJob {
 priv const GALLERY_LIST: str = "redroom-gallery.txt"
 
 pub fn run_web(job: WebJob, jobs: Jobs) needs {
-    codec.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+    codec.Native, vision.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     let _ = jobs.done.try_send(.Task(.Started { title: job.title.clone() }))
     let root = gallery_folder(job.folder)

@@ -22,7 +22,7 @@ test "photos with one name get different files, in every batch" {
 }
 
 test "originals keep their bytes, and a missing one is a failure" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native, lettering.Native } {
         let dir = std.r#test.TempDir.with_prefix("redroom-export")?
         defer std.r#test.TempDir.close(move dir)?
         let from = dir.join("a.jpg")?

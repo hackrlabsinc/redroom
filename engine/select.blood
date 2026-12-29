@@ -1,5 +1,5 @@
-/// Finds the sky, the subject, or the object in a rectangle. There is no neural network here:
-/// colors, edges, sharpness and position decide.
+/// Finds the sky, the subject, or the object in a rectangle, if nobody supplies them. There is no
+/// neural network here: colors, edges, sharpness and position decide.
 namespace engine
 
 /// The longer side of the photo that colors are compared at.
@@ -84,7 +84,7 @@ priv fn refine_split(colors: Photo, hint: Hint, trust: f32, rounds: u64) -> Vec<
 }
 
 /// Labels parts that hang together, from 1, where `inside` is `value`. Returns the size of each.
-priv fn label_parts(inside: [bool], width: u64, value: bool, mut labels: Vec<u32>) -> Vec<u64> {
+pub fn label_parts(inside: [bool], width: u64, value: bool, mut labels: Vec<u32>) -> Vec<u64> {
     let height = inside.len() / width
     let sizes: Vec<u64> = [0]
     let open: Vec<u64> = []
@@ -124,9 +124,14 @@ priv fn fill_small_gaps(mut inside: Vec<bool>, width: u64, largest: u64) {
 /// all of `photo`.
 priv fn soften(inside: [bool], width: u64, height: u64, photo: Photo) -> Plane needs { std.tasks.Tasks } {
     let coarse = Plane { width, height, values: [if is_in { 1.0f32 } else { 0.0f32 } for is_in in inside] }
-    let guide = rooted(photo)
     let full = enlarge_to(blur(coarse, gaussian(0.6)), photo.width, photo.height)
-    let step = std.num.max(photo.width / width, 1)
+    fit_to_photo(full, photo, std.num.max(photo.width / width, 1))
+}
+
+/// Moves the edges of `full` to those of `photo`, which has the same size. They are off by about
+/// `step` pixels.
+priv fn fit_to_photo(full: Plane, photo: Photo, step: u64) -> Plane needs { std.tasks.Tasks } {
+    let guide = rooted(photo)
     let edges = apply_colors(fit_to_colors(full, guide, step * 2 + 1, 0.0004), guide)
     let finer = apply_colors(fit_to_colors(edges, guide, step + 1, 0.0001), guide)
     plane_by_rows(photo.width, photo.height) { y, mut out =>

@@ -22,7 +22,7 @@ test "a gallery only replaces a gallery" {
 }
 
 test "exporting again removes the photos that left" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native, lettering.Native } {
         let dir = std.r#test.TempDir.with_prefix("redroom-web")?
         defer std.r#test.TempDir.close(move dir)?
         let bytes = image.jpeg_encode(image.Image { w: 90, h: 60, pixels: Vec.filled(90 * 60 * 4, 200) }, 80)?
@@ -48,7 +48,7 @@ test "exporting again removes the photos that left" {
 }
 
 test "a cancelled export leaves nothing new behind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native, lettering.Native } {
         let dir = std.r#test.TempDir.with_prefix("redroom-web")?
         defer std.r#test.TempDir.close(move dir)?
         let photo = dir.join("a.jpg")?

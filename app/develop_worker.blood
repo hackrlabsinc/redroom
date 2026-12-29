@@ -15,7 +15,7 @@ priv struct Opened {
 }
 
 /// Renders until the channel closes.
-pub fn run_develop(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     let open: Vec<Opened> = []
     loop {
         let first = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
@@ -37,7 +37,7 @@ fn add_job(mut waiting: Vec<DevelopJob>, move next: DevelopJob) {
     waiting.push(move next)
 }
 
-priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     match move job {
         .Forget(photo) => open.retain { opened => opened.photo != photo }
         .Render(render) => {
@@ -52,6 +52,7 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
                 options.width = width
                 options.height = height
             }
+            vision.supply(mut open[last].developer, render.settings, options)
             let picture = open[last].developer.render(render.settings, options)
             let (width, height) = full_size(size, open[last].developer.source.photo, render.longest)
             let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture, width, height })

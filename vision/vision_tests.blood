@@ -1,0 +1,56 @@
+namespace vision
+
+priv fn noise(i: u64) -> f32 { ((i * 7919 + i / 7 * 104729) % 1000).to_f32() / 1000.0 }
+
+/// A clear sky over rough grass.
+priv fn landscape() -> engine.Developer {
+    let (width, height) = (480u64, 320u64)
+    let pixels: Vec<f32> = []
+    for y in 0..height {
+        for x in 0..width {
+            let down = y.to_f32() / height.to_f32()
+            if y < 170 { pixels.append_copy([0.12 + down * 0.5, 0.28 + down * 0.5, 0.75 + down * 0.2]) } else {
+                let light = 0.03 + noise(y * width + x) * 0.12
+                pixels.append_copy([light * 0.7, light, light * 0.25])
+            }
+        }
+    }
+    engine.Developer.new(engine.Source { photo: engine.Photo { width, height, pixels: move pixels } })
+}
+
+test "the sky ends at the horizon" {
+    provide { std.tasks.PoolTasks, Native } {
+        if !has_models_for(.Sky) { return }
+        let d = landscape()
+        let s = engine.Settings { masks: [engine.Mask { name: "", parts: [engine.MaskPart { shape: .Sky }] }] }
+        let o = engine.RenderOptions { width: 480, height: 320, shown: .Mask(0) }
+        supply(mut d, s, o)
+        assert d.wanted_selections(s, o).is_empty()
+        let shown = d.render(s, o)
+        for x in [40u64, 240u64, 440u64] {
+            assert shown.pixels[(60 * 480 + x) * 4] > 230
+            assert shown.pixels[(260 * 480 + x) * 4] < 25
+        }
+    }
+}
+
+test "a missing model or a wrong input gives nothing" {
+    provide { std.tasks.PoolTasks, Native } {
+        assert !has_model("no such model")
+        assert run_model("no such model", Inputs {}, []) is .None
+        let inputs = Inputs {}
+        add_input(mut inputs, [1.0, 2.0], [1, 3, 320, 320])
+        assert run_model("sky", inputs, [(0, SKY_SIDE * SKY_SIDE)]) is .None
+    }
+}
+
+test "resizing keeps a plain photo plain" {
+    provide { std.tasks.PoolTasks } {
+        let photo = engine.Photo { width: 50, height: 30, pixels: Vec.filled(4500, 0.25) }
+        for (width, height) in [(20u64, 20u64), (90u64, 70u64)] {
+            let other = resized(photo, width, height)
+            assert other.pixels.len() == width * height * 3
+            for value in other.pixels { assert std.f32.abs(value - 0.25) < 0.0001 }
+        }
+    }
+}

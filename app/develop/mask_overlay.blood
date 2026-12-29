@@ -1,0 +1,66 @@
+/// How the selected mask shows on the photo.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MaskView { Color, ColorOnGray, PhotoOnBlack, PhotoOnWhite, WhiteOnBlack }
+
+pub const MASK_VIEWS: [MaskView; 5] = [.Color, .ColorOnGray, .PhotoOnBlack, .PhotoOnWhite, .WhiteOnBlack]
+
+/// The colors that Shift+O goes through.
+const OVERLAY_COLORS: [u32; 5] = [0xeb1e28, 0x22c55e, 0x2f6bff, 0xfacc15, 0xffffff]
+
+priv const OVERLAY_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-center")
+
+fn MaskView.title(view: MaskView) -> str {
+    match view {
+        .Color => "Color overlay"
+        .ColorOnGray => "Color overlay on black and white"
+        .PhotoOnBlack => "Image on black"
+        .PhotoOnWhite => "Image on white"
+        .WhiteOnBlack => "White on black"
+    }
+}
+
+/// Whether the color and its opacity matter.
+priv fn MaskView.has_color(view: MaskView) -> bool { view is .Color | .ColorOnGray }
+
+pub fn DevelopPrefs.overlay(p: DevelopPrefs) -> engine.Overlay {
+    let style: engine.OverlayStyle = match p.mask_view { .ColorOnGray => .ColorOnGray, .PhotoOnBlack => .PhotoOnBlack, .PhotoOnWhite => .PhotoOnWhite, _ => .Color }
+    engine.Overlay { style, color: p.overlay_color, opacity: p.overlay_opacity }
+}
+
+/// The color after `color`, or the first one after a color of someone's own.
+fn next_overlay_color(color: u32) -> u32 {
+    for i in 0..OVERLAY_COLORS.len() { if OVERLAY_COLORS[i] == color { return OVERLAY_COLORS[(i + 1) % OVERLAY_COLORS.len()] } }
+    OVERLAY_COLORS[0]
+}
+
+fn App.show_masks_as(mut app: App, view: MaskView) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.develop.menu = .None
+    app.develop.prefs.mask_view = view
+    app.develop.tools.shows_overlay = true
+    app.save_develop_prefs()?
+}
+
+fn overlay_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let p = app.develop.prefs
+    let is_shown = app.develop.tools.shows_overlay
+    bloodyui.checkbox(mut v, t, "overlay", "Show overlay", bloodyui.CheckState.of(is_shown), bloodyui.CheckboxOptions {}, .Develop(.Tools(.Mask(.ToggleOverlay))))
+    if !is_shown { return }
+    let row = OVERLAY_ROW.frame(mut v, t)
+    v.row("overlay view", row) { mut v =>
+        let titles = [view.title() for view in MASK_VIEWS]
+        menu_line(app, mut v, t, .MaskView, "Overlay", titles, place_of(MASK_VIEWS, p.mask_view), { index => .Develop(.Tools(.Mask(.PickView(MASK_VIEWS[index])))) })
+        if p.mask_view.has_color() {
+            bloodyui.color_swatch(mut v, t, "color", "Overlay color", p.overlay_color, bloodyui.ColorSwatchOptions {}, { at => .Develop(.Tools(.Mask(.OpenOverlayColor(at)))) })
+        }
+    }
+    if !p.mask_view.has_color() { return }
+    let options = bloodyui.SliderRowOptions { default_value: 55.0 }
+    bloodyui.slider_row(mut v, t, "overlay opacity", "Opacity", p.overlay_opacity, options, app.develop.sliders, { move event => .Develop(.Tools(.Mask(.OverlayOpacity(move event)))) })
+}
+
+/// The open color picker, or nothing. It lies over the whole window.
+pub fn overlay_color_picker(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    bloodyui.color_picker(mut v, t, "overlay color", app.develop.tools.overlay_picker, { move event => .Develop(.Tools(.Mask(.OverlayColor(move event)))) })
+}

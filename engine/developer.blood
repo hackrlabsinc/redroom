@@ -104,16 +104,16 @@ pub struct Developer {
     levels: Vec<Photo> = []
     repairs: Repairs = Repairs {}
     tone_fit: Option<EdgeFit> = .None
-    /// The color of the light and of haze, from 0 up, and how far away things are.
+    /// The color of the light and of haze, from 0 up.
     light: Option<[f32; 3]> = .None
     airlight: Option<[f32; 3]> = .None
-    depth: Option<Plane> = .None
     upright: Option<KnownUpright> = .None
     /// How much larger the lens drew red and blue, if no profile says so.
     color_scales: Option<ColorScales> = .None
     base: Base = Base {}
     look: Look = Look {}
     selections: SelectionCache
+    selection_key: Option<SelectionKey> = .None
     planes: Vec<KnownPlane> = []
     locals: Locals = Locals {}
     /// `base`, after what masks do to noise and fringes.

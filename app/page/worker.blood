@@ -42,7 +42,7 @@ priv struct PageCache {
 priv const MAX_KEPT_PIXELS: u64 = 100_000_000
 priv const SMALLEST_RENDER: u64 = 1024
 
-pub fn run_pages(jobs: Jobs) needs { codec.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn run_pages(jobs: Jobs) needs { codec.Native, vision.Native, lettering.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let _ = jobs.done.try_send(.Families(lettering.families()))
     let _ = jobs.done.try_send(.Printers(list_printers()))
     let cache = PageCache {}
@@ -101,7 +101,7 @@ priv fn small_enough(photo: PagePhoto, scale: f32) -> u64 {
 }
 
 /// Develops a photo in the size that the page needs, unless it is there already.
-priv fn PageCache.develop(mut c: PageCache, photo: PagePhoto, job: PageJob) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+priv fn PageCache.develop(mut c: PageCache, photo: PagePhoto, job: PageJob) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     let .Some(source) = job.sources.get_view(photo.photo) else { return }
     let side = small_enough(photo, job.scale)
     if c.photos.get_view(photo.photo) is .Some(kept) && kept.revision == source.revision && kept.longest >= side { return }

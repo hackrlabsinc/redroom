@@ -1,0 +1,14 @@
+/// Finds what is in a photo with small trained models, for masks and the lens blur.
+Package {
+    name: "vision"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "engine" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["redroom_vision_*"]
+        common: Link { c_sources: ["native/run.c"], c_flags: ["-std=c23"] }
+        linux: Link { libs: ["optional=onnxruntime"] }
+        macos: Link { libs: ["onnxruntime"] }
+    } }
+}

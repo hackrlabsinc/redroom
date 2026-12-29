@@ -1,0 +1,107 @@
+/// Photos as the models want them: as a screen would show them, at a fixed size.
+namespace vision
+
+/// How bright the models expect most of a photo to be, and its brightest parts. Linear.
+priv const USUAL_LIGHT: f32 = 0.16
+priv const BRIGHTEST: f32 = 1.4
+priv const MOST_GAIN: f32 = 16.0
+
+/// The mean and spread of the photos that most models learned from.
+priv const USUAL_MEAN: [f32; 3] = [0.485, 0.456, 0.406]
+priv const USUAL_SPREAD: [f32; 3] = [0.229, 0.224, 0.225]
+
+/// `photo`, which is linear and may be dark, encoded as sRGB from 0 to 1 at a usual brightness.
+priv fn as_shown(photo: engine.Photo) -> engine.Photo needs { std.tasks.Tasks } {
+    let gain = usual_gain(photo)
+    let curve = engine.Table.new { x => engine.encode_srgb(std.f32.min(x, 1.0)) }
+    let pixels: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
+    let from = photo.pixels.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { y, mut out =>
+        let row = from[y * out.len()..(y + 1) * out.len()]
+        for x in 0..out.len() / 3 {
+            let color = engine.transform_color(engine.TO_SRGB, [row[x * 3] * gain, row[x * 3 + 1] * gain, row[x * 3 + 2] * gain])
+            for c in 0..3u64 { out[x * 3 + c] = curve.at(color[c]) }
+        }
+    }
+    engine.Photo { width: photo.width, height: photo.height, pixels: move pixels }
+}
+
+/// Brightens a dark photo, as far as its lights allow.
+priv fn usual_gain(photo: engine.Photo) -> f32 {
+    let count = photo.width * photo.height
+    let step = std.num.max(count / 20011, 1)
+    let lights: Vec<f32> = []
+    let sum: f32 = 0.0
+    let at: u64 = 0
+    while at < count {
+        let light = std.f32.max(engine.luminance(photo.pixels[at * 3], photo.pixels[at * 3 + 1], photo.pixels[at * 3 + 2]), 0.0001)
+        lights.push(light)
+        sum += std.f32.ln(light)
+        at += step
+    }
+    if lights.is_empty() { return 1.0 }
+    let usual = std.f32.exp(sum / lights.len().to_f32())
+    lights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let high = lights[lights.len() * 98 / 100]
+    std.f32.clamp(std.f32.min(USUAL_LIGHT / usual, BRIGHTEST / high), 1.0, MOST_GAIN)
+}
+
+/// Which pixels of a row or column one of the result mixes: `weights` starts at pixel `first`.
+priv struct Mixed { first: u64, weights: Vec<f32> }
+
+/// How to go from `from` pixels to `to`, smoothly and without skipping any.
+priv fn mixed_pixels(from: u64, to: u64) -> Vec<Mixed> {
+    let ratio = from.to_f32() / to.to_f32()
+    let reach = std.f32.max(ratio, 1.0)
+    let result: Vec<Mixed> = Vec.with_capacity(to)
+    for i in 0..to {
+        let middle = (i.to_f32() + 0.5) * ratio
+        let first = std.f32.max(middle - reach, 0.0).to_u64()
+        let end = std.num.min(std.f32.ceil(middle + reach).to_u64(), from)
+        let weights = [std.f32.max(1.0 - std.f32.abs(k.to_f32() + 0.5 - middle) / reach, 0.0) for k in first..end]
+        let total: f32 = 0.0
+        for weight in weights { total += weight }
+        for weight in mut weights { weight /= total }
+        result.push(Mixed { first, weights: move weights })
+    }
+    result
+}
+
+priv fn resized(photo: engine.Photo, width: u64, height: u64) -> engine.Photo needs { std.tasks.Tasks } {
+    let columns = mixed_pixels(photo.width, width)
+    let rows = mixed_pixels(photo.height, height)
+    let across: Vec<f32> = Vec.filled(width * photo.height * 3, 0.0)
+    let from = photo.pixels.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut across.view_of_mut(), width * 3) { y, mut out =>
+        let row = from[y * photo.width * 3..(y + 1) * photo.width * 3]
+        for x in 0..width {
+            let mix = columns[x]
+            for k in 0..mix.weights.len() {
+                for c in 0..3u64 { out[x * 3 + c] += row[(mix.first + k) * 3 + c] * mix.weights[k] }
+            }
+        }
+    }
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    let between = across.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { y, mut out =>
+        let mix = rows[y]
+        for k in 0..mix.weights.len() {
+            let row = between[(mix.first + k) * width * 3..(mix.first + k + 1) * width * 3]
+            for i in 0..out.len() { out[i] += row[i] * mix.weights[k] }
+        }
+    }
+    engine.Photo { width, height, pixels: move pixels }
+}
+
+/// The channels one after the other, with the usual mean and spread taken out.
+priv fn usual_planes(photo: engine.Photo) -> Vec<f32> {
+    let count = photo.width * photo.height
+    let values: Vec<f32> = Vec.with_capacity(count * 3)
+    for c in 0..3u64 {
+        for i in 0..count { values.push((photo.pixels[i * 3 + c] - USUAL_MEAN[c]) / USUAL_SPREAD[c]) }
+    }
+    values
+}
+
+/// From any number to one between 0 and 1.
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-std.f32.clamp(x, -40.0, 40.0))) }
