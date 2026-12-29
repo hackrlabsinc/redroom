@@ -79,7 +79,9 @@ priv fn Canvas.photo(mut c: Canvas, p: PagePhoto, picture: image.Image) {
     let visible = p.visible()
     if p.shadow.is_on { c.shadow(visible, p.shadow) }
     let box = c.box(visible)
-    if picture.w == 0 || picture.h == 0 {
+    if p.is_opening {
+        for y in box.top..box.bottom { for x in box.left..box.right { c.pixels[(y * c.width + x) * 4 + 3] = 0 } }
+    } else if picture.w == 0 || picture.h == 0 {
         c.fill(PageFill { frame: visible, ink: Ink { r: 128, g: 128, b: 128 }, opacity: 0.35 * p.opacity })
     } else {
         let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
@@ -142,7 +144,7 @@ fn soft_edge(at: f32, start: f32, end: f32, radius: f32) -> f32 {
     smooth((at - start) / radius * 0.5 + 0.5) * smooth((end - at) / radius * 0.5 + 0.5)
 }
 
-priv fn smooth(share: f32) -> f32 {
+fn smooth(share: f32) -> f32 {
     let x = std.num.clamp(share, 0.0, 1.0)
     x * x * (3.0 - 2.0 * x)
 }

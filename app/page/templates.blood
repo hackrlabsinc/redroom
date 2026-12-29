@@ -83,7 +83,7 @@ pub fn saved_list(
         if list.new_name is .Some(name) {
             let is_taken = name_is_in(built_in, name.trim()) || name_is_in(own, name.trim())
             bare_input(mut v, t, "name", "Name of the $noun", name, "Name", { move typed => send(.NewName(.Some(move typed))) })
-            v.key(.Enter, ui.Mods {}, send(.Add))
+            v.on_key(.Enter, ui.Mods {}, send(.Add))
             if is_taken { form_error(mut v, t, "taken", "This name is taken") }
             v.row("buttons", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 bloodyui.button(mut v, t, "add", "Save", bloodyui.ButtonOptions { size: .Small, is_disabled: is_taken || name.trim().is_empty() }, send(.Add))
