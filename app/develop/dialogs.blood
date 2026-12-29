@@ -131,7 +131,8 @@ pub fn develop_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let has_parts = !(dialog is .CreateSnapshot | .RenameSnapshot(_) | .RenameMask(_))
     let is_ready = if needs_name && form.name.trim().is_empty() { false } else { !has_parts || form.parts != catalog.SettingsParts.none() }
     let action: str = match dialog { .Copy => "Copy", .Sync => "Sync", .CreatePreset | .CreateSnapshot => "Create", _ => "Save" }
-    bloodyui.dialog(mut v, t, "develop dialog", dialog.title(), .Develop(.OpenDialog(.None))) { mut v =>
+    let options = bloodyui.DialogOptions { width: if has_parts { 600.0 } else { 384.0 } }
+    bloodyui.dialog_with(mut v, t, "develop dialog", dialog.title(), options, .Develop(.OpenDialog(.None))) { mut v =>
         if is_ready { v.key(.Enter, ui.Mods {}, .Develop(.ConfirmDialog)) }
         if needs_name {
             bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: form.name.clone() }, { move name => .Develop(.Form(.Name(move name))) })
@@ -147,6 +148,7 @@ pub fn develop_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         v.row("footer", footer) { mut v =>
             if dialog is .EditPreset(id) {
                 bloodyui.button(mut v, t, "delete", "Delete", bloodyui.ButtonOptions { variant: .Destructive }, .Develop(.DeletePreset(id)))
+                bloodyui.button(mut v, t, "export", "Export…", bloodyui.ButtonOptions { variant: .Outline }, .Develop(.ExportPreset(id)))
                 v.space()
             }
             bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Develop(.OpenDialog(.None)))
@@ -166,10 +168,7 @@ priv fn part_choices(parts: catalog.SettingsParts, mut v: ui.View<Msg>, t: blood
         bloodyui.button(mut v, t, "none", "None", SMALL_GHOST, .Develop(.Form(.PickNone)))
     }
     v.row("parts", columns) { mut v =>
-        // Both columns are about as long.
-        for side in 0..2 {
-            v.col_ix(side, column) { mut v => for i in 0..groups.len() { if (i < 3) == (side == 0) { part_group(groups[i], parts, mut v, t) } } }
-        }
+        for i in 0..3 { v.col_ix(i, column) { mut v => for group in groups { if group.column == i { part_group(group, parts, mut v, t) } } } }
     }
 }
 
