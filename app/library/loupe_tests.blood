@@ -1,0 +1,6 @@
+namespace redroom
+
+test "only events that move or zoom go to both photos in Compare" {
+    assert moves_photo(.PanBy { dx: 1.0, dy: 0.0 }) && moves_photo(.ZoomAt { x: 0.0, y: 0.0, factor: 2.0 })
+    assert !moves_photo(.Menu { x: 0.0, y: 0.0 }) && !moves_photo(.HoldSpace(true))
+}

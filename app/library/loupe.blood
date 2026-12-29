@@ -1,0 +1,250 @@
+/// One photo as large as the center, or two next to each other.
+namespace redroom
+
+/// A photo in a large view, with its settings, which are read again only after they changed.
+pub struct LoupePhoto {
+    pub photo: u64 = 0
+    revision: u64 = 0
+    settings: engine.Settings = engine.Settings {}
+    pub viewer: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LoupeInfo { None, First, Second }
+
+pub enum LoupeMsg {
+    Viewer(bloodyui.ViewerEvent)
+    /// Of the candidate in Compare.
+    Candidate(bloodyui.ViewerEvent)
+    Zoom(bloodyui.ViewerZoom)
+    ZoomBy(f32)
+    /// Between all of the photo and its pixels.
+    ToggleZoom
+    /// The pointer is down in the navigator, from 0 to 1 across the photo, which shows that place.
+    Navigate { x: f32, y: f32 }
+    LeaveNavigator
+    /// Whether both photos in Compare zoom and move together.
+    ToggleLink
+    /// Goes on to the next text over the photo, or to none.
+    CycleInfo
+}
+
+/// The zooms that have buttons.
+pub const LOUPE_ZOOMS: [bloodyui.ViewerZoom; 4] = [.Fit, .Fill, .Ratio(1.0), .Ratio(2.0)]
+
+priv const LOUPE_PAD: f32 = 12.0
+
+/// The size of a photo in its own pixels. Until its picture is there, the thumbnail tells its shape.
+priv fn App.loupe_size(app: App, photo: u64, shown: Preview) -> ui.Size {
+    if shown.photo == photo && shown.full_width > 0 { return ui.Size { w: shown.full_width.to_f32(), h: shown.full_height.to_f32() } }
+    let longest = if app.catalog.photo(photo) is .Some(found) { std.num.max(found.metadata.width, found.metadata.height) } else { 0 }
+    let side: f32 = if longest == 0 { 1500.0 } else { longest.to_f32() }
+    let (w, h) = fit_shape(shape_of(app, photo), side, side)
+    ui.Size { w, h }
+}
+
+/// Width divided by height of a photo with its crop.
+fn shape_of(app: App, photo: u64) -> f32 {
+    if app.thumbs.get(photo) is .Some(thumb) && thumb.height > 0 { return thumb.width.to_f32() / thumb.height.to_f32() }
+    let .Some(found) = app.catalog.photo(photo) else { return 1.5 }
+    if found.metadata.height == 0 { 1.5 } else { found.metadata.width.to_f32() / found.metadata.height.to_f32() }
+}
+
+fn App.loupe_options(app: App, is_candidate: bool) -> bloodyui.ViewerOptions {
+    let (photo, shown) = if is_candidate { (app.library.other.photo, app.previews.before) } else { (app.library.loupe.photo, app.previews.fit) }
+    let label = if app.catalog.photo(photo) is .Some(found) { photo_label(found) } else { "Photo" }
+    bloodyui.ViewerOptions { label, picture: app.loupe_size(photo, shown), device_scale: app.library.device_scale, pad: LOUPE_PAD }
+}
+
+pub fn App.update_loupe(mut app: App, msg: LoupeMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (options, own) = (app.loupe_options(false), app.loupe_options(true))
+    let links = app.library.view == .Compare && app.library.prefs.links_zoom
+    match msg {
+        .Viewer(event) => {
+            if event is .Menu { x, y } { app.library.popup_kind = .Photo; app.library.popup.open_at(x, y) }
+            app.library.loupe.viewer.update(event, options)
+            if links && moves_photo(event) { app.library.other.viewer.update(event, own) }
+        }
+        .Candidate(event) => {
+            app.library.other.viewer.update(event, own)
+            if links && moves_photo(event) { app.library.loupe.viewer.update(event, options) }
+        }
+        .Zoom(zoom) => { app.library.loupe.viewer.set_zoom(zoom); app.library.other.viewer.set_zoom(zoom) }
+        .ZoomBy(factor) => { app.library.loupe.viewer.zoom_by(factor, options); app.library.other.viewer.zoom_by(factor, own) }
+        .ToggleZoom => {
+            let zoom: bloodyui.ViewerZoom = if app.library.loupe.viewer.zoom == .Fit { .Ratio(1.0) } else { .Fit }
+            app.library.loupe.viewer.set_zoom(zoom)
+            app.library.other.viewer.set_zoom(zoom)
+        }
+        .Navigate { x, y } => {
+            app.library.is_navigator_held = true
+            app.library.loupe.viewer.show(x * options.picture.w, y * options.picture.h)
+            if links { app.library.other.viewer.show(x * own.picture.w, y * own.picture.h) }
+        }
+        .LeaveNavigator => app.library.is_navigator_held = false
+        .ToggleLink => {
+            app.library.prefs.links_zoom = !app.library.prefs.links_zoom
+            if app.library.prefs.links_zoom { follow_viewer(app.library.loupe.viewer, options.picture, mut app.library.other.viewer, own.picture) }
+            app.save_library()?
+        }
+        .CycleInfo => {
+            app.library.prefs.info = match app.library.prefs.info { .None => .First, .First => .Second, .Second => .None }
+            app.save_library()?
+        }
+    }
+}
+
+/// Both viewers in Compare are as large as each other, so such an event means the same in both.
+priv fn moves_photo(event: bloodyui.ViewerEvent) -> bool {
+    event is .PanStart { .. } | .PanTo { .. } | .PanEnd | .PanBy { .. } | .ZoomAt { .. } | .Toggle { .. }
+}
+
+/// Has a viewer show the same zoom and the same place, relative to the size of its photo.
+priv fn follow_viewer(from: bloodyui.ImageViewerState, size: ui.Size, mut to: bloodyui.ImageViewerState, other: ui.Size) {
+    to.set_zoom(from.zoom)
+    if from.zoom == .Fit || size.w <= 0.0 || size.h <= 0.0 { return }
+    let part = from.visible_part()
+    if part.w <= 0.0 { return }
+    to.show((part.x + part.w * 0.5) / size.w * other.w, (part.y + part.h * 0.5) / size.h * other.h)
+}
+
+/// Asks for the large pictures. Call it before each frame while they show.
+pub fn App.prepare_loupe(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
+    if app.browse.active == 0 { return }
+    app.read_loupe(app.browse.active, false)
+    app.request_loupe(jobs, false)
+    let wanted: Vec<u64> = [app.browse.active]
+    if app.library.view == .Compare && app.library.candidate != 0 {
+        wanted.push(app.library.candidate)
+        app.read_loupe(app.library.candidate, true)
+        app.request_loupe(jobs, true)
+    }
+    app.thumbs.want(wanted)
+}
+
+/// The zoom stays from photo to photo, to compare the same place.
+priv fn App.read_loupe(mut app: App, photo: u64, is_candidate: bool) needs { std.sys.Fs } {
+    let revision = if app.catalog.photo(photo) is .Some(found) { found.revision } else { 0 }
+    let known = if is_candidate { (app.library.other.photo, app.library.other.revision) } else { (app.library.loupe.photo, app.library.loupe.revision) }
+    if known.0 == photo && known.1 == revision { return }
+    let settings = app.settings_of(photo)
+    if is_candidate {
+        app.library.other.photo = photo
+        app.library.other.revision = revision
+        app.library.other.settings = move settings
+    } else {
+        app.library.loupe.photo = photo
+        app.library.loupe.revision = revision
+        app.library.loupe.settings = move settings
+    }
+}
+
+priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) {
+    let photo = if is_candidate { app.library.other.photo } else { app.library.loupe.photo }
+    let settings = if is_candidate { app.library.other.settings.clone() } else { app.library.loupe.settings.clone() }
+    let (zoom, rect) = if is_candidate { (app.library.other.viewer.zoom, app.library.other.viewer.screen_rect()) } else { (app.library.loupe.viewer.zoom, app.library.loupe.viewer.screen_rect()) }
+    if zoom == .Fit && rect.w >= 1.0 && rect.h >= 1.0 {
+        // Both photos in Compare get the same room.
+        let side = std.f32.ceil(std.num.max(rect.w, rect.h) * app.library.device_scale / LOUPE_STEP) * LOUPE_STEP
+        app.library.loupe_side = side.to_u64()
+    }
+    let whole = engine.RenderOptions { width: app.library.loupe_side, height: app.library.loupe_side }
+    let longest = if app.catalog.photo(photo) is .Some(found) { std.num.max(found.metadata.width, found.metadata.height) } else { 0 }
+    let path = app.catalog.photo_path(photo)
+    let (part, ratio, fit) = if is_candidate { (app.library.other.viewer.visible_part(), app.library.other.viewer.ratio(), app.previews.before) } else { (app.library.loupe.viewer.visible_part(), app.library.loupe.viewer.ratio(), app.previews.fit) }
+    app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, longest)
+    if tile_options(fit, photo, part, ratio, whole) is .Some(tile) {
+        app.previews.request(jobs, if is_candidate { .BeforeDetail } else { .Detail }, photo, path, settings, tile, longest)
+    }
+}
+
+/// Pictures come in steps of this size, so that dragging a panel doesn't render each time.
+priv const LOUPE_STEP: f32 = 128.0
+
+/// The pictures that there are of a photo: the thumbnail until the large one is there, then the
+/// sharp part on top.
+priv fn App.loupe_images(app: App, photo: u64, picture: ui.Size, fit: Preview, detail: Preview, is_zoomed: bool) -> Vec<bloodyui.ViewerImage> {
+    if fit.photo == photo && fit.width > 0 { return viewer_images(fit, detail, is_zoomed) }
+    let .Some(thumb) = app.thumbs.get(photo) else { return [] }
+    if thumb.image.is_none() { return [] }
+    [bloodyui.ViewerImage { image: thumb.image, area: ui.Rect { x: 0.0, y: 0.0, w: picture.w, h: picture.h } }]
+}
+
+priv const LOUPE_SIDE: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const LOUPE_INFO: bloodyui.Class = bloodyui.css("w-full h-full p-4 items-start")
+priv const LOUPE_FACTS: bloodyui.Class = bloodyui.css("w-fit px-3 py-2 gap-0.5 rounded-md bg-background/75")
+priv const LOUPE_TITLE: bloodyui.Class = bloodyui.css("text-[13px] font-semibold text-foreground")
+priv const LOUPE_LINE: bloodyui.Class = bloodyui.css("text-xs text-foreground/80")
+priv const COMPARE_BAR: bloodyui.Class = bloodyui.css("w-full h-9 px-3 gap-2 items-center")
+priv const COMPARE_ROLE: bloodyui.Class = bloodyui.css("text-xs font-medium")
+priv const COMPARE_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
+priv const COMPARE_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-full bg-border")
+
+pub fn draw_loupe(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let photo = app.library.loupe.photo
+    if photo == 0 || app.browse.active == 0 { return loupe_note(mut v, t, "No photo selected") }
+    if !app.previews.error.is_empty() { return loupe_note(mut v, t, app.previews.error) }
+    let options = app.loupe_options(false)
+    let images = app.loupe_images(photo, options.picture, app.previews.fit, app.previews.detail, app.library.loupe.viewer.zoom != .Fit)
+    bloodyui.image_viewer(mut v, t, "loupe", images, options, app.library.loupe.viewer, { mut v, move _space => draw_loupe_info(app, mut v, t, photo) }) { event =>
+        .Library(.Loupe(.Viewer(event)))
+    }
+}
+
+priv fn loupe_note(mut v: ui.View<Msg>, t: bloodyui.Theme, message: str) {
+    v.col("note", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => bloodyui.text(mut v, t, "message", message, LOUPE_LINE) }
+}
+
+/// The name and the facts over the photo.
+priv fn draw_loupe_info(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, id: u64) {
+    if app.library.prefs.info == .None { return }
+    let .Some(photo) = app.catalog.photo(id) else { return }
+    let facts: Vec<Fact> = if app.library.prefs.info == .First { app.library.prefs.first_info.clone() } else { app.library.prefs.second_info.clone() }
+    let place = LOUPE_INFO.frame(mut v, t)
+    let box = LOUPE_FACTS.frame(mut v, t)
+    v.col("info", place) { mut v =>
+        v.col("facts", box) { mut v =>
+            for i in 0..facts.len() {
+                let text = facts[i].read(app.catalog, photo)
+                if !text.is_empty() { bloodyui.text(mut v, t, facts[i].title(), text, if i == 0 { LOUPE_TITLE } else { LOUPE_LINE }) }
+            }
+        }
+    }
+}
+
+pub fn draw_compare(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let side = LOUPE_SIDE.frame(mut v, t)
+    let line = COMPARE_LINE.frame(mut v, t)
+    v.row("compare", side) { mut v =>
+        v.col("select", side) { mut v => draw_compared(app, mut v, t, false) }
+        v.rect("line", line)
+        v.decorative()
+        v.col("candidate", side) { mut v =>
+            if app.library.candidate == 0 || app.library.candidate == app.browse.active { loupe_note(mut v, t, "No other photo to compare") }
+            else { draw_compared(app, mut v, t, true) }
+        }
+    }
+}
+
+priv fn draw_compared(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_candidate: bool) {
+    let id = if is_candidate { app.library.other.photo } else { app.library.loupe.photo }
+    let .Some(photo) = app.catalog.photo(id) else { return }
+    let bar = COMPARE_BAR.frame(mut v, t)
+    v.row("title", bar) { mut v =>
+        bloodyui.text(mut v, t, "role", if is_candidate { "Candidate" } else { "Select" }, COMPARE_ROLE)
+        bloodyui.text(mut v, t, "name", photo.file_name, COMPARE_NAME)
+        draw_flag(mut v, t, photo, true)
+        draw_stars(mut v, t, photo, true)
+    }
+    let options = app.loupe_options(is_candidate)
+    let view = LOUPE_SIDE.frame(mut v, t)
+    v.stack("view", view) { mut v =>
+        if is_candidate {
+            let images = app.loupe_images(id, options.picture, app.previews.before, app.previews.before_detail, app.library.other.viewer.zoom != .Fit)
+            bloodyui.image_viewer(mut v, t, "photo", images, options, app.library.other.viewer, { mut _v, move _space => () }) { event => .Library(.Loupe(.Candidate(event))) }
+        } else {
+            let images = app.loupe_images(id, options.picture, app.previews.fit, app.previews.detail, app.library.loupe.viewer.zoom != .Fit)
+            bloodyui.image_viewer(mut v, t, "photo", images, options, app.library.loupe.viewer, { mut _v, move _space => () }) { event => .Library(.Loupe(.Viewer(event))) }
+        }
+    }
+}

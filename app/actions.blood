@@ -45,7 +45,9 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
         ActionMenu { title: "Photo", actions: photo_actions(app, has_photo) }
         ActionMenu { title: "View", actions: view_actions(app) }
     ]
-    if app.module == .Library { menus.push(ActionMenu { title: "Library", actions: library_actions(app) }) }
+    let actions = library_view_actions(app)
+    if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
+    menus.push(ActionMenu { title: "Library", actions: move actions })
     menus
 }
 
@@ -129,8 +131,10 @@ pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
             if action.keys is .Some(keys) { v.key(keys.key, keys.mods, action.msg.clone()) }
         }
     }
-    v.key(.Left, PLAIN, .Step { offset: -1, extends: false })
-    v.key(.Right, PLAIN, .Step { offset: 1, extends: false })
+    let steps_candidate = app.module == .Library && app.library.view == .Compare
+    if app.module == .Library { library_keys(app, mut v) }
+    if !steps_candidate { v.key(.Left, PLAIN, .Step { offset: -1, extends: false }) }
+    if !steps_candidate { v.key(.Right, PLAIN, .Step { offset: 1, extends: false }) }
     v.key(.Left, SHIFT, .Step { offset: -1, extends: true })
     v.key(.Right, SHIFT, .Step { offset: 1, extends: true })
     v.key(.Char { ch: '.' }, CTRL, .CancelTask)

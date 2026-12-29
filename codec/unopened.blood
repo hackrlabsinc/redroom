@@ -1,0 +1,180 @@
+/// Previews and metadata of raw files that LibRaw can't open, such as those of cameras that came
+/// out after it. Every maker puts JPEGs and Exif into the same few places.
+namespace codec
+
+/// Where a JPEG may be in a file.
+@derive(Copy)
+priv struct EmbeddedJpeg { at: u64, length: u64 }
+
+/// What the directories of a TIFF-based raw say about its pictures.
+struct RawDirectories {
+    jpegs: Vec<EmbeddedJpeg> = []
+    /// Of the biggest picture, before it is turned.
+    width: u64 = 0
+    height: u64 = 0
+    /// How many directories were read, since broken files may go around in circles.
+    visited: u64 = 0
+}
+
+/// Reads the directory at `at`, those after it and those inside it.
+fn RawDirectories.visit(mut r: RawDirectories, d: [u8], t: TiffBytes, at: u64, depth: u64) {
+    let next = at
+    while r.visited < 64 {
+        if next < 8 || next + 2 > d.len() { return }
+        r.visited += 1
+        let (entries, _) = t.directory(d, next)
+        let offset: u64 = 0
+        let length: u64 = 0
+        let width: u64 = 0
+        let height: u64 = 0
+        let cropped_width: u64 = 0
+        let cropped_height: u64 = 0
+        for e in entries {
+            let first = std.f64.max(t.number(d, e, 0), 0.0).to_u64()
+            match e.tag {
+                0x100 | 0xa002 => width = first,
+                0x101 | 0xa003 => height = first,
+                // JPEGs are in one strip, or have tags of their own.
+                0x111 | 0x201 => if e.count == 1 { offset = first },
+                0x117 | 0x202 => if e.count == 1 { length = first },
+                0x14a | 0x8769 => if depth < 3 { for i in 0..std.num.min(e.count, 8) { r.visit(d, t, t.number(d, e, i).to_u64(), depth + 1) } },
+                // The part of a DNG to show, without the edges of the sensor.
+                0xc620 => {
+                    cropped_width = first
+                    cropped_height = t.number(d, e, 1).to_u64()
+                },
+                _ => {},
+            }
+        }
+        // Panasonic says where the edges are instead.
+        if d[2] == 0x55 && depth == 0 {
+            let size = panasonic_size(d, t, entries)
+            width = size.0
+            height = size.1
+        }
+        if cropped_width > 0 && cropped_height > 0 && cropped_width <= width && cropped_height <= height {
+            width = cropped_width
+            height = cropped_height
+        }
+        if offset > 0 && length > 1000 { r.jpegs.push(EmbeddedJpeg { at: offset, length }) }
+        if width * height > r.width * r.height && width < 100_000 && height < 100_000 {
+            r.width = width
+            r.height = height
+        }
+        next = t.u32_at(d, next + 2 + t.u16_at(d, next).to_u64() * 12).to_u64()
+    }
+}
+
+priv fn panasonic_size(d: [u8], t: TiffBytes, entries: [TiffEntry]) -> (u64, u64) {
+    // Top, left, bottom and right.
+    let borders: [f64; 4] = [0.0; 4]
+    for e in entries { if e.tag >= 4 && e.tag <= 7 { borders[(e.tag - 4).to_u64()] = t.number(d, e, 0) } }
+    (std.f64.max(borders[3] - borders[1], 0.0).to_u64(), std.f64.max(borders[2] - borders[0], 0.0).to_u64())
+}
+
+/// The size of the photo, from the list of numbers in front of Fuji's raw pixels.
+priv fn fuji_size(path: str, d: [u8]) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !starts_with(d, b"FUJIFILM") || d.len() < 100 { return .None }
+    let list = read_part(path, std.bytes.load_u32_be(d, 92).to_u64(), 4096) ?? return .None
+    let at: u64 = 4
+    while at + 8 <= list.len() {
+        if std.bytes.load_u16_be(list, at) == 0x111 { return .Some((std.bytes.load_u16_be(list, at + 6).to_u64(), std.bytes.load_u16_be(list, at + 4).to_u64())) }
+        at += 4 + std.bytes.load_u16_be(list, at + 2).to_u64()
+    }
+    .None
+}
+
+priv const SCANNED: u64 = 16_777_216
+
+/// Finds what starts like a JPEG, for files that keep them in boxes or in the notes of the maker.
+priv fn scan_for_jpegs(d: [u8]) -> Vec<EmbeddedJpeg> {
+    let found: Vec<EmbeddedJpeg> = []
+    let at: u64 = 0
+    while at < d.len() && found.len() < 32 {
+        let next = find_bytes(d[at..d.len()], [0xff, 0xd8, 0xff]) ?? break
+        at += next
+        let parts = jpeg_parts(d[at..d.len()])
+        if parts.width > 0 { found.push(EmbeddedJpeg { at, length: 0 }) }
+        at += 3
+    }
+    move found
+}
+
+/// The smallest JPEG in the file whose longest side is `longest` or more, or else the largest.
+priv fn find_embedded_jpeg(path: str, longest: u64) -> Option<Vec<u8>> needs { Native, std.sys.Fs } {
+    let d = read_start(path, PREFIX) ?? return .None
+    let directories = RawDirectories {}
+    if tiff_header(d) is .Some(t) { directories.visit(d, t, t.first, 0) }
+    // Small ones are quicker to read, and often big enough.
+    directories.jpegs.sort_by { a, b => a.length.cmp(b.length) }
+    let best: Vec<u8> = []
+    let best_side: u64 = 0
+    for jpeg in directories.jpegs {
+        let bytes = read_part(path, jpeg.at, std.num.min(jpeg.length, 100_000_000)) ?? continue
+        let side = jpeg_side(bytes)
+        if side > best_side {
+            best = move bytes
+            best_side = side
+        }
+        if best_side >= longest { return .Some(move best) }
+    }
+    // The ones in the directories may be only thumbnails.
+    let whole = read_start(path, SCANNED) ?? return .None
+    let smallest_fit: u64 = 18446744073709551615
+    for jpeg in scan_for_jpegs(whole) {
+        let bytes = whole.view_of()[jpeg.at..whole.len()]
+        let side = jpeg_side(bytes)
+        let is_better = if side >= longest { side < smallest_fit } else { smallest_fit == 18446744073709551615 && side > best_side }
+        if !is_better { continue }
+        if side >= longest { smallest_fit = side }
+        best = bytes.to_vec()
+        best_side = side
+    }
+    if best.is_empty() { .None } else { .Some(move best) }
+}
+
+/// The longest side of a JPEG that can be shown, or 0. Raw pixels may be JPEGs too, with more bits.
+priv fn jpeg_side(d: [u8]) -> u64 needs { Native } {
+    let width: u32 = 0
+    let height: u32 = 0
+    let is_cmyk: u32 = 0
+    if !starts_with(d, b"\xff\xd8\xff") || Native.jpeg_inspect(d, mut width, mut height, mut is_cmyk) == 0 { return 0 }
+    std.num.max(width, height).to_u64()
+}
+
+priv fn unopened_preview(path: str, longest: u64) -> Option<image.Image> needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    let jpeg = find_embedded_jpeg(path, longest)?
+    let m = read_unopened_metadata(path) ?? Metadata {}
+    let picked = decode_picture(jpeg, longest, true)?
+    let is_raw_wide = if swaps_sides(m.orientation) { m.height >= m.width } else { m.width >= m.height }
+    picked.orientation = preview_orientation(m.orientation, is_raw_wide, picked.raster.width >= picked.raster.height)
+    small_picture(move picked, longest)
+}
+
+priv fn read_unopened_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
+    let d = read_start(path, PREFIX)?
+    let m = Metadata {}
+    let parts = read_raw_exif(path, d, mut m)?
+    apply_parts(parts, mut m)
+    // Files that aren't photos end here too.
+    if m.make.is_empty() && m.model.is_empty() { fail .Unsupported { path: path.clone() } }
+    let directories = RawDirectories {}
+    if tiff_header(d) is .Some(t) { directories.visit(d, t, t.first, 0) }
+    if directories.width * directories.height > m.width * m.height {
+        m.width = directories.width
+        m.height = directories.height
+    }
+    if fuji_size(path, d) is .Some((width, height)) {
+        m.width = width
+        m.height = height
+    }
+    if m.width * m.height < 1_000_000 {
+        if find_embedded_jpeg(path, 100_000) is .Some(jpeg) {
+            let found = jpeg_parts(jpeg)
+            m.width = found.width
+            m.height = found.height
+        }
+    }
+    if swaps_sides(m.orientation) { std.mem.swap(mut m.width, mut m.height) }
+    move m
+}

@@ -82,19 +82,22 @@ pub fn sidecar_path(path: str) -> str {
 /// Enough for the start of nearly every file, where the metadata is.
 priv const PREFIX: u64 = 262_144
 
-priv fn read_prefix(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+/// Up to `length` bytes from `at` on.
+priv fn read_part(path: str, at: u64, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        while bytes.len() < PREFIX {
-            if std.sys.Fs.read_at(fd, bytes.len(), PREFIX - bytes.len(), mut bytes)? == 0 { break }
+        while bytes.len() < length {
+            if std.sys.Fs.read_at(fd, at + bytes.len(), length - bytes.len(), mut bytes)? == 0 { break }
         }
     } catch {
         why => fail unreadable(path, why),
     }
     bytes.into_vec()
 }
+
+priv fn read_start(path: str, length: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } { read_part(path, 0, length)? }
 
 /// Adds what `parts` says to `m`: first Exif, then IPTC, which people edit.
 priv fn apply_parts(parts: FileParts, mut m: Metadata) {
@@ -103,7 +106,7 @@ priv fn apply_parts(parts: FileParts, mut m: Metadata) {
 }
 
 priv fn read_picture_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
-    let d = read_prefix(path)?
+    let d = read_start(path, PREFIX)?
     let kind = kind_of(d)
     let is_whole = d.len() < PREFIX
     if kind == .Jxl && !is_whole {
@@ -162,32 +165,34 @@ priv fn raw_text(handle: u64, which: u32) -> Vec<u8> needs { Native } {
     move out
 }
 
-/// Reads the Exif of a raw file itself where it can, and asks LibRaw for the rest.
-priv fn read_raw_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
-    let handle = Native.raw_open(std.bytes.of_str(path))
-    if handle == 0 {
-        // Says why, if the file can't be read at all.
-        let _ = read_prefix(path)?
-        fail .Unsupported { path: path.clone() }
-    }
-    defer Native.raw_close(handle)
-    let d = read_prefix(path)?
-    let m = Metadata {}
+/// Reads the Exif of a raw file that starts with `d`, and returns its other metadata.
+priv fn read_raw_exif(path: str, d: [u8], mut m: Metadata) -> FileParts needs { std.sys.Fs } fails { Error } {
     let parts = FileParts {}
     if starts_with(d, b"FUJIFILM") && d.len() > 100 {
         // Fuji puts a whole JPEG in front.
         let start = std.num.min(std.bytes.load_u32_be(d, 84).to_u64(), d.len())
-        parts = jpeg_parts(d[start..d.len()])
-    } else if d.len() > 12 && std.bytes.eq(d[4..8], b"ftyp") {
-        read_canon_boxes(d, mut m)
-    } else {
-        let exif = read_exif(d, mut m)
-        if exif.is_cut && d.len() == PREFIX {
-            m = Metadata {}
-            exif = read_exif(read_file(path)?, mut m)
-        }
-        parts.iptc = move exif.iptc
+        return jpeg_parts(d[start..d.len()])
     }
+    if d.len() > 12 && std.bytes.eq(d[4..8], b"ftyp") {
+        read_canon_boxes(d, mut m)
+        return move parts
+    }
+    let exif = read_exif(d, mut m)
+    if exif.is_cut && d.len() == PREFIX {
+        m = Metadata {}
+        exif = read_exif(read_file(path)?, mut m)
+    }
+    parts.iptc = move exif.iptc
+    move parts
+}
+
+/// Reads the Exif of a raw file itself where it can, and asks LibRaw for the rest.
+priv fn read_raw_metadata(path: str) -> Metadata needs { Native, std.sys.Fs } fails { Error } {
+    let handle = Native.raw_open(std.bytes.of_str(path))
+    if handle == 0 { return read_unopened_metadata(path)? }
+    defer Native.raw_close(handle)
+    let m = Metadata {}
+    let parts = read_raw_exif(path, read_start(path, PREFIX)?, mut m)?
     apply_parts(parts, mut m)
 
     let info = RawInfo {}

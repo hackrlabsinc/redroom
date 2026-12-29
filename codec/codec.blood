@@ -5,6 +5,8 @@ namespace codec
 pub enum Error {
     /// The path can't be read, and why.
     Unreadable { path: str, why: str }
+    /// Also raw files of cameras that are newer than the raw library. They still have thumbnails
+    /// and metadata.
     Unsupported { path: str }
     Damaged { path: str }
 }
@@ -65,7 +67,13 @@ priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
 pub fn thumbnail(path: str, longest: u64) -> image.Image needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if is_raw(path) {
         if raw_preview(path, longest) is .Some(preview) { return move preview }
-        let source = open_raw(path, longest)?
+        let source = match try open_raw(path, longest) {
+            .Ok(source) => move source,
+            .Err(why) => {
+                if unopened_preview(path, longest) is .Some(preview) { return move preview }
+                fail why
+            },
+        }
         return resized(photo_to_image(source.photo), longest) ?? fail .Damaged { path: path.clone() }
     }
     let d = read_file(path)?

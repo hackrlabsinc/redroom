@@ -1,0 +1,51 @@
+namespace codec
+
+/// What a raw file of an unknown camera could look like: Exif, a preview and pixels that nobody can read.
+priv fn unknown_raw() -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let jpeg = image.jpeg_encode(sample_picture(640, 400), 90)?
+    let at = out.len().to_u32()
+    out.push_bytes(jpeg)
+    if out.len() % 2 == 1 { out.push(0) }
+    let pixels = push_directory(mut out, [long_field(0x100, [6000]), long_field(0x101, [3750]), short_field(0x103, [32799])])
+    let first = push_directory(mut out, [
+        text_field(0x10f, "SONY"), text_field(0x110, "ILCE-99"), short_field(0x112, [6]), long_field(0x14a, [pixels]), long_field(0x201, [at]),
+        long_field(0x202, [jpeg.len().to_u32()]),
+    ])
+    out.put_u32_le(4, first)
+    move out
+}
+
+test "raws of unknown cameras still have previews and metadata" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-codec")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("new.arw")?
+        let raw = unknown_raw()?
+        std.sys.Fs.write(path, raw)?
+        let small = thumbnail(path, 320)?
+        assert small.w == 200 && small.h == 320
+        let m = read_metadata(path)?
+        assert m.model == "ILCE-99" && m.width == 3750 && m.height == 6000 && m.orientation == 6
+        assert (try { open(path, 0)? }) is .Err(.Unsupported { .. })
+
+        // Without directories, the preview is found by its first bytes.
+        raw.put_u32_le(4, 0)
+        std.sys.Fs.write(path, raw)?
+        assert find_embedded_jpeg(path, 320) is .Some(_)
+
+        std.sys.Fs.write(path, b"not a photo".to_vec())?
+        assert (try { thumbnail(path, 320)? }) is .Err(.Unsupported { .. })
+        assert (try { read_metadata(path)? }) is .Err(.Unsupported { .. })
+        let missing = dir.join("missing.arw")?
+        assert (try { open(missing, 0)? }) is .Err(.Unreadable { .. })
+    }
+}
+
+test "directories that point at themselves end" {
+    let out: Vec<u8> = b"II*\0\x08\0\0\0\x01\0\x4a\x01\x04\0\x01\0\0\0\x08\0\0\0\x08\0\0\0".to_vec()
+    let directories = RawDirectories {}
+    let .Some(t) = tiff_header(out) else { fail std.Malformed { at: 0 } }
+    directories.visit(out, t, 8, 0)
+    assert directories.jpegs.is_empty()
+}

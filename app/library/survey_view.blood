@@ -1,0 +1,60 @@
+/// All selected photos at once, as large as they fit together.
+namespace redroom
+
+priv const SURVEY_PAD: f32 = 12.0
+priv const SURVEY_GAP: f32 = 8.0
+priv const SURVEY_ROOM: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const SURVEY_ROWS: bloodyui.Class = bloodyui.css("w-full h-full p-3 gap-2")
+priv const SURVEY_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 justify-center")
+priv const SURVEY_TOOLS: bloodyui.Class = bloodyui.css("w-full p-1 items-start justify-end")
+
+pub fn draw_survey(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let photos = app.browse.selection()
+    let room = SURVEY_ROOM.frame(mut v, t)
+    v.stack("survey", room) { mut v =>
+        let rect = bloodyui.measured_rect(mut v)
+        if photos.is_empty() || rect.w < 1.0 || rect.h < 1.0 { return }
+        let shapes: Vec<f32> = [shape_of(app, id) for id in photos]
+        let (width, height) = (std.num.max(rect.w - 2.0 * SURVEY_PAD, 1.0), std.num.max(rect.h - 2.0 * SURVEY_PAD, 1.0))
+        let columns = survey_columns(shapes, width, height, SURVEY_GAP)
+        let (across, down) = survey_cell(photos.len(), columns, width, height, SURVEY_GAP)
+        let rows = SURVEY_ROWS.frame(mut v, t)
+        let row = SURVEY_ROW.frame(mut v, t)
+        v.col("rows", rows) { mut v =>
+            for start in 0..(photos.len() + columns - 1) / columns {
+                v.row_ix(start, ui.Box { h: .Fixed { pt: down }, ..row }) { mut v =>
+                    for i in start * columns..std.num.min(start * columns + columns, photos.len()) {
+                        let (w, h) = fit_shape(shapes[i], across, down)
+                        v.col("photo-${photos[i]}", ui.Box { w: .Fixed { pt: across }, h: .Fixed { pt: down }, align: .Center, justify: .Center }) { mut v =>
+                            draw_surveyed(app, mut v, t, photos[i], w, h, photos.len() > 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_surveyed(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, id: u64, width: f32, height: f32, can_remove: bool) {
+    let .Some(photo) = app.catalog.photo(id) else { return }
+    let is_active = app.browse.active == id
+    let border = v.style(ui.Style { blocks_input: false, border: .Some(if is_active { t.foreground } else { ui.Color.clear() }), border_w: 2.0, radius: 4.0 })
+    let is_hovered = v.hover_within(v.scope_id().child("frame"))
+    v.stack("frame", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { mut v =>
+        v.on_click(.Select { photo: id, how: .Activate })
+        v.describe_label(photo_label(photo))
+        v.describe(if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if app.thumbs.get(id) is .Some(thumb) && !thumb.image.is_none() {
+            v.image("image", ui.Size { w: width, h: height }, thumb.image)
+            v.decorative()
+        }
+        v.rect("border", ui.Box { style: border, w: .Fixed { pt: width }, h: .Fixed { pt: height } })
+        v.decorative()
+        if can_remove && (is_hovered || is_active) {
+            let tools = SURVEY_TOOLS.frame(mut v, t)
+            v.row("tools", tools) { mut v =>
+                bloodyui.icon_button(mut v, t, "remove", "Remove ${photo.file_name} from the selection", .X, bloodyui.ButtonOptions { variant: .Secondary, size: .Small }, .Library(.Dismiss(id)))
+            }
+        }
+    }
+}

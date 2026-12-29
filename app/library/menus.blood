@@ -66,6 +66,8 @@ priv fn photo_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         menu_choice("Move to top of stack", .Library(.StackOnTop(photo)), false)
     ]
     let items: Vec<bloodyui.MenuItem<Msg>> = [
+        menu_choice("Open in loupe", .Library(.SetView(.Loupe)), app.library.view == .Loupe)
+        menu_break()
         bloodyui.MenuItem { label: "Flag", items: move flags }
         bloodyui.MenuItem { label: "Rating", items: move ratings }
         bloodyui.MenuItem { label: "Color label", items: move labels }
