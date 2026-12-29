@@ -102,7 +102,7 @@ fn run(options: Options) -> u8 needs {
     Jobs.release(move jobs)
     app.save_shell()?
     // Changes of the last seconds.
-    let _ = save_sidecars(app.take_changed_sidecars())
+    let _ = save_sidecars(app.take_changed_sidecars()?)
     app.catalog.close()
     0
 }

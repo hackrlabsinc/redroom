@@ -9,6 +9,7 @@ pub struct SidecarQuery { pub photo: u64, pub path: str, pub base: engine.Settin
 
 pub struct SidecarFound { pub photo: u64, pub xmp: codec.Xmp }
 
+@derive(Copy)
 pub enum SidecarMsg {
     /// Writes the files of the selected photos.
     Save
@@ -19,6 +20,10 @@ pub enum SidecarMsg {
 
 /// How long to wait after a change before the files are written.
 priv const SAVE_DELAY_NS: u64 = 1_500_000_000
+
+/// Other apps name themselves with this, and we don't. Their files can say things that we don't know
+/// and wouldn't write again, so the first one stays next to ours as a `.bak`.
+priv const FOREIGN_MARK: str = "x:xmptk="
 
 pub fn App.update_sidecars(mut app: App, msg: SidecarMsg, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     match msg {
@@ -52,11 +57,11 @@ priv fn App.sidecar_files(app: App, photos: [u64]) -> Vec<SidecarFile> needs { s
 }
 
 /// The files of the photos that changed since the last time.
-fn App.take_changed_sidecars(mut app: App) -> Vec<SidecarFile> needs { std.sys.Fs } {
+fn App.take_changed_sidecars(mut app: App) -> Vec<SidecarFile> needs { std.sys.Fs } fails { catalog.Error } {
     let changed = std.mem.replace(mut app.catalog.touched, Set.new())
     if !app.library.prefs.writes_xmp { return [] }
     let photos: Vec<u64> = [photo for photo in changed.items_view()]
-    try { app.sidecar_files(photos)? } catch { _ => [] }
+    app.sidecar_files(photos)?
 }
 
 /// Runs before each frame, and writes the files of changed photos if someone wants that.
@@ -66,7 +71,8 @@ pub fn App.prepare_sidecars(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
     if app.library.save_at_ns == 0 { app.library.save_at_ns = now + SAVE_DELAY_NS; return }
     if now < app.library.save_at_ns { return }
     app.library.save_at_ns = 0
-    let files = app.take_changed_sidecars()
+    let count = app.catalog.touched.len()
+    let files = try { app.take_changed_sidecars()? } catch { _ => { app.library.dialog = .SidecarsFailed { count }; return } }
     if !files.is_empty() { let _ = jobs.side.try_send(.SaveSidecars(move files)) }
 }
 
@@ -83,8 +89,12 @@ pub fn save_sidecars(files: [SidecarFile]) -> u64 needs { std.sys.Fs } {
     for file in files {
         let path = sidecar_target(file.path, file.is_raw)
         let text = codec.write_xmp(file.xmp, file.is_raw)
-        let old = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        // A file that is there but can't be read isn't ours to replace.
+        let old = if std.sys.Fs.exists(path) ?? true { try { std.sys.Fs.read_text(path)? } catch { _ => { failed += 1; continue } } } else { "" }
         if old == text { continue }
+        if old.contains(FOREIGN_MARK) && !(std.sys.Fs.exists("$path.bak") ?? true) {
+            try { std.sys.Fs.write_atomic("$path.bak", std.bytes.of_str(old))? } catch { std.sys.IoError { .. } => { failed += 1; continue } }
+        }
         try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => failed += 1 }
     }
     failed

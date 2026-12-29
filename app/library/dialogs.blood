@@ -17,6 +17,8 @@ pub enum LibraryDialog {
     /// The rules of a smart collection, or of a new one if `id` is 0.
     Smart { id: u64 }
     MetadataPreset
+    /// The words of a keyword set, counted from 1, or of a new one if `index` is 0.
+    KeywordSet { index: u64 }
     /// Names the choices of the import dialog.
     ImportPreset
     /// Names the filter and its columns.
@@ -40,7 +42,7 @@ pub struct LibraryForm {
     pub seconds: str = "0"
     pub time: str = ""
     pub rules: catalog.RuleSet = catalog.RuleSet {}
-    /// One text for each of `METADATA_FIELDS`.
+    /// One text for each of `METADATA_FIELDS`, or each word of a keyword set.
     pub texts: Vec<str> = []
     /// The fields to take over, as places in `METADATA_FIELDS`. The one after them is for keywords.
     pub checked: Set<u64> = Set.new()
@@ -223,6 +225,12 @@ fn App.open_library_dialog(mut app: App, dialog: LibraryDialog) {
             app.library.form.rules.rules.push(catalog.RuleField.Rating.default_rule())
         }
         .SyncMetadata => if app.catalog.photo(app.browse.active) is .Some(photo) { app.library.form.texts = [field.read(photo.metadata).to_owned() for field in catalog.METADATA_FIELDS] }
+        .KeywordSet { index } => {
+            // A new set starts with the words of the open one.
+            let words = app.open_keyword_set()
+            if index > 0 && index <= app.library.prefs.keyword_sets.len() { app.library.form.name = app.library.prefs.keyword_sets[index - 1].name.clone() }
+            app.library.form.texts = [if i < words.len() { words[i].clone() } else { "" } for i in 0..SET_SIZE]
+        }
         .AutoStack => app.library.form.seconds = "60"
         .MetadataPreset => {
             let texts: Vec<str> = []
@@ -251,7 +259,7 @@ fn App.library_dialog_obstacle(app: App) -> str {
         .Smart { .. } => if form.name.trim().is_empty() { "Enter a name" } else { "" }
         .SyncMetadata => if form.checked.is_empty() { "Choose what to take over" } else { "" }
         .AutoStack => if (whole_number(form.seconds) ?? 0) == 0 { "Enter a number of seconds" } else { "" }
-        .ImportPreset | .FilterPreset => if form.name.trim().is_empty() { "Enter a name" } else { "" }
+        .ImportPreset | .FilterPreset | .KeywordSet { .. } => if form.name.trim().is_empty() { "Enter a name" } else { "" }
         .MetadataPreset => if form.name.trim().is_empty() { "Enter a name" } else if form.texts.find_index({ text => !text.is_empty() }) is .None { "Fill in a field" } else { "" }
         _ => ""
     }
@@ -294,6 +302,15 @@ priv fn App.confirm_library_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs {
             app.refresh()
         }
         .AutoStack => { app.catalog.auto_stack(app.browse.photos, (whole_number(app.library.form.seconds) ?? 0).to_i64())?; app.refresh() }
+        .KeywordSet { index } => {
+            let words: Vec<str> = [text.trim() for text in app.library.form.texts if !text.trim().is_empty()]
+            let set = KeywordSet { name: app.library.form.name.trim(), words: move words }
+            if index > 0 && index <= app.library.prefs.keyword_sets.len() { app.library.prefs.keyword_sets[index - 1] = move set } else {
+                app.library.prefs.keyword_sets.push(move set)
+                app.library.prefs.keyword_set = app.library.prefs.keyword_sets.len()
+            }
+            app.save_library()?
+        }
         .FilterPreset => {
             let name = app.library.form.name.trim()
             app.library.prefs.filter_presets.retain { preset => preset.name != name }

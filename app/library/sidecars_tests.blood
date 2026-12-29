@@ -23,6 +23,20 @@ test "XMP files of a raw file and the JPEG next to it stay apart" {
     }
 }
 
+test "the first XMP file of another app stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (path, kept) = (dir.join("a.xmp")?, dir.join("a.xmp.bak")?)
+        put(path, "<x:xmpmeta x:xmptk=\"Other\">")?
+        for title in ["One", "Two"] {
+            assert save_sidecars([SidecarFile { photo: 1, path: dir.join("a.cr3")?, xmp: codec.Xmp { metadata: codec.Metadata { title: title.clone() } }, is_raw: true }]) == 0
+        }
+        assert std.sys.Fs.read_text(kept)?.contains("Other")
+        assert std.sys.Fs.read_text(path)?.contains("Two")
+    }
+}
+
 test "settings and metadata come back from the XMP file" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
@@ -40,7 +54,7 @@ test "settings and metadata come back from the XMP file" {
         app.catalog.set_settings(id, settings, "Exposure")?
         app.catalog.set_rating([id], 4)?
         app.catalog.tag([id], app.catalog.add_keyword("Birds|Heron")?)?
-        assert save_sidecars(app.take_changed_sidecars()) == 0
+        assert save_sidecars(app.take_changed_sidecars()?) == 0
         assert app.catalog.touched.is_empty()
 
         let read = read_sidecar(dir.join("a.xmp")?, engine.Settings.initial(true), codec.Metadata {})

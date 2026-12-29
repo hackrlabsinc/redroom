@@ -1,0 +1,32 @@
+/// The stars of ratings.
+namespace redroom
+
+/// Points of the star on the grid of `bloodyui.Icon`: its middle, and how far its tips and corners are.
+/// They lie under the line of the icon, which gives the shape smooth edges.
+priv const STAR_MIDDLE: (f32, f32) = (12.0, 12.6)
+priv const STAR_TIP: f32 = 9.8
+priv const STAR_CORNER: f32 = 4.6
+priv const STAR_TURN: f32 = 0.628_318_5
+
+/// A star that is filled if the photo has it.
+pub fn draw_star(mut v: ui.View<Msg>, t: bloodyui.Theme, size: f32, is_on: bool) {
+    let color = if is_on { t.foreground } else { t.muted_foreground.scale_alpha(0.6) }
+    v.stack("star", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        if is_on {
+            v.canvas_static("fill", ui.Size { w: size, h: size }) { mut c =>
+                let unit = size / 24.0
+                let middle = ui.canvas.Pt.new(STAR_MIDDLE.0 * unit, STAR_MIDDLE.1 * unit)
+                for i in 0..10u32 { c.tri_solid(middle, star_point(i, unit), star_point(i + 1, unit), color, 0) }
+            }
+            v.decorative()
+        }
+        bloodyui.icon(mut v, "line", .Star, size, color)
+    }
+}
+
+/// Tips are even, and corners odd. The first tip is at the top.
+priv fn star_point(i: u32, unit: f32) -> ui.canvas.Pt {
+    let far = if i % 2 == 0 { STAR_TIP } else { STAR_CORNER }
+    let angle = i.to_f32() * STAR_TURN
+    ui.canvas.Pt.new((STAR_MIDDLE.0 + std.f32.sin(angle) * far) * unit, (STAR_MIDDLE.1 - std.f32.cos(angle) * far) * unit)
+}

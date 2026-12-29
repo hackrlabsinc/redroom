@@ -12,6 +12,7 @@ pub enum KeywordMsg {
     /// Adds the keyword at this place of the open set, or takes it off if all photos have it.
     UseSet(u64)
     PickSet(u64)
+    DeleteSet
 }
 
 pub fn App.update_keywords(mut app: App, move msg: KeywordMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
@@ -28,6 +29,13 @@ pub fn App.update_keywords(mut app: App, move msg: KeywordMsg) needs { std.sys.C
         .UseSet(place) => {
             let words = app.open_keyword_set()
             if place < words.len() { app.toggle_path(words[place])? }
+        }
+        .DeleteSet => {
+            let index = app.library.prefs.keyword_set
+            if index == 0 || index > app.library.prefs.keyword_sets.len() { return }
+            let _ = try app.library.prefs.keyword_sets.remove(index - 1)
+            app.library.prefs.keyword_set = 0
+            app.save_library()?
         }
         .PickSet(index) => { app.library.menu = .None; app.library.prefs.keyword_set = index; app.save_library()? }
     }
@@ -73,6 +81,7 @@ priv const KEYWORD_REMOVE: bloodyui.Class = bloodyui.css("w-[22px] h-[22px] item
 priv const KEYWORD_MATCHES: bloodyui.Class = bloodyui.css("w-full p-1 rounded-md border bg-popover")
 priv const KEYWORD_LIST: bloodyui.Class = bloodyui.css("w-full")
 priv const KEYWORD_GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
+priv const KEYWORD_SET_LINE: bloodyui.Class = bloodyui.css("w-full gap-1 items-center")
 priv const KEYWORD_LINE: bloodyui.Class = bloodyui.css("w-full gap-1")
 priv const KEYWORD_CELL: bloodyui.Class = bloodyui.css("w-full h-7 px-2 items-center justify-center rounded-md border hover:bg-accent/60")
 priv const KEYWORD_CELL_ON: bloodyui.Class = KEYWORD_CELL.with("bg-accent")
@@ -148,8 +157,18 @@ priv fn draw_set(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, counts: Map<u
     for set in app.library.prefs.keyword_sets { titles.push(set.name.clone()) }
     let group = KEYWORD_GROUP.frame(mut v, t)
     v.col("set", group) { mut v =>
-        bloodyui.select(mut v, t, "pick", "Keyword set", titles, std.num.min(app.library.prefs.keyword_set, titles.len() - 1), app.library.menu == .KeywordSet, .Library(.OpenMenu(.KeywordSet))) { index =>
-            .Library(.Keywords(.PickSet(index)))
+        let line = KEYWORD_SET_LINE.frame(mut v, t)
+        v.row("tools", line) { mut v =>
+            let name = KEYWORD_LIST.frame(mut v, t)
+            v.col("select", name) { mut v =>
+                bloodyui.select(mut v, t, "pick", "Keyword set", titles, std.num.min(app.library.prefs.keyword_set, titles.len() - 1), app.library.menu == .KeywordSet, .Library(.OpenMenu(.KeywordSet))) { index =>
+                    .Library(.Keywords(.PickSet(index)))
+                }
+            }
+            let ghost = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+            let open = app.library.prefs.keyword_set
+            if open > 0 { bloodyui.icon_button(mut v, t, "edit", "Edit keyword set", .Pencil, ghost, .Library(.Dialog(.Open(.KeywordSet { index: open })))) }
+            bloodyui.icon_button(mut v, t, "new", "New keyword set", .Plus, ghost, .Library(.Dialog(.Open(.KeywordSet { index: 0 }))))
         }
         draw_words(app, mut v, t, words, counts, total, { i => .Library(.Keywords(.UseSet(i))) })
     }

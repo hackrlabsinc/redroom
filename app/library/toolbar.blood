@@ -5,7 +5,7 @@ priv const TOOLBAR_TOGGLE: bloodyui.Class = bloodyui.css("w-[24px] h-[26px] item
 priv const TOOL_TEXT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
 priv const TOOLBAR_LINE: bloodyui.Class = bloodyui.css("w-[1px] h-[18px] bg-border")
 priv const TOOL_DOT: bloodyui.Class = bloodyui.css("w-[11px] h-[11px] rounded-full")
-priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[132px]")
+priv const TOOL_SLIDER: bloodyui.Class = bloodyui.css("w-[110px]")
 
 pub fn cell_slider() -> bloodyui.SliderRowOptions {
     bloodyui.SliderRowOptions { min: CELL_SIZES.0, max: CELL_SIZES.1, origin: CELL_SIZES.0, default_value: 180.0, step: 4.0, label_width: 0.0 }
@@ -13,7 +13,7 @@ pub fn cell_slider() -> bloodyui.SliderRowOptions {
 
 priv const TOOL_GROUP: bloodyui.Class = bloodyui.css("w-fit items-center")
 /// How wide the center has to be for all tools.
-priv const LABELS_ROOM: f32 = 860.0
+priv const LABELS_ROOM: f32 = 930.0
 priv const LIBRARY_VIEWS: [LibraryView; 4] = [.Grid, .Loupe, .Compare, .Survey]
 
 priv fn view_segments() -> Vec<bloodyui.Segment> {
@@ -46,7 +46,13 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.row("stars", group) { mut v =>
         for star in 1..=5 {
             let value = star.to_u32()
-            toolbar_toggle(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
+            let button = TOOLBAR_TOGGLE.frame(mut v, t)
+            v.row("star-$star", button) { mut v =>
+                v.on_click(.Rate(if value == rating { 0 } else { value }))
+                v.describe_label(if star == 1 { "1 star" } else { "$star stars" })
+                v.describe_switch(value <= rating)
+                draw_star(mut v, t, 14.0, value <= rating)
+            }
         }
     }
     v.rect("line2", line)
