@@ -9,6 +9,9 @@ pub struct Photo {
     pub pixels: Vec<f32>
 }
 
+/// One number per pixel.
+pub struct Plane { pub width: u64, pub height: u64, pub values: Vec<f32> }
+
 /// How a lens bends and darkens a photo, from a lens database. All terms are for a radius that is
 /// 1 at half of the shorter side.
 @derive(Copy, Eq, Show)
