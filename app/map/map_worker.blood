@@ -1,0 +1,124 @@
+/// The tasks behind the map: they read tiles from disk and download the missing ones.
+namespace redroom
+
+pub enum MapJob {
+    /// Reads a tile from disk.
+    Load { tile: TileKey, folder: str, is_dark: bool }
+    /// Downloads tiles one after the other over one connection.
+    Fetch { tiles: Vec<TileKey>, folder: str, url: str, is_dark: bool }
+    /// Opens a page in the browser.
+    Browse(str)
+}
+
+pub enum MapDone {
+    /// `pixels` is empty if the tile isn't there or can't be read.
+    Tile { tile: TileKey, is_dark: bool, width: u64, height: u64, pixels: Vec<u8>, is_fresh: bool }
+    /// A download ended. The tiles that worked came before.
+    Fetched { tiles: Vec<TileKey>, failed: Vec<TileKey> }
+}
+
+/// Sent with every request, as the services ask. It says nothing about the person.
+pub const MAP_AGENT: str = "Redroom/1.0"
+/// For a whole download, so that closing the window never waits long.
+priv const DOWNLOAD_LIMIT_NS: u64 = 15_000_000_000
+
+pub fn run_map(jobs: Jobs) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.maps.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Load { tile, folder, is_dark } => send_tile(tile, folder, is_dark, jobs)
+            .Fetch { tiles, folder, url, is_dark } => run_fetch(tiles, folder, url, is_dark, jobs)
+            .Browse(page) => {
+                let command = std.sys.command(opener())
+                std.sys.arg(mut command, page)
+                // There is nothing to do without a browser.
+                let _ = try std.sys.Process.run_status(command)
+            }
+        }
+    }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.div_floor(1_000_000_000) }
+
+/// A `curl` command that ignores the person's own settings, which could add headers.
+fn new_curl() -> std.sys.Command {
+    let command = std.sys.command("curl")
+    std.sys.arg(mut command, "--disable")
+    std.sys.timeout(mut command, DOWNLOAD_LIMIT_NS)
+    command
+}
+
+/// The options that every address needs again.
+fn curl_options(mut command: std.sys.Command) {
+    for option in ["--silent", "--globoff", "--proto", "=https", "--connect-timeout", "5", "--max-time", "10", "--user-agent", MAP_AGENT] { std.sys.arg(mut command, option) }
+}
+
+priv fn read_note(path: str) -> TileNote needs { std.sys.Fs } {
+    TileNote.decode(try { std.sys.Fs.read_text("$path.txt")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return TileNote {} })
+}
+
+priv fn send_tile(tile: TileKey, folder: str, is_dark: bool, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
+    let path = tile.path(folder)
+    let picture = read_tile(path)
+    let is_fresh = picture.w > 0 && read_note(path).expires > unix_now()
+    let image.Image { w, h, pixels } = move picture
+    if is_dark { darken_tile(mut pixels) } else { soften_tile(mut pixels) }
+    let _ = jobs.done.try_send(.Map(.Tile { tile, is_dark, width: w.to_u64(), height: h.to_u64(), pixels: move pixels, is_fresh }))
+}
+
+priv fn read_tile(path: str) -> image.Image needs { std.sys.Fs } {
+    let nothing = image.Image { w: 0, h: 0, pixels: [] }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return nothing }
+    try { image.decode(bytes, image.Caps.default())? } catch { _ => nothing }
+}
+
+/// Downloads `tiles`, and asks only whether those on disk have changed.
+priv fn run_fetch(tiles: [TileKey], folder: str, url: str, is_dark: bool, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let command = new_curl()
+    for i in 0..tiles.len() {
+        let path = tiles[i].path(folder)
+        if i > 0 { std.sys.arg(mut command, "--next") }
+        curl_options(mut command)
+        let note = if std.sys.Fs.exists(path) ?? false { read_note(path) } else { TileNote {} }
+        if !note.etag.is_empty() { std.sys.arg(mut command, "--header"); std.sys.arg(mut command, "If-None-Match: ${note.etag}") }
+        if !note.last_modified.is_empty() { std.sys.arg(mut command, "--header"); std.sys.arg(mut command, "If-Modified-Since: ${note.last_modified}") }
+        for option in ["--create-dirs", "--output", "$path.partial", "--write-out", TILE_ANSWER, tiles[i].url(url)] { std.sys.arg(mut command, option) }
+    }
+    let answers: Vec<str> = []
+    try {
+        let output = std.sys.Process.run_status(command)?
+        answers = [line.clone() for line in output.stdout.lines()]
+    } catch { std.sys.IoError { .. } => () }
+    let failed: Vec<TileKey> = []
+    for i in 0..tiles.len() {
+        let is_kept = i < answers.len() && keep_tile(tiles[i].path(folder), answers[i])
+        if is_kept { send_tile(tiles[i], folder, is_dark, jobs) } else { failed.push(tiles[i]) }
+    }
+    let _ = jobs.done.try_send(.Map(.Fetched { tiles: tiles.to_vec(), failed: move failed }))
+}
+
+/// Puts a downloaded tile in its place, or keeps the one that hasn't changed.
+priv fn keep_tile(path: str, answer: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let (status, note) = read_answer(answer, unix_now())
+    let partial = "$path.partial"
+    try {
+        match status {
+            200 => {
+                std.sys.Fs.rename(partial, path)?
+                std.sys.Fs.write("$path.txt", std.bytes.of_str(note.encode()))?
+            }
+            304 => {
+                let old = read_note(path)
+                let kept = TileNote {
+                    expires: note.expires
+                    etag: if note.etag.is_empty() { old.etag.clone() } else { note.etag.clone() }
+                    last_modified: if note.last_modified.is_empty() { old.last_modified.clone() } else { note.last_modified.clone() }
+                }
+                std.sys.Fs.write("$path.txt", std.bytes.of_str(kept.encode()))?
+                let _ = try std.sys.Fs.remove(partial)
+            }
+            _ => { let _ = try std.sys.Fs.remove(partial); return false }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

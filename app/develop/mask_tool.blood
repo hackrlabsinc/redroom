@@ -1,0 +1,609 @@
+/// Masks: which parts of the photo they cover, and what changes there.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum NewShape { Subject, Sky, Background, Object, Brush, Linear, Radial, ColorRange, LuminanceRange }
+
+pub const NEW_SHAPES: [NewShape; 9] = [.Subject, .Sky, .Background, .Object, .Brush, .Linear, .Radial, .ColorRange, .LuminanceRange]
+
+fn NewShape.title(shape: NewShape) -> str {
+    match shape {
+        .Subject => "Subject"
+        .Sky => "Sky"
+        .Background => "Background"
+        .Object => "Object"
+        .Brush => "Brush"
+        .Linear => "Linear gradient"
+        .Radial => "Radial gradient"
+        .ColorRange => "Color range"
+        .LuminanceRange => "Luminance range"
+    }
+}
+
+priv fn NewShape.icon(shape: NewShape) -> bloodyui.Icon {
+    match shape {
+        .Subject => .UserRound
+        .Sky => .Cloud
+        .Background => .Image
+        .Object => .SquareDashed
+        .Brush => .Brush
+        .Linear => .Blend
+        .Radial => .CircleDashed
+        .ColorRange => .Pipette
+        .LuminanceRange => .SunMedium
+    }
+}
+
+fn kind_of_shape(shape: engine.MaskShape) -> NewShape {
+    match shape {
+        .Brush { .. } => .Brush
+        .Linear { .. } => .Linear
+        .Radial { .. } => .Radial
+        .ColorRange { .. } => .ColorRange
+        .LuminanceRange { .. } => .LuminanceRange
+        .Subject => .Subject
+        .Sky => .Sky
+        .Background => .Background
+        .Object { .. } => .Object
+    }
+}
+
+/// What the next drag or click on the photo makes. Without a mask, it starts a new one.
+@derive(Copy, Eq, Show)
+pub struct NextPart { pub shape: NewShape, pub op: engine.MaskOp = .Add, pub mask: Option<u64> = .None }
+
+/// `size` is the width of the brush, as a fraction of the longer side.
+@derive(Copy)
+pub struct MaskBrush {
+    pub size: f32 = 0.08
+    pub feather: f32 = 50.0
+    pub flow: f32 = 100.0
+    pub density: f32 = 100.0
+    pub auto_mask: bool = false
+    pub erases: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BrushPart { Size, Feather, Flow, Density }
+
+fn MaskBrush.get(b: MaskBrush, part: BrushPart) -> f32 { match part { .Size => b.size * 100.0, .Feather => b.feather, .Flow => b.flow, .Density => b.density } }
+
+fn MaskBrush.set(mut b: MaskBrush, part: BrushPart, value: f32) {
+    match part { .Size => b.size = value / 100.0, .Feather => b.feather = value, .Flow => b.flow = value, .Density => b.density = value }
+}
+
+/// The numbers of one part of a mask.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShapePart { Feather, Refine, Low, High, LowFade, HighFade }
+
+fn read_shape(shape: engine.MaskShape, part: ShapePart) -> f32 {
+    match shape {
+        .Radial { feather, .. } => feather
+        .ColorRange { refine, .. } => refine
+        .LuminanceRange { low, high, low_fade, high_fade } => match part { .High => high, .LowFade => low_fade, .HighFade => high_fade, _ => low }
+        _ => 0.0
+    }
+}
+
+fn write_shape(shape: engine.MaskShape, part: ShapePart, value: f32) -> engine.MaskShape {
+    match shape {
+        .Radial { x, y, radius_x, radius_y, angle, .. } => .Radial { x, y, radius_x, radius_y, angle, feather: value }
+        .ColorRange { samples, .. } => .ColorRange { samples: samples.clone(), refine: value }
+        .LuminanceRange { low, high, low_fade, high_fade } => match part {
+            // The ends push each other instead of crossing.
+            .Low => .LuminanceRange { low: value, high: std.num.max(high, value), low_fade, high_fade }
+            .High => .LuminanceRange { low: std.num.min(low, value), high: value, low_fade, high_fade }
+            .LowFade => .LuminanceRange { low, high, low_fade: value, high_fade }
+            _ => .LuminanceRange { low, high, low_fade, high_fade: value }
+        }
+        _ => shape.clone()
+    }
+}
+
+/// The list of shapes that is open in the panel.
+@derive(Copy, Eq, Show)
+pub enum ShapeList { Closed, New, Extend(engine.MaskOp) }
+
+pub enum MaskMsg {
+    Open(ShapeList)
+    /// Starts a new mask with this shape.
+    Create(NewShape)
+    Extend(NewShape, engine.MaskOp)
+    Select { mask: u64, part: u64 }
+    ToggleHidden(u64)
+    Invert(u64)
+    InvertPart { mask: u64, part: u64 }
+    PickOp { mask: u64, part: u64, op: engine.MaskOp }
+    Duplicate(u64)
+    Delete(u64)
+    DeletePart { mask: u64, part: u64 }
+    ToggleOverlay
+    ToggleOverlayMode
+    ToggleAutoMask
+    ToggleErase
+    ResetAdjustments
+    ResetAll
+    UsePreset(u64)
+}
+
+/// The local adjustments that photographers use most, as `(name, adjustments)`.
+fn mask_presets() -> Vec<(str, engine.LocalAdjustments)> {
+    [
+        ("Darken", engine.LocalAdjustments { exposure: -0.35 })
+        ("Lighten", engine.LocalAdjustments { exposure: 0.35 })
+        ("Darken sky", engine.LocalAdjustments { exposure: -0.4, highlights: -40.0, dehaze: 15.0, saturation: 10.0 })
+        ("Soften skin", engine.LocalAdjustments { texture: -35.0, clarity: -15.0, sharpness: 15.0 })
+        ("Whiten teeth", engine.LocalAdjustments { exposure: 0.35, saturation: -60.0 })
+        ("Brighten eyes", engine.LocalAdjustments { exposure: 0.4, clarity: 10.0, saturation: 30.0 })
+        ("Blur background", engine.LocalAdjustments { texture: -60.0, clarity: -50.0, sharpness: -100.0 })
+    ]
+}
+
+fn App.update_masks(mut app: App, move msg: MaskMsg, mut cmds: ui.Cmds<Msg>, _jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Open(list) => app.develop.tools.list = if app.develop.tools.list == list { .Closed } else { list }
+        .Create(shape) => {
+            if app.develop.tool != .Mask { app.open_tool(.Mask)? }
+            app.start_part(NextPart { shape }, mut cmds)?
+        }
+        .Extend(shape, op) => app.start_part(NextPart { shape, op, mask: app.develop.tools.mask }, mut cmds)?
+        .Select { mask, part } => {
+            app.develop.tools.next = .None
+            app.develop.tools.mask = .Some(mask)
+            app.develop.tools.part = part
+            app.develop.tools.shows_overlay = true
+        }
+        .ToggleHidden(mask) => app.change_mask(if app.is_hidden(mask) { "Show mask" } else { "Hide mask" }, mask, mut cmds) { mut m => m.is_hidden = !m.is_hidden }?
+        .Invert(mask) => app.change_mask("Invert mask", mask, mut cmds) { mut m => m.is_inverted = !m.is_inverted }?
+        .InvertPart { mask, part } => app.change_mask("Invert mask", mask, mut cmds) { mut m => if part < m.parts.len() { m.parts[part].is_inverted = !m.parts[part].is_inverted } }?
+        .PickOp { mask, part, op } => app.change_mask("Change mask", mask, mut cmds) { mut m => if part < m.parts.len() { m.parts[part].op = op } }?
+        .Duplicate(mask) => {
+            let masks = app.develop.work.now.masks
+            if mask >= masks.len() { return }
+            let copy = masks[mask].clone()
+            copy.name = "${copy.name} copy"
+            let count = masks.len()
+            app.edit("Duplicate mask", "", .Now, mut cmds) { mut s => s.masks.push(copy.clone()) }?
+            app.develop.tools.mask = .Some(count)
+            app.develop.tools.part = 0
+        }
+        .Delete(mask) => app.drop_mask(mask, .Now, mut cmds)?
+        .DeletePart { mask, part } => app.drop_part(mask, part, .Now, mut cmds)?
+        .ToggleOverlay => app.develop.tools.shows_overlay = !app.develop.tools.shows_overlay
+        .ToggleOverlayMode => app.develop.tools.overlay_is_gray = !app.develop.tools.overlay_is_gray
+        .ToggleAutoMask => app.develop.tools.brush.auto_mask = !app.develop.tools.brush.auto_mask
+        .ToggleErase => app.develop.tools.brush.erases = !app.develop.tools.brush.erases
+        .ResetAdjustments => if app.develop.tools.mask is .Some(mask) {
+            app.change_mask("Reset mask adjustments", mask, mut cmds) { mut m => m.adjustments = engine.LocalAdjustments {}; m.amount = 100.0 }?
+        }
+        .ResetAll => {
+            app.develop.tools.mask = .None
+            app.develop.tools.part = 0
+            app.develop.tools.next = .None
+            app.edit("Delete all masks", "", .Now, mut cmds) { mut s => s.masks = [] }?
+        }
+        .UsePreset(index) => if app.develop.tools.mask is .Some(mask) {
+            app.develop.menu = .None
+            let presets = mask_presets()
+            if index >= presets.len() { return }
+            let adjustments = presets[index].1
+            app.develop.tools.shows_overlay = false
+            app.change_mask("Mask preset: ${presets[index].0}", mask, mut cmds) { mut m => m.adjustments = adjustments }?
+        }
+    }
+}
+
+priv fn App.is_hidden(app: App, mask: u64) -> bool { mask < app.develop.work.now.masks.len() && app.develop.work.now.masks[mask].is_hidden }
+
+priv fn App.change_mask(mut app: App, name: str, mask: u64, mut cmds: ui.Cmds<Msg>, change: (mut engine.Mask) -> ()) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.edit(name, "", .Now, mut cmds) { mut s => if mask < s.masks.len() { change(mut s.masks[mask]) } }?
+}
+
+/// Adds a part right away if it needs no drawing, or else waits for the photo to be pressed.
+priv fn App.start_part(mut app: App, next: NextPart, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.develop.tools.list = .Closed
+    app.develop.tools.next = .None
+    let shape: engine.MaskShape = match next.shape {
+        .Subject => .Subject
+        .Sky => .Sky
+        .Background => .Background
+        .LuminanceRange => .LuminanceRange { low: 50.0, high: 100.0, low_fade: 20.0, high_fade: 0.0 }
+        _ => { app.develop.tools.next = .Some(next); return }
+    }
+    app.add_part(next, move shape, .Now, mut cmds)?
+}
+
+/// Adds `shape` to the mask of `next` or to a new one, and selects it.
+priv fn App.add_part(mut app: App, next: NextPart, move shape: engine.MaskShape, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let masks = app.develop.work.now.masks
+    let count = masks.len()
+    let (mask, part): (u64, u64) = if next.mask is .Some(mask) && mask < count { (mask, masks[mask].parts.len()) } else { (count, 0) }
+    let name = free_mask_name(masks)
+    app.edit(if mask == count { "Add mask" } else { "Change mask" }, "", timing, mut cmds) { mut s =>
+        if mask == s.masks.len() { s.masks.push(engine.Mask { name: name.clone(), parts: [] }) }
+        s.masks[mask].parts.push(engine.MaskPart { op: if part == 0 { .Add } else { next.op }, shape: shape.clone() })
+    }?
+    app.develop.tools.next = .None
+    app.develop.tools.mask = .Some(mask)
+    app.develop.tools.part = part
+    app.develop.tools.shows_overlay = true
+}
+
+/// `Mask 1`, or the first number that no mask has.
+fn free_mask_name(masks: [engine.Mask]) -> str {
+    let number: u64 = 1
+    loop {
+        let name = "Mask $number"
+        if !(masks.any { mask => mask.name == name }) { return name }
+        number += 1
+    }
+}
+
+fn App.drop_mask(mut app: App, mask: u64, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.edit("Delete mask", "", timing, mut cmds) { mut s => if mask < s.masks.len() { let _ = try s.masks.remove(mask) } }?
+    let left = app.develop.work.now.masks.len()
+    app.develop.tools.mask = if left == 0 { .None } else { .Some(std.num.min(mask, left - 1)) }
+    app.develop.tools.part = 0
+}
+
+/// Deletes a part of a mask, and the mask with its last one.
+fn App.drop_part(mut app: App, mask: u64, part: u64, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let masks = app.develop.work.now.masks
+    if mask >= masks.len() || part >= masks[mask].parts.len() { return }
+    if masks[mask].parts.len() == 1 { return app.drop_mask(mask, timing, mut cmds)? }
+    app.edit("Change mask", "", timing, mut cmds) { mut s => let _ = try s.masks[mask].parts.remove(part) }?
+    app.develop.tools.part = 0
+}
+
+/// The selected part, if it is still there.
+priv fn App.selected_shape(app: App) -> Option<engine.MaskShape> {
+    let .Some(mask) = app.develop.tools.mask else { return .None }
+    let masks = app.develop.work.now.masks
+    let part = app.develop.tools.part
+    if mask >= masks.len() || part >= masks[mask].parts.len() { return .None }
+    .Some(masks[mask].parts[part].shape.clone())
+}
+
+fn App.press_mask(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let (sx, sy) = app.source_at(x, y)
+    if app.develop.tools.next is .Some(next) {
+        let shape: engine.MaskShape = match next.shape {
+            .Linear => .Linear { x0: sx, y0: sy, x1: sx, y1: sy }
+            .Radial => .Radial { x: sx, y: sy, radius_x: 0.0, radius_y: 0.0, angle: 0.0, feather: 50.0 }
+            .Object => .Object { x0: sx, y0: sy, x1: sx, y1: sy }
+            .ColorRange => .ColorRange { samples: [], refine: 50.0 }
+            _ => .Brush { strokes: [] }
+        }
+        let from = shape.clone()
+        app.add_part(next, move shape, .Live, mut cmds)?
+        let mask = app.develop.tools.mask ?? 0
+        let part = app.develop.tools.part
+        match next.shape {
+            .Linear | .Object => app.develop.tools.drag = .Shape { mask, part, handle: .End, from: move from, x: sx, y: sy }
+            .Radial => app.develop.tools.drag = .Shape { mask, part, handle: .Corner, from: move from, x: sx, y: sy }
+            .ColorRange => app.ask(.ColorAt { x: sx, y: sy, purpose: .MaskRange { mask, part, adds: false } }, jobs)
+            _ => app.start_stroke(mask, part, sx, sy, pointer.mods, mut cmds)?
+        }
+        return
+    }
+    let .Some(selected) = app.develop.tools.mask else { return }
+    let part = app.develop.tools.part
+    if app.selected_shape() is .Some(shape) {
+        if shape is .Brush { .. } { return app.start_stroke(selected, part, sx, sy, pointer.mods, mut cmds)? }
+        if shape is .ColorRange { .. } { return app.ask(.ColorAt { x: sx, y: sy, purpose: .MaskRange { mask: selected, part, adds: pointer.mods.shift } }, jobs) }
+        if app.grab_shape(selected, part, sx, sy) { return }
+    }
+    let masks = app.develop.work.now.masks
+    // Then the other parts of the mask, and those of other masks.
+    for offset in 0..masks.len() {
+        let mask = (selected + offset) % masks.len()
+        for other in 0..masks[mask].parts.len() { if app.grab_shape(mask, other, sx, sy) { return } }
+    }
+}
+
+/// Starts a drag of a gradient if it is at the point, and returns whether it is.
+priv fn App.grab_shape(mut app: App, mask: u64, part: u64, x: f32, y: f32) -> bool {
+    let masks = app.develop.work.now.masks
+    if mask >= masks.len() || part >= masks[mask].parts.len() { return false }
+    let from = masks[mask].parts[part].shape.clone()
+    let .Some(handle) = shape_handle_at(from, (x, y), app.sides(), app.reach_of(9.0)) else { return false }
+    app.develop.tools.mask = .Some(mask)
+    app.develop.tools.part = part
+    app.develop.tools.drag = .Shape { mask, part, handle, from: move from, x, y }
+    true
+}
+
+priv fn App.start_stroke(mut app: App, mask: u64, part: u64, x: f32, y: f32, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let brush = app.develop.tools.brush
+    let erases = brush.erases != mods.opt
+    app.edit(if erases { "Erase mask" } else { "Brush stroke" }, "", .Live, mut cmds) { mut s =>
+        if s.masks[mask].parts[part].shape is .Brush { strokes } {
+            let all = strokes.clone()
+            all.push(engine.Stroke {
+                points: [engine.Dab { x, y }], size: brush.size, feather: brush.feather, flow: brush.flow, density: brush.density, erases, auto_mask: brush.auto_mask
+            })
+            s.masks[mask].parts[part].shape = .Brush { strokes: move all }
+        }
+    }?
+    app.develop.tools.shows_overlay = app.develop.tools.shows_overlay || app.develop.work.now.masks[mask].adjustments == engine.LocalAdjustments {}
+    app.develop.tools.drag = .BrushStroke { mask, part }
+}
+
+fn App.extend_stroke(mut app: App, mask: u64, part: u64, x: f32, y: f32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let subject = app.develop.work.subject.clone()
+    let least = app.develop.tools.brush.size * 0.1
+    let masks = app.develop.work.now.masks
+    if mask >= masks.len() || part >= masks[mask].parts.len() { return }
+    if masks[mask].parts[part].shape is .Brush { strokes } && !strokes.is_empty() {
+        let points = strokes[strokes.len() - 1].points
+        let last = points[points.len() - 1]
+        if app.distance((last.x, last.y), (x, y)) < least { return }
+    }
+    app.edit(subject, "", .Live, mut cmds) { mut s => add_dab(mut s.masks[mask].parts[part].shape, engine.Dab { x, y }) }?
+}
+
+/// Adds a point to the last stroke of a brush.
+fn add_dab(mut shape: engine.MaskShape, dab: engine.Dab) {
+    // Moves the strokes out and back, because copying them would slow a long stroke down.
+    shape = match move std.mem.replace(mut shape, .Subject) {
+        .Brush { strokes } => {
+            let all = move strokes
+            if all.len() > 0 { let last = all.len() - 1; all[last].points.push(dab) }
+            .Brush { strokes: move all }
+        }
+        other => move other
+    }
+}
+
+/// The answer to a click with a color range: another color to select, or the only one.
+fn App.add_mask_color(mut app: App, mask: u64, part: u64, adds: bool, sample: engine.ColorSample, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.edit("Mask color", "", .Now, mut cmds) { mut s =>
+        if mask >= s.masks.len() || part >= s.masks[mask].parts.len() { return }
+        if s.masks[mask].parts[part].shape is .ColorRange { samples, refine } {
+            let all = if adds { samples.clone() } else { [] }
+            all.push(sample)
+            s.masks[mask].parts[part].shape = .ColorRange { samples: move all, refine }
+        }
+    }?
+}
+
+/// The step in the history after a drag of a shape.
+fn shape_step(shape: engine.MaskShape) -> str { kind_of_shape(shape).title() }
+
+/// Marks the shapes of the selected mask, and the brush.
+fn mask_marks(app: App, mut v: ui.View<Msg>, _t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let tools = app.develop.tools
+    let masks = app.develop.work.now.masks
+    if tools.mask is .Some(mask) && mask < masks.len() {
+        let parts = masks[mask].parts
+        for i in 0..parts.len() {
+            let is_on = i == tools.part
+            v.canvas("part $i", space.size) { mut c, _ => shape_marks(app, mut c, space, parts[i].shape, is_on) }
+        }
+    }
+    let paints = if tools.next is .Some(next) { next.shape == .Brush } else { app.selected_shape() is .Some(.Brush { .. }) }
+    if paints && app.develop.view.pointer is .Some(pointer) {
+        let (x, y) = app.source_at(pointer.0, pointer.1)
+        let at = app.on_screen(space, x, y)
+        let radius = app.length_on_screen(space, x, y, tools.brush.size * 0.5)
+        v.canvas("brush", space.size) { mut c, _ =>
+            mark_circle(mut c, at, radius)
+            if tools.brush.feather > 0.0 { c.arc(at, radius * (1.0 - tools.brush.feather / 100.0), 0.0, 6.2832, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.6), width: 1.0 }) }
+            c.line(at.translate(-4.0, 0.0), at.translate(4.0, 0.0), ui.canvas.StrokeStyle { ink: MARK, width: 1.25 })
+            if !tools.brush.erases { c.line(at.translate(0.0, -4.0), at.translate(0.0, 4.0), ui.canvas.StrokeStyle { ink: MARK, width: 1.25 }) }
+        }
+    }
+}
+
+priv fn shape_marks(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, shape: engine.MaskShape, is_on: bool) {
+    match shape {
+        .Linear { x0, y0, x1, y1 } => {
+            let (a, b) = (app.on_screen(space, x0, y0), app.on_screen(space, x1, y1))
+            let middle = a.mid(b)
+            let angle = std.f32.atan2(b.y - a.y, b.x - a.x)
+            // Long enough to leave the viewer on both sides.
+            let far = space.size.w + space.size.h
+            let (dx, dy) = (-std.f32.sin(angle) * far, std.f32.cos(angle) * far)
+            for (at, alpha) in [(a, 0.9f32), (middle, 0.5), (b, 0.9)] {
+                c.line(at.translate(-dx, -dy), at.translate(dx, dy), ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, if is_on { alpha } else { alpha * 0.4 }), width: 1.25 })
+            }
+            mark_dot(mut c, a, false)
+            mark_dot(mut c, b, false)
+            mark_dot(mut c, middle, is_on)
+        }
+        .Radial { x, y, radius_x, radius_y, angle, feather } => {
+            ellipse(app, mut c, space, (x, y), radius_x, radius_y, angle, if is_on { 0.95 } else { 0.4 })
+            let inner = 1.0 - feather / 100.0
+            if feather > 0.0 && inner > 0.02 { ellipse(app, mut c, space, (x, y), radius_x * inner, radius_y * inner, angle, if is_on { 0.45 } else { 0.2 }) }
+            let sides = app.sides()
+            if is_on {
+                for (u, w) in [(radius_x, 0.0f32), (-radius_x, 0.0), (0.0, radius_y), (0.0, -radius_y)] {
+                    let p = from_axes((x, y), u, w, angle, sides)
+                    mark_dot(mut c, app.on_screen(space, p.0, p.1), false)
+                }
+            }
+            mark_dot(mut c, app.on_screen(space, x, y), is_on)
+        }
+        .Object { x0, y0, x1, y1 } => {
+            let corners = [app.on_screen(space, x0, y0), app.on_screen(space, x1, y0), app.on_screen(space, x1, y1), app.on_screen(space, x0, y1)]
+            for i in 0..4 { mark_line(mut c, corners[i], corners[(i + 1) % 4]) }
+        }
+        .Brush { strokes } => if !strokes.is_empty() {
+            let first = strokes[0].points[0]
+            mark_dot(mut c, app.on_screen(space, first.x, first.y), is_on)
+        }
+        _ => ()
+    }
+}
+
+/// An ellipse on the source. Lens corrections and transforms can bend it on the screen.
+priv fn ellipse(app: App, mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, middle: (f32, f32), radius_x: f32, radius_y: f32, angle: f32, alpha: f32) {
+    let sides = app.sides()
+    let steps: u64 = 72
+    let start = from_axes(middle, radius_x, 0.0, angle, sides)
+    let last = app.on_screen(space, start.0, start.1)
+    let line = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, alpha), width: 1.25 }
+    for i in 1..=steps {
+        let turn = i.to_f32() / steps.to_f32() * 2.0 * std.f32.PI
+        let p = from_axes(middle, radius_x * std.f32.cos(turn), radius_y * std.f32.sin(turn), angle, sides)
+        let next = app.on_screen(space, p.0, p.1)
+        c.line(last, next, line)
+        last = next
+    }
+}
+
+priv const MASK_LIST: bloodyui.Class = bloodyui.css("w-full gap-0.5")
+priv const MASK_ROW: bloodyui.Class = bloodyui.css("w-full h-8 pl-2 pr-1 gap-1 items-center rounded-md hover:bg-sidebar-accent")
+priv const MASK_ROW_ON: bloodyui.Class = MASK_ROW.with("bg-sidebar-accent")
+priv const MASK_PART_ROW: bloodyui.Class = bloodyui.css("w-full h-7 pl-6 pr-1 gap-2 items-center rounded-md hover:bg-sidebar-accent")
+priv const MASK_PART_ROW_ON: bloodyui.Class = MASK_PART_ROW.with("bg-sidebar-accent")
+priv const MASK_NAME: bloodyui.Class = bloodyui.css("w-full text-xs")
+priv const MASK_NAME_HIDDEN: bloodyui.Class = MASK_NAME.with("text-muted-foreground")
+priv const MASK_CHECKS: bloodyui.Class = bloodyui.css("w-full gap-4 items-center")
+priv const MASK_HINT: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
+
+fn mask_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let tools = app.develop.tools
+    let masks = app.develop.work.now.masks
+    let row = TOOL_ROW.frame(mut v, t)
+    let list = MASK_LIST.frame(mut v, t)
+    if masks.is_empty() && tools.next is .None { shape_choices(mut v, t, "new shapes", .New) } else {
+        v.col("masks", list) { mut v => for i in 0..masks.len() { mask_row(app, mut v, t, i) } }
+        v.row("add", row) { mut v =>
+            list_button(tools, mut v, t, "New", .New)
+            if tools.mask is .Some(_) {
+                list_button(tools, mut v, t, "Add", .Extend(.Add))
+                list_button(tools, mut v, t, "Subtract", .Extend(.Subtract))
+                list_button(tools, mut v, t, "Intersect", .Extend(.Intersect))
+            }
+        }
+        if tools.list != .Closed { shape_choices(mut v, t, "shapes", tools.list) }
+    }
+    if tools.next is .Some(next) { bloodyui.text(mut v, t, "hint", drawing_hint(next.shape), MASK_HINT) }
+    let paints = if tools.next is .Some(next) { next.shape == .Brush } else { app.selected_shape() is .Some(.Brush { .. }) }
+    if paints {
+        let checks = MASK_CHECKS.frame(mut v, t)
+        sliders(app, mut v, t, "brush", [.NewStroke(.Size), .NewStroke(.Feather), .NewStroke(.Flow), .NewStroke(.Density)])
+        v.row("brush options", checks) { mut v =>
+            bloodyui.checkbox(mut v, t, "auto mask", "Auto mask", bloodyui.CheckState.of(tools.brush.auto_mask), bloodyui.CheckboxOptions {}, .Develop(.Tools(.Mask(.ToggleAutoMask))))
+            bloodyui.checkbox(mut v, t, "erase", "Erase", bloodyui.CheckState.of(tools.brush.erases), bloodyui.CheckboxOptions {}, .Develop(.Tools(.Mask(.ToggleErase))))
+        }
+    }
+    if tools.mask is .Some(mask) && mask < masks.len() { mask_adjustments(app, mut v, t, mask) }
+    v.row("footer", row) { mut v =>
+        bloodyui.checkbox(mut v, t, "overlay", "Show overlay", bloodyui.CheckState.of(tools.shows_overlay), bloodyui.CheckboxOptions {}, .Develop(.Tools(.Mask(.ToggleOverlay))))
+        tool_button(mut v, t, "mode", if tools.overlay_is_gray { "Show mask in red" } else { "Show mask in black and white" }, .Contrast, tools.overlay_is_gray, .Mask(.ToggleOverlayMode))
+        v.space()
+        bloodyui.button(mut v, t, "done", "Done", bloodyui.ButtonOptions { size: .Small, variant: .Secondary }, .Develop(.Tools(.Finish)))
+    }
+}
+
+priv fn drawing_hint(shape: NewShape) -> str {
+    match shape {
+        .Linear => "Drag on the photo from where it is strongest"
+        .Radial => "Drag on the photo from the middle"
+        .Object => "Drag a box around the object"
+        .ColorRange => "Click a color in the photo"
+        _ => "Paint on the photo"
+    }
+}
+
+priv fn list_button(tools: Tools, mut v: ui.View<Msg>, t: bloodyui.Theme, label: str, list: ShapeList) {
+    let look = bloodyui.ButtonOptions { variant: if tools.list == list { .Secondary } else { .Ghost }, size: .Small }
+    bloodyui.button(mut v, t, label, label, look, .Develop(.Tools(.Mask(.Open(list)))))
+}
+
+priv fn shape_choices(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, list: ShapeList) {
+    let frame = MASK_LIST.frame(mut v, t)
+    let row = MASK_ROW.frame(mut v, t)
+    v.col(key, frame) { mut v =>
+        for shape in NEW_SHAPES {
+            let msg: MaskMsg = if list is .Extend(op) { .Extend(shape, op) } else { .Create(shape) }
+            v.row(shape.title(), row) { mut v =>
+                v.on_click(.Develop(.Tools(.Mask(move msg))))
+                v.describe_label(shape.title())
+                bloodyui.icon(mut v, "icon", shape.icon(), 14.0, t.muted_foreground)
+                bloodyui.text(mut v, t, "label", shape.title(), MASK_NAME)
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn mask_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64) {
+    let tools = app.develop.tools
+    let mask = app.develop.work.now.masks[index]
+    let is_on = tools.mask == .Some(index)
+    let row = (if is_on { MASK_ROW_ON } else { MASK_ROW }).frame(mut v, t)
+    v.row("mask $index", row) { mut v =>
+        v.on_click(.Develop(.Tools(.Mask(.Select { mask: index, part: 0 }))))
+        v.describe_label(mask.name)
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.text(mut v, t, "name", mask.name, if mask.is_hidden { MASK_NAME_HIDDEN } else { MASK_NAME })
+        v.decorative()
+        if is_on || v.hover_within(v.scope_id()) {
+            tool_button(mut v, t, "invert", "Invert mask", .Contrast, mask.is_inverted, .Mask(.Invert(index)))
+            tool_button(mut v, t, "copy", "Duplicate mask", .Copy, false, .Mask(.Duplicate(index)))
+            bloodyui.icon_button(mut v, t, "rename", "Rename mask", .Pencil, SMALL_GHOST, .Develop(.OpenDialog(.RenameMask(index))))
+            tool_button(mut v, t, "delete", "Delete mask", .Trash, false, .Mask(.Delete(index)))
+        }
+        tool_button(mut v, t, "hide", if mask.is_hidden { "Show mask" } else { "Hide mask" }, if mask.is_hidden { .EyeOff } else { .Eye }, false, .Mask(.ToggleHidden(index)))
+    }
+    if !is_on || mask.parts.len() == 0 { return }
+    for i in 0..mask.parts.len() {
+        let part = mask.parts[i]
+        let kind = kind_of_shape(part.shape)
+        let is_part_on = i == tools.part
+        let frame = (if is_part_on { MASK_PART_ROW_ON } else { MASK_PART_ROW }).frame(mut v, t)
+        v.row("part $index $i", frame) { mut v =>
+            v.on_click(.Develop(.Tools(.Mask(.Select { mask: index, part: i }))))
+            v.describe_label(kind.title())
+            v.describe(if is_part_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            bloodyui.icon(mut v, "icon", kind.icon(), 14.0, t.muted_foreground)
+            bloodyui.text(mut v, t, "name", kind.title(), MASK_NAME)
+            v.decorative()
+            if i > 0 {
+                let next: engine.MaskOp = match part.op { .Add => .Subtract, .Subtract => .Intersect, .Intersect => .Add }
+                let (label, icon): (str, bloodyui.Icon) = match part.op { .Add => ("Adds to the mask", .Plus), .Subtract => ("Takes away from the mask", .Minus), .Intersect => ("Keeps what both cover", .X) }
+                tool_button(mut v, t, "op", label, icon, false, .Mask(.PickOp { mask: index, part: i, op: next }))
+            }
+            tool_button(mut v, t, "invert", "Invert part", .Contrast, part.is_inverted, .Mask(.InvertPart { mask: index, part: i }))
+            tool_button(mut v, t, "delete", "Delete part", .Trash, false, .Mask(.DeletePart { mask: index, part: i }))
+        }
+    }
+}
+
+/// The sliders of the selected part and of its mask.
+priv fn mask_adjustments(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, mask: u64) {
+    let part = app.develop.tools.part
+    if app.selected_shape() is .Some(shape) {
+        match shape {
+            .Radial { .. } => sliders(app, mut v, t, "shape", [.Shape { mask, part, of: .Feather }])
+            .ColorRange { .. } => sliders(app, mut v, t, "shape", [.Shape { mask, part, of: .Refine }])
+            .LuminanceRange { .. } => sliders(app, mut v, t, "shape", [
+                .Shape { mask, part, of: .Low }, .Shape { mask, part, of: .High }, .Shape { mask, part, of: .LowFade }, .Shape { mask, part, of: .HighFade },
+            ])
+            _ => ()
+        }
+    }
+    let presets = mask_presets()
+    let titles: Vec<str> = [preset.0.clone() for preset in presets]
+    titles.push("Custom")
+    let now = app.develop.work.now.masks[mask].adjustments
+    let selected = titles.len() - 1
+    for i in 0..presets.len() { if presets[i].1 == now { selected = i } }
+    menu_line(app, mut v, t, .MaskPreset, "Preset", titles, selected, { index => .Develop(.Tools(.Mask(.UsePreset(index)))) })
+    sliders(app, mut v, t, "amount", [.MaskAmount(mask)])
+    let groups: [(str, [LocalPart]); 4] = [
+        ("Light", [.Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks])
+        ("Color", [.Temperature, .Tint, .Hue, .Saturation, .ColorHue, .ColorStrength])
+        ("Effects", [.Texture, .Clarity, .Dehaze, .Grain])
+        ("Detail", [.Sharpness, .Noise, .Moire, .Defringe])
+    ]
+    for (title, parts) in groups {
+        heading(mut v, t, title) { mut v =>
+            if title == "Light" { bloodyui.button(mut v, t, "reset", "Reset", SMALL_GHOST, .Develop(.Tools(.Mask(.ResetAdjustments)))) }
+        }
+        sliders(app, mut v, t, "local $title", [Slider.Local { mask, part: one } for one in parts])
+    }
+}

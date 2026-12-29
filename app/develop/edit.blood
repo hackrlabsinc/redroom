@@ -74,6 +74,9 @@ fn App.slide(mut app: App, slider: Slider, move event: bloodyui.SliderRowEvent, 
 pub fn App.set_slider(mut app: App, slider: Slider, value: f32, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let facts = app.develop.work.facts
     if slider is .NewSpot(part) { app.develop.tools.new_spot.set(part, value); return }
+    if slider is .NewStroke(part) { app.develop.tools.brush.set(part, value); return }
+    // The effect of a mask matters now, and not where it is.
+    if slider is .Local { .. } { app.develop.tools.shows_overlay = false }
     let frame = app.crop_frame()
     app.edit(slider.step_title(), slider.spec(facts).format(value), timing, mut cmds) { mut s =>
         slider.write(mut s, value, facts)
@@ -110,9 +113,12 @@ priv fn App.apply_answer(mut app: App, move answer: Answer, mut cmds: ui.Cmds<Ms
         } else {
             app.edit("White balance", "", .Now, mut cmds) { mut s => s.white = white }?
         }
-        .Color { sample, purpose } => if purpose == .PointColor {
-            let color = engine.PointColor { hue: sample.hue, saturation: sample.saturation, luminance: sample.luminance }
-            app.edit("Add point color", "", .Now, mut cmds) { mut s => if s.point_colors.len() < 8 { s.point_colors.push(color) } }?
+        .Color { sample, purpose } => match purpose {
+            .PointColor => {
+                let color = engine.PointColor { hue: sample.hue, saturation: sample.saturation, luminance: sample.luminance }
+                app.edit("Add point color", "", .Now, mut cmds) { mut s => if s.point_colors.len() < 8 { s.point_colors.push(color) } }?
+            }
+            .MaskRange { mask, part, adds } => app.add_mask_color(mask, part, adds, sample, mut cmds)?
         }
         .Spot { index, spot } => app.edit(spot_title(spot.kind), "", .Now, mut cmds) { mut s =>
             // The spot may have moved or gone since.

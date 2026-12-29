@@ -64,7 +64,7 @@ fn slider_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slider: Slider)
         origin: if spec.min < 0.0 { 0.0 } else { spec.min }, shows_plus: spec.min < 0.0, track: slider.track()
         middle: spec.middle, groups_digits: spec.max >= 1000.0, has_auto: slider.has_auto()
     }
-    let value = if slider is .NewSpot(part) { app.develop.tools.new_spot.get(part) } else { slider.read(work.now, work.facts) }
+    let value = if slider is .NewSpot(part) { app.develop.tools.new_spot.get(part) } else if slider is .NewStroke(part) { app.develop.tools.brush.get(part) } else { slider.read(work.now, work.facts) }
     bloodyui.slider_row(mut v, t, "$slider", slider.title(), value, options, app.develop.sliders, { move event => .Develop(.Slide { slider, event: move event }) })
 }
 

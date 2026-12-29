@@ -84,7 +84,7 @@ pub fn App.viewer_options(app: App) -> bloodyui.ViewerOptions {
     bloodyui.ViewerOptions {
         picture: ui.Size { w: fit.full_width.to_f32(), h: fit.full_height.to_f32() }
         device_scale: app.develop.view.device_scale, pad: if app.develop.tool == .Crop { 36.0 } else { 16.0 }
-        has_tool: app.develop.takes_pointer(), has_wheel_tool: app.develop.tool == .Heal
+        has_tool: app.develop.takes_pointer(), has_wheel_tool: app.develop.tool == .Heal || app.develop.tool == .Mask
     }
 }
 

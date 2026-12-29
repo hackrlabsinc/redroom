@@ -1,24 +1,119 @@
 /// Photos where they were taken.
 namespace redroom
 
-pub struct MapState {}
+/// What the module remembers.
+@derive(Eq, Show, std.Json)
+pub struct MapPrefs {
+    pub place: MapPlace = MapPlace {}
+    /// Where tiles come from. Anyone can point it at another server in the same form.
+    pub tile_url: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+}
 
-pub enum MapMsg { Nothing }
+/// Where the map is in the window, as of the last frame.
+@derive(Copy)
+pub struct MapFrame { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+/// Where the pointer took the map, and what it showed then.
+@derive(Copy)
+priv struct MapGrip { x: f64, y: f64, place: MapPlace }
+
+pub struct MapState {
+    pub prefs: MapPrefs = MapPrefs {}
+    pub tiles: Tiles = Tiles {}
+    pub device_scale: f32 = 1.0
+    frame: std.cell.Cell<MapFrame> = new_map_frame()
+    grip: Option<MapGrip> = .None
+    /// Grows with each move, so that only the last one of a series is saved.
+    moves: u64 = 0
+    has_loaded: bool = false
+}
+
+priv fn new_map_frame() -> std.cell.Cell<MapFrame> { std.cell.Cell.new(MapFrame {}) }
+
+/// Points are in the map.
+pub enum MapMsg {
+    Grab { x: f32, y: f32 }
+    DragTo { x: f32, y: f32 }
+    LetGo
+    /// Adds `steps` to the zoom, and keeps what is at this point.
+    ZoomAt { x: f32, y: f32, steps: f64 }
+    /// To the next whole zoom, around the middle.
+    ZoomIn
+    ZoomOut
+    /// Moves by a part of the view.
+    Pan { across: f64, down: f64 }
+    SavePlace { moves: u64 }
+    Browse(str)
+    Nothing
+}
+
+priv const MAP_PREFS: str = "map"
+priv const SAVE_AFTER_MS: i64 = 800
+/// The images that filmstrip and pins get while the map needs the others.
+priv const THUMBS_WITH_MAP: u64 = 100
 
 pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    let frame = app.map.frame.get()
+    let place = app.map.prefs.place
+    match move msg {
+        .Grab { x, y } => app.map.grip = .Some(MapGrip { x: x.to_f64(), y: y.to_f64(), place })
+        .DragTo { x, y } => if app.map.grip is .Some(grip) { app.move_map(grip.place.pan(x.to_f64() - grip.x, y.to_f64() - grip.y), mut cmds) }
+        .LetGo => app.map.grip = .None
+        .ZoomAt { x, y, steps } => app.move_map(place.zoom_at(clamp_zoom(place.zoom + steps), x.to_f64(), y.to_f64(), frame.w, frame.h), mut cmds)
+        .ZoomIn => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.floor(place.zoom + 1.001)), ..place }, mut cmds)
+        .ZoomOut => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.ceil(place.zoom - 1.001)), ..place }, mut cmds)
+        .Pan { across, down } => app.move_map(place.pan(-across * frame.w, -down * frame.h), mut cmds)
+        .SavePlace { moves } => if moves == app.map.moves { app.save_map()? }
+        .Browse(page) => { let _ = jobs.maps.try_send(.Browse(move page)) }
+        .Nothing => ()
+    }
+}
+
+fn App.save_map(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(MAP_PREFS, std.json.encode(app.map.prefs))?
+}
+
+/// Shows another place, and remembers it once the map stands still.
+fn App.move_map(mut app: App, place: MapPlace, mut cmds: ui.Cmds<Msg>) {
+    app.map.prefs.place = place.within(app.map.frame.get().h)
+    app.map.moves += 1
+    cmds.after(std.time.millis(SAVE_AFTER_MS), .Map(.SavePlace { moves: app.map.moves }))
+}
+
+/// Reads the preferences the first time that the module shows.
+priv fn App.load_map(mut app: App) {
+    if app.map.has_loaded { return }
+    app.map.has_loaded = true
+    let .Some(text) = app.catalog.preference(MAP_PREFS) else { return }
+    app.map.prefs = try { std.json.decode<MapPrefs>(text)? } catch { std.json.Bad { .. } => return }
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_map(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
+pub fn App.prepare_map(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    app.load_map()
+    app.map.device_scale = bloodyui.pixels_per_point(window)
+    let frame = app.map.frame.get()
+    if frame.w <= 0.0 { return }
+    let visible: Vec<TileKey> = []
+    for spot in app.map.prefs.place.tiles_in(frame.w, frame.h) { visible.push(spot.key) }
+    app.map.tiles.request(visible, app.is_dark, "${app.thumbs.cache}/map", app.map.prefs.tile_url, std.sys.Clock.now(), jobs)
+}
+
+/// The window holds few images: the map takes some of those for thumbnails while it is open.
+pub fn App.share_images(mut app: App, mut window: ui.Window) needs { ui.WindowHost } {
+    if app.module != .Map { app.map.tiles.release(mut window) }
+    app.thumbs.set_limit(mut window, if app.module == .Map { THUMBS_WITH_MAP } else { MAX_THUMBS })
+}
+
+pub fn App.receive_map(mut app: App, mut window: ui.Window, move done: MapDone) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    match move done {
+        .Tile { tile, is_dark, width, height, pixels, is_fresh } => app.map.tiles.receive(mut window, tile, is_dark, width, height, pixels, is_fresh)
+        .Fetched { tiles, failed } => app.map.tiles.receive_fetched(tiles, failed, std.sys.Clock.now())
+    }
+}
 
 pub fn map_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
-pub fn map_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
 pub fn map_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-/// The bar below the center.
-pub fn map_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

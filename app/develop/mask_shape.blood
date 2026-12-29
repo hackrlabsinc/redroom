@@ -1,0 +1,107 @@
+/// The geometry of masks that are drawn on the photo. Positions go from 0 to 1 across the source, and
+/// `sides` are its sides as fractions of the longer one.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum ShapeHandle {
+    Move
+    /// The ends of a gradient, or two corners of a rectangle.
+    Start
+    End
+    /// The edges of an ellipse, and both at once while it is drawn.
+    Width
+    Height
+    Corner
+    Turn
+}
+
+/// `(dx, dy)` in the turned axes of an ellipse, as fractions of the longer side.
+priv fn along_axes(dx: f32, dy: f32, angle: f32, sides: (f32, f32)) -> (f32, f32) {
+    let radians = angle * std.f32.PI / 180.0
+    let (sin, cos) = (std.f32.sin(radians), std.f32.cos(radians))
+    let (x, y) = (dx * sides.0, dy * sides.1)
+    (x * cos + y * sin, y * cos - x * sin)
+}
+
+/// The point of the source at `(u, v)` along the axes of an ellipse around `middle`.
+fn from_axes(middle: (f32, f32), u: f32, v: f32, angle: f32, sides: (f32, f32)) -> (f32, f32) {
+    let radians = angle * std.f32.PI / 180.0
+    let (sin, cos) = (std.f32.sin(radians), std.f32.cos(radians))
+    (middle.0 + (u * cos - v * sin) / sides.0, middle.1 + (u * sin + v * cos) / sides.1)
+}
+
+priv fn shape_distance(a: (f32, f32), b: (f32, f32), sides: (f32, f32)) -> f32 { std.f32.hypot((a.0 - b.0) * sides.0, (a.1 - b.1) * sides.1) }
+
+/// What a press at `p` takes hold of, if it is within `reach` of anything.
+fn shape_handle_at(shape: engine.MaskShape, p: (f32, f32), sides: (f32, f32), reach: f32) -> Option<ShapeHandle> {
+    match shape {
+        .Linear { x0, y0, x1, y1 } => {
+            if shape_distance(p, (x0, y0), sides) <= reach { return .Some(.Start) }
+            if shape_distance(p, (x1, y1), sides) <= reach { return .Some(.End) }
+            if shape_distance(p, ((x0 + x1) * 0.5, (y0 + y1) * 0.5), sides) <= reach * 2.0 { .Some(.Move) } else { .None }
+        }
+        .Radial { x, y, radius_x, radius_y, angle, .. } => {
+            let (u, v) = along_axes(p.0 - x, p.1 - y, angle, sides)
+            let (across, down) = (std.f32.abs(u), std.f32.abs(v))
+            if std.f32.hypot(across - radius_x, down) <= reach { return .Some(.Width) }
+            if std.f32.hypot(across, down - radius_y) <= reach { return .Some(.Height) }
+            let out = std.f32.hypot(u / std.num.max(radius_x, 0.0001), v / std.num.max(radius_y, 0.0001))
+            if out <= 1.0 { return .Some(.Move) }
+            // Just outside of the edge.
+            if (out - 1.0) * std.num.min(radius_x, radius_y) <= reach * 3.0 { .Some(.Turn) } else { .None }
+        }
+        .Object { x0, y0, x1, y1 } => {
+            if shape_distance(p, (x0, y0), sides) <= reach { return .Some(.Start) }
+            if shape_distance(p, (x1, y1), sides) <= reach { return .Some(.End) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// `from` after a drag of `handle` from `start` to `at`. `is_even` keeps gradients level or upright,
+/// and ellipses round.
+fn drag_shape(from: engine.MaskShape, handle: ShapeHandle, start: (f32, f32), at: (f32, f32), sides: (f32, f32), is_even: bool) -> engine.MaskShape {
+    let (dx, dy) = (at.0 - start.0, at.1 - start.1)
+    match from {
+        .Linear { x0, y0, x1, y1 } => match handle {
+            .Move => .Linear { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy }
+            .Start => { let (x, y) = if is_even { straight((x1, y1), at, sides) } else { at }; .Linear { x0: x, y0: y, x1, y1 } }
+            _ => { let (x, y) = if is_even { straight((x0, y0), at, sides) } else { at }; .Linear { x0, y0, x1: x, y1: y } }
+        }
+        .Radial { x, y, radius_x, radius_y, angle, feather } => {
+            let (u, v) = along_axes(at.0 - x, at.1 - y, angle, sides)
+            let (across, down) = (std.num.max(std.f32.abs(u), 0.001), std.num.max(std.f32.abs(v), 0.001))
+            match handle {
+                .Move => .Radial { x: x + dx, y: y + dy, radius_x, radius_y, angle, feather }
+                .Width => .Radial { x, y, radius_x: across, radius_y: if is_even { radius_y * across / radius_x } else { radius_y }, angle, feather }
+                .Height => .Radial { x, y, radius_x: if is_even { radius_x * down / radius_y } else { radius_x }, radius_y: down, angle, feather }
+                .Turn => {
+                    let first = std.f32.atan2((start.1 - y) * sides.1, (start.0 - x) * sides.0)
+                    let last = std.f32.atan2((at.1 - y) * sides.1, (at.0 - x) * sides.0)
+                    .Radial { x, y, radius_x, radius_y, angle: angle + (last - first) * 180.0 / std.f32.PI, feather }
+                }
+                _ => {
+                    let round = std.f32.hypot(u, v)
+                    .Radial { x, y, radius_x: if is_even { round } else { across }, radius_y: if is_even { round } else { down }, angle, feather }
+                }
+            }
+        }
+        .Object { x0, y0, x1, y1 } => if handle == .Start { .Object { x0: at.0, y0: at.1, x1, y1 } } else { .Object { x0, y0, x1: at.0, y1: at.1 } }
+        _ => from.clone()
+    }
+}
+
+/// `at`, moved so that the line from `end` is level or upright.
+priv fn straight(end: (f32, f32), at: (f32, f32), sides: (f32, f32)) -> (f32, f32) {
+    if std.f32.abs(at.0 - end.0) * sides.0 >= std.f32.abs(at.1 - end.1) * sides.1 { (at.0, end.1) } else { (end.0, at.1) }
+}
+
+/// Whether a shape is too small to be meant, such as after a click without a drag.
+fn is_empty_shape(shape: engine.MaskShape) -> bool {
+    match shape {
+        .Linear { x0, y0, x1, y1 } | .Object { x0, y0, x1, y1 } => std.f32.hypot(x1 - x0, y1 - y0) < 0.01
+        .Radial { radius_x, radius_y, .. } => radius_x < 0.005 || radius_y < 0.005
+        _ => false
+    }
+}

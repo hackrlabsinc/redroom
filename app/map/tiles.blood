@@ -1,0 +1,122 @@
+/// The uploaded tiles, and which ones to get next.
+namespace redroom
+
+/// Large windows show about 70 tiles, and the ones around them make panning smooth.
+priv const MAX_TILES: u64 = 130
+/// The tile servers allow at most two downloads at once.
+priv const MAX_FETCHES: u64 = 2
+/// How many tiles share a connection.
+priv const TILES_PER_FETCH: u64 = 4
+/// After a failed download, such as without a network.
+priv const RETRY_AFTER_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq)
+priv enum TilePhase {
+    Loading
+    /// Not on disk, or too old.
+    Wanted
+    Fetching
+    Ready
+    Failed
+}
+
+@derive(Copy)
+priv struct Tile {
+    image: ui.ImageId = ui.ImageId.none()
+    is_dark: bool = false
+    phase: TilePhase = .Loading
+    used: u64 = 0
+}
+
+pub struct Tiles {
+    by_key: Map<TileKey, Tile> = Map.new()
+    fetches: u64 = 0
+    turn: u64 = 0
+    /// When the last download failed, or 0 if it worked.
+    failed_at: u64 = 0
+}
+
+/// Whether the tiles can't be downloaded right now.
+pub fn Tiles.is_offline(t: Tiles) -> bool { t.failed_at != 0 }
+
+pub fn Tiles.image(t: Tiles, key: TileKey) -> Option<ui.ImageId> {
+    let tile = t.by_key.get_view(key)?
+    if tile.image.is_none() { .None } else { .Some(tile.image) }
+}
+
+/// Asks for the tiles in view, the most important ones first.
+pub fn Tiles.request(mut t: Tiles, visible: [TileKey], is_dark: bool, folder: str, url: str, now_ns: u64, jobs: Jobs) {
+    t.turn += 1
+    let turn = t.turn
+    let may_retry = t.failed_at != 0 && now_ns > t.failed_at + RETRY_AFTER_NS
+    if may_retry { t.failed_at = 0 }
+    let wanted: Vec<TileKey> = []
+    for key in visible {
+        let known: Option<Tile> = if t.by_key.get_view(key) is .Some(tile) { .Some(tile) } else { .None }
+        let tile = known ?? Tile {}
+        tile.used = turn
+        let is_other_theme = tile.is_dark != is_dark && (tile.phase == .Ready || tile.phase == .Wanted || tile.phase == .Failed)
+        if known is .None || is_other_theme {
+            tile.phase = .Loading
+            tile.is_dark = is_dark
+            let _ = jobs.maps.try_send(.Load { tile: key, folder: folder.clone(), is_dark })
+        } else if tile.phase == .Failed && may_retry { tile.phase = .Wanted }
+        if tile.phase == .Wanted { wanted.push(key) }
+        t.by_key.insert(key, tile)
+    }
+    if t.failed_at != 0 { return }
+    let next: u64 = 0
+    while t.fetches < MAX_FETCHES && next < wanted.len() {
+        let end = std.num.min(next + TILES_PER_FETCH, wanted.len())
+        let batch = [wanted[i] for i in next..end]
+        for key in batch { let _ = t.by_key.modify(key) { mut tile => tile.phase = .Fetching } }
+        if jobs.maps.try_send(.Fetch { tiles: move batch, folder: folder.clone(), url: url.clone(), is_dark }) is .Err(_) { return }
+        t.fetches += 1
+        next = end
+    }
+}
+
+/// Uploads a tile that a task read.
+pub fn Tiles.receive(mut t: Tiles, mut window: ui.Window, key: TileKey, is_dark: bool, width: u64, height: u64, pixels: [u8], is_fresh: bool) needs { ui.WindowHost } {
+    let .Some(found) = t.by_key.get_view(key) else { return }
+    let tile: Tile = found
+    // The theme changed in the meantime, and another picture is on its way.
+    if tile.is_dark != is_dark { return }
+    if pixels.len() > 0 {
+        if tile.image.is_none() { t.make_room(mut window) }
+        tile.image = window.replace_image(tile.image, pixels, width, height)
+    }
+    tile.phase = if is_fresh { .Ready } else { .Wanted }
+    t.by_key.insert(key, tile)
+}
+
+pub fn Tiles.receive_fetched(mut t: Tiles, tiles: [TileKey], failed: [TileKey], now_ns: u64) {
+    if t.fetches > 0 { t.fetches -= 1 }
+    t.failed_at = if failed.len() == 0 { 0 } else { now_ns }
+    for key in tiles {
+        // Those that worked are ready by now, unless the server wants to be asked every time.
+        let phase: TilePhase = if failed.find_index({ other => other == key }) is .Some(_) { .Failed } else { .Ready }
+        let _ = t.by_key.modify(key) { mut tile => if tile.phase != .Loading { tile.phase = phase } }
+    }
+}
+
+/// Lets go of the tiles that were in view the longest ago, once there are too many.
+priv fn Tiles.make_room(mut t: Tiles, mut window: ui.Window) needs { ui.WindowHost } {
+    let count: u64 = 0
+    let oldest: Option<TileKey> = .None
+    let oldest_turn = std.u64.MAX
+    for i in 0..t.by_key.len() {
+        let tile = t.by_key.values_view()[i]
+        if tile.image.is_none() { continue }
+        count += 1
+        if tile.used < oldest_turn { oldest_turn = tile.used; oldest = .Some(t.by_key.keys_view()[i]) }
+    }
+    if count < MAX_TILES { return }
+    if oldest is .Some(key) { if t.by_key.remove(key) is .Some(tile) { window.release_image(tile.image) } }
+}
+
+/// Frees every picture, for modules that need the room.
+pub fn Tiles.release(mut t: Tiles, mut window: ui.Window) needs { ui.WindowHost } {
+    for tile in t.by_key.values_view() { window.release_image(tile.image) }
+    t.by_key = Map.new()
+}

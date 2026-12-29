@@ -10,6 +10,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
         has_changed = true
     }
     app.prepare_strip()
+    app.share_images(mut window)
     match app.module {
         .Library => app.prepare_library(mut window, jobs)
         .Develop => app.prepare_develop(mut window, jobs)
@@ -48,5 +49,6 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui
             .Import(event) => app.receive_import(move event)
         }
         .Side(done) => app.receive_side(move done)
+        .Map(done) => app.receive_map(mut window, move done)
     }
 }

@@ -2,7 +2,7 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum DevelopDialog { None, Copy, Sync, CreatePreset, EditPreset(u64), CreateSnapshot, RenameSnapshot(u64) }
+pub enum DevelopDialog { None, Copy, Sync, CreatePreset, EditPreset(u64), CreateSnapshot, RenameSnapshot(u64), RenameMask(u64) }
 
 /// What someone fills in.
 pub struct DialogForm {
@@ -36,12 +36,13 @@ fn App.open_develop_dialog(mut app: App, dialog: DevelopDialog, mut cmds: ui.Cmd
         }
         .CreateSnapshot => form.name = "Snapshot ${app.develop.past.snapshots.len() + 1}"
         .RenameSnapshot(id) => for snapshot in app.develop.past.snapshots { if snapshot.id == id { form.name = snapshot.name.clone() } }
+        .RenameMask(mask) => if mask < app.develop.work.now.masks.len() { form.name = app.develop.work.now.masks[mask].name.clone() }
         .None | .Copy | .Sync => ()
     }
     app.develop.form = move form
     app.develop.dialog = dialog
     let panel = ui.key("root").child("develop dialog").child("center").child("panel")
-    if dialog is .CreatePreset | .EditPreset(_) | .CreateSnapshot | .RenameSnapshot(_) { cmds.focus(panel.child("name").child("field")) }
+    if dialog is .CreatePreset | .EditPreset(_) | .CreateSnapshot | .RenameSnapshot(_) | .RenameMask(_) { cmds.focus(panel.child("name").child("field")) }
 }
 
 /// The parts that the open photo changed.
@@ -95,6 +96,7 @@ fn App.confirm_develop_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.
             }
         }
         .CreateSnapshot => { let _ = app.catalog.add_snapshot(photo, form.name.trim())?; app.develop.past = Past {} }
+        .RenameMask(mask) => app.edit("Rename mask", "", .Now, mut cmds) { mut s => if mask < s.masks.len() { s.masks[mask].name = form.name.trim().clone() } }?
         .RenameSnapshot(id) => { app.catalog.rename_snapshot(id, form.name.trim())?; app.develop.past = Past {} }
     }
 }
@@ -115,6 +117,7 @@ fn DevelopDialog.title(dialog: DevelopDialog) -> str {
         .EditPreset(_) => "Edit preset"
         .CreateSnapshot => "Create snapshot"
         .RenameSnapshot(_) => "Rename snapshot"
+        .RenameMask(_) => "Rename mask"
     }
 }
 
@@ -124,7 +127,7 @@ pub fn develop_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if dialog == .None { return }
     let form = app.develop.form
     let needs_name = !(dialog is .Copy | .Sync)
-    let has_parts = !(dialog is .CreateSnapshot | .RenameSnapshot(_))
+    let has_parts = !(dialog is .CreateSnapshot | .RenameSnapshot(_) | .RenameMask(_))
     let is_ready = if needs_name && form.name.trim().is_empty() { false } else { !has_parts || form.parts != catalog.SettingsParts.none() }
     let action: str = match dialog { .Copy => "Copy", .Sync => "Sync", .CreatePreset | .CreateSnapshot => "Create", _ => "Save" }
     bloodyui.dialog(mut v, t, "develop dialog", dialog.title(), .Develop(.OpenDialog(.None))) { mut v =>

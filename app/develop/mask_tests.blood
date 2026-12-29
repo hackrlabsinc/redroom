@@ -1,0 +1,40 @@
+namespace redroom
+
+const LANDSCAPE: (f32, f32) = (1.0, 0.6666667)
+
+test "a radial gradient grows by its edges, turns outside, and moves inside" {
+    let shape: engine.MaskShape = .Radial { x: 0.5, y: 0.5, radius_x: 0.2, radius_y: 0.1, angle: 0.0, feather: 50.0 }
+    assert shape_handle_at(shape, (0.7, 0.5), LANDSCAPE, 0.01) == .Some(.Width)
+    assert shape_handle_at(shape, (0.5, 0.65), LANDSCAPE, 0.01) == .Some(.Height)
+    assert shape_handle_at(shape, (0.52, 0.5), LANDSCAPE, 0.01) == .Some(.Move)
+    assert shape_handle_at(shape, (0.71, 0.55), LANDSCAPE, 0.01) == .Some(.Turn)
+    assert shape_handle_at(shape, (0.95, 0.9), LANDSCAPE, 0.01) is .None
+    if drag_shape(shape, .Width, (0.7, 0.5), (0.8, 0.5), LANDSCAPE, true) is .Radial { radius_x, radius_y, .. } { assert is_close(radius_x, 0.3) && is_close(radius_y, 0.15) } else { assert false }
+    if drag_shape(shape, .Turn, (0.8, 0.5), (0.5, 0.95), LANDSCAPE, false) is .Radial { angle, .. } { assert std.f32.abs(angle - 90.0) < 0.01 } else { assert false }
+}
+
+test "the edges of a turned ellipse are where its handles are" {
+    let shape: engine.MaskShape = .Radial { x: 0.4, y: 0.6, radius_x: 0.2, radius_y: 0.1, angle: 30.0, feather: 0.0 }
+    assert shape_handle_at(shape, from_axes((0.4, 0.6), 0.2, 0.0, 30.0, LANDSCAPE), LANDSCAPE, 0.005) == .Some(.Width)
+    assert shape_handle_at(shape, from_axes((0.4, 0.6), 0.0, -0.1, 30.0, LANDSCAPE), LANDSCAPE, 0.005) == .Some(.Height)
+}
+
+test "Shift keeps a linear gradient straight" {
+    let shape: engine.MaskShape = .Linear { x0: 0.2, y0: 0.2, x1: 0.2, y1: 0.2 }
+    assert drag_shape(shape, .End, (0.2, 0.2), (0.25, 0.8), LANDSCAPE, true) == .Linear { x0: 0.2, y0: 0.2, x1: 0.2, y1: 0.8 }
+    assert is_empty_shape(shape) && !is_empty_shape(drag_shape(shape, .End, (0.2, 0.2), (0.25, 0.8), LANDSCAPE, false))
+}
+
+test "the ends of a luminance range push each other" {
+    let shape: engine.MaskShape = .LuminanceRange { low: 20.0, high: 60.0, low_fade: 5.0, high_fade: 5.0 }
+    assert write_shape(shape, .Low, 80.0) == .LuminanceRange { low: 80.0, high: 80.0, low_fade: 5.0, high_fade: 5.0 }
+    for part in [ShapePart.Low, ShapePart.High, ShapePart.LowFade, ShapePart.HighFade] { assert read_shape(write_shape(shape, part, 40.0), part) == 40.0 }
+}
+
+test "a new mask gets a free name, and a dab goes to the last stroke" {
+    let masks: Vec<engine.Mask> = [engine.Mask { name: "Mask 1", parts: [] }, engine.Mask { name: "Mask 3", parts: [] }]
+    assert free_mask_name(masks) == "Mask 2"
+    let shape: engine.MaskShape = .Brush { strokes: [engine.Stroke { points: [engine.Dab { x: 0.1, y: 0.1 }], size: 0.1 }] }
+    add_dab(mut shape, engine.Dab { x: 0.2, y: 0.2 })
+    if shape is .Brush { strokes } { assert strokes[0].points.len() == 2 } else { assert false }
+}

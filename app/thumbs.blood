@@ -2,7 +2,7 @@
 namespace redroom
 
 /// The window holds 256 images, and the large views, avatars and brushes need some of them.
-priv const MAX_THUMBS: u64 = 220
+pub const MAX_THUMBS: u64 = 220
 /// Few enough that the photos in view come first after a quick scroll.
 priv const MAX_WAITING: u64 = 24
 pub const THUMB_SIDE: u64 = 512
@@ -26,6 +26,7 @@ pub struct Thumbs {
     wanted_files: Vec<(u64, str)> = []
     waiting: u64 = 0
     turn: u64 = 0
+    limit: u64 = MAX_THUMBS
 }
 
 /// Whether no picture could be made of the photo.
@@ -93,13 +94,21 @@ pub fn Thumbs.receive(mut t: Thumbs, mut window: ui.Window, photo: u64, revision
         let _ = t.by_photo.modify(photo) { mut thumb => thumb.is_waiting = false; thumb.has_failed = true; thumb.revision = revision }
         return
     }
-    if old.is_none() { t.make_room(mut window) }
+    if old.is_none() { let _ = t.make_room(mut window) }
     let image = window.replace_image(old, pixels, width, height)
     t.by_photo.insert(photo, Thumb { image, width, height, revision, used: t.turn })
 }
 
-/// Releases the picture that was in view the longest ago, once there are too many.
-priv fn Thumbs.make_room(mut t: Thumbs, mut window: ui.Window) needs { ui.WindowHost } {
+/// Leaves room for the images of a module that needs many.
+pub fn Thumbs.set_limit(mut t: Thumbs, mut window: ui.Window, limit: u64) needs { ui.WindowHost } {
+    if limit == t.limit { return }
+    t.limit = limit
+    while t.make_room(mut window) {}
+}
+
+/// Releases the picture that was in view the longest ago if there are too many, and returns whether
+/// it did.
+priv fn Thumbs.make_room(mut t: Thumbs, mut window: ui.Window) -> bool needs { ui.WindowHost } {
     let count: u64 = 0
     let oldest: u64 = 0
     let oldest_turn = std.u64.MAX
@@ -109,6 +118,7 @@ priv fn Thumbs.make_room(mut t: Thumbs, mut window: ui.Window) needs { ui.Window
         count += 1
         if thumb.used < oldest_turn { oldest_turn = thumb.used; oldest = t.by_photo.keys_view()[i] }
     }
-    if count < MAX_THUMBS { return }
+    if count < t.limit { return false }
     if t.by_photo.remove(oldest) is .Some(thumb) { window.release_image(thumb.image) }
+    true
 }

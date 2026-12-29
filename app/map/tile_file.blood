@@ -1,0 +1,101 @@
+/// Map tiles on disk. Next to each is a small file that says how long the server lets it be used.
+namespace redroom
+
+/// Which tile it is: each zoom has 2^z by 2^z of them.
+@derive(Copy, Eq, Hash, Show)
+pub struct TileKey { pub z: u32, pub x: u32, pub y: u32 }
+
+/// What the server said about a tile.
+@derive(Eq, Show)
+pub struct TileNote {
+    /// In seconds since 1970, UTC.
+    pub expires: i64 = 0
+    pub etag: str = ""
+    pub last_modified: str = ""
+}
+
+/// How long to keep a tile if the server doesn't say.
+priv const DEFAULT_TILE_AGE: i64 = 7 * 24 * 3600
+
+pub fn TileKey.path(tile: TileKey, folder: str) -> str { "$folder/${tile.z}/${tile.x}/${tile.y}.png" }
+
+/// The address of a tile, from one with `{z}`, `{x}` and `{y}`.
+pub fn TileKey.url(tile: TileKey, pattern: str) -> str {
+    let text = std.text.replace(pattern, "{z}", "${tile.z}")
+    let with_x = std.text.replace(text, "{x}", "${tile.x}")
+    std.text.replace(with_x, "{y}", "${tile.y}")
+}
+
+pub fn TileNote.encode(n: TileNote) -> str { "${n.expires}\n${n.etag}\n${n.last_modified}\n" }
+
+pub fn TileNote.decode(text: str) -> TileNote {
+    let lines = [line.clone() for line in text.lines()]
+    if lines.len() < 3 { return TileNote {} }
+    TileNote { expires: std.num.parse_i64(lines[0]) ?? 0, etag: lines[1].clone(), last_modified: lines[2].clone() }
+}
+
+/// What `curl` prints about each answer. See `read_answer`.
+pub const TILE_ANSWER: str = "%{http_code}\\t%header{cache-control}\\t%header{expires}\\t%header{etag}\\t%header{last-modified}\\n"
+
+/// The status and the note of one printed answer, which came at `now`.
+pub fn read_answer(line: str, now: i64) -> (u64, TileNote) {
+    let parts = line.split("\t")
+    if parts.len() != 5 { return (0, TileNote {}) }
+    let status = std.num.parse_u64(parts[0]) ?? 0
+    let expires = if max_age(parts[1]) is .Some(age) { now + age } else { http_seconds(parts[2]) ?? now + DEFAULT_TILE_AGE }
+    (status, TileNote { expires, etag: parts[3].clone(), last_modified: parts[4].clone() })
+}
+
+/// The `max-age` of a `Cache-Control` header.
+priv fn max_age(header: str) -> Option<i64> {
+    for part in std.text.lower(header).split(",") {
+        let words = part.trim().split("=")
+        if words.len() == 2 && words[0] == "max-age" { return .Some(std.num.parse_i64(words[1]) ?? return .None) }
+    }
+    .None
+}
+
+priv const HTTP_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Reads a date such as `Tue, 29 Dec 2026 14:00:00 GMT`, in seconds since 1970.
+fn http_seconds(text: str) -> Option<i64> {
+    let words = text.trim().split(" ")
+    if words.len() != 6 { return .None }
+    let month = HTTP_MONTHS.find_index({ name => name == words[2] })? + 1
+    let zero: str = if month < 10 { "0" } else { "" }
+    let time = std.time.parse_rfc3339("${words[3]}-$zero$month-${words[1]}T${words[4]}Z") ?? return .None
+    .Some(time.ns.div_floor(1_000_000_000))
+}
+
+/// Makes a light map dark: light and dark swap, colors keep their hue but get weaker.
+pub fn darken_tile(mut pixels: [u8]) {
+    let i: u64 = 0
+    while i + 3 < pixels.len() {
+        let (r, g, b) = (pixels[i].to_i32(), pixels[i + 1].to_i32(), pixels[i + 2].to_i32())
+        let sum = std.num.max(r, std.num.max(g, b)) + std.num.min(r, std.num.min(g, b))
+        let gray = (r * 54 + g * 183 + b * 19) / 256
+        for channel in 0..3 {
+            let value = pixels[i + channel].to_i32()
+            // The same hue with the opposite lightness, then a third of its color.
+            let flipped = 255 - sum + value
+            let flat = 255 - sum + gray
+            let weak = flat + (flipped - flat) * 90 / 256
+            pixels[i + channel] = std.num.clamp(20 + weak * 175 / 256, 0, 255).to_u8()
+        }
+        i += 4
+    }
+}
+
+/// Takes some of the color out of a light map, so that photos stand out.
+pub fn soften_tile(mut pixels: [u8]) {
+    let i: u64 = 0
+    while i + 3 < pixels.len() {
+        let (r, g, b) = (pixels[i].to_i32(), pixels[i + 1].to_i32(), pixels[i + 2].to_i32())
+        let gray = (r * 54 + g * 183 + b * 19) / 256
+        for channel in 0..3 {
+            let value = pixels[i + channel].to_i32()
+            pixels[i + channel] = std.num.clamp(gray + (value - gray) * 128 / 256, 0, 255).to_u8()
+        }
+        i += 4
+    }
+}
