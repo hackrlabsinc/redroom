@@ -7,6 +7,8 @@ pub struct Browse {
     pub is_filtering: bool = true
     pub sort: catalog.Sort = catalog.Sort {}
     pub collapses_stacks: bool = true
+    /// Which photos the map lets through while it is open.
+    pub location: LocationFilter = .All
     /// The photos in the grid and the filmstrip, in order.
     pub photos: Vec<u64> = []
     /// Always has `active`, unless there are no photos.
@@ -98,6 +100,7 @@ pub fn Browse.refresh(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock }
     let was_at = b.index_of(b.active) ?? 0
     let everything = catalog.Filter {}
     b.photos = if b.is_filtering { c.find(b.source, b.filter, b.sort, b.collapses_stacks) } else { c.find(b.source, everything, b.sort, b.collapses_stacks) }
+    if b.location != .All { b.photos = [photo for photo in b.photos if b.location.passes(c, photo)] }
     let shown: Set<u64> = Set.new()
     for photo in b.photos { let _ = shown.insert(photo) }
     let kept: Set<u64> = Set.new()

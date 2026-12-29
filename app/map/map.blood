@@ -5,6 +5,7 @@ namespace redroom
 @derive(Eq, Show, std.Json)
 pub struct MapPrefs {
     pub place: MapPlace = MapPlace {}
+    pub is_locked: bool = false
     /// Where tiles come from. Anyone can point it at another server in the same form.
     pub tile_url: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 }
@@ -23,6 +24,19 @@ pub struct MapState {
     pub device_scale: f32 = 1.0
     frame: std.cell.Cell<MapFrame> = new_map_frame()
     grip: Option<MapGrip> = .None
+    pins: Vec<Pin> = []
+    /// What `pins` were made of.
+    placed: Vec<Placed> = []
+    pins_zoom: f64 = 0.0
+    /// The pin under the pointer.
+    hovered: Option<u64> = .None
+    /// The pin whose photos stay open after a click, and the first one that shows.
+    open_pin: Option<u64> = .None
+    open_from: u64 = 0
+    drag: Option<MapDrag> = .None
+    filter: FilterKind = .All
+    menu: bloodyui.MenuState = bloodyui.MenuState {}
+    menu_target: MapTarget = .Place { latitude: 0.0, longitude: 0.0 }
     /// Grows with each move, so that only the last one of a series is saved.
     moves: u64 = 0
     has_loaded: bool = false
@@ -42,13 +56,26 @@ pub enum MapMsg {
     ZoomOut
     /// Moves by a part of the view.
     Pan { across: f64, down: f64 }
-    SavePlace { moves: u64 }
+    /// The map stood still after this many moves.
+    Settle { moves: u64 }
+    ShowSelected
+    Pins(PinMsg)
+    SetFilter(FilterKind)
+    /// Locked pins can't be dragged.
+    ToggleLock
+    /// Gives the selected photos this location.
+    PlaceSelected { latitude: f64, longitude: f64 }
+    RemoveLocation
+    /// Also takes away the city, country and so on.
+    RemoveAllLocation
+    OpenMenu { target: MapTarget, x: f32, y: f32 }
+    Menu(bloodyui.MenuEvent)
     Browse(str)
     Nothing
 }
 
 priv const MAP_PREFS: str = "map"
-priv const SAVE_AFTER_MS: i64 = 800
+priv const SETTLE_AFTER_MS: i64 = 300
 /// The images that filmstrip and pins get while the map needs the others.
 priv const THUMBS_WITH_MAP: u64 = 100
 
@@ -58,14 +85,30 @@ pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jo
     let frame = app.map.frame.get()
     let place = app.map.prefs.place
     match move msg {
-        .Grab { x, y } => app.map.grip = .Some(MapGrip { x: x.to_f64(), y: y.to_f64(), place })
+        .Grab { x, y } => { app.map.open_pin = .None; app.map.grip = .Some(MapGrip { x: x.to_f64(), y: y.to_f64(), place }) }
         .DragTo { x, y } => if app.map.grip is .Some(grip) { app.move_map(grip.place.pan(x.to_f64() - grip.x, y.to_f64() - grip.y), mut cmds) }
         .LetGo => app.map.grip = .None
         .ZoomAt { x, y, steps } => app.move_map(place.zoom_at(clamp_zoom(place.zoom + steps), x.to_f64(), y.to_f64(), frame.w, frame.h), mut cmds)
         .ZoomIn => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.floor(place.zoom + 1.001)), ..place }, mut cmds)
         .ZoomOut => app.move_map(MapPlace { zoom: clamp_zoom(std.f64.ceil(place.zoom - 1.001)), ..place }, mut cmds)
         .Pan { across, down } => app.move_map(place.pan(-across * frame.w, -down * frame.h), mut cmds)
-        .SavePlace { moves } => if moves == app.map.moves { app.save_map()? }
+        .Settle { moves } => if moves == app.map.moves {
+            app.save_map()?
+            if app.map.filter == .InView { app.apply_location_filter() }
+        }
+        .ShowSelected => app.show_photos(app.browse.selection(), mut cmds)
+        .Pins(msg) => app.update_pins(msg)?
+        .SetFilter(filter) => { app.map.filter = filter; app.apply_location_filter() }
+        .ToggleLock => { app.map.prefs.is_locked = !app.map.prefs.is_locked; app.save_map()? }
+        .PlaceSelected { latitude, longitude } => app.place_photos(app.browse.selection(), latitude, longitude)?
+        .RemoveLocation => app.remove_location(false)?
+        .RemoveAllLocation => app.remove_location(true)?
+        .OpenMenu { target, x, y } => {
+            app.map.menu_target = target
+            if target is .Pin(id) { app.select_pin(id, true) }
+            app.map.menu.open_at(x, y)
+        }
+        .Menu(event) => app.map.menu.update(event, app.map_menu_items(), mut cmds)
         .Browse(page) => { let _ = jobs.maps.try_send(.Browse(move page)) }
         .Nothing => ()
     }
@@ -79,7 +122,7 @@ fn App.save_map(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalo
 fn App.move_map(mut app: App, place: MapPlace, mut cmds: ui.Cmds<Msg>) {
     app.map.prefs.place = place.within(app.map.frame.get().h)
     app.map.moves += 1
-    cmds.after(std.time.millis(SAVE_AFTER_MS), .Map(.SavePlace { moves: app.map.moves }))
+    cmds.after(std.time.millis(SETTLE_AFTER_MS), .Map(.Settle { moves: app.map.moves }))
 }
 
 /// Reads the preferences the first time that the module shows.
@@ -96,6 +139,7 @@ pub fn App.prepare_map(mut app: App, mut window: ui.Window, jobs: Jobs) needs { 
     app.map.device_scale = bloodyui.pixels_per_point(window)
     let frame = app.map.frame.get()
     if frame.w <= 0.0 { return }
+    app.prepare_pins()
     let visible: Vec<TileKey> = []
     for spot in app.map.prefs.place.tiles_in(frame.w, frame.h) { visible.push(spot.key) }
     app.map.tiles.request(visible, app.is_dark, "${app.thumbs.cache}/map", app.map.prefs.tile_url, std.sys.Clock.now(), jobs)
