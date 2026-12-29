@@ -1,0 +1,207 @@
+/// ICC profiles: reading the ones in files, and making the ones for exports.
+namespace codec
+
+/// Turns an encoded number from 0 to 1 into linear light.
+enum ToneCurve {
+    Space(engine.ColorSpace)
+    Gamma(f64)
+    Table(Vec<u16>)
+    /// `(a*x + b)^g + e` from `d` up, and `c*x + f` below, in the order g, a, b, c, d, e, f.
+    Parametric([f64; 7])
+    /// The curves of HDR video, where 1.0 is a white of 203 nits.
+    Pq
+    Hlg
+}
+
+fn ToneCurve.decode(curve: ToneCurve, x: f64) -> f64 {
+    match curve {
+        .Space(space) => space_decode(space, x),
+        .Gamma(g) => if g == 1.0 { x } else { std.f64.pow(std.f64.max(x, 0.0), g) },
+        .Table(table) => {
+            let at = std.f64.clamp(x, 0.0, 1.0) * (table.len() - 1).to_f64()
+            let i = std.num.min(at.to_u64(), table.len() - 2)
+            let below = table[i].to_f64()
+            (below + (table[i + 1].to_f64() - below) * (at - i.to_f64())) / 65535.0
+        },
+        .Parametric(p) => if x >= p[4] { std.f64.pow(std.f64.max(p[1] * x + p[2], 0.0), p[0]) + p[5] } else { p[3] * x + p[6] },
+        .Pq => {
+            let e = std.f64.pow(x, 1.0 / 78.84375)
+            std.f64.pow(std.f64.max(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), 1.0 / 0.1593017578125) * 10000.0 / 203.0
+        },
+        .Hlg => {
+            let scene = if x <= 0.5 { x * x / 3.0 } else { (std.f64.exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+            std.f64.pow(scene, 1.2) * 1000.0 / 203.0
+        },
+    }
+}
+
+/// How to turn the numbers in a file into the colors of `engine.Photo`.
+struct FileColors {
+    /// One for all channels, or one for each.
+    curves: Vec<ToneCurve>
+    matrix: Matrix
+    /// Of Little CMS, for profiles with tables, or 0.
+    transform: u64 = 0
+}
+
+priv fn space_colors(space: engine.ColorSpace) -> FileColors { FileColors { curves: [.Space(space)], matrix: space_to_photo(space) } }
+
+fn FileColors.close(c: FileColors) needs { Native } { if c.transform != 0 { Native.icc_close(c.transform) } }
+
+/// Reads the profile `d` for a file with this many `channels` of color. `None` if it doesn't fit.
+priv fn read_profile(d: [u8], channels: u64, is_inverted: bool) -> Option<FileColors> needs { Native } {
+    if d.len() < 132 || !std.bytes.eq(d[36..40], b"acsp") { return .None }
+    let is_xyz = std.bytes.eq(d[20..24], b"XYZ ")
+    let is_rgb = std.bytes.eq(d[16..20], b"RGB ")
+    let is_gray = std.bytes.eq(d[16..20], b"GRAY")
+    let has_tables = profile_tag(d, b"A2B0") is .Some(_)
+    if is_gray && channels == 1 && !has_tables {
+        if profile_curve(d, b"kTRC") is .Some(curve) { return .Some(FileColors { curves: [move curve], matrix: Matrix.identity() }) }
+    }
+    if is_rgb && channels == 3 && is_xyz && !has_tables {
+        if matrix_profile(d) is .Some(colors) { return .Some(move colors) }
+    }
+    let transform = Native.icc_open(d, channels.to_u32(), if is_inverted { 1 } else { 0 })
+    if transform == 0 { return .None }
+    .Some(FileColors { curves: [], matrix: Matrix.identity(), transform })
+}
+
+priv fn matrix_profile(d: [u8]) -> Option<FileColors> {
+    let columns: [[f64; 3]; 3] = [profile_xyz(d, b"rXYZ")?, profile_xyz(d, b"gXYZ")?, profile_xyz(d, b"bXYZ")?]
+    let to_pcs = Matrix.identity()
+    for i in 0..3u64 {
+        for c in 0..3u64 { to_pcs.rows[i][c] = columns[c][i] }
+    }
+    let matrix = pcs_to_photo().after(to_pcs)
+    // Rounding in the profile would tint grays.
+    for i in 0..3u64 {
+        let sum = matrix.rows[i][0] + matrix.rows[i][1] + matrix.rows[i][2]
+        if !(std.f64.abs(sum - 1.0) < 0.05) { return .None }
+        for c in 0..3u64 { matrix.rows[i][c] /= sum }
+    }
+    .Some(FileColors { curves: [profile_curve(d, b"rTRC")?, profile_curve(d, b"gTRC")?, profile_curve(d, b"bTRC")?], matrix })
+}
+
+/// Where the data of a tag starts and ends.
+priv fn profile_tag(d: [u8], name: [u8]) -> Option<(u64, u64)> {
+    for i in 0..std.num.min(std.bytes.load_u32_be(d, 128), 200).to_u64() {
+        let at = 132 + i * 12
+        if at + 12 > d.len() { break }
+        if !std.bytes.eq(d[at..at + 4], name) { continue }
+        let start = std.bytes.load_u32_be(d, at + 4).to_u64()
+        let end = start + std.bytes.load_u32_be(d, at + 8).to_u64()
+        if end > d.len() || end < start + 12 { return .None }
+        return .Some((start, end))
+    }
+    .None
+}
+
+priv fn fixed_at(d: [u8], at: u64) -> f64 { std.bytes.load_i32_be(d, at).to_f64() / 65536.0 }
+
+priv fn profile_xyz(d: [u8], name: [u8]) -> Option<[f64; 3]> {
+    let (start, end) = profile_tag(d, name)?
+    if end < start + 20 { return .None }
+    .Some([fixed_at(d, start + 8), fixed_at(d, start + 12), fixed_at(d, start + 16)])
+}
+
+priv fn profile_curve(d: [u8], name: [u8]) -> Option<ToneCurve> {
+    let (start, end) = profile_tag(d, name)?
+    if std.bytes.eq(d[start..start + 4], b"curv") {
+        let count = std.bytes.load_u32_be(d, start + 8).to_u64()
+        if count == 0 { return .Some(.Gamma(1.0)) }
+        if start + 12 + count * 2 > end { return .None }
+        if count == 1 { return .Some(.Gamma(std.bytes.load_u16_be(d, start + 12).to_f64() / 256.0)) }
+        let table: Vec<u16> = Vec.with_capacity(count)
+        for i in 0..count { table.push(std.bytes.load_u16_be(d, start + 12 + i * 2)) }
+        return .Some(.Table(move table))
+    }
+    if !std.bytes.eq(d[start..start + 4], b"para") { return .None }
+    let kind = std.bytes.load_u16_be(d, start + 8).to_u64()
+    let counts: [u64; 5] = [1, 3, 4, 5, 7]
+    if kind > 4 || start + 12 + counts[kind] * 4 > end { return .None }
+    let p: [f64; 7] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..counts[kind] { p[i] = fixed_at(d, start + 12 + i * 4) }
+    if kind == 0 { return .Some(.Gamma(p[0])) }
+    if kind <= 2 {
+        let offset = if kind == 2 { p[3] } else { 0.0 }
+        p = [p[0], p[1], p[2], 0.0, if p[1] == 0.0 { 0.0 } else { -p[2] / p[1] }, offset, offset]
+    }
+    .Some(.Parametric(p))
+}
+
+priv fn push_fixed(mut out: Vec<u8>, x: f64) { out.push_u32_be(std.f64.round(x * 65536.0).to_i32().to_u32()) }
+
+priv fn xyz_tag(v: [f64; 3]) -> Vec<u8> {
+    let out: Vec<u8> = b"XYZ \0\0\0\0".to_vec()
+    for n in v { push_fixed(mut out, n) }
+    move out
+}
+
+/// Text that fits in ASCII.
+priv fn text_tag(text: str) -> Vec<u8> {
+    let out: Vec<u8> = b"mluc\0\0\0\0\0\0\0\x01\0\0\0\x0cenUS".to_vec()
+    out.push_u32_be((text.len() * 2).to_u32())
+    out.push_u32_be(28)
+    for byte in std.bytes.of_str(text) { out.push_u16_be(byte.to_u16()) }
+    move out
+}
+
+priv fn curve_tag(space: engine.ColorSpace) -> Vec<u8> {
+    let p: [f64; 5] = match space {
+        .Srgb | .DisplayP3 => [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045],
+        .AdobeRgb => [563.0 / 256.0, 1.0, 0.0, 0.0, 0.0],
+        .ProPhoto => [1.8, 1.0, 0.0, 1.0 / 16.0, 1.0 / 32.0],
+        .Rec2020 => [1.0 / 0.45, 1.0 / 1.09929682680944, 0.09929682680944 / 1.09929682680944, 1.0 / 4.5, 0.08124285829863151],
+    }
+    let out: Vec<u8> = b"para\0\0\0\0\0\x03\0\0".to_vec()
+    for n in p { push_fixed(mut out, n) }
+    move out
+}
+
+/// A profile for `space`, of version 4.
+priv fn make_profile(space: engine.ColorSpace) -> Vec<u8> {
+    let name = match space {
+        .Srgb => "sRGB", .DisplayP3 => "Display P3", .AdobeRgb => "Adobe RGB (1998) compatible", .ProPhoto => "ProPhoto RGB compatible", .Rec2020 => "Rec. 2020",
+    }
+    let m = space_to_pcs(space).rows
+    let chad: Vec<u8> = b"sf32\0\0\0\0".to_vec()
+    for row in adaptation(white_xyz(space_white(space)), PCS_WHITE).rows {
+        for n in row { push_fixed(mut chad, n) }
+    }
+    let tags: Vec<([u8; 4], Vec<u8>)> = [
+        (['d', 'e', 's', 'c'], text_tag(name)), (['c', 'p', 'r', 't'], text_tag("No copyright, use freely")), (['w', 't', 'p', 't'], xyz_tag(PCS_WHITE)),
+        (['c', 'h', 'a', 'd'], move chad), (['r', 'X', 'Y', 'Z'], xyz_tag([m[0][0], m[1][0], m[2][0]])),
+        (['g', 'X', 'Y', 'Z'], xyz_tag([m[0][1], m[1][1], m[2][1]])), (['b', 'X', 'Y', 'Z'], xyz_tag([m[0][2], m[1][2], m[2][2]])),
+        (['r', 'T', 'R', 'C'], curve_tag(space)),
+    ]
+    let out: Vec<u8> = b"\0\0\0\0\0\0\0\0\x04\x30\0\0mntrRGB XYZ \x07\xe8\0\x01\0\x01\0\0\0\0\0\0acsp".to_vec()
+    // Relative colorimetric, then the white of the connection space.
+    pad(mut out, 64)
+    out.push_u32_be(1)
+    for n in PCS_WHITE { push_fixed(mut out, n) }
+    pad(mut out, 128)
+    out.push_u32_be((tags.len() + 2).to_u32())
+    let data_at = 132 + (tags.len() + 2) * 12
+    let data: Vec<u8> = []
+    for (tag, bytes) in tags {
+        let start = data_at + data.len()
+        out.push_bytes(tag)
+        out.push_u32_be(start.to_u32())
+        out.push_u32_be(bytes.len().to_u32())
+        data.push_bytes(bytes)
+        while data.len() % 4 != 0 { data.push(0) }
+        if tag[1] == 'T' {
+            // All three channels share one curve.
+            let others: [u8; 2] = ['g', 'b']
+            for other in others {
+                out.push_bytes([other, 'T', 'R', 'C'])
+                out.push_u32_be(start.to_u32())
+                out.push_u32_be(bytes.len().to_u32())
+            }
+        }
+    }
+    out.push_bytes(data)
+    let size = out.len().to_u32()
+    out.put_u32_be(0, size)
+    move out
+}

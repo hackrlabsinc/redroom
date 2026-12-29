@@ -1,0 +1,117 @@
+/// Small pictures for grids, as fast as each format allows.
+namespace codec
+
+priv const SRGB_STEPS: u64 = 16384
+
+/// sRGB bytes for linear light from 0 to 1.
+priv fn srgb_table() -> Vec<u8> {
+    let table: Vec<u8> = Vec.with_capacity(SRGB_STEPS + 1)
+    for i in 0..SRGB_STEPS + 1 { table.push((space_encode(.Srgb, i.to_f64() / SRGB_STEPS.to_f64()) * 255.0 + 0.5).to_u8()) }
+    move table
+}
+
+priv fn photo_to_image(photo: engine.Photo) -> image.Image needs { std.tasks.Tasks } {
+    let m = (space_to_photo(.Srgb).inverse() ?? Matrix.identity()).to_f32()
+    let table = srgb_table()
+    let width = photo.width
+    let out: Vec<u8> = Vec.filled(width * photo.height * 4, 255)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), width * 4) { y, mut line =>
+        let row = photo.pixels.view_of()[y * width * 3..(y + 1) * width * 3]
+        for x in 0..width {
+            let r = row[x * 3]
+            let g = row[x * 3 + 1]
+            let b = row[x * 3 + 2]
+            for c in 0..3u64 {
+                let v = m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b
+                line[x * 4 + c] = table[(std.f32.clamp(v, 0.0, 1.0) * SRGB_STEPS.to_f32() + 0.5).to_u64()]
+            }
+        }
+    }
+    image.Image { w: width.to_u32(), h: photo.height.to_u32(), pixels: move out }
+}
+
+/// The size of a picture whose longest side is `longest` or less.
+priv fn fitted(width: u64, height: u64, longest: u64) -> (u32, u32) {
+    let side = std.num.max(width, height)
+    if longest == 0 || side <= longest { return (width.to_u32(), height.to_u32()) }
+    (std.num.max((width * longest + side / 2) / side, 1).to_u32(), std.num.max((height * longest + side / 2) / side, 1).to_u32())
+}
+
+priv fn resized(move picture: image.Image, longest: u64) -> Option<image.Image> {
+    let (w, h) = fitted(picture.w.to_u64(), picture.h.to_u64(), longest)
+    if w == picture.w && h == picture.h { return .Some(move picture) }
+    match try image.resize(picture, w, h) { .Ok(small) => .Some(move small), .Err(_) => .None }
+}
+
+/// Resizes in the colors of the file, which is much less work than doing it in linear light.
+priv fn small_picture(move picked: Picked, longest: u64) -> Option<image.Image> needs { Native, std.tasks.Tasks } {
+    let orientation = picked.orientation
+    let colors = move picked.colors
+    defer colors.close()
+    let is_srgb = colors.transform == 0 && colors.curves.len() == 1 && colors.curves[0] is .Space(.Srgb)
+        && colors.matrix == space_to_photo(.Srgb)
+    let r = move picked.raster
+    if r.colors == 3 && r.channels == 4 && !r.has_alpha {
+        let bytes: Vec<u8> = match move r.samples {
+            .Bytes(bytes) => move bytes,
+            .Words(words) => narrowed(words, r.highest),
+            .Floats(_) => return .None,
+        }
+        let small = resized(image.Image { w: r.width.to_u32(), h: r.height.to_u32(), pixels: move bytes }, longest)?
+        if !is_srgb {
+            let raster = Raster { width: small.w.to_u64(), height: small.h.to_u64(), colors: 3, channels: 4, highest: 255, samples: .Bytes(move small.pixels) }
+            small = photo_to_image(raster.to_photo(colors))
+        }
+        return .Some(turned_image(move small, orientation))
+    }
+    let photo = shrunk(r.to_photo(colors), longest)
+    let small = resized(photo_to_image(photo), longest)?
+    .Some(turned_image(move small, orientation))
+}
+
+priv fn narrowed(words: [u16], highest: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(words.len(), 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), 65536) { block, mut part =>
+        let from = words[block * 65536..block * 65536 + part.len()]
+        for i in 0..part.len() { part[i] = std.num.min((from[i].to_u32() * 255 + highest / 2) / highest, 255).to_u8() }
+    }
+    move out
+}
+
+priv fn turned_image(move picture: image.Image, orientation: u32) -> image.Image {
+    if orientation < 2 || orientation > 8 { return move picture }
+    let out: Vec<u8> = Vec.filled(picture.pixels.len(), 0)
+    turn_rows<u8>(picture.pixels, mut out.view_of_mut(), 0, picture.w.to_u64(), picture.h.to_u64(), 4, orientation)
+    let (w, h) = if swaps_sides(orientation) { (picture.h, picture.w) } else { (picture.w, picture.h) }
+    image.Image { w, h, pixels: move out }
+}
+
+/// The preview that the camera put into a raw file, or `None` if there is none that big.
+priv fn raw_preview(path: str, longest: u64) -> Option<image.Image> needs { Native, std.tasks.Tasks } {
+    let handle = Native.raw_open(std.bytes.of_str(path))
+    if handle == 0 { return .None }
+    defer Native.raw_close(handle)
+    let width: u32 = 0
+    let height: u32 = 0
+    let length = Native.raw_preview(handle, longest.to_u32(), mut width, mut height)
+    if length == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    Native.raw_preview_copy(handle, mut bytes.view_of_mut())
+    let info = RawInfo {}
+    Native.raw_info(handle, mut info)
+    let picked = if width == 0 {
+        decode_picture(bytes, longest, true)?
+    } else {
+        let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 255)
+        for i in 0..width.to_u64() * height.to_u64() { for c in 0..3u64 { pixels[i * 4 + c] = bytes[i * 3 + c] } }
+        let raster = Raster { width: width.to_u64(), height: height.to_u64(), colors: 3, channels: 4, highest: 255, samples: .Bytes(move pixels) }
+        Picked { raster: move raster, colors: space_colors(.Srgb), orientation: 1 }
+    }
+    if std.num.max(picked.raster.width, picked.raster.height) < longest {
+        picked.colors.close()
+        return .None
+    }
+    // The raw file knows better than the preview, which often says nothing.
+    picked.orientation = orientation_of_flip(info.flip)
+    small_picture(move picked, longest)
+}

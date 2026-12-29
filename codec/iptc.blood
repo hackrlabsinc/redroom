@@ -1,0 +1,84 @@
+/// IPTC-IIM, the captions of news agencies, which older apps still read.
+namespace codec
+
+/// Reads the records in `d` into `m`.
+priv fn read_iptc(d: [u8], mut m: Metadata) {
+    let at: u64 = 0
+    let keywords: Vec<str> = []
+    while at + 5 <= d.len() {
+        if d[at] != 0x1c {
+            at += 1
+            continue
+        }
+        let length = std.bytes.load_u16_be(d, at + 3).to_u64()
+        let record = d[at + 1]
+        let kind = d[at + 2]
+        at += 5
+        if length >= 0x8000 || at + length > d.len() { break }
+        let text = text_of(d[at..at + length])
+        at += length
+        if record != 2 || text.is_empty() { continue }
+        match kind {
+            5 => m.title = move text,
+            25 => keywords.push(move text),
+            40 => m.instructions = move text,
+            80 => m.creator = move text,
+            85 => m.creator_title = move text,
+            90 => m.city = move text,
+            92 => m.sublocation = move text,
+            95 => m.state = move text,
+            100 => m.country_code = move text,
+            101 => m.country = move text,
+            103 => m.job = move text,
+            105 => m.headline = move text,
+            110 => m.credit = move text,
+            115 => m.source = move text,
+            116 => m.copyright = move text,
+            120 => m.caption = move text,
+            _ => {},
+        }
+    }
+    if !keywords.is_empty() { m.keywords = move keywords }
+}
+
+/// `limit` is the longest that the standard allows, in bytes.
+priv fn push_iptc(mut out: Vec<u8>, kind: u8, text: str, limit: u64) {
+    if text.is_empty() { return }
+    let end = text.floor_char_boundary(std.num.min(text.len(), limit))
+    out.push_bytes([0x1c, 2, kind])
+    out.push_u16_be(end.to_u16())
+    out.push_bytes(text[0..end])
+}
+
+/// The records of `m`, or nothing if it has none of these fields.
+priv fn write_iptc(m: Metadata) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_iptc(mut out, 5, m.title, 64)
+    for keyword in m.keywords { push_iptc(mut out, 25, keyword_name(keyword), 64) }
+    push_iptc(mut out, 40, m.instructions, 256)
+    push_iptc(mut out, 80, m.creator, 32)
+    push_iptc(mut out, 85, m.creator_title, 32)
+    push_iptc(mut out, 90, m.city, 32)
+    push_iptc(mut out, 92, m.sublocation, 32)
+    push_iptc(mut out, 95, m.state, 32)
+    push_iptc(mut out, 100, m.country_code, 3)
+    push_iptc(mut out, 101, m.country, 64)
+    push_iptc(mut out, 103, m.job, 32)
+    push_iptc(mut out, 105, m.headline, 256)
+    push_iptc(mut out, 110, m.credit, 32)
+    push_iptc(mut out, 115, m.source, 32)
+    push_iptc(mut out, 116, m.copyright, 128)
+    push_iptc(mut out, 120, m.caption, 2000)
+    if out.is_empty() { return move out }
+    // Says that the text is UTF-8.
+    let whole: Vec<u8> = [0x1c, 1, 90, 0, 3, 0x1b, '%', 'G', 0x1c, 2, 0, 0, 2, 0, 4]
+    whole.push_bytes(out)
+    move whole
+}
+
+/// The last part of a path of keywords.
+priv fn keyword_name(path: str) -> str {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '|' { start -= 1 }
+    path[start..path.len()].clone()
+}

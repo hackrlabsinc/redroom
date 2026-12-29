@@ -286,18 +286,22 @@ int32_t redroom_raw_process(uint64_t handle, const float *multipliers, size_t co
     return is_camera ? 1 : 2;
 }
 
-// Finds the smallest preview whose longest side is at least `longest`, or else the largest. Returns
+// Finds the smallest JPEG preview whose longest side is at least `longest`, or else the largest one.
+// Others only count if there is no JPEG, since cameras leave their colors unprocessed. Returns
 // its length in bytes, or 0. Previews without a format of their own have a `width` and are RGB.
 uint64_t redroom_raw_preview(uint64_t handle, uint32_t longest, uint32_t *width, uint32_t *height) {
     libraw_data_t *raw = (libraw_data_t *)(uintptr_t)handle;
     const libraw_thumbnail_list_t *list = &raw->thumbs_list;
     int count = list->thumbcount < LIBRAW_THUMBNAIL_MAXCOUNT ? list->thumbcount : LIBRAW_THUMBNAIL_MAXCOUNT;
     uint32_t sizes[LIBRAW_THUMBNAIL_MAXCOUNT];
+    bool has_jpeg = false;
+    for (int i = 0; i < count; i++) has_jpeg |= list->thumblist[i].tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG;
     for (int i = 0; i < count; i++) {
         uint32_t w = list->thumblist[i].twidth, h = list->thumblist[i].theight;
         sizes[i] = w > h ? w : h;
         // Files that don't say the size of a preview have it at full size.
         if (sizes[i] == 0) sizes[i] = 100000;
+        if (has_jpeg && list->thumblist[i].tformat != LIBRAW_INTERNAL_THUMBNAIL_JPEG) sizes[i] = 0;
     }
     for (int attempt = 0; attempt < count; attempt++) {
         int best = -1;

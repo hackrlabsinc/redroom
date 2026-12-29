@@ -1,0 +1,297 @@
+/// TIFF files: reading the kinds that photo apps write.
+namespace codec
+
+/// How the pixels of a TIFF are cut up and packed. Strips are tiles as wide as the picture.
+struct TiffLayout {
+    width: u64 = 0
+    height: u64 = 0
+    /// Of each number.
+    bits: u64 = 1
+    channels: u64 = 1
+    compression: u64 = 1
+    photometric: u64 = 0
+    predictor: u64 = 1
+    tile_width: u64 = 0
+    tile_height: u64 = 0
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    is_planar: bool = false
+    is_float: bool = false
+    has_alpha: bool = false
+    is_little: bool = true
+}
+
+priv const PACK_NONE: u64 = 1
+priv const PACK_LZW: u64 = 5
+priv const PACK_DEFLATE: u64 = 8
+priv const PACK_BITS: u64 = 32773
+priv const PACK_OLD_DEFLATE: u64 = 32946
+
+priv const PHOTOMETRIC_WHITE_IS_ZERO: u64 = 0
+priv const PHOTOMETRIC_RGB: u64 = 2
+priv const PHOTOMETRIC_CMYK: u64 = 5
+
+fn TiffBytes.numbers(t: TiffBytes, d: [u8], e: TiffEntry) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(e.count)
+    for i in 0..e.count { out.push(std.f64.max(t.number(d, e, i), 0.0).to_u64()) }
+    move out
+}
+
+/// The layout of the first picture in `d`, or `None` if `read_tiff` can't read it.
+priv fn tiff_layout(d: [u8]) -> Option<TiffLayout> {
+    let t = tiff_header(d)?
+    let l = TiffLayout { is_little: t.is_little }
+    let (entries, _) = t.directory(d, t.first)
+    let samples = 1u64
+    for e in entries {
+        let first = std.f64.clamp(t.number(d, e, 0), 0.0, 4294967295.0).to_u64()
+        match e.tag {
+            256 => l.width = first,
+            257 => l.height = first,
+            258 => {
+                l.bits = first
+                for n in t.numbers(d, e) { if n != first { return .None } }
+            },
+            259 => l.compression = first,
+            262 => l.photometric = first,
+            273 | 324 => l.offsets = t.numbers(d, e),
+            277 => samples = first,
+            278 | 323 => l.tile_height = first,
+            279 | 325 => l.lengths = t.numbers(d, e),
+            284 => l.is_planar = first == 2,
+            317 => l.predictor = first,
+            322 => l.tile_width = first,
+            338 => l.has_alpha = first == 1 || first == 2,
+            339 => {
+                if first != 1 && first != 3 { return .None }
+                l.is_float = first == 3
+            },
+            _ => {},
+        }
+    }
+    l.channels = samples
+    if l.tile_width == 0 { l.tile_width = l.width }
+    if l.tile_height == 0 || l.tile_height > l.height && l.tile_width == l.width { l.tile_height = l.height }
+
+    let is_known_size = if l.is_float { l.bits == 16 || l.bits == 32 } else { l.bits == 8 || l.bits == 16 }
+    let is_known_packing = l.compression == PACK_NONE || l.compression == PACK_LZW || l.compression == PACK_DEFLATE || l.compression == PACK_BITS || l.compression == PACK_OLD_DEFLATE
+    let is_known_predictor = l.predictor == 1 || l.predictor == 2 && !l.is_float || l.predictor == 3 && l.is_float
+    if !is_known_size || !is_known_packing || !is_known_predictor { return .None }
+    if l.width == 0 || l.height == 0 || l.width > 1_000_000 || l.height > 1_000_000 || l.width * l.height > MAX_PIXELS { return .None }
+    if l.tile_width == 0 || l.tile_width > 1_000_000 || l.tile_height > 1_000_000 || l.tile_width * l.tile_height > MAX_PIXELS { return .None }
+    if l.photometric != 0 && l.photometric != 1 && l.photometric != PHOTOMETRIC_RGB && l.photometric != PHOTOMETRIC_CMYK { return .None }
+    if l.channels < l.colors() || l.channels > 8 { return .None }
+    if l.channels == l.colors() { l.has_alpha = false }
+    let planes = if l.is_planar { l.channels } else { 1 }
+    let count = l.across() * ((l.height + l.tile_height - 1) / l.tile_height) * planes
+    if l.offsets.len() < count || l.lengths.len() < count { return .None }
+    .Some(move l)
+}
+
+fn TiffLayout.colors(l: TiffLayout) -> u64 { if l.photometric == PHOTOMETRIC_RGB { 3 } else if l.photometric == PHOTOMETRIC_CMYK { 4 } else { 1 } }
+
+fn TiffLayout.across(l: TiffLayout) -> u64 { (l.width + l.tile_width - 1) / l.tile_width }
+
+/// Unpacks one strip or tile to little-endian numbers. What is missing or broken becomes zeros.
+fn TiffLayout.tile(l: TiffLayout, d: [u8], index: u64) -> Vec<u8> {
+    let channels = if l.is_planar { 1 } else { l.channels }
+    let row = l.tile_width * channels * l.bits / 8
+    let size = row * l.tile_height
+    let start = std.num.min(l.offsets[index], d.len())
+    let packed = d[start..std.num.min(start + l.lengths[index], d.len())]
+    let out: Vec<u8> = match l.compression {
+        PACK_LZW => unpack_lzw(packed, size),
+        PACK_BITS => unpack_bits(packed, size),
+        PACK_DEFLATE | PACK_OLD_DEFLATE => {
+            let bytes: Vec<u8> = []
+            let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+            let _ = try std.compress.deflate.inflate_zlib_prefix_into(packed, options, mut bytes)
+            move bytes
+        },
+        _ => packed[0..std.num.min(packed.len(), size)].to_vec(),
+    }
+    pad(mut out, size)
+    if l.predictor == 3 {
+        undo_float_predictor(mut out, row, channels, l.bits / 8)
+        return move out
+    }
+    if !l.is_little && l.bits > 8 { swap_bytes(mut out, l.bits / 8) }
+    if l.predictor == 2 {
+        for y in 0..l.tile_height {
+            if l.bits == 8 {
+                for x in y * row + channels..(y + 1) * row { out[x] = out[x].wrapping_add(out[x - channels]) }
+            } else {
+                for x in 0..(row / 2 - channels) {
+                    let at = y * row + (x + channels) * 2
+                    let sum = std.bytes.load_u16_le(out, at).wrapping_add(std.bytes.load_u16_le(out, at - channels * 2))
+                    out.put_u16_le(at, sum)
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Adds zeros until `d` is `size` long.
+priv fn pad(mut d: Vec<u8>, size: u64) { if size > d.len() { d.resize_u8(size, 0) } }
+
+priv fn swap_bytes(mut d: Vec<u8>, size: u64) {
+    for i in 0..d.len() / size {
+        for j in 0..size / 2 {
+            let kept = d[i * size + j]
+            d[i * size + j] = d[i * size + size - 1 - j]
+            d[i * size + size - 1 - j] = kept
+        }
+    }
+}
+
+/// Floats are stored as all their highest bytes, then all their next ones, each as differences.
+priv fn undo_float_predictor(mut d: Vec<u8>, row: u64, channels: u64, size: u64) {
+    let line: Vec<u8> = Vec.filled(row, 0)
+    let count = row / size
+    for y in 0..d.len() / row {
+        for x in 0..row { line[x] = if x < channels { d[y * row + x] } else { d[y * row + x].wrapping_add(line[x - channels]) } }
+        for x in 0..count {
+            for j in 0..size { d[y * row + x * size + size - 1 - j] = line[j * count + x] }
+        }
+    }
+}
+
+priv fn unpack_bits(d: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let at: u64 = 0
+    while at < d.len() && out.len() < size {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 {
+            let end = std.num.min(at + n + 1, d.len())
+            out.push_bytes(d[at..end])
+            at = end
+        } else if n > 128 && at < d.len() {
+            for _ in 0..257 - n { out.push(d[at]) }
+            at += 1
+        }
+    }
+    move out
+}
+
+/// Each code stands for bytes that already are in the result, so a table of places is enough.
+priv fn unpack_lzw(d: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size + 4096)
+    let starts: [u32; 4097] = [0; 4097]
+    let lengths: [u32; 4097] = [0; 4097]
+    let next: u64 = 258
+    let bits: u64 = 9
+    let has_last = false
+    let last_start: u64 = 0
+    let last_length: u64 = 0
+    let held: u32 = 0
+    let held_bits: u64 = 0
+    let at: u64 = 0
+    while out.len() < size {
+        while held_bits < bits && at < d.len() {
+            held = held << 8 | d[at].to_u32()
+            held_bits += 8
+            at += 1
+        }
+        if held_bits < bits { break }
+        let code = (held >> (held_bits - bits).to_u32() & ((1u32 << bits.to_u32()) - 1)).to_u64()
+        held_bits -= bits
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            bits = 9
+            has_last = false
+            continue
+        }
+        let start = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else {
+            // A code that isn't in the table yet is the last bytes and their first one again.
+            let is_new = code >= next
+            if is_new && (code > next || !has_last) { break }
+            let from = if is_new { last_start } else { starts[code].to_u64() }
+            let length = if is_new { last_length + 1 } else { lengths[code].to_u64() }
+            for i in 0..length { out.push(out[from + i]) }
+        }
+        if has_last && next < 4096 {
+            starts[next] = last_start.to_u32()
+            lengths[next] = (last_length + 1).to_u32()
+            next += 1
+        }
+        has_last = true
+        last_start = start
+        last_length = out.len() - start
+        // Codes grow one step early.
+        if next + 1 >= 2048 { bits = 12 } else if next + 1 >= 1024 { bits = 11 } else if next + 1 >= 512 { bits = 10 }
+    }
+    move out
+}
+
+/// A float of 16 bits.
+priv fn half_at(d: [u8], at: u64) -> f32 {
+    let half = std.bytes.load_u16_le(d, at).to_u32()
+    let sign = (half & 0x8000) << 16
+    let exponent = half >> 10 & 31
+    let fraction = half & 1023
+    if exponent == 0 {
+        let small = fraction.to_f32() / 16777216.0
+        return if sign != 0 { -small } else { small }
+    }
+    if exponent == 31 { return 0.0 }
+    std.f32.from_bits(sign | (exponent + 112) << 23 | fraction << 13)
+}
+
+/// The pixels of the first picture in `d`, or `None` if this kind of TIFF isn't known here.
+priv fn read_tiff(d: [u8]) -> Option<Raster> needs { std.tasks.Tasks } {
+    let l = tiff_layout(d)?
+    let numbers = l.width * l.channels
+    let bytes_each = l.bits / 8
+    let planes = if l.is_planar { l.channels } else { 1 }
+    let together = if l.is_planar { 1 } else { l.channels }
+    let across = l.across()
+    let per_plane = across * ((l.height + l.tile_height - 1) / l.tile_height)
+    let highest: u32 = if l.bits == 8 { 255 } else { 65535 }
+    let is_flipped = l.photometric == PHOTOMETRIC_WHITE_IS_ZERO && !l.is_float
+    let samples: Samples = if l.is_float {
+        let floats: Vec<f32> = Vec.filled(numbers * l.height, 0.0)
+        std.tasks.par_for_chunks_mut<f32>(mut floats.view_of_mut(), numbers * l.tile_height) { down, mut part =>
+            for index in 0..across * planes {
+                let plane = index / across
+                let left = index % across * l.tile_width
+                let tile = l.tile(d, plane * per_plane + down * across + index % across)
+                for y in 0..part.len() / numbers {
+                    for x in 0..std.num.min(l.tile_width, l.width - left) {
+                        for c in 0..together {
+                            let at = ((y * l.tile_width + x) * together + c) * bytes_each
+                            let v = if l.bits == 16 { half_at(tile, at) } else { std.f32.from_bits(std.bytes.load_u32_le(tile, at)) }
+                            part[y * numbers + (left + x) * l.channels + plane + c] = if std.f32.is_finite(v) { v } else { 0.0 }
+                        }
+                    }
+                }
+            }
+        }
+        .Floats(move floats)
+    } else {
+        let words: Vec<u16> = Vec.filled(numbers * l.height, 0)
+        std.tasks.par_for_chunks_mut<u16>(mut words.view_of_mut(), numbers * l.tile_height) { down, mut part =>
+            for index in 0..across * planes {
+                let plane = index / across
+                let left = index % across * l.tile_width
+                let tile = l.tile(d, plane * per_plane + down * across + index % across)
+                for y in 0..part.len() / numbers {
+                    for x in 0..std.num.min(l.tile_width, l.width - left) {
+                        for c in 0..together {
+                            let at = (y * l.tile_width + x) * together + c
+                            let v = if l.bits == 8 { tile[at].to_u16() } else { std.bytes.load_u16_le(tile, at * 2) }
+                            part[y * numbers + (left + x) * l.channels + plane + c] = if is_flipped && plane + c == 0 { highest.to_u16() - v } else { v }
+                        }
+                    }
+                }
+            }
+        }
+        .Words(move words)
+    }
+    .Some(Raster { width: l.width, height: l.height, colors: l.colors(), channels: l.channels, highest, has_alpha: l.has_alpha, samples: move samples })
+}
