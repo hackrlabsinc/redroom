@@ -1,0 +1,175 @@
+/// Looks for places by name with Nominatim. Its rules: ask only when someone presses Enter, never
+/// more than once a second, and one question at a time.
+namespace redroom
+
+pub const SEARCH_URL: str = "https://nominatim.openstreetmap.org/search"
+priv const SEARCH_LIMIT: u64 = 8
+priv const SEARCH_APART_NS: u64 = 1_100_000_000
+
+/// An answer of Nominatim, whose numbers are text.
+@derive(Eq, Show, std.Json)
+pub struct FoundPlace {
+    pub name: str = ""
+    pub display_name: str = ""
+    pub lat: str = ""
+    pub lon: str = ""
+    /// South, north, west and east.
+    pub boundingbox: Vec<str> = []
+}
+
+pub struct MapSearch {
+    pub text: str = ""
+    pub is_running: bool = false
+    /// The answers to show under the field.
+    pub found: Vec<FoundPlace> = []
+    /// What went wrong, or that nothing was found.
+    pub note: str = ""
+    /// Earlier answers, so that the same question isn't sent again.
+    answers: Map<str, Vec<FoundPlace>> = Map.new()
+    asked_at: u64 = 0
+}
+
+pub enum SearchMsg {
+    Type(str)
+    /// Asks for what is in the field.
+    Ask
+    Pick(u64)
+    Close
+}
+
+/// Reads coordinates such as `48.137, 11.575`.
+pub fn parse_coordinates(text: str) -> Option<(f64, f64)> {
+    let parts = text.trim().split(",")
+    if parts.len() != 2 { return .None }
+    let latitude = std.num.parse_f64(parts[0].trim()) ?? return .None
+    let longitude = std.num.parse_f64(parts[1].trim()) ?? return .None
+    if std.f64.abs(latitude) <= 90.0 && std.f64.abs(longitude) <= 180.0 { .Some((latitude, longitude)) } else { .None }
+}
+
+fn App.update_search(mut app: App, move msg: SearchMsg, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Type(text) => { app.map.search.text = move text; app.map.search.note = ""; app.map.search.found = [] }
+        .Ask => {
+            let wanted = app.map.search.text.trim().clone()
+            if wanted.is_empty() || app.map.search.is_running { return }
+            if parse_coordinates(wanted) is .Some((latitude, longitude)) {
+                app.jump_map(MapPlace { latitude, longitude, zoom: std.num.max(app.map.prefs.place.zoom, 14.0) })?
+                return
+            }
+            let known: Option<Vec<FoundPlace>> = if app.map.search.answers.get_view(std.text.lower(wanted)) is .Some(found) { .Some(found.to_owned()) } else { .None }
+            if known is .Some(found) { app.show_found(found)?; return }
+            let now = std.sys.Clock.now()
+            let earliest = if app.map.search.asked_at == 0 { 0 } else { app.map.search.asked_at + SEARCH_APART_NS }
+            let wait_ns = if earliest > now { earliest - now } else { 0 }
+            if jobs.maps.try_send(.Search { text: wanted, url: app.map.prefs.search_url.clone(), wait_ns }) is .Err(_) { return }
+            app.map.search.asked_at = now + wait_ns
+            app.map.search.is_running = true
+            app.map.search.note = ""
+        }
+        .Pick(index) => {
+            if index >= app.map.search.found.len() { return }
+            let found = app.map.search.found[index].clone()
+            app.map.search.found = []
+            app.go_to_found(found)?
+        }
+        .Close => { app.map.search.found = []; app.map.search.note = "" }
+    }
+}
+
+/// Goes to the only answer, or lists several.
+priv fn App.show_found(mut app: App, found: [FoundPlace]) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match found.len() {
+        0 => app.map.search.note = "No places found"
+        1 => app.go_to_found(found[0])?
+        _ => app.map.search.found = [place.clone() for place in found]
+    }
+}
+
+priv fn App.go_to_found(mut app: App, found: FoundPlace) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let frame = app.map.frame.get()
+    if place_around(found.corners(), frame.w, frame.h) is .Some(place) { app.jump_map(place)? }
+}
+
+/// The corners of a place, or its middle if the answer has none.
+fn FoundPlace.corners(f: FoundPlace) -> Vec<WorldPoint> {
+    let edges: Vec<f64> = []
+    for text in f.boundingbox { edges.push(std.num.parse_f64(text) ?? break) }
+    if edges.len() == 4 { return [to_world(edges[0], edges[2]), to_world(edges[1], edges[3])] }
+    let latitude = std.num.parse_f64(f.lat) ?? return []
+    let longitude = std.num.parse_f64(f.lon) ?? return []
+    [to_world(latitude, longitude)]
+}
+
+/// Applies the answer to `text`. `found` is `None` if there was none.
+fn App.receive_found(mut app: App, text: str, move found: Option<Vec<FoundPlace>>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.map.search.is_running = false
+    let .Some(places) = found else { app.map.search.note = "Search unavailable"; return }
+    app.map.search.answers.insert(std.text.lower(text), places.clone())
+    // Someone may have typed something else in the meantime.
+    if app.map.search.text.trim() == text { app.show_found(places)? }
+}
+
+/// Asks Nominatim, after waiting for its turn.
+fn run_search(text: str, url: str, wait_ns: u64, jobs: Jobs) needs { std.sys.Process, std.tasks.Tasks } {
+    if wait_ns > 0 { let _ = try std.tasks.sleep(std.time.millis((wait_ns / 1_000_000).to_i64() + 1)) }
+    let command = new_curl()
+    curl_options(mut command)
+    for option in ["--fail", "--header", "Accept-Language: en", "--get", "--data-urlencode", "q=$text", "--data", "format=jsonv2&limit=$SEARCH_LIMIT", url.clone()] { std.sys.arg(mut command, option) }
+    let found: Option<Vec<FoundPlace>> = try {
+        let output = std.sys.Process.run(command)?
+        .Some(std.json.decode<Vec<FoundPlace>>(output.stdout)?)
+    } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.json.Bad { .. } => .None }
+    let _ = jobs.done.try_send(.Map(.Found { text: text.clone(), places: move found }))
+}
+
+priv const SEARCH_BOX: bloodyui.Class = bloodyui.css("w-[300px] rounded-lg border bg-popover shadow-md overflow-hidden")
+priv const SEARCH_LINE: bloodyui.Class = bloodyui.css("w-full h-8 pl-2.5 pr-1 gap-2 items-center")
+priv const SEARCH_NOTE: bloodyui.Class = bloodyui.css("w-full px-3 py-2 text-xs text-muted-foreground")
+priv const FOUND_ROW: bloodyui.Class = bloodyui.css("w-full px-3 py-1.5 gap-0.5 hover:bg-popover-accent")
+priv const FOUND_NAME: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const FOUND_PLACE: bloodyui.Class = bloodyui.css("w-full text-[11px] text-muted-foreground")
+
+/// The field in the corner of the map, with the answers under it.
+fn draw_search(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let search = app.map.search
+    let box = SEARCH_BOX.frame(mut v, t)
+    let line_frame = SEARCH_LINE.frame(mut v, t)
+    let plain = v.style(ui.Style { color: .Some(if search.text.is_empty() { t.muted_foreground } else { t.foreground }), caret_ink: .Some(t.foreground), ..bloodyui.css("text-[13px]").style(t) })
+    v.col("search-corner", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.col("search", box) { mut v =>
+            v.row("line", line_frame) { mut v =>
+                bloodyui.icon(mut v, "icon", .Search, 14.0, t.muted_foreground)
+                v.field("field", "Search map", search.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: plain }, { move text => Msg.Map(.Search(.Type(move text))) })
+                v.describe_label("Search map")
+                v.on_key(.Enter, ui.Mods {}, .Map(.Search(.Ask)))
+                v.on_key(.Escape, ui.Mods {}, .Map(.Search(.Close)))
+            }
+            if search.is_running { bloodyui.text(mut v, t, "note", "Searching…", SEARCH_NOTE) } else if !search.note.is_empty() { bloodyui.text(mut v, t, "note", search.note, SEARCH_NOTE) }
+            if search.found.is_empty() { return }
+            line(mut v, t, "divider")
+            let row = FOUND_ROW.frame(mut v, t)
+            for i in 0..search.found.len() {
+                let place = search.found[i]
+                v.col_ix(i, row) { mut v =>
+                    v.on_click(.Map(.Search(.Pick(i))))
+                    v.describe_label(place.display_name)
+                    bloodyui.text(mut v, t, "name", place.title(), FOUND_NAME)
+                    v.decorative()
+                    bloodyui.text(mut v, t, "place", place.rest(), FOUND_PLACE)
+                    v.decorative()
+                }
+            }
+        }
+        // Clicks between the answers aren't for the map.
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move _event => .Take }
+    }
+}
+
+fn FoundPlace.title(f: FoundPlace) -> str { if f.name.is_empty() { f.display_name.split(",")[0].trim().clone() } else { f.name.clone() } }
+
+/// Where the place is, without its name.
+fn FoundPlace.rest(f: FoundPlace) -> str {
+    let title = f.title()
+    if !f.display_name.starts_with("$title, ") { return f.display_name.clone() }
+    f.display_name[title.len() + 2..f.display_name.len()].clone()
+}

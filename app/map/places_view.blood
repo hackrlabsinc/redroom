@@ -1,0 +1,109 @@
+/// The saved places in the left panel, and the open one on the map.
+namespace redroom
+
+priv const PLACE_SAVED_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center rounded-md hover:bg-sidebar-accent")
+priv const PLACE_SAVED_ROW_OPEN: bloodyui.Class = PLACE_SAVED_ROW.with("bg-sidebar-accent")
+priv const PLACE_SAVED_NAME: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const PLACE_SAVED_COUNT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const PLACE_SAVED_EDITOR: bloodyui.Class = bloodyui.css("w-full px-2 pt-2 pb-3 gap-2")
+priv const PLACE_SAVED_LIST: bloodyui.Class = bloodyui.css("w-full gap-0.5")
+
+pub fn map_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    map_section(app, mut v, t, "places", "Saved locations", { mut v =>
+        bloodyui.toolbar_button(mut v, t, "add", "New location", .Plus, bloodyui.ToolbarButtonOptions {}, .Map(.Places(.Add(.None))))
+    }) { mut v =>
+        if app.map.prefs.places.is_empty() { bloodyui.text(mut v, t, "empty", "No saved locations", PLACE_SAVED_COUNT); return }
+        let order: Vec<u64> = [i for i in 0..app.map.prefs.places.len()]
+        order.sort_by { a, b => std.text.cmp(std.text.lower(app.map.prefs.places[a].title()), std.text.lower(app.map.prefs.places[b].title())) }
+        let list = PLACE_SAVED_LIST.frame(mut v, t)
+        v.col("list", list) { mut v =>
+            app.map.place_list.set(v.scope_id())
+            for i in order { place_row(app, mut v, t, app.map.prefs.places[i]) }
+        }
+    }
+}
+
+/// A section of the map's panels that stays open or closed after a restart.
+fn map_section(
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, name: str, title: str, buttons: (mut ui.View<Msg>) -> (), body: (mut ui.View<Msg>) -> ()
+) {
+    let is_open = app.map.prefs.closed_sections.find_index({ other => other == name }) is .None
+    section_with(mut v, t, name, title, is_open, .Map(.ToggleSection(name.clone())), SectionActions {}, buttons, body)
+}
+
+priv fn place_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, place: SavedPlace) {
+    let is_open = app.map.open_place == place.id
+    let row = if is_open { PLACE_SAVED_ROW_OPEN.frame(mut v, t) } else { PLACE_SAVED_ROW.frame(mut v, t) }
+    // The open one stays in its place while its name is typed.
+    v.col_ix(place.id, ui.Box {}) { mut v =>
+        v.row("row", row) { mut v =>
+            v.on_click(.Map(.Places(.Toggle(place.id))))
+            v.describe_label(place.title())
+            v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
+            bloodyui.icon(mut v, "icon", if place.is_private { .Lock } else { .MapPin }, 14.0, t.muted_foreground)
+            bloodyui.text(mut v, t, "name", place.title(), PLACE_SAVED_NAME)
+            v.decorative()
+            bloodyui.text(mut v, t, "count", "${app.photos_in(place)}", PLACE_SAVED_COUNT)
+        }
+        if is_open { place_editor(app, mut v, t, place) }
+    }
+}
+
+pub fn radius_options() -> bloodyui.SliderRowOptions {
+    let (least, most) = ((PLACE_RADII.0 / 1000.0).to_f32(), (PLACE_RADII.1 / 1000.0).to_f32())
+    bloodyui.SliderRowOptions { min: least, max: most, middle: .Some(2.0), origin: least, step: 0.01, decimals: 2, default_value: 0.5, label_width: 72.0 }
+}
+
+priv fn place_editor(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, place: SavedPlace) {
+    let editor = PLACE_SAVED_EDITOR.frame(mut v, t)
+    v.col("editor", editor) { mut v =>
+        bare_input(mut v, t, "name", "Name", place.name, "New location", { move name => .Map(.Places(.Rename(move name))) })
+        v.on_input_masked(ui.InputMask.of(.Blur)) { move _event => .Send(.Map(.Places(.Save))) }
+        v.on_key(.Enter, ui.Mods {}, .Map(.Places(.Save)))
+        bloodyui.slider_row(mut v, t, "radius", "Radius (km)", (place.radius / 1000.0).to_f32(), radius_options(), app.map.sliders) { move event => .Map(.Places(.Radius(move event))) }
+        check_row(mut v, t, "private", "Private", place.is_private, .Map(.Places(.TogglePrivate)))
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let small = bloodyui.ButtonOptions { variant: .Outline, size: .Small, is_disabled: app.browse.active == 0 }
+            bloodyui.button(mut v, t, "add", "Add selected photos", small, .Map(.Places(.AddPhotos(place.id))))
+            v.space()
+            bloodyui.toolbar_button(mut v, t, "delete", "Delete location", .Trash, bloodyui.ToolbarButtonOptions {}, .Map(.Places(.Delete)))
+        }
+    }
+}
+
+priv const HANDLE: f32 = 12.0
+
+/// The circle of the open place, with a handle in the middle to move it and one on its edge to
+/// change its size.
+fn draw_open_place(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, frame: MapFrame) {
+    let .Some(place) = app.saved_place(app.map.open_place) else { return }
+    let (x, y) = app.map.prefs.place.point_in(to_world(place.latitude, place.longitude), frame)
+    let radius = app.map.prefs.place.points_for(place.radius, place.latitude)
+    // Nothing of a circle this large shows its edge.
+    if radius > 20_000.0 || radius < 1.0 { return }
+    let r = radius.to_f32()
+    let look = v.style(ui.Style { bg: .Some(t.foreground.with_alpha(0.03)), radius: r, border_w: 1.5, border: .Some(t.foreground.with_alpha(0.8)) })
+    v.stack("circle", ui.Box { h: .Fill }) { mut v =>
+        place_at(mut v, 0, x.to_f32() - r, y.to_f32() - r, 2.0 * r, 2.0 * r) { mut v, size =>
+            v.rect("area", ui.Box { style: look, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
+            v.decorative()
+        }
+        circle_handle(mut v, t, 1, x.to_f32(), y.to_f32(), "Move ${place.title()}", { x, y => .MoveCircle { x, y } })
+        circle_handle(mut v, t, 2, x.to_f32() + r, y.to_f32(), "Change the radius of ${place.title()}", { x, y => .Stretch { x, y } })
+    }
+}
+
+priv fn circle_handle(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, x: f32, y: f32, label: str, drag: fn(f32, f32) -> PlaceMsg) {
+    let look = v.style(ui.Style { bg: .Some(t.background), radius: 3.0, border_w: 1.5, border: .Some(t.foreground) })
+    place_at(mut v, index, x - HANDLE * 0.5, y - HANDLE * 0.5, HANDLE, HANDLE) { mut v, size =>
+        v.rect("handle", ui.Box { style: look, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
+        v.describe_label(label)
+        v.on_drag { event =>
+            match event.kind {
+                .Move => .Some(.Map(.Places(drag(event.x, event.y))))
+                .End => .Some(.Map(.Places(.Save)))
+                _ => .None
+            }
+        }
+    }
+}

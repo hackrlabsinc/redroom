@@ -67,6 +67,7 @@ pub fn App.map_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
     match app.map.menu_target {
         .Place { latitude, longitude } => [
             menu_choice("Add selected photos here", .Map(.PlaceSelected { latitude, longitude }), app.browse.active == 0)
+            menu_choice("New saved location here", .Map(.Places(.Add(.Some((latitude, longitude))))), false)
         ]
         .Pin(_) => [
             menu_choice("Show in Library", .Open(.Library), false)

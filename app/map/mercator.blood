@@ -1,11 +1,11 @@
 /// Web Mercator, the projection of map tiles. The whole world is a square from 0 to 1.
 namespace redroom
 
-priv const PI: f64 = 3.141592653589793
+const PI: f64 = 3.141592653589793
 /// The projection ends here, where the world becomes a square.
 pub const MAX_LATITUDE: f64 = 85.05112878
 pub const TILE_SIZE: f64 = 256.0
-priv const EARTH_RADIUS: f64 = 6_371_008.8
+const EARTH_RADIUS: f64 = 6_371_008.8
 
 @derive(Copy, Eq, Show)
 pub struct WorldPoint { pub x: f64, pub y: f64 }
