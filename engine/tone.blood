@@ -12,7 +12,6 @@ priv const RAW_LOOK: [(f32, f32); 15] = [
 ]
 
 /// Brings light from 0 to `brightest` into 0 to 1. It changes nothing if `brightest` is 1.
-@inline(always)
 priv fn shoulder(x: f32, brightest: f32) -> f32 {
     if x <= SHOULDER_START || brightest <= 1.0 { return x }
     let room = 1.0 - SHOULDER_START
@@ -21,10 +20,13 @@ priv fn shoulder(x: f32, brightest: f32) -> f32 {
     SHOULDER_START + room * t * (1.0 + t / (end * end)) / (1.0 + t)
 }
 
+/// The encoded value that contrast doesn't change.
+priv const CONTRAST_PIVOT: f32 = 0.46
+
 /// Contrast, from -1 to 1 or a little more, on values as a screen encodes them. It keeps black,
 /// white and the middle.
 priv fn bend_contrast(v: f32, amount: f32) -> f32 {
-    let pivot: f32 = 0.46
+    let pivot = CONTRAST_PIVOT
     if v <= 0.0 { return 0.0 }
     if v >= 1.0 { return 1.0 }
     let steepness = std.f32.exp2(amount * 0.65)
@@ -32,7 +34,6 @@ priv fn bend_contrast(v: f32, amount: f32) -> f32 {
 }
 
 /// The whites and blacks sliders, from -1 to 1, on encoded values.
-@inline(always)
 priv fn bend_ends(v: f32, whites: f32, blacks: f32) -> f32 {
     let t = std.f32.clamp((v - 0.25) / 0.75, 0.0, 1.0)
     let bright = v * (1.0 + whites * (if whites > 0.0 { 0.22 } else { 0.16 }) * t * t * (3.0 - 2.0 * t))
@@ -43,6 +44,40 @@ priv fn bend_ends(v: f32, whites: f32, blacks: f32) -> f32 {
     }
     let rest = std.f32.clamp(1.0 - bright * 1.6, 0.0, 1.0)
     bright + blacks * 0.9 * bright * rest * rest * rest
+}
+
+/// `shoulder`, `bend_contrast` and `bend_ends` for eight pixels that each have their own amounts.
+@inline(always)
+priv fn shoulder8(x: simd<f32, 8>, brightest: simd<f32, 8>) -> simd<f32, 8> {
+    let start = all8(SHOULDER_START)
+    let room = all8(1.0 - SHOULDER_START)
+    let t = (lower8(x, brightest) - start) / room
+    let end = higher8((brightest - start) / room, all8(1.0))
+    let bent = start + room * t * (all8(1.0) + t / (end * end)) / (all8(1.0) + t)
+    std.simd.f32x8.select((x > start) & (brightest > all8(1.0)), bent, x)
+}
+
+@inline(always)
+priv fn bend_contrast8(v: simd<f32, 8>, amount: simd<f32, 8>) -> simd<f32, 8> {
+    let steepness = exp8(amount * all8(0.65))
+    let pivot = all8(CONTRAST_PIVOT)
+    let rest = all8(1.0 - CONTRAST_PIVOT)
+    let is_dark = v < pivot
+    let distance = std.simd.f32x8.select(is_dark, v / pivot, (all8(1.0) - v) / rest)
+    let bent = exp8(log8(clamp8(distance, 0.000001, 1.0)) * steepness)
+    clamp8(std.simd.f32x8.select(is_dark, pivot * bent, all8(1.0) - rest * bent), 0.0, 1.0)
+}
+
+@inline(always)
+priv fn bend_ends8(v: simd<f32, 8>, whites: simd<f32, 8>, blacks: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = all8(0.0)
+    let one = all8(1.0)
+    let bright = v * (one + whites * std.simd.f32x8.select(whites > zero, all8(0.22), all8(0.16)) * rise8(0.25, 1.0, v))
+    let rest = clamp8(one - bright, 0.0, 1.0)
+    let rest3 = rest * rest * rest
+    let darker = higher8(bright + blacks * all8(0.1) * rest3 * rest3, zero)
+    let deep = clamp8(one - bright * all8(1.6), 0.0, 1.0)
+    std.simd.f32x8.select(blacks < zero, darker, bright + blacks * all8(0.9) * bright * deep * deep * deep)
 }
 
 /// Everything about tone that is the same for the whole photo.
@@ -92,24 +127,29 @@ priv fn rise(from: f32, to: f32, x: f32) -> f32 {
 /// How many stops highlights and shadows add where the surroundings have `tone`, the logarithm of
 /// their light after the exposure.
 @inline(always)
-priv fn region_stops(tone: f32, highlights: f32, shadows: f32) -> f32 {
-    let bright = rise(-2.8, 0.2, tone)
-    let stops = highlights * bright * (if highlights < 0.0 { 1.35 } else { 0.9 })
+priv fn region_stops8(tone: simd<f32, 8>, highlights: simd<f32, 8>, shadows: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = all8(0.0)
+    let recovers = highlights < zero
     // Light above white has more to recover.
-    if highlights < 0.0 && tone > 0.0 { stops += highlights * lower(tone, 3.0) * 0.5 }
-    let dark = (1.0 - rise(-6.0, -2.2, tone)) * (0.45 + 0.55 * rise(-11.0, -6.5, tone))
-    stops + shadows * dark * (if shadows > 0.0 { 2.0 } else { 1.7 })
+    let above_white = std.simd.f32x8.select(recovers, clamp8(tone, 0.0, 3.0) * all8(0.5), zero)
+    let bright = rise8(-2.8, 0.2, tone) * std.simd.f32x8.select(recovers, all8(1.35), all8(0.9)) + above_white
+    let dark = (all8(1.0) - rise8(-6.0, -2.2, tone)) * (all8(0.45) + all8(0.55) * rise8(-11.0, -6.5, tone))
+    highlights * bright + shadows * dark * std.simd.f32x8.select(shadows > zero, all8(2.0), all8(1.7))
 }
 
-/// The curve keeps the hue: it bends the highest and the lowest channel, and the one between them
-/// stays at the same share of the way.
+/// Bends the highest and the lowest channel, and the one between them stays at the same share of
+/// the way. That keeps the hue.
 @inline(always)
-priv fn bend_color(table: Table, r: f32, g: f32, b: f32) -> [f32; 3] {
-    let high = higher(r, higher(g, b))
-    let low = lower(r, lower(g, b))
-    let new_low = table.at(low)
+fn Colors8.with_ends(c: Colors8, low: simd<f32, 8>, high: simd<f32, 8>, new_low: simd<f32, 8>, new_high: simd<f32, 8>) -> Colors8 {
     let spread = high - low
-    if spread <= high * 0.000001 { return [new_low, new_low, new_low] }
-    let slope = (table.at(high) - new_low) / spread
-    [new_low + (r - low) * slope, new_low + (g - low) * slope, new_low + (b - low) * slope]
+    let has_color = spread > high * all8(0.000001)
+    let slope = std.simd.f32x8.select(has_color, (new_high - new_low) / spread, all8(0.0))
+    Colors8 { r: new_low + (c.r - low) * slope, g: new_low + (c.g - low) * slope, b: new_low + (c.b - low) * slope }
+}
+
+@inline(always)
+fn Table.bend8(t: Table, c: Colors8) -> Colors8 {
+    let low = c.lowest()
+    let high = c.highest()
+    c.with_ends(low, high, t.at8(low), t.at8(high))
 }

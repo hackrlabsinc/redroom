@@ -196,24 +196,31 @@ priv fn between(at: u64, by: u64, count: u64) -> Between {
     Between { first, second: std.num.min(first + 1, count - 1), part: std.f32.min(place - first.to_f32(), 1.0) }
 }
 
+@inline(always)
+priv fn fill_line(mut out: [f32], from: f32, change: f32) { for i in 0..out.len() { out[i] = from + change * i.to_f32() } }
+
 /// Writes row `y` of `small`, enlarged smoothly by `by`, to `out`.
 priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) {
+    let step = 1.0 / by.to_f32()
     let vertical = between(y, by, small.height)
     let above = row_of(small, vertical.first)
     let below = row_of(small, vertical.second)
-    let step = 1.0 / by.to_f32()
-    let x: u64 = 0
-    while x < out.len() {
-        let across = between(x, by, small.width)
-        let left = mix(above[across.first], below[across.first], vertical.part)
-        let right = mix(above[across.second], below[across.second], vertical.part)
-        // Up to the middle of the next small pixel, the two neighbors stay the same.
-        let end = std.num.min((across.first + 1) * by + by / 2, out.len())
-        let start = across.first.to_f32() + 0.5
-        while x < end {
-            out[x] = mix(left, right, clamp_unit((x.to_f32() + 0.5) * step - start))
-            x += 1
-        }
+    let part = vertical.part
+    // Before the middle of the first small pixel and after that of the last one, there is only one.
+    let left = mix(above[0], below[0], part)
+    let start = by / 2
+    for x in 0..std.num.min(start, out.len()) { out[x] = left }
+    let first_share = (start.to_f32() + 0.5) * step - 0.5
+    for next in 1..=small.width {
+        if start >= out.len() { return }
+        let column = std.num.min(next, small.width - 1)
+        let right = mix(above[column], below[column], part)
+        let change = (right - left) * step
+        let from = left + (right - left) * first_share
+        let end = std.num.min(start + by, out.len())
+        fill_line(mut out[start..end], from, change)
+        left = right
+        start += by
     }
 }
 

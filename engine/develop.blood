@@ -404,8 +404,7 @@ priv fn Developer.find_look(
     let tones = d.base.tones.view_of()
     let base = d.base.photo
     std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
-        recipe.expose_row(photo_row(base, y), row_or_nothing(tones, y, area.width), .None, 0, mut out)
-        recipe.finish_row(mut out, .None, 0)
+        recipe.develop_row(photo_row(base, y), row_or_nothing(tones, y, area.width), .None, 0, false, mut out)
     }
     d.look = Look { key: .Some(key.clone()), photo: move photo, revision: d.look.revision + 1 }
 }
@@ -476,7 +475,6 @@ priv fn Developer.finish_colors(
     let sharpens = s.panels.detail && s.sharpening.amount > 0.0
     let sharpens_locally = has_locals && !d.locals.planes.sharpness.is_empty()
     let is_encoded = sharpens || sharpens_locally || shows_mask || !(o.sharpening is .None)
-    let encode = Table.new({ x => encode_srgb(x) })
     let work = std.mem.replace(mut d.work, blank_photo(0, 0))
     resize_photo(mut work, area.width, area.height)
     let from = if has_contrast { d.scene.photo } else if d.is_touched() { d.touched.photo } else { d.base.photo }
@@ -484,11 +482,10 @@ priv fn Developer.finish_colors(
     let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
     std.tasks.par_for_chunks_mut(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out =>
         let row = photo_row(from, y)
-        if has_contrast { std.slice.copy_from(mut out, row) } else {
-            recipe.expose_row(row, row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
-        }
-        recipe.finish_row(mut out, locals, y * area.width)
-        if is_encoded { for i in 0..out.len() { out[i] = encode.at(out[i]) } }
+        if has_contrast {
+            std.slice.copy_from(mut out, row)
+            recipe.finish_row(mut out, locals, y * area.width, is_encoded)
+        } else { recipe.develop_row(row, row_or_nothing(tones, y, area.width), locals, y * area.width, is_encoded, mut out) }
     }
     d.work = move work
     if shows_mask { return true }
@@ -536,13 +533,19 @@ priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move
     d.scene = Scene { key: .Some(move key), photo: move photo }
 }
 
-priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, Table.new({ x => decode_srgb(x) })) }
+priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, true) }
 
-priv fn encode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, Table.new({ x => encode_srgb(x) })) }
+priv fn encode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, false) }
 
-priv fn bend_photo(mut photo: Photo, table: Table) needs { std.tasks.Tasks } {
+priv fn bend_photo(mut photo: Photo, decodes: bool) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
-        for i in 0..row.len() { row[i] = table.at(row[i]) }
+        let i: u64 = 0
+        while i < row.len() {
+            let count = std.num.min(row.len() - i, LANES)
+            let x = load8(row, i, count)
+            store8(if decodes { decode_srgb8(x) } else { encode_srgb8(x) }, mut row, i, count)
+            i += LANES
+        }
     }
 }
 

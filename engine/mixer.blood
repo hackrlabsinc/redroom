@@ -7,8 +7,10 @@ namespace engine
 /// Where the hues of `MIXER_HUES` are in Oklab, in degrees.
 priv const HUE_CENTERS: [f32; 8] = [25.0, 58.0, 105.0, 142.0, 195.0, 258.0, 308.0, 348.0]
 
-priv const HUE_STEPS: u64 = 256
+/// So many that a color can take the nearest one. One less is a mask for `whole8`.
+priv const HUE_STEPS: u64 = 1024
 priv const DEGREE: f32 = 0.017453293
+priv const THIRD: f32 = 0.33333333
 
 /// The most that a hue slider turns a color, in degrees.
 priv const HUE_REACH: f32 = 32.0
@@ -76,14 +78,13 @@ priv fn ColorTarget.new(p: PointColor, cube_root: Table) -> ColorTarget {
 }
 
 @inline(always)
-priv fn fall(distance: f32, reach: f32) -> f32 {
-    let t = distance / reach
-    let rest = 1.0 - t * t
-    if rest > 0.0 { rest * rest } else { 0.0 }
+priv fn fall8(distance: simd<f32, 8>, reach: f32) -> simd<f32, 8> {
+    let t = distance * all8(1.0 / reach)
+    let rest = higher8(all8(1.0) - t * t, all8(0.0))
+    rest * rest
 }
 
 pub struct ColorStage {
-    cube_root: Table
     hues: Vec<HueChange>
     changes_hues: bool
     targets: Vec<ColorTarget>
@@ -113,7 +114,6 @@ pub fn ColorStage.new(s: Settings, style: Style, is_needed: bool) -> Option<Colo
     let cube_root = Table.new({ x => std.f32.cbrt(x) })
     let targets = [ColorTarget.new(p, cube_root) for p in points]
     .Some(ColorStage {
-        cube_root: move cube_root
         hues: hue_table(hue, saturation, brightness, gray)
         changes_hues, targets: move targets, is_gray, vibrance, saturation: factor, grades: move grades
     })
@@ -127,8 +127,8 @@ priv fn hue_table(hue: Band, saturation: Band, brightness: Band, gray: Band) -> 
     let lights = brightness.to_array()
     let grays = gray.to_array()
     let table: Vec<HueChange> = []
-    for i in 0..=HUE_STEPS {
-        let degrees = (i % HUE_STEPS).to_f32() * 360.0 / HUE_STEPS.to_f32()
+    for i in 0..HUE_STEPS {
+        let degrees = i.to_f32() * 360.0 / HUE_STEPS.to_f32()
         table.push(HueChange {
             turn: std.f32.clamp(band_value(hues, degrees), -1.5, 1.5) * HUE_REACH * DEGREE
             factor: saturation_factor(band_value(saturations, degrees)), brightness: band_value(lights, degrees), gray: band_value(grays, degrees)
@@ -152,110 +152,149 @@ priv fn fast_turn(y: f32, x: f32) -> f32 {
     if y < 0.0 { 1.0 - half } else { half }
 }
 
-/// Turns `(a, b)` by an angle of up to about 1.2 radians.
-@inline(always)
-priv fn turn_a_little(a: f32, b: f32, angle: f32) -> (f32, f32) {
-    let q = angle * angle
-    let sin = angle * (1.0 - q * (0.16666667 - q * (0.008333333 - q * 0.00019841270)))
-    let cos = 1.0 - q * (0.5 - q * (0.041666667 - q * (0.0013888889 - q * 0.0000248016)))
-    (a * cos - b * sin, a * sin + b * cos)
-}
-
-/// What masks add to a pixel's color.
+/// Eight colors in Oklab: a lightness, and how red and how yellow they are.
 @derive(Copy)
-priv struct LocalColor { hue: f32 = 0.0, saturation: f32 = 0.0, color_a: f32 = 0.0, color_b: f32 = 0.0 }
+struct Lab8 { light: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8> }
 
 @inline(always)
-priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [f32; 3] {
-    let (light, a, b) = to_oklab(s.cube_root, color[0], color[1], color[2])
-    if s.changes_hues {
-        let position = fast_turn(b, a) * 256.0
-        let index = std.num.min(position.to_u64(), HUE_STEPS - 1)
-        let part = position - index.to_f32()
-        let low = s.hues[index]
-        let high = s.hues[index + 1]
-        // Grays have no hue to go by.
-        let chroma = std.f32.sqrt(a * a + b * b)
-        let certainty = chroma * chroma / (chroma * chroma + 0.0012)
-        if s.is_gray {
-            light *= 1.0 + 0.45 * (low.gray + (high.gray - low.gray) * part) * lower(chroma * 7.0, 1.0)
-        } else {
-            let (turned_a, turned_b) = turn_a_little(a, b, low.turn + (high.turn - low.turn) * part)
-            let factor = 1.0 + (low.factor + (high.factor - low.factor) * part - 1.0) * certainty
-            let scale = 1.0 + 0.3 * (low.brightness + (high.brightness - low.brightness) * part) * lower(chroma * 7.0, 1.0)
-            light *= scale
-            a = turned_a * factor * scale
-            b = turned_b * factor * scale
-        }
+fn Lab8.of(c: Colors8) -> Lab8 {
+    let l = power8(all8(0.6167558) * c.r + all8(0.3601984) * c.g + all8(0.0230458) * c.b, THIRD)
+    let m = power8(all8(0.2651331) * c.r + all8(0.6358394) * c.g + all8(0.0990276) * c.b, THIRD)
+    let s = power8(all8(0.1001026) * c.r + all8(0.2039065) * c.g + all8(0.6959908) * c.b, THIRD)
+    Lab8 {
+        light: all8(0.2104543) * l + all8(0.7936178) * m - all8(0.0040720) * s
+        a: all8(1.9779985) * l - all8(2.4285922) * m + all8(0.4505937) * s
+        b: all8(0.0259040) * l + all8(0.7827718) * m - all8(0.8086758) * s
     }
-    for target in s.targets {
-        let along = a * target.along_a + b * target.along_b - target.chroma
-        let across = b * target.along_a - a * target.along_b
-        let share = fall(along, target.reach_along) * fall(across, target.reach_across) * fall(light - target.light, target.reach_light)
-        if share > 0.0 {
-            let spread = 1.0 + target.variance * share * (if target.variance < 0.0 { 1.0 } else { 0.8 })
-            let (turned_a, turned_b) = turn_a_little(target.a + (a - target.a) * spread, target.b + (b - target.b) * spread, target.turn * share)
-            let scale = 1.0 + 0.35 * target.brightness * share
-            let factor = higher(1.0 + target.saturation * share, 0.0) * scale
-            light = (target.light + (light - target.light) * (1.0 + (spread - 1.0) * 0.5)) * scale
-            a = turned_a * factor
-            b = turned_b * factor
-        }
-    }
-    if local.hue != 0.0 {
-        let (sin, cos) = std.f32.sin_cos(local.hue * 1.8 * DEGREE)
-        let turned = a * cos - b * sin
-        b = a * sin + b * cos
-        a = turned
-    }
-    let factor = s.saturation
-    if s.vibrance != 0.0 {
-        let chroma = std.f32.sqrt(a * a + b * b)
-        let rest = higher(1.0 - chroma * 3.2, 0.0)
-        // Skin is between red and yellow, so `a` and `b` are both positive and similar.
-        let skin = if a > 0.0 && b > 0.0 { 2.0 * a * b / (a * a + b * b + 0.00001) } else { 0.0 }
-        factor *= if s.vibrance > 0.0 { 1.0 + s.vibrance * 1.1 * rest * (1.0 - 0.6 * skin * skin) } else { 1.0 + s.vibrance * (0.35 + 0.55 * rest) }
-    }
-    if local.saturation != 0.0 { factor *= higher(1.0 + local.saturation * 0.01, 0.0) }
-    a *= factor
-    b *= factor
-    if s.is_gray {
-        a = 0.0
-        b = 0.0
-    }
-    if !s.grades.is_empty() {
-        let grade = grade_at(s.grades, light)
-        light *= grade.scale
-        a = a * grade.scale + grade.a
-        b = b * grade.scale + grade.b
-    }
-    if local.color_a != 0.0 || local.color_b != 0.0 {
-        let strength = lower(std.f32.sqrt(local.color_a * local.color_a + local.color_b * local.color_b) * 0.01, 1.0)
-        let envelope = 0.0016 * lower(light, 1.0) * (1.25 - 0.55 * lower(light, 1.0))
-        a = a * (1.0 - 0.65 * strength) + local.color_a * envelope
-        b = b * (1.0 - 0.65 * strength) + local.color_b * envelope
-    }
-    let (red, green, blue) = from_oklab(light, a, b)
-    [higher(red, 0.0), higher(green, 0.0), higher(blue, 0.0)]
 }
 
-/// Applies the stage to a row. `first` is the index in `locals` of its first pixel.
-pub fn ColorStage.apply_row(s: ColorStage, mut row: [f32], locals: Option<view LocalPlanes>, first: u64) {
-    let has_local = if locals is .Some(l) { l.changes_color() } else { false }
-    for i in 0..row.len() / 3 {
-        let local = LocalColor {}
-        if has_local && locals is .Some(l) {
-            local = LocalColor {
-                hue: local_at(l.hue, first + i), saturation: local_at(l.saturation, first + i)
-                color_a: local_at(l.color_a, first + i), color_b: local_at(l.color_b, first + i)
-            }
-        }
-        let at = i * 3
-        let c = s.apply([row[at], row[at + 1], row[at + 2]], local)
-        row[at] = c[0]
-        row[at + 1] = c[1]
-        row[at + 2] = c[2]
+@inline(always)
+fn Lab8.to_colors(c: Lab8) -> Colors8 {
+    let l = c.light + all8(0.3963378) * c.a + all8(0.2158038) * c.b
+    let m = c.light - all8(0.1055613) * c.a - all8(0.0638542) * c.b
+    let s = c.light - all8(0.0894842) * c.a - all8(1.2914855) * c.b
+    let cubes = Colors8 { r: l * l * l, g: m * m * m, b: s * s * s }
+    cubes.transformed([2.1399067, -1.2463895, 0.1064828, -0.8847359, 2.1632310, -0.2784951, -0.0485738, -0.4545031, 1.5030769]).above_zero()
+}
+
+@inline(always)
+priv fn Lab8.chroma(c: Lab8) -> simd<f32, 8> { std.simd.f32x8.sqrt(c.a * c.a + c.b * c.b) }
+
+/// Turns the hues by angles of up to about 1.2 radians.
+@inline(always)
+fn Lab8.turned(c: Lab8, angle: simd<f32, 8>) -> Lab8 {
+    let (sin, cos) = sin_cos8(angle)
+    Lab8 { light: c.light, a: c.a * cos - c.b * sin, b: c.a * sin + c.b * cos }
+}
+
+/// The changes for the hue of each color.
+@inline(always)
+priv fn ColorStage.change_hues(s: ColorStage, c: Lab8) -> Lab8 {
+    let index = std.simd.u32x8.to_array(whole8(turn8(c.b, c.a) * all8(HUE_STEPS.to_f32()), 1023))
+    let turn: [f32; 8] = [0.0; 8]
+    let factor: [f32; 8] = [0.0; 8]
+    let brightness: [f32; 8] = [0.0; 8]
+    for i in 0..LANES {
+        let change = s.hues[index[i].to_u64()]
+        turn[i] = change.turn
+        factor[i] = change.factor
+        brightness[i] = if s.is_gray { change.gray } else { change.brightness }
     }
+    // Grays have no hue to go by.
+    let one = all8(1.0)
+    let chroma = c.chroma()
+    let certainty = chroma * chroma / (chroma * chroma + all8(0.0012))
+    let reach = std.simd.f32x8.from_array(brightness) * lower8(chroma * all8(7.0), one)
+    if s.is_gray { return Lab8 { light: c.light * (one + all8(0.45) * reach), a: c.a, b: c.b } }
+    let scale = one + all8(0.3) * reach
+    let strength = (one + (std.simd.f32x8.from_array(factor) - one) * certainty) * scale
+    let turned = c.turned(std.simd.f32x8.from_array(turn))
+    Lab8 { light: c.light * scale, a: turned.a * strength, b: turned.b * strength }
+}
+
+@inline(always)
+priv fn ColorTarget.apply8(target: ColorTarget, c: Lab8) -> Lab8 {
+    let one = all8(1.0)
+    let along = c.a * all8(target.along_a) + c.b * all8(target.along_b) - all8(target.chroma)
+    let across = c.b * all8(target.along_a) - c.a * all8(target.along_b)
+    let share = fall8(along, target.reach_along) * fall8(across, target.reach_across) * fall8(c.light - all8(target.light), target.reach_light)
+    if !std.simd.boolx8.any(share > all8(0.0)) { return c }
+    let spread = one + all8(target.variance * (if target.variance < 0.0 { 1.0 } else { 0.8 })) * share
+    let moved = Lab8 { light: c.light, a: mix8(all8(target.a), c.a, spread), b: mix8(all8(target.b), c.b, spread) }
+    let turned = moved.turned(all8(target.turn) * share)
+    let scale = one + all8(0.35 * target.brightness) * share
+    let factor = higher8(one + all8(target.saturation) * share, all8(0.0)) * scale
+    let light = mix8(all8(target.light), c.light, one + (spread - one) * all8(0.5)) * scale
+    let is_near = share > all8(0.0)
+    Lab8 {
+        light: std.simd.f32x8.select(is_near, light, c.light)
+        a: std.simd.f32x8.select(is_near, turned.a * factor, c.a)
+        b: std.simd.f32x8.select(is_near, turned.b * factor, c.b)
+    }
+}
+
+/// How much vibrance multiplies the saturation: dull colors more, and skin less.
+@inline(always)
+priv fn vibrance_factor(c: Lab8, vibrance: f32) -> simd<f32, 8> {
+    let one = all8(1.0)
+    let zero = all8(0.0)
+    let rest = higher8(one - c.chroma() * all8(3.2), zero)
+    if vibrance < 0.0 { return one + all8(vibrance) * (all8(0.35) + all8(0.55) * rest) }
+    // Skin is between red and yellow, so `a` and `b` are both positive and similar.
+    let alike = all8(2.0) * c.a * c.b / (c.a * c.a + c.b * c.b + all8(0.00001))
+    let skin = std.simd.f32x8.select((c.a > zero) & (c.b > zero), alike, zero)
+    one + all8(vibrance * 1.1) * rest * (one - all8(0.6) * skin * skin)
+}
+
+@inline(always)
+priv fn ColorStage.grade(s: ColorStage, c: Lab8) -> Lab8 {
+    let index = std.simd.u32x8.to_array(whole8(clamp8(c.light, 0.0, 1.0) * all8(GRADE_STEPS.to_f32()), 1023))
+    let a: [f32; 8] = [0.0; 8]
+    let b: [f32; 8] = [0.0; 8]
+    let scale: [f32; 8] = [0.0; 8]
+    for i in 0..LANES {
+        let grade = s.grades[index[i].to_u64()]
+        a[i] = grade.a
+        b[i] = grade.b
+        scale[i] = grade.scale
+    }
+    let by = std.simd.f32x8.from_array(scale)
+    Lab8 { light: c.light * by, a: c.a * by + std.simd.f32x8.from_array(a), b: c.b * by + std.simd.f32x8.from_array(b) }
+}
+
+/// Applies the stage to linear colors. `first` is the index in `locals` of the first of `count`.
+@inline(always)
+fn ColorStage.apply8(s: ColorStage, colors: Colors8, locals: Option<view LocalPlanes>, first: u64, count: u64) -> Colors8 {
+    let one = all8(1.0)
+    let c = Lab8.of(colors)
+    if s.changes_hues { c = s.change_hues(c) }
+    for target in s.targets { c = target.apply8(c) }
+    let factor = all8(s.saturation)
+    if s.vibrance != 0.0 { factor = factor * vibrance_factor(c, s.vibrance) }
+    if locals is .Some(l) {
+        // In four steps, because the angle goes up to a whole turn.
+        if !l.hue.is_empty() {
+            let quarter = local8(l.hue, first, count) * all8(1.8 * DEGREE * 0.25)
+            c = c.turned(quarter).turned(quarter).turned(quarter).turned(quarter)
+        }
+        if !l.saturation.is_empty() { factor = factor * higher8(one + local8(l.saturation, first, count) * all8(0.01), all8(0.0)) }
+    }
+    c.a = c.a * factor
+    c.b = c.b * factor
+    if s.is_gray { c = Lab8 { light: c.light, a: all8(0.0), b: all8(0.0) } }
+    if !s.grades.is_empty() { c = s.grade(c) }
+    if locals is .Some(l) {
+        if !l.color_a.is_empty() {
+            let more_a = local8(l.color_a, first, count)
+            let more_b = local8(l.color_b, first, count)
+            let strength = lower8(std.simd.f32x8.sqrt(more_a * more_a + more_b * more_b) * all8(0.01), one)
+            let light = lower8(c.light, one)
+            let envelope = all8(0.0016) * light * (all8(1.25) - all8(0.55) * light)
+            c.a = c.a * (one - all8(0.65) * strength) + more_a * envelope
+            c.b = c.b * (one - all8(0.65) * strength) + more_b * envelope
+        }
+    }
+    c.to_colors()
 }
 
 pub fn LocalPlanes.changes_color(l: LocalPlanes) -> bool { !l.hue.is_empty() || !l.saturation.is_empty() || !l.color_a.is_empty() }

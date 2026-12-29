@@ -42,11 +42,15 @@ priv fn bilinear(p: Plane, x: f32, y: f32) -> f32 {
 priv fn surrounding_tones(photo: Photo, fit: EdgeFit, g: Geometry, width: u64, height: u64, area: Region) -> Vec<f32> needs { std.tasks.Tasks } {
     let tones = plane_by_rows(photo.width, photo.height) { row, mut out =>
         let pixels = photo_row(photo, row)
-        let y = ((row + area.y).to_f32() + 0.5) / height.to_f32()
-        for x in 0..out.len() {
-            let (sx, sy) = g.to_source(((x + area.x).to_f32() + 0.5) / width.to_f32(), y)
-            let own = log_light(pixels[x * 3], pixels[x * 3 + 1], pixels[x * 3 + 2])
-            out[x] = bilinear(fit.slope, sx, sy) * own + bilinear(fit.offset, sx, sy)
+        let y = all8(((row + area.y).to_f32() + 0.5) / height.to_f32())
+        let i: u64 = 0
+        while i < out.len() {
+            let count = std.num.min(out.len() - i, LANES)
+            let (sx, sy) = g.to_source8(count8((i + area.x).to_f32() + 0.5) * all8(1.0 / width.to_f32()), y)
+            let own = log8(higher8(load_colors(pixels, i, count).luminance(), all8(DARKEST)))
+            let around = Around8.new(fit.slope.width, fit.slope.height, sx * all8(fit.slope.width.to_f32()), sy * all8(fit.slope.height.to_f32()))
+            store8(around.read(fit.slope.values, 1, 0) * own + around.read(fit.offset.values, 1, 0), mut out, i, count)
+            i += LANES
         }
     }
     let Plane { values, .. } = move tones

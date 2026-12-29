@@ -1,0 +1,273 @@
+/// Math on eight numbers at once, for the steps that every pixel goes through. A row is worked on
+/// in blocks of eight pixels, with the channels apart.
+namespace engine
+
+/// Pixels in a block.
+priv const LANES: u64 = 8
+
+/// Eight colors.
+@derive(Copy)
+struct Colors8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8> }
+
+@inline(always)
+fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// `std` gives `b` for what isn't a number, and so do these.
+@inline(always)
+fn higher8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+@inline(always)
+fn lower8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always)
+fn clamp8(x: simd<f32, 8>, low: f32, high: f32) -> simd<f32, 8> { lower8(higher8(x, all8(low)), all8(high)) }
+
+/// `first`, and seven numbers that are one more each.
+@inline(always)
+fn count8(first: f32) -> simd<f32, 8> { all8(first) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) }
+
+@inline(always)
+fn mix8(a: simd<f32, 8>, b: simd<f32, 8>, t: simd<f32, 8>) -> simd<f32, 8> { a + (b - a) * t }
+
+/// The eight numbers from `at` on. Past `count` of them there are zeros.
+@inline(always)
+fn load8(from: [f32], at: u64, count: u64) -> simd<f32, 8> {
+    if count >= LANES { return std.simd.f32x8.load_slice(from, at) }
+    let out: [f32; 8] = [0.0; 8]
+    for i in 0..count { out[i] = from[at + i] }
+    std.simd.f32x8.from_array(out)
+}
+
+/// The same for a plane of a mask, which is empty if the mask doesn't change that.
+@inline(always)
+fn local8(from: [f32], at: u64, count: u64) -> simd<f32, 8> { if from.is_empty() { all8(0.0) } else { load8(from, at, count) } }
+
+@inline(always)
+fn store8(x: simd<f32, 8>, mut to: [f32], at: u64, count: u64) {
+    if count >= LANES { return std.simd.f32x8.store_slice(x, mut to, at) }
+    let values = std.simd.f32x8.to_array(x)
+    for i in 0..count { to[at + i] = values[i] }
+}
+
+/// The pixels of `row` from number `at` on. Past `count` of them there is black.
+@inline(always)
+fn load_colors(row: [f32], at: u64, count: u64) -> Colors8 {
+    if count >= LANES { return split_colors(row[at * 3..at * 3 + 24]) }
+    let out: [f32; 24] = [0.0; 24]
+    for i in 0..count * 3 { out[i] = row[at * 3 + i] }
+    split_colors(out)
+}
+
+@inline(always)
+priv fn split_colors(p: [f32]) -> Colors8 {
+    Colors8 {
+        r: std.simd.f32x8.from_array([p[0], p[3], p[6], p[9], p[12], p[15], p[18], p[21]])
+        g: std.simd.f32x8.from_array([p[1], p[4], p[7], p[10], p[13], p[16], p[19], p[22]])
+        b: std.simd.f32x8.from_array([p[2], p[5], p[8], p[11], p[14], p[17], p[20], p[23]])
+    }
+}
+
+@inline(always)
+fn store_colors(c: Colors8, mut row: [f32], at: u64, count: u64) {
+    if count >= LANES { return join_colors(c, mut row[at * 3..at * 3 + 24]) }
+    let out: [f32; 24] = [0.0; 24]
+    join_colors(c, mut out)
+    for i in 0..count * 3 { row[at * 3 + i] = out[i] }
+}
+
+@inline(always)
+priv fn join_colors(c: Colors8, mut to: [f32]) {
+    let r = std.simd.f32x8.to_array(c.r)
+    let g = std.simd.f32x8.to_array(c.g)
+    let b = std.simd.f32x8.to_array(c.b)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2]]), mut to, 0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([b[2], r[3], g[3], b[3], r[4], g[4], b[4], r[5]]), mut to, 8)
+    std.simd.f32x8.store_slice(std.simd.f32x8.from_array([g[5], b[5], r[6], g[6], b[6], r[7], g[7], b[7]]), mut to, 16)
+}
+
+/// Adds one number to all channels of each pixel from number `at` on.
+@inline(always)
+fn add_to_colors(change: simd<f32, 8>, mut row: [f32], at: u64, count: u64) {
+    let c = std.simd.f32x8.to_array(change)
+    if count < LANES {
+        for i in 0..count { for k in 0..3u64 { row[(at + i) * 3 + k] += c[i] } }
+        return
+    }
+    let first = std.simd.f32x8.from_array([c[0], c[0], c[0], c[1], c[1], c[1], c[2], c[2]])
+    let second = std.simd.f32x8.from_array([c[2], c[3], c[3], c[3], c[4], c[4], c[4], c[5]])
+    let third = std.simd.f32x8.from_array([c[5], c[5], c[6], c[6], c[6], c[7], c[7], c[7]])
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, at * 3) + first, mut row, at * 3)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, at * 3 + 8) + second, mut row, at * 3 + 8)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, at * 3 + 16) + third, mut row, at * 3 + 16)
+}
+
+@inline(always)
+fn Colors8.highest(c: Colors8) -> simd<f32, 8> { higher8(c.r, higher8(c.g, c.b)) }
+
+@inline(always)
+fn Colors8.lowest(c: Colors8) -> simd<f32, 8> { lower8(c.r, lower8(c.g, c.b)) }
+
+@inline(always)
+fn Colors8.luminance(c: Colors8) -> simd<f32, 8> { all8(LUMINANCE[0]) * c.r + all8(LUMINANCE[1]) * c.g + all8(LUMINANCE[2]) * c.b }
+
+@inline(always)
+fn Colors8.scaled(c: Colors8, by: simd<f32, 8>) -> Colors8 { Colors8 { r: c.r * by, g: c.g * by, b: c.b * by } }
+
+/// `gray + (c - gray) * share`.
+@inline(always)
+fn Colors8.spread(c: Colors8, gray: simd<f32, 8>, share: simd<f32, 8>) -> Colors8 {
+    Colors8 { r: gray + (c.r - gray) * share, g: gray + (c.g - gray) * share, b: gray + (c.b - gray) * share }
+}
+
+@inline(always)
+fn Colors8.clamped(c: Colors8, low: f32, high: f32) -> Colors8 { Colors8 { r: clamp8(c.r, low, high), g: clamp8(c.g, low, high), b: clamp8(c.b, low, high) } }
+
+@inline(always)
+fn Colors8.transformed(c: Colors8, m: [f32; 9]) -> Colors8 {
+    Colors8 {
+        r: all8(m[0]) * c.r + all8(m[1]) * c.g + all8(m[2]) * c.b
+        g: all8(m[3]) * c.r + all8(m[4]) * c.g + all8(m[5]) * c.b
+        b: all8(m[6]) * c.r + all8(m[7]) * c.g + all8(m[8]) * c.b
+    }
+}
+
+@inline(always)
+fn Colors8.above_zero(c: Colors8) -> Colors8 { Colors8 { r: higher8(c.r, all8(0.0)), g: higher8(c.g, all8(0.0)), b: higher8(c.b, all8(0.0)) } }
+
+@inline(always)
+priv fn bits_of8(x: simd<f32, 8>) -> simd<u32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    std.simd.u32x8.from_array([
+        std.f32.to_bits(a[0]), std.f32.to_bits(a[1]), std.f32.to_bits(a[2]), std.f32.to_bits(a[3]),
+        std.f32.to_bits(a[4]), std.f32.to_bits(a[5]), std.f32.to_bits(a[6]), std.f32.to_bits(a[7]),
+    ])
+}
+
+@inline(always)
+priv fn from_bits8(x: simd<u32, 8>) -> simd<f32, 8> {
+    let a = std.simd.u32x8.to_array(x)
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(a[0]), std.f32.from_bits(a[1]), std.f32.from_bits(a[2]), std.f32.from_bits(a[3]),
+        std.f32.from_bits(a[4]), std.f32.from_bits(a[5]), std.f32.from_bits(a[6]), std.f32.from_bits(a[7]),
+    ])
+}
+
+/// Within 0.0000003 of the logarithm. All of `x` must be above 0.
+@inline(always)
+fn log8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let bits = bits_of8(x)
+    let exponent = std.simd.u32x8.to_f32(bits >> std.simd.u32x8.splat(23)) - all8(127.0)
+    let m = from_bits8((bits & std.simd.u32x8.splat(0x7fffff)) | std.simd.u32x8.splat(0x3f800000)) - all8(1.0)
+    let bend = all8(0.44266644) + m * (all8(-0.27788773) + m * (all8(0.19543603) + m * (all8(-0.12970292) + m * (all8(0.06332493) + m * all8(-0.015208741)))))
+    exponent + m + m * (all8(1.0) - m) * bend
+}
+
+/// Added to a small number, this leaves its nearest whole number in the lowest bits.
+priv const WHOLE_IN_BITS: f32 = 12582912.0
+
+/// The power of 2, within 0.00002%, for `x` from -100 to 100.
+@inline(always) @overflow(wrap)
+fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let shifted = x - all8(0.5) + all8(WHOLE_IN_BITS)
+    let t = x - (shifted - all8(WHOLE_IN_BITS))
+    let scale = from_bits8((bits_of8(shifted) + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23))
+    let bend = all8(0.30684702) + t * (all8(0.0666999) + t * (all8(0.010844602) + t * all8(0.0018968487)))
+    scale * (all8(1.0) + t - t * (all8(1.0) - t) * bend)
+}
+
+/// The bits of `WHOLE_IN_BITS`.
+priv const WHOLE_BITS: u32 = 0x4b400000
+
+/// The next lower whole numbers, or for a whole number maybe the one below it, and what is left,
+/// from 0 to 1. A number below 0 gives the bits of an `i32`.
+@inline(always) @overflow(wrap)
+fn split8(x: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let shifted = x - all8(0.5) + all8(WHOLE_IN_BITS)
+    (bits_of8(shifted) - std.simd.u32x8.splat(WHOLE_BITS), x - (shifted - all8(WHOLE_IN_BITS)))
+}
+
+/// The nearest whole numbers of `x`, which goes from 0 to `most`. `most` is a power of 2 less 1.
+@inline(always)
+fn whole8(x: simd<f32, 8>, most: u32) -> simd<u32, 8> { bits_of8(x + all8(WHOLE_IN_BITS)) & std.simd.u32x8.splat(most) }
+
+/// `x` to the power of `power`, and 0 where `x` is 0 or less.
+@inline(always)
+fn power8(x: simd<f32, 8>, power: f32) -> simd<f32, 8> {
+    let tiny = all8(0.000000000001)
+    std.simd.f32x8.select(x > tiny, exp8(log8(higher8(x, tiny)) * all8(power)), all8(0.0))
+}
+
+@inline(always)
+fn encode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(x <= all8(0.0031308), x * all8(12.92), all8(1.055) * power8(x, 0.41666667) - all8(0.055))
+}
+
+@inline(always)
+fn decode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(x <= all8(0.04045), x * all8(0.07739938), power8((x + all8(0.055)) * all8(0.94786730), 2.4))
+}
+
+/// `rise` for eight numbers.
+@inline(always)
+fn rise8(from: f32, to: f32, x: simd<f32, 8>) -> simd<f32, 8> {
+    let t = clamp8((x - all8(from)) * all8(1.0 / (to - from)), 0.0, 1.0)
+    t * t * (all8(3.0) - all8(2.0) * t)
+}
+
+/// The angle of each `(x, y)` in turns, from 0 to 1, within 0.00001.
+@inline(always)
+fn turn8(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = std.simd.f32x8.abs(x)
+    let ay = std.simd.f32x8.abs(y)
+    let t = lower8(ax, ay) / higher8(higher8(ax, ay), all8(0.0000001))
+    let t2 = t * t
+    let eighth = t * (all8(0.15913397) + t2 * (all8(-0.05257473) + t2 * (all8(0.02869068) + t2 * (all8(-0.01356938) + t2 * all8(0.00331946)))))
+    let quarter = std.simd.f32x8.select(ay > ax, all8(0.25) - eighth, eighth)
+    let half = std.simd.f32x8.select(x < all8(0.0), all8(0.5) - quarter, quarter)
+    std.simd.f32x8.select(y < all8(0.0), all8(1.0) - half, half)
+}
+
+/// The sine and cosine of angles up to about 1.2 radians.
+@inline(always)
+fn sin_cos8(angle: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let q = angle * angle
+    let sin = angle * (all8(1.0) - q * (all8(0.16666667) - q * (all8(0.008333333) - q * all8(0.0001984127))))
+    let cos = all8(1.0) - q * (all8(0.5) - q * (all8(0.041666667) - q * (all8(0.0013888889) - q * all8(0.0000248016))))
+    (sin, cos)
+}
+
+/// The four pixels around each of eight points, and how much of the right and the lower ones to
+/// take.
+@derive(Copy)
+struct Around8 { corners: [[u64; 8]; 4], right: simd<f32, 8>, below: simd<f32, 8> }
+
+/// `x` and `y` are in pixels of a photo or plane of that size. Outside, the nearest pixels count.
+@inline(always)
+fn Around8.new(width: u64, height: u64, x: simd<f32, 8>, y: simd<f32, 8>) -> Around8 {
+    // One more, so that `split8` never gives a number below 0. It is that of the right pixel then.
+    let (right, part_x) = split8(clamp8(x + all8(0.5), 1.0, width.to_f32()))
+    let (below, part_y) = split8(clamp8(y + all8(0.5), 1.0, height.to_f32()))
+    let columns = std.simd.u32x8.to_array(right)
+    let rows = std.simd.u32x8.to_array(below)
+    let corners: [[u64; 8]; 4] = [[0; 8]; 4]
+    for i in 0..LANES {
+        let last = std.num.min(columns[i].to_u64(), width - 1)
+        let first = columns[i].to_u64() - if columns[i] > 0 { 1 } else { 0 }
+        let low = std.num.min(rows[i].to_u64(), height - 1) * width
+        let high = (rows[i].to_u64() - if rows[i] > 0 { 1 } else { 0 }) * width
+        corners[0][i] = high + first
+        corners[1][i] = high + last
+        corners[2][i] = low + first
+        corners[3][i] = low + last
+    }
+    Around8 { corners, right: part_x, below: part_y }
+}
+
+/// The values at the points. Each pixel has `channels` of them, and `channel` is the one to read.
+@inline(always)
+fn Around8.read(a: Around8, values: [f32], channels: u64, channel: u64) -> simd<f32, 8> {
+    let found: [[f32; 8]; 4] = [[0.0; 8]; 4]
+    for corner in 0..4u64 { for i in 0..LANES { found[corner][i] = values[a.corners[corner][i] * channels + channel] } }
+    let above = mix8(std.simd.f32x8.from_array(found[0]), std.simd.f32x8.from_array(found[1]), a.right)
+    mix8(above, mix8(std.simd.f32x8.from_array(found[2]), std.simd.f32x8.from_array(found[3]), a.right), a.below)
+}

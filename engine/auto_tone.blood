@@ -17,8 +17,7 @@ priv fn Developer.tones_with(d: Developer, s: Settings, small: Photo, white: Whi
     let recipe = Recipe.new(d.source, s, white, .None).without_color()
     let row = small.pixels.clone()
     let tones = [log_light(small.pixels[i * 3], small.pixels[i * 3 + 1], small.pixels[i * 3 + 2]) for i in 0..small.width * small.height]
-    recipe.expose_row(small.pixels, tones, .None, 0, mut row.view_of_mut())
-    recipe.finish_row(mut row.view_of_mut(), .None, 0)
+    recipe.develop_row(small.pixels, tones, .None, 0, false, mut row.view_of_mut())
     Spread.new([encode_srgb(std.f32.clamp(luminance(row[i * 3], row[i * 3 + 1], row[i * 3 + 2]), 0.0, 1.0)) for i in 0..small.width * small.height])
 }
 

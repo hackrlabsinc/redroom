@@ -5,15 +5,22 @@ namespace engine
 /// Pixels on each side that one pixel of the result reads.
 priv const TAPS: u64 = 8
 
+/// How many pixels the windows of two channels can be apart to be read together.
+priv const MOST_SHIFT: u64 = 2
+priv const PADDED: u64 = 12
+
 /// Positions between two pixels that have their own weights.
 priv const PHASES: u64 = 64
 priv const VIGNETTE_STEPS: u64 = 256
 
 /// What to read, and what to correct on the way.
 pub struct Sampling {
-    /// Three equal weights for each tap, one for each channel, for every phase.
+    /// Three equal weights for each tap, one for each channel, for every phase. Around each phase
+    /// are zeros for `MOST_SHIFT` more taps.
     across: Vec<f32>
     down: Vec<f32>
+    /// Taps at each end whose weights are always 0.
+    spare: u64
     is_draft: bool
     colors: ColorScales
     /// Gains by the square of the radius, or empty. The last one is for the corners.
@@ -53,16 +60,19 @@ pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: 
             weights[tap] = if shrinks { cubic(distance / lower(ratio, 2.0)) } else { interpolating_cubic(distance) }
             total += weights[tap]
         }
-        for tap in 0..TAPS {
-            down.push(weights[tap] / total)
-            for _ in 0..3u64 { across.push(weights[tap] / total) }
+        for place in 0..PADDED {
+            let is_tap = place >= MOST_SHIFT && place < MOST_SHIFT + TAPS
+            let weight = if is_tap { weights[place - MOST_SHIFT] / total } else { 0.0 }
+            down.push(weight)
+            for _ in 0..3u64 { across.push(weight) }
         }
     }
     let model = source.lens ?? LensModel {}
     let half_x = g.source_width / g.longer_side()
     let half_y = g.source_height / g.longer_side()
     Sampling {
-        across: move across, down: move down, is_draft, colors
+        across: move across, down: move down, spare: TAPS / 2 - (if shrinks { std.num.min(std.f32.ceil(ratio * 2.0).to_u64(), 4) } else { 2 })
+        is_draft, colors
         vignetting: if s.panels.lens { vignetting_gains(s.lens, model, g) } else { [] }
         farthest: half_x * half_x + half_y * half_y
         recovers_highlights: source.is_raw
@@ -88,41 +98,127 @@ priv fn vignetting_gains(s: LensCorrections, model: LensModel, g: Geometry) -> V
     gains
 }
 
-/// The weighted mean around `(x, y)`, in pixels of `photo`.
+/// Where the filter is for one channel: the first pixel of its window, and the phases.
+@derive(Copy)
+priv struct Window { x: i64, y: i64, across: u64, down: u64 }
+
+/// The windows for eight points in pixels of `photo`.
+@inline(always)
+priv fn windows8(photo: Photo, x: simd<f32, 8>, y: simd<f32, 8>) -> [Window; 8] {
+    // Four more, so that a window near the first pixels still starts above 0.
+    let (left, part_x) = split8(clamp8(x + all8(3.5), 3.0, photo.width.to_f32() + 4.0))
+    let (top, part_y) = split8(clamp8(y + all8(3.5), 3.0, photo.height.to_f32() + 4.0))
+    let lefts = std.simd.u32x8.to_array(left)
+    let tops = std.simd.u32x8.to_array(top)
+    let across = std.simd.u32x8.to_array(whole8(part_x * all8(PHASES.to_f32()), 127))
+    let down = std.simd.u32x8.to_array(whole8(part_y * all8(PHASES.to_f32()), 127))
+    let out: [Window; 8] = [Window { x: 0, y: 0, across: 0, down: 0 }; 8]
+    for i in 0..LANES { out[i] = Window { x: lefts[i].to_i64() - 7, y: tops[i].to_i64() - 7, across: across[i].to_u64(), down: down[i].to_u64() } }
+    out
+}
+
+@inline(always)
+priv fn Window.is_inside(w: Window, photo: Photo) -> bool {
+    w.x >= 0 && w.y >= 0 && w.x + 8 <= photo.width.to_i64() && w.y + 8 <= photo.height.to_i64()
+}
+
+/// The weights of each number in a row of a window that starts `shift` pixels before `w`.
+@inline(always)
+priv fn Sampling.across_for(s: Sampling, w: Window, shift: i64) -> [f32] {
+    let at = ((w.across * PADDED + MOST_SHIFT).to_i64() - shift).to_u64() * 3
+    s.across.view_of()[at..at + TAPS * 3]
+}
+
+/// The same for the rows.
+@inline(always)
+priv fn Sampling.down_for(s: Sampling, w: Window, shift: i64) -> [f32] {
+    let at = ((w.down * PADDED + MOST_SHIFT).to_i64() - shift).to_u64()
+    s.down.view_of()[at..at + TAPS]
+}
+
+/// The weighted mean of the pixels in a window.
 @inline
-priv fn Sampling.read(s: Sampling, photo: Photo, x: f32, y: f32) -> [f32; 3] {
-    let fx = std.f32.clamp(x - 0.5, -1.0, photo.width.to_f32())
-    let fy = std.f32.clamp(y - 0.5, -1.0, photo.height.to_f32())
-    let left = std.f32.floor(fx)
-    let top = std.f32.floor(fy)
-    if s.is_draft { return read_bilinear(photo, left.to_i64(), top.to_i64(), fx - left, fy - top) }
-    let phase_x = ((fx - left) * PHASES.to_f32() + 0.5).to_u64() * TAPS * 3
-    let phase_y = ((fy - top) * PHASES.to_f32() + 0.5).to_u64() * TAPS
-    let across = s.across.view_of()[phase_x..phase_x + TAPS * 3]
-    let down = s.down.view_of()[phase_y..phase_y + TAPS]
-    let first_x = left.to_i64() - 3
-    let first_y = top.to_i64() - 3
-    let is_inside = first_x >= 0 && first_y >= 0 && first_x + 8 <= photo.width.to_i64() && first_y + 8 <= photo.height.to_i64()
-    if !is_inside { return read_near_edge(photo, first_x, first_y, across, down) }
-    let sum0 = std.simd.f32x8.splat(0.0)
+priv fn Sampling.read(s: Sampling, photo: Photo, w: Window) -> [f32; 3] {
+    let across = s.across_for(w, 0)
+    let down = s.down_for(w, 0)
+    if !w.is_inside(photo) { return read_near_edge(photo, w.x, w.y, across, down) }
+    let sum0 = all8(0.0)
     let sum1 = sum0
     let sum2 = sum0
-    let at = (first_y.to_u64() * photo.width + first_x.to_u64()) * 3
-    for tap in 0..TAPS {
+    let at = (w.y.to_u64() * photo.width + w.x.to_u64()) * 3
+    for tap in s.spare..TAPS - s.spare {
         let row = photo.pixels.view_of()[at + tap * photo.width * 3..at + tap * photo.width * 3 + 24]
-        let weight = std.simd.f32x8.splat(down[tap])
+        let weight = all8(down[tap])
         sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), weight, sum0)
         sum1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 8), weight, sum1)
         sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 16), weight, sum2)
     }
-    let a = (sum0 * std.simd.f32x8.load_slice(across, 0)).to_array()
-    let b = (sum1 * std.simd.f32x8.load_slice(across, 8)).to_array()
-    let c = (sum2 * std.simd.f32x8.load_slice(across, 16)).to_array()
+    sum_channels(
+        sum0 * std.simd.f32x8.load_slice(across, 0), sum1 * std.simd.f32x8.load_slice(across, 8), sum2 * std.simd.f32x8.load_slice(across, 16),
+    )
+}
+
+/// Adds up the channels of eight pixels.
+@inline(always)
+priv fn sum_channels(first: simd<f32, 8>, second: simd<f32, 8>, third: simd<f32, 8>) -> [f32; 3] {
+    let a = std.simd.f32x8.to_array(first)
+    let b = std.simd.f32x8.to_array(second)
+    let c = std.simd.f32x8.to_array(third)
     [
         a[0] + a[3] + a[6] + b[1] + b[4] + b[7] + c[2] + c[5],
         a[1] + a[4] + a[7] + b[2] + b[5] + c[0] + c[3] + c[6],
         a[2] + a[5] + b[0] + b[3] + b[6] + c[1] + c[4] + c[7],
     ]
+}
+
+/// Every third number from `a`, `b` and `c` in turn.
+@inline(always)
+priv fn weave(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    let is_first = std.simd.boolx8.from_array([true, false, false, true, false, false, true, false])
+    let is_second = std.simd.boolx8.from_array([false, true, false, false, true, false, false, true])
+    std.simd.f32x8.select(is_first, a, std.simd.f32x8.select(is_second, b, c))
+}
+
+/// Red, green and blue from windows that are close together, in one go: each channel of a pixel
+/// gets its own weights.
+@inline
+priv fn Sampling.read_shifted(s: Sampling, photo: Photo, red: Window, green: Window, blue: Window) -> [f32; 3] {
+    let spare = std.num.min(s.spare, MOST_SHIFT).to_i64()
+    let red_x = red.x - green.x
+    let red_y = red.y - green.y
+    let blue_x = blue.x - green.x
+    let blue_y = blue.y - green.y
+    let lowest = std.num.min(std.num.min(red_x, red_y), std.num.min(blue_x, blue_y))
+    let highest = std.num.max(std.num.max(red_x, red_y), std.num.max(blue_x, blue_y))
+    if lowest < -spare || highest > spare || !green.is_inside(photo) {
+        return [s.read(photo, red)[0], s.read(photo, green)[1], s.read(photo, blue)[2]]
+    }
+    let sum0 = all8(0.0)
+    let sum1 = sum0
+    let sum2 = sum0
+    let at = (green.y.to_u64() * photo.width + green.x.to_u64()) * 3
+    let red_down = s.down_for(red, red_y)
+    let green_down = s.down_for(green, 0)
+    let blue_down = s.down_for(blue, blue_y)
+    let first = (s.spare.to_i64() + std.num.min(lowest, 0)).to_u64()
+    let last = (8 - s.spare.to_i64() + std.num.max(highest, 0)).to_u64()
+    for tap in first..last {
+        let row = photo.pixels.view_of()[at + tap * photo.width * 3..at + tap * photo.width * 3 + 24]
+        let r = all8(red_down[tap])
+        let g = all8(green_down[tap])
+        let b = all8(blue_down[tap])
+        sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), weave(r, g, b), sum0)
+        sum1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 8), weave(b, r, g), sum1)
+        sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 16), weave(g, b, r), sum2)
+    }
+    let r = s.across_for(red, red_x)
+    let g = s.across_for(green, 0)
+    let b = s.across_for(blue, blue_x)
+    sum_channels(
+        sum0 * weave(std.simd.f32x8.load_slice(r, 0), std.simd.f32x8.load_slice(g, 0), std.simd.f32x8.load_slice(b, 0)),
+        sum1 * weave(std.simd.f32x8.load_slice(b, 8), std.simd.f32x8.load_slice(r, 8), std.simd.f32x8.load_slice(g, 8)),
+        sum2 * weave(std.simd.f32x8.load_slice(g, 16), std.simd.f32x8.load_slice(b, 16), std.simd.f32x8.load_slice(r, 16)),
+    )
 }
 
 /// The same with the nearest pixels in place of those outside.
@@ -140,76 +236,83 @@ priv fn read_near_edge(photo: Photo, first_x: i64, first_y: i64, across: [f32], 
     sum
 }
 
-@inline
-priv fn read_bilinear(photo: Photo, left: i64, top: i64, part_x: f32, part_y: f32) -> [f32; 3] {
-    let last_x = photo.width.to_i64() - 1
-    let last_y = photo.height.to_i64() - 1
-    let x0 = std.num.clamp(left, 0, last_x).to_u64() * 3
-    let x1 = std.num.clamp(left + 1, 0, last_x).to_u64() * 3
-    let above = photo_row(photo, std.num.clamp(top, 0, last_y).to_u64())
-    let below = photo_row(photo, std.num.clamp(top + 1, 0, last_y).to_u64())
-    let out: [f32; 3] = [0.0; 3]
-    for c in 0..3u64 {
-        let high = above[x0 + c] + (above[x1 + c] - above[x0 + c]) * part_x
-        let low = below[x0 + c] + (below[x1 + c] - below[x0 + c]) * part_x
-        out[c] = high + (low - high) * part_y
-    }
-    out
-}
-
 /// Where the sensor was full, the ratio of the channels means nothing, so colors go to neutral.
 @inline(always)
-priv fn recover_highlight(c: [f32; 3]) -> [f32; 3] {
-    let high = higher(c[0], higher(c[1], c[2]))
-    if high < 0.9 { return c }
-    let low = lower(c[0], lower(c[1], c[2]))
+priv fn recover_highlights8(c: Colors8) -> Colors8 {
+    let high = c.highest()
+    if !std.simd.boolx8.any(high > all8(0.9)) { return c }
     // A strong color can be bright without being clipped. Its lowest channel tells them apart.
-    let share = rise(0.9, 1.15, high) * rise(0.2, 0.55, low / high)
-    let gray = (high + luminance(c[0], c[1], c[2])) * 0.5
-    [c[0] + (gray - c[0]) * share, c[1] + (gray - c[1]) * share, c[2] + (gray - c[2]) * share]
+    let share = rise8(0.9, 1.15, high) * rise8(0.2, 0.55, c.lowest() / higher8(high, all8(0.9)))
+    let gray = (high + c.luminance()) * all8(0.5)
+    c.spread(gray, all8(1.0) - share)
+}
+
+/// The gain at each point of the centered coordinates.
+@inline(always)
+priv fn Sampling.vignetting8(s: Sampling, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (index, part) = split8(clamp8((x * x + y * y) * all8(VIGNETTE_STEPS.to_f32() / s.farthest), 0.0, VIGNETTE_STEPS.to_f32() - 0.02) + all8(1.0))
+    let steps = std.simd.u32x8.to_array(index)
+    let low: [f32; 8] = [0.0; 8]
+    let high: [f32; 8] = [0.0; 8]
+    for i in 0..LANES {
+        let next = steps[i].to_u64()
+        high[i] = s.vignetting[next]
+        low[i] = s.vignetting[if next > 0 { next - 1 } else { 0 }]
+    }
+    mix8(std.simd.f32x8.from_array(low), std.simd.f32x8.from_array(high), part)
 }
 
 /// Fills `out` with `area` of a result of `width` by `height` pixels, from a level of the pyramid.
 pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height: u64, area: Region, mut out: Photo) needs { std.tasks.Tasks } {
     resize_photo(mut out, area.width, area.height)
-    let m = g.to_photo
-    let is_distorted = g.is_distorted()
     let shifts_color = !s.colors.is_even()
     let half = g.longer_side() * 0.5
     let to_level_x = half / g.source_width * level_scale(g.source_width, level.width)
     let to_level_y = half / g.source_height * level_scale(g.source_height, level.height)
-    let middle_x = 0.5 * level_scale(g.source_width, level.width)
-    let middle_y = 0.5 * level_scale(g.source_height, level.height)
+    let middle_x = all8(0.5 * level_scale(g.source_width, level.width))
+    let middle_y = all8(0.5 * level_scale(g.source_height, level.height))
     std.tasks.par_for_chunks_mut(mut out.pixels.view_of_mut(), area.width * 3) { row, mut pixels =>
-        let v = ((row + area.y).to_f32() + 0.5) / height.to_f32()
-        for i in 0..area.width {
-            let u = ((i + area.x).to_f32() + 0.5) / width.to_f32()
-            let depth = m[6] * u + m[7] * v + m[8]
-            let scale = 1.0 / if depth > 0.0001 { depth } else { 0.0001 }
-            let x = (m[0] * u + m[1] * v + m[2]) * scale
-            let y = (m[3] * u + m[4] * v + m[5]) * scale
-            if is_distorted {
-                let (moved_x, moved_y) = g.distort(x, y)
-                x = moved_x
-                y = moved_y
+        let v = all8(((row + area.y).to_f32() + 0.5) / height.to_f32())
+        let i: u64 = 0
+        while i < area.width {
+            let count = std.num.min(area.width - i, LANES)
+            let u = count8((i + area.x).to_f32() + 0.5) * all8(1.0 / width.to_f32())
+            let (x, y) = g.to_centered8(u, v)
+            let from_x = x * all8(to_level_x)
+            let from_y = y * all8(to_level_y)
+            let red = all8(s.colors.red)
+            let blue = all8(s.colors.blue)
+            let c = if s.is_draft {
+                let values = level.pixels.view_of()
+                let around = Around8.new(level.width, level.height, middle_x + from_x, middle_y + from_y)
+                let around_red = if shifts_color { Around8.new(level.width, level.height, middle_x + from_x * red, middle_y + from_y * red) } else { around }
+                let around_blue = if shifts_color { Around8.new(level.width, level.height, middle_x + from_x * blue, middle_y + from_y * blue) } else { around }
+                Colors8 { r: around_red.read(values, 3, 0), g: around.read(values, 3, 1), b: around_blue.read(values, 3, 2) }
+            } else {
+                let places = Colors8 { r: middle_x + from_x * red, g: middle_x + from_x, b: middle_x + from_x * blue }
+                let heights = Colors8 { r: middle_y + from_y * red, g: middle_y + from_y, b: middle_y + from_y * blue }
+                s.read_block(level, places, heights, count, shifts_color)
             }
-            let c = s.read(level, middle_x + x * to_level_x, middle_y + y * to_level_y)
-            if shifts_color {
-                c[0] = s.read(level, middle_x + x * s.colors.red * to_level_x, middle_y + y * s.colors.red * to_level_y)[0]
-                c[2] = s.read(level, middle_x + x * s.colors.blue * to_level_x, middle_y + y * s.colors.blue * to_level_y)[2]
-            }
-            if s.recovers_highlights { c = recover_highlight(c) }
-            let gain: f32 = 1.0
-            if !s.vignetting.is_empty() {
-                let step = lower((x * x + y * y) / s.farthest, 0.9999) * VIGNETTE_STEPS.to_f32()
-                let index = step.to_u64()
-                gain = s.vignetting[index] + (s.vignetting[index + 1] - s.vignetting[index]) * (step - index.to_f32())
-            }
-            pixels[i * 3] = higher(c[0] * gain, 0.0)
-            pixels[i * 3 + 1] = higher(c[1] * gain, 0.0)
-            pixels[i * 3 + 2] = higher(c[2] * gain, 0.0)
+            if s.recovers_highlights { c = recover_highlights8(c) }
+            if !s.vignetting.is_empty() { c = c.scaled(s.vignetting8(x, y)) }
+            store_colors(c.above_zero(), mut pixels, i, count)
+            i += LANES
         }
     }
+}
+
+/// Reads `count` pixels, whose channels are at their own places.
+@inline(always)
+priv fn Sampling.read_block(s: Sampling, level: Photo, x: Colors8, y: Colors8, count: u64, shifts_color: bool) -> Colors8 {
+    let green = windows8(level, x.g, y.g)
+    let red = if shifts_color { windows8(level, x.r, y.r) } else { green }
+    let blue = if shifts_color { windows8(level, x.b, y.b) } else { green }
+    let out: [f32; 24] = [0.0; 24]
+    for i in 0..count {
+        let c = if shifts_color { s.read_shifted(level, red[i], green[i], blue[i]) } else { s.read(level, green[i]) }
+        for k in 0..3u64 { out[i * 3 + k] = c[k] }
+    }
+    load_colors(out, 0, LANES)
 }
 
 /// How many pixels of a level the whole source covers. A level can lack an odd last row or column.
