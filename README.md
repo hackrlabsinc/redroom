@@ -36,3 +36,9 @@ The Map module downloads tiles from OpenStreetMap, and asks Nominatim when you s
 | `nix develop` | Opens a shell with everything that a build needs |
 
 [docs/architecture.md](docs/architecture.md) explains the packages and how a photo gets on the screen.
+
+## License
+
+Copyright © 2026 hackrlabs inc.
+
+Redroom is free software under the [GNU General Public License](LICENSE), version 3 or, at your option, any later version. It comes without any warranty. The trained models have [their own licenses](docs/models.md).

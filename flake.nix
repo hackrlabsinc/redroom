@@ -126,7 +126,10 @@
           src = ./.;
           entry = "redroom.main";
           doLint = true;
-          meta.mainProgram = "redroom";
+          meta = {
+            mainProgram = "redroom";
+            license = lib.licenses.gpl3Plus;
+          };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nativeBuildInputs = [pkgs.makeWrapper];
