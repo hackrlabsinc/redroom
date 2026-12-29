@@ -1,0 +1,107 @@
+/// Stacks: photos that the grid can show as one.
+namespace catalog
+
+/// The members of each stack, from the top.
+struct Stacks { members: Map<u64, Vec<u64>>, of: Map<u64, u64> }
+
+fn Catalog.stack_marks(c: Catalog) -> Stacks {
+    let rows = [(photo.stack, photo.stack_order, photo.id) for photo in c.photos if photo.stack != 0]
+    rows.sort()
+    let stacks = Stacks { members: Map.new<u64, Vec<u64>>(), of: Map.new<u64, u64>() }
+    for row in rows {
+        stacks.members.push_entry(row.0, row.2)
+        stacks.of.insert(row.2, row.0)
+    }
+    stacks
+}
+
+/// Takes a photo out of its stack.
+fn Stacks.leave(mut s: Stacks, photo: u64) {
+    let .Some(stack) = s.of.remove(photo) else { return }
+    let .Some(at) = s.members.index_of_opt(stack) else { return }
+    s.members.with_value_mut(at) { mut members => members.retain { member => member != photo } }
+}
+
+/// Makes a stack of `photos`, from the top. They leave the stacks that they are in.
+fn Stacks.make(mut s: Stacks, stack: u64, photos: [u64]) {
+    for photo in photos { s.leave(photo) }
+    for photo in photos { s.of.insert(photo, stack) }
+    s.members.insert(stack, photos.to_vec())
+}
+
+/// Adds the changes from the stacks of the catalog to `stacks`, but none for photos in `except`.
+/// Stacks of one photo go away.
+fn Catalog.push_stack_changes(c: Catalog, mut changes: Vec<Change>, stacks: Stacks, except: Set<u64>) {
+    let orders = Map.new<u64, (u64, u32)>()
+    for stack in stacks.members.keys_view() {
+        let .Some(members) = stacks.members.get_view(stack) else { continue }
+        if members.len() < 2 { continue }
+        for order in 0..members.len() { orders.insert(members[order], (stack, order.to_u32())) }
+    }
+    for photo in c.photos {
+        if except.contains(photo.id) { continue }
+        let (stack, stack_order) = orders.lookup(photo.id) ?? (0, 0)
+        if stack == photo.stack && stack_order == photo.stack_order { continue }
+        changes.push(.Marks { photo: photo.id, before: photo.marks(), after: Marks { stack, stack_order, ..photo.marks() } })
+    }
+}
+
+priv fn Catalog.commit_stacks(mut c: Catalog, name: str, stacks: Stacks) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    c.push_stack_changes(mut changes, stacks, Set.new<u64>())
+    c.commit(name, move changes)?
+}
+
+/// Stacks photos with the first on top, and returns the stack's id. Those in other stacks move.
+pub fn Catalog.stack(mut c: Catalog, ids: [u64]) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let members: Vec<u64> = []
+    for id in ids { if c.photo(id) is .Some(_) && !members.contains(id) { members.push(id) } }
+    if members.len() < 2 { fail .Refused { why: "A stack needs at least two photos." } }
+    let stacks = c.stack_marks()
+    let id = c.new_id()
+    stacks.make(id, members)
+    c.commit_stacks("Stack photos", stacks)?
+    id
+}
+
+/// Takes the stacks apart that any of `ids` are in.
+pub fn Catalog.unstack(mut c: Catalog, ids: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let stacks = c.stack_marks()
+    for id in ids { if stacks.of.lookup(id) is .Some(stack) { let _ = stacks.members.remove(stack) } }
+    c.commit_stacks("Unstack photos", stacks)?
+}
+
+/// Takes photos out of their stacks, which stay for the others.
+pub fn Catalog.remove_from_stack(mut c: Catalog, ids: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let stacks = c.stack_marks()
+    for id in ids { stacks.leave(id) }
+    c.commit_stacks("Remove from stack", stacks)?
+}
+
+/// Moves a photo to the top of its stack.
+pub fn Catalog.set_stack_top(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let stacks = c.stack_marks()
+    let .Some(stack) = stacks.of.lookup(id) else { return }
+    let members: Vec<u64> = [id]
+    for member in stacks.members.lookup(stack) ?? [] { if member != id { members.push(member) } }
+    stacks.members.insert(stack, members)
+    c.commit_stacks("Move to top of stack", stacks)?
+}
+
+/// Stacks those of `ids` that were taken within `seconds` of the one before. Photos without a
+/// capture time stay as they are.
+pub fn Catalog.auto_stack(mut c: Catalog, ids: [u64], seconds: i64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let shots: Vec<(i64, u32, u64)> = []
+    for id in ids {
+        if c.photo(id) is .Some(photo) && photo.metadata.captured != 0 { shots.push((photo.metadata.captured, photo.metadata.captured_fraction, id)) }
+    }
+    shots.sort()
+    let stacks = c.stack_marks()
+    let start: u64 = 0
+    for end in 1..=shots.len() {
+        if end < shots.len() && shots[end].0 - shots[end - 1].0 <= seconds { continue }
+        if end - start >= 2 { stacks.make(c.new_id(), [shots[at].2 for at in start..end]) }
+        start = end
+    }
+    c.commit_stacks("Stack by capture time", stacks)?
+}

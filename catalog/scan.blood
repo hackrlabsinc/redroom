@@ -1,0 +1,99 @@
+/// Photo files on the disk, to import them and to compare a folder with the catalog.
+namespace catalog
+
+/// A photo file in a folder on the disk.
+@derive(Eq, Show)
+pub struct Found {
+    pub path: str
+    pub size_bytes: u64
+    pub modified_ns: i64
+    /// For a raw file, the JPEG or HEIF with the same name next to it, and the other way around.
+    /// Empty if there's none.
+    pub pair: str = ""
+}
+
+/// How a folder on the disk differs from the catalog.
+@derive(Eq, Show)
+pub struct FolderChanges {
+    /// Files that the catalog doesn't have.
+    pub new: Vec<Found> = []
+    /// Ids of photos whose files are gone.
+    pub missing: Vec<u64> = []
+    /// Ids of photos marked as missing whose files are there.
+    pub returned: Vec<u64> = []
+}
+
+/// The photo files in a folder, sorted by path. Hidden files and folders, links to folders, and
+/// folders below it that can't be read are skipped.
+pub fn scan_folder(path: str, includes_subfolders: bool) -> Vec<Found> needs { std.sys.Fs } fails { Error } {
+    let found: Vec<Found> = []
+    let waiting: Vec<str> = [std.path.normalize(path)]
+    let is_first = true
+    while !waiting.is_empty() {
+        let folder = waiting.pop() ?? break
+        let entries = try { std.sys.Fs.list(folder)? } catch { e => {
+            if is_first { fail file_error(e) }
+            continue
+        } }
+        is_first = false
+        for entry in entries {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            let place = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                if includes_subfolders { waiting.push(place) }
+                continue
+            }
+            if !codec.is_photo(entry.name) { continue }
+            // A file can go away or be a broken link, which doesn't matter here.
+            let stat = std.sys.Fs.stat(place) ?? continue
+            if stat.kind != .File { continue }
+            found.push(Found { path: place, size_bytes: stat.len, modified_ns: stat.modified.ns })
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    pair_files(mut found)
+    found
+}
+
+/// The path without its extension, in lowercase.
+priv fn stem_key(path: str) -> str {
+    std.text.lower(path[0..path.len() - codec.extension(path).len()])
+}
+
+priv fn pair_files(mut found: Vec<Found>) {
+    let raws = Map.new<str, u64>()
+    for at in 0..found.len() { if codec.is_raw(found[at].path) { raws.insert(stem_key(found[at].path), at) } }
+    for at in 0..found.len() {
+        let kind = file_type(found[at].path)
+        if kind != "JPEG" && kind != "HEIF" { continue }
+        let .Some(raw) = raws.lookup_str(stem_key(found[at].path)) else { continue }
+        if !found[raw].pair.is_empty() { continue }
+        found[raw].pair = found[at].path.clone()
+        found[at].pair = found[raw].path.clone()
+    }
+}
+
+/// Compares a folder of the catalog, and those below it, with the disk. Change the catalog with
+/// `add_photos`, `set_missing` or `remove_photos`.
+pub fn sync_folder(c: Catalog, folder: u64) -> FolderChanges needs { std.sys.Fs } fails { Error } {
+    let path = (c.folder(folder) ?? fail .NotFound { id: folder }).path.clone()
+    let on_disk: Vec<Found> = if (std.sys.Fs.exists(path) ?? false) { scan_folder(path, true)? } else { [] }
+    let files = Set.new<str>()
+    for file in on_disk { let _ = files.insert(file.path.clone()) }
+
+    let paths = Map.new<u64, str>()
+    let tree = c.folder_tree(folder)
+    for it in c.folders { if tree.contains(it.id) { paths.insert(it.id, it.path.clone()) } }
+    let known = Set.new<str>()
+    let changes = FolderChanges {}
+    for photo in c.photos {
+        let .Some(place) = paths.lookup(photo.folder) else { continue }
+        let file = std.path.join(place, photo.file_name)
+        // The scan skips hidden files, which the catalog may have.
+        let exists = files.contains(file) || (std.sys.Fs.exists(file) ?? false)
+        if !exists { changes.missing.push(photo.id) } else if photo.is_missing { changes.returned.push(photo.id) }
+        let _ = known.insert(move file)
+    }
+    changes.new = [file.clone() for file in on_disk if !known.contains(file.path)]
+    changes
+}

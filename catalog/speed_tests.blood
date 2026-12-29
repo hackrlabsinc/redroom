@@ -1,0 +1,109 @@
+/// How fast a big catalog is. Run with `blood test catalog/speed_tests.blood --tag slow --release --show-output`.
+namespace catalog
+
+priv const MANY: u64 = 50_000
+
+priv fn synthetic(n: u64) -> NewFile {
+    let cameras: [(str, str); 4] = [("SONY", "ILCE-7M4"), ("Canon", "Canon EOS R5"), ("NIKON CORPORATION", "NIKON Z 6_2"), ("FUJIFILM", "X-T5")]
+    let lenses: [str; 5] = ["FE 24-70mm F2.8 GM II", "RF50mm F1.2 L USM", "NIKKOR Z 70-200mm f/2.8 VR S", "XF23mmF1.4 R LM WR", "FE 35mm F1.4 GM"]
+    let keywords: [str; 6] = ["Animals|Birds|Heron", "Animals|Birds|Robin", "Places|Coast", "Places|Mountains", "People|Family", "Events|Wedding"]
+    let camera = cameras[n / 7 % 4]
+    NewFile {
+        path: "/photos/${2015 + n / 5000}/shoot ${n / 250}/DSC_${10_000 + n * 7919 % 90_000}_$n.ARW"
+        size_bytes: 24_000_000 + n * 131
+        modified_ns: (1_420_000_000 + n.to_i64() * 6000) * 1_000_000_000
+        metadata: codec.Metadata {
+            width: 7008, height: 4672
+            make: camera.0.clone(), model: camera.1.clone(), serial_number: "0123456"
+            lens: lenses[n % 5].clone()
+            exposure_time: 1.0 / (30 + n % 20 * 50).to_f64()
+            aperture: 1.4 + (n % 8).to_f32()
+            iso: (100 << (n % 7)).to_u32()
+            focal_length: (24 + n % 100).to_f32()
+            exposure_program: "Aperture priority", metering: "Pattern", software: "ILCE-7M4 v3.01"
+            captured: 1_420_000_000 + n.to_i64() * 6000
+            utc_offset: .Some(60)
+            title: if n % 10 == 0 { "Photo number $n" } else { "" }
+            caption: if n % 4 == 0 { "A longer caption that says what happens in the photo with the number $n" } else { "" }
+            creator: "Someone", copyright: "© 2026 Someone. All rights reserved."
+            city: if n % 3 == 0 { "Copenhagen" } else { "" }, country: "Denmark"
+            keywords: [keywords[n % 6].clone(), keywords[n / 3 % 6].clone()]
+            rating: (n % 6).to_u32()
+        }
+    }
+}
+
+priv fn milliseconds(from: u64) -> str {
+    let microseconds = (std.perf.now_ns() - from) / 1000
+    "${microseconds / 1000}.${microseconds / 100 % 10} ms"
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "a catalog with 50 000 photos is fast" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-speed")?
+        defer (move dir).close()?
+        let path = dir.join("speed.redroom")?
+        let c = Catalog.open(path)?
+        let files = [synthetic(n) for n in 0..MANY]
+
+        let start = std.perf.now_ns()
+        let ids = c.add_photos(files)?
+        std.sys.Stdio.eprintln("add 50 000 photos: ${milliseconds(start)}")
+        assert ids.len() == MANY
+        c.close()
+
+        start = std.perf.now_ns()
+        c = Catalog.open(path)?
+        let opened = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("open: ${milliseconds(start)}")
+
+        start = std.perf.now_ns()
+        c.set_rating([ids[0]], 5)?
+        std.sys.Stdio.eprintln("rate 1 photo: ${milliseconds(start)}")
+
+        start = std.perf.now_ns()
+        c.set_rating(ids[1000..1500], 3)?
+        let rated = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("rate 500 photos: ${milliseconds(start)}")
+
+        start = std.perf.now_ns()
+        let _ = c.undo()?
+        std.sys.Stdio.eprintln("undo: ${milliseconds(start)}")
+
+        start = std.perf.now_ns()
+        let settings = engine.Settings { tone: engine.Tone { exposure: 1.0 }, ..engine.Settings {} }
+        c.set_settings(ids[7], settings, "Exposure")?
+        std.sys.Stdio.eprintln("set settings: ${milliseconds(start)}")
+        start = std.perf.now_ns()
+        let _ = c.settings(ids[7])?
+        std.sys.Stdio.eprintln("read settings: ${milliseconds(start)}")
+
+        for key in SORT_KEYS {
+            start = std.perf.now_ns()
+            let _ = c.find(.All, Filter {}, Sort { by: key }, false)
+            std.sys.Stdio.eprintln("find, sorted by ${key.title()}: ${milliseconds(start)}")
+        }
+        start = std.perf.now_ns()
+        let hits = c.find(.All, Filter { text: "heron copenhagen" }, Sort {}, false)
+        std.sys.Stdio.eprintln("find text: ${milliseconds(start)} for ${hits.len()}")
+        start = std.perf.now_ns()
+        let _ = c.find(.All, Filter { min_rating: 3, columns: [MetadataFilter { by: .Camera, values: ["SONY ILCE-7M4"] }, MetadataFilter { by: .Date, values: ["2016-01-01"] }] }, Sort {}, false)
+        std.sys.Stdio.eprintln("find with columns: ${milliseconds(start)}")
+        for facet in FACETS {
+            start = std.perf.now_ns()
+            let values = c.facets(ids, facet)
+            std.sys.Stdio.eprintln("facet ${facet.title()}: ${milliseconds(start)} for ${values.len()}")
+        }
+        start = std.perf.now_ns()
+        c.rename_keyword(c.keywords[0].id, "Renamed")?
+        std.sys.Stdio.eprintln("rename keyword: ${milliseconds(start)}")
+        start = std.perf.now_ns()
+        c.remove_photos(ids[0..1000])?
+        std.sys.Stdio.eprintln("remove 1000 photos: ${milliseconds(start)}")
+        c.close()
+        assert opened < 1_500_000_000
+        assert rated < 50_000_000
+    }
+}

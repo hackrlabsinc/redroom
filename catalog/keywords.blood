@@ -1,0 +1,138 @@
+/// Keywords, in a hierarchy.
+namespace catalog
+
+/// Names from the top of the hierarchy, such as `Animals|Birds|Heron`.
+pub fn Catalog.keyword_path(c: Catalog, id: u64) -> str {
+    let names: Vec<str> = []
+    let at = id
+    while c.keyword(at) is .Some(keyword) {
+        names.push(keyword.name.clone())
+        at = keyword.parent
+    }
+    names.reverse()
+    std.text.join(names, "|")
+}
+
+/// What finds a keyword among those with the same parent, without regard to case.
+priv fn keyword_key(parent: u64, name: str) -> str { "$parent|${std.text.lower(name)}" }
+
+fn Catalog.keyword_ids(c: Catalog) -> Map<str, u64> {
+    let ids = Map.new<str, u64>()
+    for keyword in c.keywords { ids.insert(keyword_key(keyword.parent, keyword.name), keyword.id) }
+    ids
+}
+
+/// Adds the changes for the keywords of `path` that aren't in `known` yet, and returns the id of the
+/// last, or 0 for an empty path.
+fn Catalog.push_keyword(mut c: Catalog, mut changes: Vec<Change>, mut known: Map<str, u64>, path: str) -> u64 {
+    let parent: u64 = 0
+    for part in path.split("|") {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        let key = keyword_key(parent, name)
+        if known.lookup_str(key) is .Some(id) {
+            parent = id
+            continue
+        }
+        let id = c.new_id()
+        known.insert(move key, id)
+        changes.push(.Keyword(added(Keyword { id, parent, name })))
+        parent = id
+    }
+    parent
+}
+
+/// Adds the keywords of a path such as `Animals|Birds|Heron` that are missing, and returns the id of
+/// the last one.
+pub fn Catalog.add_keyword(mut c: Catalog, path: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    let known = c.keyword_ids()
+    let id = c.push_keyword(mut changes, mut known, path)
+    if id == 0 { fail .Refused { why: "A keyword needs a name." } }
+    c.commit("Add keyword", move changes)?
+    id
+}
+
+priv fn Catalog.change_keyword(mut c: Catalog, name: str, id: u64, edit: |mut Keyword| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let before = (c.keyword(id) ?? fail .NotFound { id }).to_owned()
+    let after = before.clone()
+    edit(mut after)
+    if after == before { return }
+    let is_taken = c.keywords.any { other => other.id != id && keyword_key(other.parent, other.name) == keyword_key(after.parent, after.name) }
+    if is_taken { fail .Refused { why: "There is already a keyword named ${after.name} there." } }
+    c.commit(name, [.Keyword(changed(move before, move after))])?
+}
+
+pub fn Catalog.rename_keyword(mut c: Catalog, id: u64, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let clean = name.replace("|", " ").trim()
+    if clean.is_empty() { fail .Refused { why: "A keyword needs a name." } }
+    c.change_keyword("Rename keyword", id) { mut keyword => keyword.name = clean.clone() }?
+}
+
+/// Moves a keyword and those below it. A `parent` of 0 is the top.
+pub fn Catalog.move_keyword(mut c: Catalog, id: u64, parent: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let at = parent
+    while c.keyword(at) is .Some(above) {
+        if above.id == id { fail .Refused { why: "A keyword can't go inside itself." } }
+        at = above.parent
+    }
+    if parent != 0 && c.keyword(parent) is .None { fail .NotFound { id: parent } }
+    c.change_keyword("Move keyword", id) { mut keyword => keyword.parent = parent }?
+}
+
+pub fn Catalog.set_synonyms(mut c: Catalog, id: u64, synonyms: [str]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let clean = [synonym.trim() for synonym in synonyms if !synonym.trim().is_empty()]
+    c.change_keyword("Change synonyms", id) { mut keyword => keyword.synonyms = clean.clone() }?
+}
+
+/// Whether files that the app writes have this keyword.
+pub fn Catalog.set_keyword_exported(mut c: Catalog, id: u64, is_exported: bool) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_keyword("Change keyword", id) { mut keyword => keyword.is_exported = is_exported }?
+}
+
+/// Deletes a keyword and those below it, and takes them off all photos.
+pub fn Catalog.delete_keyword(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if c.keyword(id) is .None { fail .NotFound { id } }
+    let going = c.keyword_tree(id)
+    let changes: Vec<Change> = []
+    for photo in c.photos {
+        if !photo.keywords.any({ tag => going.contains(tag) }) { continue }
+        changes.push(.Tags { photo: photo.id, before: photo.keywords.clone(), after: [tag for tag in photo.keywords if !going.contains(tag)] })
+    }
+    for keyword in c.keywords { if going.contains(keyword.id) { changes.push(.Keyword(removed(keyword.clone()))) } }
+    c.commit("Delete keyword", move changes)?
+}
+
+/// A keyword and all below it.
+priv fn Catalog.keyword_tree(c: Catalog, id: u64) -> Set<u64> {
+    let tree = Set.new<u64>()
+    let _ = tree.insert(id)
+    loop {
+        let size = tree.len()
+        for keyword in c.keywords { if tree.contains(keyword.parent) { let _ = tree.insert(keyword.id) } }
+        if tree.len() == size { return tree }
+    }
+}
+
+pub fn Catalog.tag(mut c: Catalog, photos: [u64], keyword: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if c.keyword(keyword) is .None { fail .NotFound { id: keyword } }
+    let changes: Vec<Change> = []
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        if photo.keywords.contains(keyword) { continue }
+        let after = photo.keywords.clone()
+        after.push(keyword)
+        changes.push(.Tags { photo: id, before: photo.keywords.clone(), after })
+    }
+    c.commit("Add keyword to photos", move changes)?
+}
+
+pub fn Catalog.untag(mut c: Catalog, photos: [u64], keyword: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        if !photo.keywords.contains(keyword) { continue }
+        changes.push(.Tags { photo: id, before: photo.keywords.clone(), after: [tag for tag in photo.keywords if tag != keyword] })
+    }
+    c.commit("Remove keyword from photos", move changes)?
+}

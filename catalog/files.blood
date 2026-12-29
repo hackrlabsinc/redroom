@@ -1,0 +1,290 @@
+/// Photos coming into the catalog and leaving it, and the folders with their files.
+namespace catalog
+
+/// The last part of a path, or the path itself for a root.
+priv fn folder_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// `path` without a slash at the end.
+priv fn clean_folder(path: str) -> str { std.path.normalize(path) }
+
+/// The folder at `path`, or 0.
+pub fn Catalog.folder_at(c: Catalog, path: str) -> u64 {
+    let clean = clean_folder(path)
+    for folder in c.folders { if folder.path == clean { return folder.id } }
+    0
+}
+
+/// The folder at `path`, for which `changes` get what is missing: the folders between it and the
+/// nearest one that the catalog has. Folders at the top that belong below a new one move there.
+/// `known` has the ids of folders by path, with those of `changes`.
+priv fn Catalog.push_folder(mut c: Catalog, mut changes: Vec<Change>, mut known: Map<str, u64>, path: str) -> u64 {
+    if known.lookup_str(path) is .Some(id) { return id }
+    let missing: Vec<str> = [path.clone()]
+    let parent: u64 = 0
+    let above = path.clone()
+    while true {
+        let next = std.path.parent(above) ?? break
+        if next == above { break }
+        if known.lookup_str(next) is .Some(id) {
+            parent = id
+            break
+        }
+        above = next.clone()
+        missing.push(next)
+    }
+    // Without a folder above, the new one is at the top, whatever is above it on the disk.
+    if parent == 0 { missing.truncate(1) }
+    missing.reverse()
+    for place in missing {
+        let id = c.new_id()
+        changes.push(.Folder(added(Folder { id, parent, name: folder_name(place), path: place.clone() })))
+        known.insert(place.clone(), id)
+        parent = id
+    }
+    let prefix = if path.ends_with("/") { path.clone() } else { "$path/" }
+    for folder in c.folders {
+        if folder.parent == 0 && folder.path.starts_with(prefix) {
+            changes.push(.Folder(changed(folder.clone(), Folder { parent, ..folder.clone() })))
+        }
+    }
+    parent
+}
+
+priv fn Catalog.folder_ids(c: Catalog) -> Map<str, u64> {
+    let ids = Map.new<str, u64>()
+    for folder in c.folders { ids.insert(folder.path.clone(), folder.id) }
+    ids
+}
+
+pub fn Catalog.add_folder(mut c: Catalog, path: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    let known = c.folder_ids()
+    let id = c.push_folder(mut changes, mut known, clean_folder(path))
+    c.commit("Add folder", move changes)?
+    id
+}
+
+/// Adds photos in one step, with their folders and keywords, and returns their ids. Files that the
+/// catalog has already are skipped. The new photos become the collection `PREVIOUS_IMPORT`.
+pub fn Catalog.add_photos(mut c: Catalog, files: [NewFile]) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.import(files, false)?
+}
+
+/// Adds a later part of the import that `add_photos` started. `PREVIOUS_IMPORT` keeps its photos,
+/// and one undo takes back all parts.
+pub fn Catalog.continue_import(mut c: Catalog, files: [NewFile]) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.import(files, true)?
+}
+
+priv const IMPORT: str = "Import photos"
+
+priv fn Catalog.import(mut c: Catalog, files: [NewFile], continues: bool) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    let folders = c.folder_ids()
+    let keywords = c.keyword_ids()
+    let taken = Set.new<str>()
+    for photo in c.photos { if photo.master == 0 { let _ = taken.insert("${photo.folder}/${photo.file_name}") } }
+    let ids: Vec<u64> = []
+    for file in files {
+        let path = std.path.normalize(file.path)
+        let folder = c.push_folder(mut changes, mut folders, std.path.parent(path) ?? "/")
+        let name = std.path.file_name(path) ?? continue
+        if !taken.insert("$folder/$name") { continue }
+        ids.push(c.push_photo(mut changes, mut keywords, file, folder, name))
+    }
+    if ids.is_empty() { return ids }
+    if c.collection(PREVIOUS_IMPORT) is .Some(previous) {
+        let photos = if continues { previous.photos.clone() } else { [] }
+        photos.append_copy(ids)
+        changes.push(.Collection(changed(previous.to_owned(), Collection { photos, ..previous.to_owned() })))
+    }
+    let joins = continues && !c.done.is_empty() && c.done[c.done.len() - 1].name == IMPORT
+    c.commit(IMPORT, move changes)?
+    if joins { c.join_operations() }
+    ids
+}
+
+/// Adds the changes for a new photo and returns its id.
+priv fn Catalog.push_photo(mut c: Catalog, mut changes: Vec<Change>, mut keywords: Map<str, u64>, file: NewFile, folder: u64, name: str) -> u64 needs { std.sys.Clock } {
+    let id = c.new_id()
+    let (metadata, label) = split_metadata(file.metadata)
+    let tags: Vec<u64> = []
+    for path in file.metadata.keywords {
+        let tag = c.push_keyword(mut changes, mut keywords, path)
+        if tag != 0 && !tags.contains(tag) { tags.push(tag) }
+    }
+    let photo = Photo {
+        id
+        folder
+        file_name: name.clone()
+        original_name: if file.original_name.is_empty() { name.clone() } else { file.original_name.clone() }
+        original_captured: metadata.captured
+        size_bytes: file.size_bytes
+        modified_ns: file.modified_ns
+        added: now()
+        is_raw: codec.is_raw(name)
+        metadata
+        label
+        keywords: tags
+    }
+    let is_raw = photo.is_raw
+    changes.push(.Photo(added(move photo)))
+    if file.settings is .Some(settings) {
+        let after = SavedSettings.new(settings, is_raw)
+        if after.is_edited { changes.push(.Settings { photo: id, before: SavedSettings {}, after }) }
+    }
+    id
+}
+
+/// Makes one operation of the last two.
+priv fn Catalog.join_operations(mut c: Catalog) {
+    let last = c.done.pop() ?? return
+    let at = c.done.len() - 1
+    c.done[at].changes.append_move(move last.changes)
+}
+
+/// A photo that was the same file on a card, or 0: one with the same name and capture time, or the
+/// same name and size if there's no capture time.
+pub fn Catalog.find_duplicate(c: Catalog, file_name: str, size_bytes: u64, captured: i64) -> u64 {
+    c.known_files.lookup_str(duplicate_key(file_name, size_bytes, captured)) ?? 0
+}
+
+/// Removes photos and their virtual copies from the catalog. Their files stay.
+pub fn Catalog.remove_photos(mut c: Catalog, ids: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    c.push_removal(mut changes, ids)
+    c.commit("Remove photos", move changes)?
+}
+
+priv fn Catalog.push_removal(c: Catalog, mut changes: Vec<Change>, ids: [u64]) {
+    let going = Set.new<u64>()
+    for id in ids { if id != 0 { let _ = going.insert(id) } }
+    for photo in c.photos { if going.contains(photo.master) { let _ = going.insert(photo.id) } }
+    let marks = c.stack_marks()
+    for id in going.items_view() { marks.leave(id) }
+    c.push_stack_changes(mut changes, marks, going)
+    for collection in c.collections {
+        if !collection.photos.any({ id => going.contains(id) }) { continue }
+        let photos = [id for id in collection.photos if !going.contains(id)]
+        changes.push(.Collection(changed(collection.clone(), Collection { photos, ..collection.clone() })))
+    }
+    for photo in c.photos { if going.contains(photo.id) { changes.push(.Photo(removed(photo.clone()))) } }
+}
+
+/// A copy of the photo with its own settings, and the same file. A copy of a copy belongs to the
+/// same master.
+pub fn Catalog.make_virtual_copy(mut c: Catalog, id: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let photo = (c.photo(id) ?? fail .NotFound { id }).to_owned()
+    let settings = c.saved_settings(photo)?
+    let master = if photo.master != 0 { photo.master } else { photo.id }
+    let number: u64 = 1
+    while c.photos.any({ other => other.master == master && other.copy_name == "Copy $number" }) { number += 1 }
+    let copy = c.new_id()
+    let changes: Vec<Change> = [
+        .Photo(added(Photo { id: copy, master, copy_name: "Copy $number", stack: 0, stack_order: 0, added: now(), revision: 0, ..photo })),
+    ]
+    if settings.is_edited { changes.push(.Settings { photo: copy, before: SavedSettings {}, after: settings }) }
+    c.commit("Create virtual copy", move changes)?
+    copy
+}
+
+pub fn Catalog.rename_copy(mut c: Catalog, id: u64, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let before = (c.photo(id) ?? fail .NotFound { id }).copy_name.clone()
+    if before != name { c.commit("Rename copy", [.CopyName { photo: id, before, after: name.clone() }])? }
+}
+
+/// Changes where the files of `ids` are, also for photos that share those files. Nothing undoes
+/// this, since it follows the files on the disk.
+priv fn Catalog.change_places(mut c: Catalog, ids: [u64], edit: |mut Place| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let files = Set.new<u64>()
+    for id in ids {
+        if c.photo(id) is .Some(photo) { let _ = files.insert(if photo.master != 0 { photo.master } else { photo.id }) }
+    }
+    let changes: Vec<Change> = []
+    for photo in c.photos {
+        if !files.contains(photo.id) && !files.contains(photo.master) { continue }
+        let before = photo.place()
+        let after = before.clone()
+        edit(mut after)
+        if after != before { changes.push(.Place { photo: photo.id, before, after }) }
+    }
+    if !changes.is_empty() { c.save(changes)? }
+}
+
+/// Updates the record of a file that the app moved or renamed. Undoing doesn't bring it back.
+pub fn Catalog.move_photo(mut c: Catalog, id: u64, folder_path: str, file_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if c.photo(id) is .None { fail .NotFound { id } }
+    let folder = c.folder_at(folder_path)
+    if folder == 0 {
+        // Older operations could make this folder a second time.
+        folder = c.add_folder(folder_path)?
+        c.forget_operations()
+    }
+    c.change_places([id]) { mut place =>
+        place.folder = folder
+        place.file_name = file_name.clone()
+        place.is_missing = false
+    }?
+}
+
+priv fn Catalog.forget_operations(mut c: Catalog) {
+    c.done.clear()
+    c.undone.clear()
+}
+
+pub fn Catalog.set_missing(mut c: Catalog, ids: [u64], is_missing: bool) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_places(ids) { mut place => place.is_missing = is_missing }?
+}
+
+/// Remembers a file's new size and time, after the app or another one wrote to it.
+pub fn Catalog.update_file(mut c: Catalog, id: u64, size_bytes: u64, modified_ns: i64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_places([id]) { mut place =>
+        place.size_bytes = size_bytes
+        place.modified_ns = modified_ns
+    }?
+}
+
+/// The folder and all below it.
+fn Catalog.folder_tree(c: Catalog, id: u64) -> Set<u64> {
+    let tree = Set.new<u64>()
+    let _ = tree.insert(id)
+    // Parents come before the folders in them, since the list is sorted by path.
+    for folder in c.folders { if tree.contains(folder.parent) { let _ = tree.insert(folder.id) } }
+    tree
+}
+
+/// Follows a folder that was moved or renamed on the disk, with those below it. Photos in it stop
+/// being missing. Nothing before this can be undone anymore.
+pub fn Catalog.relocate_folder(mut c: Catalog, folder: u64, new_path: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let old_path = (c.folder(folder) ?? fail .NotFound { id: folder }).path.clone()
+    let path = clean_folder(new_path)
+    if path == old_path { return }
+    if c.folder_at(path) != 0 { fail .Refused { why: "$path is already in the catalog." } }
+    let tree = c.folder_tree(folder)
+    let parent = c.folder_at(std.path.parent(path) ?? "")
+    if tree.contains(parent) { fail .Refused { why: "A folder can't go inside itself." } }
+    let changes: Vec<Change> = []
+    for it in c.folders {
+        if !tree.contains(it.id) { continue }
+        let place = "$path${it.path[old_path.len()..it.path.len()]}"
+        let after = Folder { path: place.clone(), name: folder_name(place), ..it.clone() }
+        if it.id == folder { after.parent = parent }
+        changes.push(.Folder(changed(it.clone(), move after)))
+    }
+    for photo in c.photos {
+        if !tree.contains(photo.folder) || !photo.is_missing { continue }
+        changes.push(.Place { photo: photo.id, before: photo.place(), after: Place { is_missing: false, ..photo.place() } })
+    }
+    c.save(changes)?
+    c.forget_operations()
+}
+
+/// Removes a folder, those below it, and their photos from the catalog. Files stay.
+pub fn Catalog.remove_folder(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if c.folder(id) is .None { fail .NotFound { id } }
+    let tree = c.folder_tree(id)
+    let changes: Vec<Change> = []
+    c.push_removal(mut changes, [photo.id for photo in c.photos if tree.contains(photo.folder)])
+    for folder in c.folders { if tree.contains(folder.id) { changes.push(.Folder(removed(folder.clone()))) } }
+    c.commit("Remove folder", move changes)?
+}

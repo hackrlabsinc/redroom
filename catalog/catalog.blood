@@ -7,6 +7,9 @@ namespace catalog
 pub const QUICK_COLLECTION: u64 = 1
 pub const PREVIOUS_IMPORT: u64 = 2
 
+/// Lower ids are for built-in things.
+priv const FIRST_ID: u64 = 100
+
 pub struct Catalog {
     pub photos: Vec<Photo> = []
     pub folders: Vec<Folder> = []
@@ -15,27 +18,152 @@ pub struct Catalog {
     /// The built-in presets, then the person's.
     pub presets: Vec<Preset> = []
     pub path: str
+    /// A `std.hot` box with the database, since a struct with the database itself couldn't be in the
+    /// state of a window. 0 after `close`.
+    priv db: u64 = 0
+    priv next_id: u64 = FIRST_ID
+    /// The highest `Photo.revision` so far.
+    priv revision: u64 = 0
+    /// Where each photo is in `photos`.
+    priv places: Map<u64, u64> = Map.new<u64, u64>()
+    /// What a text search looks through, for each of `photos`. See `search_text`.
+    priv texts: Vec<str> = []
+    /// Photos by `duplicate_key`.
+    priv known_files: Map<str, u64> = Map.new<str, u64>()
+    priv preferences: Map<str, str> = Map.new<str, str>()
+    priv done: Vec<Operation> = []
+    priv undone: Vec<Operation> = []
 }
 
-/// Where a photo was taken, in degrees and meters.
-@derive(Copy, Eq, Show, std.Json)
-pub struct Location { pub latitude: f64, pub longitude: f64, pub altitude: f64 = 0.0 }
-
-/// A photo file in a folder on disk.
-@derive(Eq, Show)
-pub struct Found {
-    pub path: str
-    pub size_bytes: u64
-    pub modified_ns: i64
-    /// The JPEG with the same name next to a raw file, or empty. Its own `Found` has the raw file.
-    pub pair: str = ""
+/// Opens the catalog at `path`, and creates it if it's missing. Fails with `Error.InUse` while
+/// another window or app has it open.
+pub fn Catalog.open(path: str) -> Catalog needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let c = Catalog { path: path.clone() }
+    c.connect()?
+    errdefer c.close()
+    c.load()?
+    c.finish_removals()?
+    if c.collections.is_empty() { c.add_built_in_collections()? }
+    c
 }
 
-/// How a folder on disk differs from the catalog.
-@derive(Eq, Show)
-pub struct FolderChanges {
-    /// Photos on disk that the catalog doesn't have.
-    pub new: Vec<Found> = []
-    /// Ids of photos whose files are gone.
-    pub missing: Vec<u64> = []
+/// Saves nothing, since every change is already saved, but tidies the file up and lets others open
+/// it. Only `Catalog.open` makes a catalog that works again.
+pub fn Catalog.close(mut c: Catalog) needs { std.sys.Fs } {
+    if c.db == 0 { return }
+    if std.hot.try_box_into_inner<bsqlite.Database>(c.db) is .Some(db) { bsqlite.Database.close(move db) }
+    c.db = 0
+}
+
+fn Catalog.connect(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    let db = open_database(c.path, MIGRATIONS)?
+    match std.hot.try_box_new_shared<bsqlite.Database>(move db) {
+        .Ok(handle) => { c.db = handle }
+        .Err(db) => {
+            bsqlite.Database.close(move db)
+            fail .Refused { why: "Too many catalogs are open." }
+        }
+    }
+}
+
+/// Copies the catalog into `folder`, checks the copy, and returns its path.
+pub fn Catalog.backup(mut c: Catalog, folder: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let _ = c.query("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    let name = std.path.file_name(c.path) ?? "catalog"
+    let stem = name[0..std.text.rfind(name, ".") ?? name.len()].clone()
+    let time = date_text(local_now(), "YYYY-MM-DD HHmmss")
+    let target = std.path.join(folder, "$stem $time.redroom")
+    let part = "$target.part"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = std.sys.Fs.copy_file(c.path, part)?
+        let file = std.sys.Fs.open(part, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { e => fail file_error(e) }
+    check_file(part)?
+    try { std.sys.Fs.rename(part, target)? } catch { e => fail file_error(e) }
+    target
+}
+
+/// Fails unless the database at `path` is in order.
+priv fn check_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let answer: str = try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("PRAGMA integrity_check")?
+        if rows.cell(0, 0) is .Some(value) { (value.as_str() ?? "").clone() } else { "" }
+    } catch { e => fail storage_error(path, e) }
+    if answer != "ok" { fail .Damaged { path: path.clone() } }
+}
+
+pub fn Catalog.photo(c: Catalog, id: u64) -> Option<view Photo> {
+    let .Some(at) = c.places.lookup(id) else { return .None }
+    c.photos.get_view(at)
+}
+
+pub fn Catalog.folder(c: Catalog, id: u64) -> Option<view Folder> {
+    let .Some(at) = c.folders.find_index { folder => folder.id == id } else { return .None }
+    c.folders.get_view(at)
+}
+
+pub fn Catalog.collection(c: Catalog, id: u64) -> Option<view Collection> {
+    let .Some(at) = c.collections.find_index { collection => collection.id == id } else { return .None }
+    c.collections.get_view(at)
+}
+
+pub fn Catalog.keyword(c: Catalog, id: u64) -> Option<view Keyword> {
+    let .Some(at) = c.keywords.find_index { keyword => keyword.id == id } else { return .None }
+    c.keywords.get_view(at)
+}
+
+pub fn Catalog.preset(c: Catalog, id: u64) -> Option<view Preset> {
+    let .Some(at) = c.presets.find_index { preset => preset.id == id } else { return .None }
+    c.presets.get_view(at)
+}
+
+/// Where the file of a photo is, or empty if there's no such photo.
+pub fn Catalog.photo_path(c: Catalog, id: u64) -> str {
+    let .Some(photo) = c.photo(id) else { return "" }
+    let .Some(folder) = c.folder(photo.folder) else { return "" }
+    std.path.join(folder.path, photo.file_name)
+}
+
+/// Anything that the app wants to remember, by name. Undoing doesn't change it.
+pub fn Catalog.preference(c: Catalog, key: str) -> Option<str> { c.preferences.lookup_str(key) }
+
+pub fn Catalog.set_preference(mut c: Catalog, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    if c.preferences.get_view_str(key) is .Some(old) && old == value { return }
+    c.write("INSERT OR REPLACE INTO preferences VALUES(?, ?)", [.text(key), .text(value)])?
+    c.preferences.insert(key.clone(), value.clone())
+}
+
+fn Catalog.new_id(mut c: Catalog) -> u64 {
+    c.next_id += 1
+    c.next_id - 1
+}
+
+/// Now, in seconds since 1970, UTC.
+priv fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns().div_floor(1_000_000_000) }
+
+/// Now by the clock on the wall, as seconds since 1970, like `codec.Metadata.captured`.
+priv fn local_now() -> i64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    wall.ns.div_floor(1_000_000_000) + (std.sys.Clock.zone_offset(wall) ?? 0)
+}
+
+/// Runs `sql` in the database and returns its rows.
+fn Catalog.query(c: Catalog, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    if c.db == 0 { fail .Refused { why: "The catalog is closed." } }
+    let db = std.hot.box_take<bsqlite.Database>(c.db)
+    defer std.hot.box_put<bsqlite.Database>(c.db, move db)
+    try { db.query_params(sql, params)? } catch { e => fail storage_error(c.path, e) }
+}
+
+/// Runs one statement that isn't part of an `Operation`.
+fn Catalog.write(c: Catalog, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    if c.db == 0 { fail .Refused { why: "The catalog is closed." } }
+    let db = std.hot.box_take<bsqlite.Database>(c.db)
+    defer std.hot.box_put<bsqlite.Database>(c.db, move db)
+    try { let _ = db.exec_params(sql, params)? } catch { e => fail storage_error(c.path, e) }
 }

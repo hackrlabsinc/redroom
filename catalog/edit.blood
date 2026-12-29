@@ -1,0 +1,123 @@
+/// Ratings, flags, labels and metadata of photos. Ids that the catalog doesn't have are skipped.
+namespace catalog
+
+/// Where a photo was taken, in degrees and meters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Location { pub latitude: f64, pub longitude: f64, pub altitude: f64 = 0.0 }
+
+pub fn Catalog.set_rating(mut c: Catalog, ids: [u64], rating: u32) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let stars = std.num.min(rating, 5)
+    c.set_marks("Set rating", ids) { marks => Marks { rating: stars, ..marks } }?
+}
+
+pub fn Catalog.set_flag(mut c: Catalog, ids: [u64], flag: Flag) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.set_marks("Set flag", ids) { marks => Marks { flag, ..marks } }?
+}
+
+pub fn Catalog.set_label(mut c: Catalog, ids: [u64], label: Label) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.set_marks("Set label", ids) { marks => Marks { label, ..marks } }?
+}
+
+fn Catalog.set_marks(mut c: Catalog, name: str, ids: [u64], edit: |Marks| -> Marks) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    for id in ids {
+        let .Some(photo) = c.photo(id) else { continue }
+        let before = photo.marks()
+        let after = edit(before)
+        if after != before { changes.push(.Marks { photo: id, before, after }) }
+    }
+    c.commit(name, move changes)?
+}
+
+pub fn Catalog.set_metadata(mut c: Catalog, ids: [u64], change: MetadataChange) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.edit_metadata("Change ${std.text.lower(change.field.title())}", ids) { mut m => change.field.write(mut m, change.value) }?
+}
+
+/// Several fields at once, for metadata presets and syncing.
+pub fn Catalog.set_metadata_fields(mut c: Catalog, ids: [u64], changes: [MetadataChange]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.edit_metadata("Change metadata", ids) { mut m =>
+        for change in changes { change.field.write(mut m, change.value) }
+    }?
+}
+
+/// Moves capture times by `seconds`, for a camera whose clock was wrong. Photos without one stay.
+pub fn Catalog.shift_time(mut c: Catalog, ids: [u64], seconds: i64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.edit_metadata("Change capture time", ids) { mut m => if m.captured != 0 { m.captured += seconds } }?
+}
+
+/// Puts photos on the map, or takes them off it.
+pub fn Catalog.set_location(mut c: Catalog, ids: [u64], location: Option<Location>) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let place = location ?? Location { latitude: 0.0, longitude: 0.0 }
+    c.edit_metadata("Change location", ids) { mut m =>
+        m.has_location = location.is_some()
+        m.latitude = place.latitude
+        m.longitude = place.longitude
+        m.altitude = place.altitude
+    }?
+}
+
+priv fn Catalog.edit_metadata(mut c: Catalog, name: str, ids: [u64], edit: |mut codec.Metadata| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    for id in ids {
+        let .Some(photo) = c.photo(id) else { continue }
+        let after = photo.metadata.clone()
+        edit(mut after)
+        if after == photo.metadata { continue }
+        changes.push(.Metadata { photo: id, before: Box.new(photo.metadata.clone()), after: Box.new(move after) })
+    }
+    c.commit(name, move changes)?
+}
+
+/// Takes over what the file says now, with its rating, label and keywords.
+pub fn Catalog.replace_metadata(mut c: Catalog, id: u64, metadata: codec.Metadata) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    let known = c.keyword_ids()
+    let tags: Vec<u64> = []
+    for path in metadata.keywords {
+        let tag = c.push_keyword(mut changes, mut known, path)
+        if tag != 0 && !tags.contains(tag) { tags.push(tag) }
+    }
+    let photo = c.photo(id) ?? fail .NotFound { id }
+    let (own, label) = split_metadata(metadata)
+    let before = photo.marks()
+    let after = Marks { rating: own.rating, label, ..before }
+    if after != before { changes.push(.Marks { photo: id, before, after }) }
+    own.rating = photo.metadata.rating
+    if tags != photo.keywords { changes.push(.Tags { photo: id, before: photo.keywords.clone(), after: tags }) }
+    if own != photo.metadata { changes.push(.Metadata { photo: id, before: Box.new(photo.metadata.clone()), after: Box.new(move own) }) }
+    c.commit("Read metadata from file", move changes)?
+}
+
+/// The metadata that a photo keeps, and the label, which goes elsewhere like the keywords.
+priv fn split_metadata(metadata: codec.Metadata) -> (codec.Metadata, Label) {
+    let own = metadata.clone()
+    let label = Label.from_title(own.label)
+    own.keywords = []
+    own.label = ""
+    own.rating = std.num.min(own.rating, 5)
+    (own, label)
+}
+
+/// The metadata of a photo for a file, with its label and the keywords that are for export, each
+/// followed by its synonyms.
+pub fn Catalog.export_metadata(c: Catalog, id: u64) -> codec.Metadata {
+    let .Some(photo) = c.photo(id) else { return codec.Metadata {} }
+    let result = photo.metadata.clone()
+    if photo.label != .None { result.label = photo.label.title() }
+    for tag in photo.keywords {
+        let names: Vec<str> = []
+        let synonyms: Vec<str> = []
+        let at = tag
+        while c.keyword(at) is .Some(keyword) {
+            if keyword.is_exported {
+                names.push(keyword.name.clone())
+                for synonym in keyword.synonyms { synonyms.push(synonym.clone()) }
+            }
+            at = keyword.parent
+        }
+        names.reverse()
+        if !names.is_empty() { result.keywords.push(std.text.join(names, "|")) }
+        for synonym in synonyms { if !result.keywords.contains(synonym) { result.keywords.push(synonym.clone()) } }
+    }
+    result
+}
