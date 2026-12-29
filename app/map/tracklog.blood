@@ -11,6 +11,9 @@ pub fn parse_gpx(text: str) -> Vec<TrackPoint> {
     let at: u64 = 0
     loop {
         let start = std.text.find_from(text, "<trkpt", at) ?? break
+        let opened = std.text.find_from(text, ">", start) ?? break
+        // `<trkpt … />` has no time.
+        if text.byte(opened - 1) == '/' { at = opened; continue }
         let end = std.text.find_from(text, "</trkpt>", start) ?? break
         if read_track_point(text[start..end].clone()) is .Some(point) { points.push(point) }
         at = end

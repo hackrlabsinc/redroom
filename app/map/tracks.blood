@@ -1,0 +1,269 @@
+/// A tracklog on the map, and photos that get their location from it.
+namespace redroom
+
+/// A photo gets a location only if the track has a point this close to its time, in seconds.
+priv const TRACK_SLACK: i64 = 600
+
+/// A track that is on the map.
+pub struct LoadedTrack {
+    pub name: str
+    pub points: Vec<TrackPoint>
+    /// Where `points` are in the world.
+    line: Vec<WorldPoint>
+    /// The computer's own time zone back then, in seconds. It is for photos that don't have one.
+    zone: i64
+}
+
+/// The dialog that finds a tracklog on the disk.
+pub struct TrackPicker {
+    pub is_open: bool = false
+    folder: str = ""
+    places: Vec<Place> = []
+    folders: Vec<str> = []
+    files: Vec<str> = []
+    /// Whether a file is being read.
+    is_reading: bool = false
+    error: str = ""
+}
+
+pub enum TrackMsg {
+    OpenPicker
+    ClosePicker
+    Go(str)
+    Load(str)
+    Show
+    Remove
+    /// In hours. It is added to the time of the photos.
+    Offset(bloodyui.SliderRowEvent)
+    /// Gives the selected photos their place on the track.
+    Tag
+}
+
+fn App.update_track(mut app: App, move msg: TrackMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .OpenPicker => {
+            let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+            let last = app.map.prefs.track_folder.clone()
+            app.map.picker = TrackPicker { is_open: true, places: find_places(home, std.sys.Env.var("USER") ?? "") }
+            app.map.picker.go(if !last.is_empty() && (std.sys.Fs.exists(last) ?? false) { last } else { home })
+        }
+        .ClosePicker => app.map.picker = TrackPicker {}
+        .Go(folder) => app.map.picker.go(move folder)
+        .Load(path) => {
+            if app.map.picker.is_reading { return }
+            app.map.prefs.track_folder = folder_of(path)
+            app.save_map()?
+            app.map.picker.error = ""
+            app.map.picker.is_reading = jobs.maps.try_send(.ReadTrack(move path)) is .Ok(_)
+        }
+        .Show => if app.track_view() is .Some(place) { app.move_map(place, mut cmds) }
+        .Remove => app.map.track = .None
+        .Offset(event) => if app.map.offset_slider.update(move event, mut cmds) is .Some(change) { app.map.track_offset = change.value.to_f64() }
+        .Tag => {
+            let places = app.track_matches()
+            if places.is_empty() { return }
+            app.catalog.set_locations(places)?
+            app.refresh()
+        }
+    }
+}
+
+priv fn TrackPicker.go(mut p: TrackPicker, move folder: str) needs { std.sys.Fs } {
+    p.folders = folders_in(folder)
+    p.files = tracks_in(folder)
+    p.folder = move folder
+    p.error = ""
+}
+
+/// The GPX files in a folder, sorted.
+priv fn tracks_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return [] }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind != .Dir && !entry.hidden && std.text.lower(entry.name).ends_with(".gpx") { files.push(std.path.join(folder, entry.name)) }
+    }
+    files.sort_by { a, b => std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+    files
+}
+
+/// Shows a track that was read. `points` is empty if the file has none with a time.
+fn App.receive_track(mut app: App, path: str, move points: Vec<TrackPoint>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    // Someone closed the dialog in the meantime.
+    if !app.map.picker.is_reading { return }
+    app.map.picker.is_reading = false
+    if points.is_empty() {
+        app.map.picker.error = "${file_name_of(path)} has no track points with a time"
+        return
+    }
+    let zone = std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(points[0].time, -9_000_000_000, 9_000_000_000) * 1_000_000_000 }) ?? 0
+    app.map.picker = TrackPicker {}
+    app.map.track_offset = 0.0
+    app.map.track = .Some(LoadedTrack { name: file_name_of(path), line: [to_world(p.latitude, p.longitude) for p in points], points: move points, zone })
+    app.shell.left.is_collapsed = false
+    if app.track_view() is .Some(place) { app.jump_map(place)? }
+}
+
+priv fn App.track_view(app: App) -> Option<MapPlace> {
+    let .Some(track) = app.map.track else { return .None }
+    let frame = app.map.frame.get()
+    place_around(track.line, frame.w, frame.h)
+}
+
+/// When a photo was taken, in seconds since 1970, UTC. Cameras keep local time.
+pub fn time_in_utc(m: codec.Metadata, zone: i64) -> Option<i64> {
+    if m.captured == 0 { return .None }
+    .Some(m.captured - (if m.utc_offset is .Some(minutes) { minutes.to_i64() * 60 } else { zone }))
+}
+
+/// The selected photos that were taken while the track was recorded, and where.
+fn App.track_matches(app: App) -> Vec<(u64, catalog.Location)> {
+    let .Some(track) = app.map.track else { return [] }
+    let shift = std.f64.round(app.map.track_offset * 3600.0).to_i64()
+    let places: Vec<(u64, catalog.Location)> = []
+    for id in app.browse.selection() {
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        let .Some(time) = time_in_utc(photo.metadata, track.zone) else { continue }
+        let .Some(at) = track_place(track.points, time + shift, TRACK_SLACK) else { continue }
+        places.push((id, catalog.Location { latitude: at.latitude, longitude: at.longitude, altitude: at.altitude }))
+    }
+    places
+}
+
+/// A canvas holds only so many lines.
+priv const LINES_PER_CANVAS: u64 = 120
+/// Points closer than this to the last one aren't drawn.
+priv const TRACK_DETAIL: f64 = 3.0
+
+/// The lines of a track that are in view, without details too small to see.
+pub fn track_lines(line: [WorldPoint], place: MapPlace, frame: MapFrame) -> Vec<(ui.canvas.Pt, ui.canvas.Pt)> {
+    let lines: Vec<(ui.canvas.Pt, ui.canvas.Pt)> = []
+    if line.len() == 0 { return lines }
+    let half = place.world_size() * 0.5
+    let (from_x, from_y) = place.point_in(line[0], frame)
+    for i in 1..line.len() {
+        let (x, y) = place.point_in(line[i], frame)
+        let (dx, dy) = (x - from_x, y - from_y)
+        if dx * dx + dy * dy < TRACK_DETAIL * TRACK_DETAIL && i + 1 < line.len() { continue }
+        let is_outside = std.num.max(x, from_x) < 0.0 || std.num.max(y, from_y) < 0.0 || std.num.min(x, from_x) > frame.w || std.num.min(y, from_y) > frame.h
+        // A line around the whole world only means that the track left the view on one side.
+        if !is_outside && std.f64.abs(dx) < half {
+            lines.push((ui.canvas.Pt { x: from_x.to_f32(), y: from_y.to_f32() }, ui.canvas.Pt { x: x.to_f32(), y: y.to_f32() }))
+        }
+        from_x = x
+        from_y = y
+    }
+    lines
+}
+
+fn draw_track(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, frame: MapFrame) {
+    let .Some(track) = app.map.track else { return }
+    let lines = track_lines(track.line, app.map.prefs.place, frame)
+    let size = ui.Size { w: frame.w.to_f32(), h: frame.h.to_f32() }
+    // A wide line below keeps the track visible on any ground.
+    let looks = [ui.canvas.StrokeStyle { width: 5.0, ..ui.canvas.StrokeStyle.plain(t.background) }, ui.canvas.StrokeStyle { width: 2.5, ..ui.canvas.StrokeStyle.plain(t.foreground) }]
+    v.stack("track", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..looks.len() {
+            let from: u64 = 0
+            while from < lines.len() {
+                let to = std.num.min(from + LINES_PER_CANVAS, lines.len())
+                v.canvas("lines-$i-$from", size) { mut c, _size => for n in from..to { c.line(lines[n].0, lines[n].1, looks[i]) } }
+                from = to
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv const TRACK_NAME: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const TRACK_NOTE: bloodyui.Class = bloodyui.css("w-full text-xs text-muted-foreground")
+priv const TRACK_ROW: bloodyui.Class = bloodyui.css("w-full h-7 gap-2 items-center")
+priv const TRACK_GROUP: bloodyui.Class = bloodyui.css("w-full gap-2")
+
+/// The section of the left panel.
+fn track_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    map_section(app, mut v, t, "track", "Tracklog", { mut v =>
+        bloodyui.toolbar_button(mut v, t, "load", "Load tracklog", .FolderOpen, bloodyui.ToolbarButtonOptions {}, .Map(.Track(.OpenPicker)))
+    }) { mut v =>
+        let .Some(track) = app.map.track else { bloodyui.text(mut v, t, "empty", "No tracklog", TRACK_NOTE); return }
+        let group = TRACK_GROUP.frame(mut v, t)
+        let row = TRACK_ROW.frame(mut v, t)
+        v.col("track", group) { mut v =>
+            v.row("name", row) { mut v =>
+                bloodyui.text(mut v, t, "name", track.name, TRACK_NAME)
+                bloodyui.toolbar_button(mut v, t, "show", "Show tracklog", .LocateFixed, bloodyui.ToolbarButtonOptions {}, .Map(.Track(.Show)))
+                bloodyui.toolbar_button(mut v, t, "remove", "Remove tracklog", .X, bloodyui.ToolbarButtonOptions {}, .Map(.Track(.Remove)))
+            }
+            bloodyui.text(mut v, t, "time", track_times(track), TRACK_NOTE)
+            bloodyui.slider_row(mut v, t, "offset", "Offset (h)", app.map.track_offset.to_f32(), offset_options(), app.map.offset_slider) { move event => .Map(.Track(.Offset(move event))) }
+            let selected = app.browse.selection().len()
+            let matches = app.track_matches().len()
+            bloodyui.text(mut v, t, "matches", if selected == 1 { "$matches of 1 selected photo matches" } else { "$matches of $selected selected photos match" }, TRACK_NOTE)
+            bloodyui.button(mut v, t, "tag", "Auto-tag selected photos", bloodyui.ButtonOptions { variant: .Outline, size: .Small, is_disabled: matches == 0 }, .Map(.Track(.Tag)))
+        }
+    }
+}
+
+pub fn offset_options() -> bloodyui.SliderRowOptions {
+    bloodyui.SliderRowOptions { min: -24.0, max: 24.0, step: 0.01, decimals: 2, label_width: 72.0 }
+}
+
+/// When a track begins and ends, on this computer's clock.
+fn track_times(track: LoadedTrack) -> str {
+    let first = track.points[0].time + track.zone
+    let last = track.points[track.points.len() - 1].time + track.zone
+    let day = "%Y-%m-%d"
+    let end = if date_label(first, day) == date_label(last, day) { "%H:%M" } else { "%Y-%m-%d %H:%M" }
+    "${date_label(first, "%Y-%m-%d %H:%M")} – ${date_label(last, end)}"
+}
+
+priv const TRACK_FILE_LEFT: bloodyui.Class = bloodyui.css("w-full h-full p-3")
+priv const TRACK_FILE_SIDE: bloodyui.Class = bloodyui.css("w-[180px] h-full")
+priv const TRACK_FILE_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center rounded-md hover:bg-accent/60")
+priv const TRACK_FILE_ROW_OPEN: bloodyui.Class = TRACK_FILE_ROW.with("bg-accent")
+
+/// Draw it over the whole window.
+pub fn track_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let picker = app.map.picker
+    large_dialog(mut v, t, "track-dialog", "Load tracklog", 640.0, 460.0, .Map(.Track(.ClosePicker)), { mut v =>
+        let side = TRACK_FILE_SIDE.frame(mut v, t)
+        v.col("side", side) { mut v =>
+            bloodyui.scroll_area(mut v, t, "places", TRACK_FILE_LEFT) { mut v =>
+                for i in 0..picker.places.len() {
+                    let place = picker.places[i]
+                    picker_row(mut v, t, i, place.name, if place.is_drive { .HardDrive } else { .Folder }, place.path == picker.folder, .Go(place.path.clone()))
+                }
+            }
+        }
+        column_line(mut v, t, "line")
+        // Each folder starts at its top.
+        bloodyui.scroll_area(mut v, t, picker.folder, TRACK_FILE_LEFT) { mut v =>
+            let above = folder_of(picker.folder)
+            if above != picker.folder { picker_row(mut v, t, 0, "Enclosing folder", .CornerLeftUp, false, .Go(above.clone())) }
+            for i in 0..picker.folders.len() { picker_row(mut v, t, i + 1, file_name_of(picker.folders[i]), .Folder, false, .Go(picker.folders[i].clone())) }
+            for i in 0..picker.files.len() { picker_row(mut v, t, picker.folders.len() + i + 1, file_name_of(picker.files[i]), .Map, false, .Load(picker.files[i].clone())) }
+            if picker.files.is_empty() { bloodyui.text(mut v, t, "none", "No GPX files in this folder", bloodyui.css("w-full p-2 text-xs text-muted-foreground")) }
+        }
+    }) { mut v =>
+        if picker.is_reading { bloodyui.text(mut v, t, "reading", "Reading…", TRACK_NOTE) } else if !picker.error.is_empty() { form_error(mut v, t, "error", picker.error) }
+        v.space()
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Map(.Track(.ClosePicker)))
+    }
+}
+
+priv fn picker_row(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, name: str, icon: bloodyui.Icon, is_open: bool, move msg: TrackMsg) {
+    let row = if is_open { TRACK_FILE_ROW_OPEN.frame(mut v, t) } else { TRACK_FILE_ROW.frame(mut v, t) }
+    v.row_ix(index, row) { mut v =>
+        v.on_click(.Map(.Track(move msg)))
+        v.describe_label(name)
+        v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.icon(mut v, "icon", icon, 14.0, t.muted_foreground)
+        bloodyui.text(mut v, t, "name", name, TRACK_NAME)
+        v.decorative()
+    }
+}
+
+/// Reads a tracklog.
+fn run_track(path: str, jobs: Jobs) needs { std.sys.Fs } {
+    let points = try { parse_gpx(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => [] }
+    let _ = jobs.done.try_send(.Map(.Track { path: path.clone(), points: move points }))
+}
