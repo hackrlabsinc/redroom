@@ -14,19 +14,41 @@ pub struct MergePreviewDone { pub serial: u64, pub width: u64 = 0, pub height: u
 pub enum MergeEvent {
     /// The new photo, and the photos to stack with it.
     Merged { file: catalog.NewFile, stack: Vec<u64> }
-    Failed { why: str }
+    Failed { title: str, why: str }
 }
+
+/// A preview for the merge dialog or the enhance dialog. Only the newest one is worth making.
+pub enum MergeViewJob { Merge(MergePreviewJob), Enhance(EnhancePreviewJob) }
 
 /// Photos of the preview are opened this large.
 priv const MERGE_PREVIEW_SIDE: u64 = 1200
 
-/// Merges small versions of the photos. They stay open until others are asked for.
+/// Makes the previews of both dialogs. The photos stay open until others are asked for.
 pub fn run_merge_previews(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     let sources: Vec<engine.Source> = []
     let paths: Vec<str> = []
     loop {
         let job = try { jobs.merges.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         while jobs.merges.try_recv() is .Ok(newer) { job = move newer }
+        let job = match move job {
+            .Merge(merge) => move merge
+            .Enhance(enhance) => {
+                // The full size tells it apart from the small photo of a merge.
+                let wanted: Vec<str> = ["full size", enhance.path.clone()]
+                let is_new = wanted != paths
+                let done = EnhancePreviewDone { serial: enhance.serial }
+                try {
+                    if is_new {
+                        paths = []
+                        sources = [codec.open(enhance.path, 0)?]
+                        paths = move wanted
+                    }
+                    done = preview_enhance(enhance, sources[0], is_new)
+                } catch { e => done.error = describe(e) }
+                let _ = jobs.done.try_send(.EnhancePreview(move done))
+                continue
+            }
+        }
         let wanted: Vec<str> = [photo.path.clone() for photo in job.job.photos]
         let done = MergePreviewDone { serial: job.serial }
         try {
@@ -101,6 +123,8 @@ fn merge_sources(job: MergeJob, sources: [engine.Source], hdr: engine.HdrOptions
     engine.merge_panorama(merged, focal, job.options.panorama)?
 }
 
+priv const NOT_MERGED: str = "The photos weren't merged"
+
 /// How much of the time opening the photos takes, and then merging them.
 priv const OPEN_SHARE: f32 = 0.4
 priv const MERGE_SHARE: f32 = 0.85
@@ -110,13 +134,13 @@ pub fn run_merge(job: MergeJob, jobs: Jobs) needs { codec.Native, std.sys.Clock,
     let count = job.photos.len()
     let _ = jobs.done.try_send(.Task(.Started { title: "Merging $count photos" }))
     let event: MergeEvent = try { write_merge(job, jobs)? } catch {
-        engine.MergeError.TooFew => MergeEvent.Failed { why: describe_merge(.TooFew, job.photos) }
-        engine.MergeError.SizesDiffer => MergeEvent.Failed { why: describe_merge(.SizesDiffer, job.photos) }
-        engine.MergeError.NoOverlap { index } => MergeEvent.Failed { why: describe_merge(.NoOverlap { index }, job.photos) }
-        codec.Error.Unreadable { path, why } => MergeEvent.Failed { why: describe(.Unreadable { path, why }) }
-        codec.Error.Unsupported { path } => MergeEvent.Failed { why: if path.is_empty() { "Redroom can't write the DNG file" } else { describe(.Unsupported { path }) } }
-        codec.Error.Damaged { path } => MergeEvent.Failed { why: describe(.Damaged { path }) }
-        std.sys.IoError { path, kind } => MergeEvent.Failed { why: "Can't write $path: ${kind.message()}" }
+        engine.MergeError.TooFew => MergeEvent.Failed { title: NOT_MERGED, why: describe_merge(.TooFew, job.photos) }
+        engine.MergeError.SizesDiffer => MergeEvent.Failed { title: NOT_MERGED, why: describe_merge(.SizesDiffer, job.photos) }
+        engine.MergeError.NoOverlap { index } => MergeEvent.Failed { title: NOT_MERGED, why: describe_merge(.NoOverlap { index }, job.photos) }
+        codec.Error.Unreadable { path, why } => MergeEvent.Failed { title: NOT_MERGED, why: describe(.Unreadable { path, why }) }
+        codec.Error.Unsupported { path } => MergeEvent.Failed { title: NOT_MERGED, why: if path.is_empty() { "Redroom can't write the DNG file" } else { describe(.Unsupported { path }) } }
+        codec.Error.Damaged { path } => MergeEvent.Failed { title: NOT_MERGED, why: describe(.Damaged { path }) }
+        std.sys.IoError { path, kind } => MergeEvent.Failed { title: NOT_MERGED, why: "Can't write $path: ${kind.message()}" }
         MergeCancelled => {
             let _ = jobs.done.try_send(.Task(.Finished { note: "" }))
             return
@@ -153,7 +177,7 @@ priv fn write_merge(job: MergeJob, jobs: Jobs) -> MergeEvent needs { codec.Nativ
         let developer = engine.Developer.new(move merged)
         settings = developer.auto_tone(settings)
     }
-    let path = merged_path(job)
+    let path = path_beside(job.photos[0].path, job.kind.suffix(), "dng")
     step_merge(jobs, MERGE_SHARE, "")?
     std.sys.Fs.write_atomic(path, bytes)?
     let stat = std.sys.Fs.stat(path)?
@@ -162,16 +186,15 @@ priv fn write_merge(job: MergeJob, jobs: Jobs) -> MergeEvent needs { codec.Nativ
     .Merged { file: move file, stack: move stack }
 }
 
-/// Next to the first photo, such as `DSC_0042-HDR.dng`, with a number if that is taken.
-priv fn merged_path(job: MergeJob) -> str needs { std.sys.Fs } {
-    let first = job.photos[0].path
-    let extension = codec.extension(first)
-    let stem = if extension.is_empty() { first.clone() } else { first[0..first.len() - extension.len() - 1].clone() }
-    let base = "$stem-${job.kind.suffix()}"
-    let path = "$base.dng"
+/// Next to `original`, such as `DSC_0042-HDR.dng`, with a number if that is taken.
+fn path_beside(original: str, suffix: str, ending: str) -> str needs { std.sys.Fs } {
+    let extension = codec.extension(original)
+    let stem = if extension.is_empty() { original.clone() } else { original[0..original.len() - extension.len() - 1].clone() }
+    let base = "$stem-$suffix"
+    let path = "$base.$ending"
     let number: u64 = 2
     while std.sys.Fs.exists(path) ?? false {
-        path = "$base-$number.dng"
+        path = "$base-$number.$ending"
         number += 1
     }
     path

@@ -250,7 +250,7 @@ pub fn ExportSettings.base_name(s: ExportSettings, photo: catalog.Photo, sequenc
 pub fn App.receive_export(mut app: App, move event: ExportEvent) needs { std.sys.Clock, std.sys.Fs } {
     match move event {
         .Exported { files } => {
-            try { let _ = app.catalog.add_photos(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
+            try { let _ = app.catalog.continue_import(files)? } catch { e => app.export.failures.push(ExportFailure { path: "", why: e.message() }) }
             app.refresh()
         }
         .Done { failures, .. } => {

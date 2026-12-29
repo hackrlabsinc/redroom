@@ -46,6 +46,7 @@ pub enum Msg {
     Import(ImportMsg)
     Export(ExportMsg)
     Merge(MergeMsg)
+    Enhance(EnhanceMsg)
     Toasts(bloodyui.ToastEvent)
     Command(bloodyui.CommandEvent)
     Quit
@@ -73,6 +74,7 @@ pub struct App {
     pub import: ImportState = ImportState {}
     pub export: ExportState = ExportState {}
     pub merge: MergeState = MergeState {}
+    pub enhance: EnhanceState = EnhanceState {}
     pub shell: ShellState = ShellState {}
     pub activity: Option<Activity> = .None
     pub toasts: bloodyui.ToastState = bloodyui.ToastState {}

@@ -1,0 +1,173 @@
+/// The dialog that removes noise and doubles the size of photos.
+namespace redroom
+
+pub struct EnhanceState {
+    pub is_open: bool = false
+    pub options: EnhanceOptions = EnhanceOptions {}
+    pub photos: Vec<EnhancePhoto> = []
+    pub shows_original: bool = false
+    pub view: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub is_working: bool = false
+    pub error: str = ""
+    /// The size of the photo, once its first preview is there.
+    full_width: u64 = 0
+    full_height: u64 = 0
+    area: engine.Region = engine.Region {}
+    whole: ui.ImageId = ui.ImageId.none()
+    before: ui.ImageId = ui.ImageId.none()
+    after: ui.ImageId = ui.ImageId.none()
+    serial: u64 = 0
+    /// The options and the middle of the last part that was asked for.
+    sent: Option<(EnhanceOptions, f32, f32)> = .None
+}
+
+pub enum EnhanceMsg {
+    Open
+    Close
+    Change(EnhanceOptions)
+    Denoise(bloodyui.SliderRowEvent)
+    ShowOriginal(bool)
+    View(bloodyui.ViewerEvent)
+    Start
+}
+
+pub fn App.update_enhance(mut app: App, move msg: EnhanceMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
+    match move msg {
+        .Open => {
+            let photos: Vec<EnhancePhoto> = []
+            for id in app.browse.selection() {
+                photos.push(EnhancePhoto { id, path: app.catalog.photo_path(id), metadata: app.catalog.export_metadata(id), settings: app.settings_of(id) })
+            }
+            if photos.is_empty() { return }
+            app.enhance.photos = move photos
+            app.enhance.view.set_zoom(.Ratio(1.0))
+            app.enhance.error = ""
+            app.enhance.full_width = 0
+            app.enhance.sent = .None
+            app.enhance.is_open = true
+        }
+        .Close => app.enhance.is_open = false
+        .Change(options) => app.enhance.options = options
+        .Denoise(event) => if app.enhance.sliders.update(move event, mut cmds) is .Some(change) { app.enhance.options.denoise = change.value }
+        .ShowOriginal(is_shown) => app.enhance.shows_original = is_shown
+        .View(event) => app.enhance.view.update(event, app.enhance_view_options())
+        .Start => {
+            let photos = std.mem.replace(mut app.enhance.photos, [])
+            let _ = jobs.tasks.try_send(.Enhance(EnhanceJob { options: app.enhance.options, photos: move photos }))
+            app.enhance.is_open = false
+        }
+    }
+}
+
+priv fn App.enhance_view_options(app: App) -> bloodyui.ViewerOptions {
+    let (width, height) = (app.enhance.full_width, app.enhance.full_height)
+    bloodyui.ViewerOptions { label: "Preview", picture: ui.Size { w: width.to_f32(), h: height.to_f32() }, device_scale: app.scale, max_ratio: 4.0 }
+}
+
+/// Asks for the part in view when it or the options changed.
+pub fn App.prepare_enhance(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost } {
+    if !app.enhance.is_open {
+        app.enhance.photos = []
+        for image in [app.enhance.whole, app.enhance.before, app.enhance.after] { if !image.is_none() { window.release_image(image) } }
+        app.enhance.whole = ui.ImageId.none()
+        app.enhance.before = ui.ImageId.none()
+        app.enhance.after = ui.ImageId.none()
+        return
+    }
+    let .Some(job) = app.enhance.next_preview() else { return }
+    app.enhance.serial = job.serial
+    app.enhance.sent = .Some((job.options, job.x, job.y))
+    app.enhance.is_working = true
+    let _ = jobs.merges.try_send(.Enhance(move job))
+}
+
+/// The preview to ask for, or none while the last one is enough.
+priv fn EnhanceState.next_preview(s: EnhanceState) -> Option<EnhancePreviewJob> {
+    if s.photos.is_empty() { return .None }
+    // Stacks don't change the picture.
+    let options = EnhanceOptions { makes_stack: false, ..s.options }
+    let (x, y) = s.middle()
+    // The part that was asked for last may still be on its way.
+    if s.sent is .Some((sent, sent_x, sent_y)) && sent == options && (s.shows_enough() || sent_x == x && sent_y == y) { return .None }
+    .Some(EnhancePreviewJob { path: s.photos[0].path.clone(), settings: s.photos[0].settings.clone(), options, x, y, serial: s.serial + 1 })
+}
+
+/// The middle of the view, from 0 to 1 of the photo.
+priv fn EnhanceState.middle(s: EnhanceState) -> (f32, f32) {
+    let part = s.view.visible_part()
+    if s.full_width == 0 || part.w <= 0.0 { return (0.5, 0.5) }
+    ((part.x + part.w * 0.5) / s.full_width.to_f32(), (part.y + part.h * 0.5) / s.full_height.to_f32())
+}
+
+/// Whether the enhanced part covers the view, or as much of it as one part can.
+priv fn EnhanceState.shows_enough(s: EnhanceState) -> bool {
+    if s.full_width == 0 { return true }
+    let part = s.view.visible_part()
+    let (left, top) = (s.area.x.to_f32(), s.area.y.to_f32())
+    let is_inside = part.x >= left - 1.0 && part.y >= top - 1.0 && part.x + part.w <= left + s.area.width.to_f32() + 1.0 && part.y + part.h <= top + s.area.height.to_f32() + 1.0
+    is_inside || part.w > s.area.width.to_f32() || part.h > s.area.height.to_f32()
+}
+
+pub fn App.receive_enhance_preview(mut app: App, mut window: ui.Window, move done: EnhancePreviewDone) needs { ui.WindowHost } {
+    if !app.enhance.is_open { return }
+    let EnhancePreviewDone { serial, full_width, full_height, area, whole, before, after, error } = move done
+    if move whole is .Some(picture) { app.enhance.whole = window.replace_image(app.enhance.whole, picture.pixels, picture.width, picture.height) }
+    if serial != app.enhance.serial { return }
+    app.enhance.is_working = false
+    app.enhance.error = move error
+    let (.Some(old), .Some(new)) = (move before, move after) else { return }
+    app.enhance.full_width = full_width
+    app.enhance.full_height = full_height
+    app.enhance.area = area
+    app.enhance.before = window.replace_image(app.enhance.before, old.pixels, old.width, old.height)
+    app.enhance.after = window.replace_image(app.enhance.after, new.pixels, new.width, new.height)
+}
+
+priv const ENHANCE_WIDTH: f32 = 1080.0
+priv const ENHANCE_HEIGHT: f32 = 660.0
+priv const ENHANCE_FORM_WIDTH: f32 = 300.0
+priv const ENHANCE_FORM: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-2")
+priv const ENHANCE_MESSAGE: bloodyui.Class = bloodyui.css("text-[13px] text-muted-foreground")
+
+priv fn enhance_change(options: EnhanceOptions) -> Msg { .Enhance(.Change(options)) }
+
+pub fn enhance_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let count = app.enhance.photos.len()
+    let o = app.enhance.options
+    let title = if count == 1 { "Enhance" } else { "Enhance $count photos" }
+    large_dialog(mut v, t, "enhance", title, ENHANCE_WIDTH, ENHANCE_HEIGHT, .Enhance(.Close), { mut v =>
+        v.stack("view", ui.Box { w: .Fixed { pt: ENHANCE_WIDTH - ENHANCE_FORM_WIDTH }, h: .Fill }) { mut v => draw_enhance_preview(app.enhance, app.enhance_view_options(), mut v, t) }
+        column_line(mut v, t, "between")
+        bloodyui.scroll_area(mut v, t, "form", ENHANCE_FORM) { mut v =>
+            check_row(mut v, t, "denoises", "Denoise", o.denoises, enhance_change(EnhanceOptions { denoises: !o.denoises, ..o }))
+            if o.denoises { bloodyui.slider_row(mut v, t, "denoise", "Amount", o.denoise, number_options(1.0, 100.0, 1.0, 0), app.enhance.sliders, { move event => .Enhance(.Denoise(move event)) }) }
+            check_row(mut v, t, "doubles", "Super resolution", o.doubles_size, enhance_change(EnhanceOptions { doubles_size: !o.doubles_size, ..o }))
+            if o.doubles_size && app.enhance.full_width > 0 { form_note(mut v, t, "size", "${app.enhance.full_width * 2} × ${app.enhance.full_height * 2} px") }
+            check_row(mut v, t, "stack", "Create stack", o.makes_stack, enhance_change(EnhanceOptions { makes_stack: !o.makes_stack, ..o }))
+        }
+    }, { mut v =>
+        let choices = [bloodyui.Segment { label: "Original" }, bloodyui.Segment { label: "Enhanced" }]
+        bloodyui.segmented(mut v, t, "compare", "Preview", choices, if app.enhance.shows_original { 0 } else { 1 }, bloodyui.SegmentedOptions {}) { index => .Enhance(.ShowOriginal(index == 0)) }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Enhance(.Close))
+        bloodyui.button(mut v, t, "start", "Enhance", bloodyui.ButtonOptions { is_disabled: !app.enhance.error.is_empty() || !(o.denoises || o.doubles_size) }, .Enhance(.Start))
+    })
+}
+
+priv fn draw_enhance_preview(s: EnhanceState, options: bloodyui.ViewerOptions, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if !s.error.is_empty() {
+        v.col("failed", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => bloodyui.text(mut v, t, "error", s.error, ENHANCE_MESSAGE) }
+        return
+    }
+    let images: Vec<bloodyui.ViewerImage> = []
+    let (width, height) = (s.full_width.to_f32(), s.full_height.to_f32())
+    if !s.whole.is_none() { images.push(bloodyui.ViewerImage { image: s.whole, area: ui.Rect { x: 0.0, y: 0.0, w: width, h: height } }) }
+    let part = if s.shows_original { s.before } else { s.after }
+    if !part.is_none() {
+        images.push(bloodyui.ViewerImage { image: part, area: ui.Rect { x: s.area.x.to_f32(), y: s.area.y.to_f32(), w: s.area.width.to_f32(), h: s.area.height.to_f32() } })
+    }
+    bloodyui.image_viewer(mut v, t, "viewer", images, options, s.view, { _, move _ => () }) { event => .Enhance(.View(event)) }
+    if !s.is_working { return }
+    v.col("working", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => bloodyui.spinner(mut v, t, "spinner", "Enhancing", 20.0) }
+}

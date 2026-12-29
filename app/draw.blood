@@ -23,7 +23,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
-        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.command.is_open
+        let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.enhance.is_open || app.command.is_open
         if !has_dialog {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
@@ -38,6 +38,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if app.module == .Library { library_menu(app, mut v, t) }
         if app.import.is_open { import_dialog(app, mut v, t) }
         if app.export.is_open { export_dialog(app, mut v, t) }
+        if app.enhance.is_open { enhance_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }
         if app.command.is_open {
             bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) })

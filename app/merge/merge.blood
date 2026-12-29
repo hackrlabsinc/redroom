@@ -12,6 +12,8 @@ pub struct MergeState {
     pub is_working: bool = false
     /// Why there is no preview, or why the last merge failed.
     pub error: str = ""
+    /// The title of the dialog that says so.
+    failure: str = ""
     serial: u64 = 0
     /// What the last preview was asked for.
     sent: Option<(MergeKind, MergeOptions)> = .None
@@ -79,7 +81,7 @@ pub fn App.prepare_merge(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     app.merge.is_working = true
     let photos = [MergePhoto { id: photo.id, path: photo.path.clone(), metadata: photo.metadata.clone() } for photo in app.merge.photos]
     let job = MergeJob { kind: app.merge.kind, options: app.merge.options, photos: move photos }
-    let _ = jobs.merges.try_send(MergePreviewJob { job: move job, serial: app.merge.serial, longest: (MERGE_VIEW * app.scale).to_u64() })
+    let _ = jobs.merges.try_send(.Merge(MergePreviewJob { job: move job, serial: app.merge.serial, longest: (MERGE_VIEW * app.scale).to_u64() }))
 }
 
 pub fn App.receive_merge_preview(mut app: App, mut window: ui.Window, move done: MergePreviewDone) needs { ui.WindowHost } {
@@ -91,13 +93,14 @@ pub fn App.receive_merge_preview(mut app: App, mut window: ui.Window, move done:
     app.merge.preview = PagePreview { image, width: done.width, height: done.height }
 }
 
-/// Adds the new photo to the catalog and shows it, or shows why there is none.
+/// Adds a merged or enhanced photo to the catalog and shows it, or shows why there is none.
 pub fn App.receive_merge(mut app: App, move event: MergeEvent) needs { std.sys.Clock, std.sys.Fs } {
     match move event {
-        .Failed { why } => { app.merge.error = move why; app.merge.is_open = true }
+        .Failed { title, why } => { app.merge.failure = move title; app.merge.error = move why; app.merge.is_open = true }
         .Merged { file, stack } => {
             try {
-                let ids = app.catalog.add_photos([move file])?
+                // Unlike `add_photos`, this leaves the previous import in view.
+                let ids = app.catalog.continue_import([move file])?
                 if ids.is_empty() { return }
                 if !stack.is_empty() {
                     let _ = app.catalog.unstack(stack)?
@@ -107,7 +110,7 @@ pub fn App.receive_merge(mut app: App, move event: MergeEvent) needs { std.sys.C
                 }
                 app.refresh()
                 if app.browse.photos.contains(ids[0]) { app.browse.select(ids[0], .Only) }
-            } catch { e => { app.merge.error = e.message(); app.merge.is_open = true } }
+            } catch { e => { app.merge.failure = "The new photo isn't in the catalog"; app.merge.error = e.message(); app.merge.is_open = true } }
         }
     }
 }
@@ -118,7 +121,7 @@ priv const MERGE_MESSAGE: bloodyui.Class = bloodyui.css("text-[13px] text-muted-
 pub fn merge_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let s = app.merge
     // A merge that failed in the background has no photos here any more.
-    if s.photos.is_empty() { draw_merge_failure(s.error, mut v, t); return }
+    if s.photos.is_empty() { draw_merge_failure(s.failure, s.error, mut v, t); return }
     large_dialog(mut v, t, "merge", s.kind.title(), MERGE_WIDTH, MERGE_HEIGHT, .Merge(.Close), { mut v =>
         v.stack("view", ui.Box { w: .Fixed { pt: MERGE_WIDTH - MERGE_FORM_WIDTH }, h: .Fill }) { mut v => draw_merge_preview(app, mut v, t) }
         column_line(mut v, t, "between")
@@ -172,8 +175,8 @@ priv fn draw_merge_form(s: MergeState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn merge_change(options: MergeOptions) -> Msg { .Merge(.Change(options)) }
 
-priv fn draw_merge_failure(why: str, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    large_dialog(mut v, t, "merge", "The photos weren't merged", 480.0, 220.0, .Merge(.Close), { mut v =>
+priv fn draw_merge_failure(title: str, why: str, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    large_dialog(mut v, t, "merge", title, 480.0, 220.0, .Merge(.Close), { mut v =>
         v.col("why", ui.Box { pad: ui.Insets.all(20.0) }) { mut v => bloodyui.text(mut v, t, "text", why, MERGE_MESSAGE) }
     }, { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Merge(.Close)) })
 }
