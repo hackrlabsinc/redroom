@@ -19,6 +19,7 @@ pub struct LibraryPrefs {
     pub target: u64 = 0
     pub closed_sections: Vec<str> = []
     pub writes_xmp: bool = false
+    pub metadata_set: MetadataSet = .Default
 }
 
 pub const CELL_SIZES: (f32, f32) = (96.0, 420.0)
@@ -28,6 +29,7 @@ pub struct LibraryState {
     pub prefs: LibraryPrefs = LibraryPrefs {}
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
+    pub draft: Option<FieldDraft> = .None
     has_loaded: bool = false
 }
 
@@ -59,6 +61,7 @@ pub enum LibraryMsg {
     AutoStack(i64)
     ToggleStacks
     Reveal(u64)
+    Metadata(MetadataMsg)
 }
 
 priv const LIBRARY_PREFS: str = "library"
@@ -102,10 +105,11 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .AutoStack(seconds) => { app.catalog.auto_stack(app.browse.photos, seconds)?; app.refresh() }
         .ToggleStacks => { app.browse.collapses_stacks = !app.browse.collapses_stacks; app.refresh() }
         .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
+        .Metadata(msg) => app.update_metadata(move msg)?
     }
 }
 
-priv fn App.save_library(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+fn App.save_library(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     app.catalog.set_preference(LIBRARY_PREFS, std.json.encode(app.library.prefs))?
 }
 
@@ -205,7 +209,15 @@ pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
 pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
-pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
+}
+
+/// A section that stays open or closed after a restart.
+fn library_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, name: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    let is_open = app.library.prefs.closed_sections.find_index({ other => other == name }) is .None
+    section(mut v, t, name, title, is_open, .Library(.ToggleSection(name.clone())), body)
+}
 
 /// The bar below the center.
 pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

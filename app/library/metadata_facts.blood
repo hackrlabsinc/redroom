@@ -1,0 +1,113 @@
+/// What the metadata panel shows, and in which groups.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetadataSet { Default, Exif, Iptc, Location }
+
+pub const METADATA_SETS: [MetadataSet; 4] = [.Default, .Exif, .Iptc, .Location]
+
+pub fn MetadataSet.title(set: MetadataSet) -> str {
+    match set { .Default => "Default", .Exif => "EXIF", .Iptc => "IPTC", .Location => "Location" }
+}
+
+/// What the camera and the file say, which nobody can edit here.
+@derive(Copy, Eq, Show)
+pub enum Fact {
+    FileName, Folder, CopyName, Captured, Dimensions, Cropped, Exposure, ExposureBias, Program, Metering, Iso, FocalLength
+    Flash, Camera, SerialNumber, Lens, Software, Gps, Altitude
+}
+
+pub fn Fact.title(fact: Fact) -> str {
+    match fact {
+        .FileName => "File name"
+        .Folder => "Folder"
+        .CopyName => "Copy name"
+        .Captured => "Capture time"
+        .Dimensions => "Dimensions"
+        .Cropped => "Cropped"
+        .Exposure => "Exposure"
+        .ExposureBias => "Exposure bias"
+        .Program => "Program"
+        .Metering => "Metering"
+        .Iso => "ISO"
+        .FocalLength => "Focal length"
+        .Flash => "Flash"
+        .Camera => "Camera"
+        .SerialNumber => "Serial number"
+        .Lens => "Lens"
+        .Software => "Software"
+        .Gps => "GPS"
+        .Altitude => "Altitude"
+    }
+}
+
+/// The text of a fact, or empty if the photo doesn't have it.
+pub fn Fact.read(fact: Fact, c: catalog.Catalog, p: catalog.Photo) -> str {
+    let m = p.metadata
+    match fact {
+        .FileName => p.file_name.clone()
+        .Folder => if c.folder(p.folder) is .Some(folder) { folder.name.clone() } else { "" }
+        .CopyName => p.copy_name.clone()
+        .Captured => if m.captured == 0 { "" } else { date_label(m.captured, "%Y-%m-%d %H:%M:%S") }
+        .Dimensions => if m.width == 0 { "" } else { "${m.width} × ${m.height}" }
+        .Cropped => if p.is_cropped { "Yes" } else { "" }
+        .Exposure => exposure_text(m)
+        .ExposureBias => if m.exposure_bias == 0.0 { "" } else { "${signed_tenths(m.exposure_bias)} EV" }
+        .Program => m.exposure_program.clone()
+        .Metering => m.metering.clone()
+        .Iso => if m.iso == 0 { "" } else { "${m.iso}" }
+        .FocalLength => if m.focal_length <= 0.0 { "" } else { catalog.focal_length_text(m.focal_length) }
+        .Flash => if m.make.is_empty() && m.model.is_empty() { "" } else if m.flash_fired { "Fired" } else { "Did not fire" }
+        .Camera => catalog.camera_name(m)
+        .SerialNumber => m.serial_number.clone()
+        .Lens => m.lens.clone()
+        .Software => m.software.clone()
+        .Gps => if m.has_location { "${degrees(m.latitude)}, ${degrees(m.longitude)}" } else { "" }
+        .Altitude => if m.has_location && m.altitude != 0.0 { "${std.f64.round(m.altitude).to_i64()} m" } else { "" }
+    }
+}
+
+/// Such as `1/250 s at f/2.8`.
+pub fn exposure_text(m: codec.Metadata) -> str {
+    let shutter: str = if m.exposure_time > 0.0 { catalog.shutter_text(m.exposure_time) } else { "" }
+    let aperture: str = if m.aperture > 0.0 { catalog.aperture_text(m.aperture) } else { "" }
+    if shutter.is_empty() { return aperture }
+    if aperture.is_empty() { return shutter }
+    "$shutter at $aperture"
+}
+
+/// One decimal, with a plus sign, such as `+0.7`.
+fn signed_tenths(value: f32) -> str {
+    let tenths = std.f64.round(value.to_f64() * 10.0).to_i64()
+    let size = if tenths < 0 { -tenths } else { tenths }
+    "${if tenths < 0 { "−" } else { "+" }}${size / 10}.${size % 10}"
+}
+
+/// Five decimals, which is about a meter.
+fn degrees(value: f64) -> str {
+    let units = std.f64.round(std.f64.abs(value) * 100_000.0).to_u64()
+    let digits = "${units % 100_000}"
+    while digits.len() < 5 { digits = "0$digits" }
+    "${if value < 0.0 && units > 0 { "−" } else { "" }}${units / 100_000}.$digits"
+}
+
+pub fn MetadataSet.facts(set: MetadataSet) -> Vec<Fact> {
+    match set {
+        .Default => [.FileName, .CopyName, .Folder, .Captured, .Dimensions, .Cropped, .Exposure, .Iso, .FocalLength, .Camera, .Lens]
+        .Exif => [
+            .FileName, .Captured, .Dimensions, .Exposure, .ExposureBias, .Program, .Metering, .Iso, .FocalLength, .Flash
+            .Camera, .SerialNumber, .Lens, .Software, .Gps, .Altitude
+        ]
+        .Iptc => [.FileName]
+        .Location => [.FileName, .Captured, .Gps, .Altitude]
+    }
+}
+
+pub fn MetadataSet.fields(set: MetadataSet) -> Vec<catalog.MetadataField> {
+    match set {
+        .Default => [.Title, .Caption, .Creator, .Copyright, .Sublocation, .City, .State, .Country]
+        .Exif => []
+        .Iptc => catalog.METADATA_FIELDS.to_vec()
+        .Location => [.Sublocation, .City, .State, .Country, .CountryCode]
+    }
+}

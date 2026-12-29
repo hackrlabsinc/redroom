@@ -1,0 +1,106 @@
+/// Shows the metadata of the selected photos, and edits it for all of them.
+namespace redroom
+
+/// Text that someone is typing. It belongs to the photos that were selected when they started.
+pub struct FieldDraft {
+    pub field: catalog.MetadataField
+    pub text: str
+    pub photos: Vec<u64>
+}
+
+pub enum MetadataMsg {
+    PickSet(u64)
+    Type { field: catalog.MetadataField, text: str }
+    /// Saves what someone typed.
+    Save
+    /// Forgets what someone typed.
+    Drop
+}
+
+pub fn App.update_metadata(mut app: App, move msg: MetadataMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .PickSet(index) => {
+            app.save_draft()?
+            app.library.prefs.metadata_set = METADATA_SETS[index]
+            app.save_library()?
+        }
+        .Type { field, text } => {
+            let is_same = if app.library.draft is .Some(draft) { draft.field == field } else { false }
+            if !is_same { app.save_draft()? }
+            let photos = if app.library.draft is .Some(draft) { draft.photos.clone() } else { app.browse.selection() }
+            app.library.draft = .Some(FieldDraft { field, text, photos: move photos })
+        }
+        .Save => app.save_draft()?
+        .Drop => app.library.draft = .None
+    }
+}
+
+/// Saves the draft as one step to undo. The draft goes away even if saving fails.
+fn App.save_draft(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(draft) = std.mem.replace(mut app.library.draft, .None) else { return }
+    let old = shared_of(app.catalog, draft.photos, { photo => draft.field.read(photo.metadata).to_owned() })
+    let is_unchanged = match old {
+        .Empty => draft.text.is_empty()
+        .Same(value) => value == draft.text
+        .Mixed => false
+    }
+    if is_unchanged || draft.photos.is_empty() { return }
+    app.catalog.set_metadata(draft.photos, catalog.MetadataChange { field: draft.field, value: draft.text.clone() })?
+    app.refresh()
+}
+
+priv const FACT_ROW: bloodyui.Class = bloodyui.css("w-full min-h-6 gap-3 items-center")
+priv const FACT_NAME: bloodyui.Class = bloodyui.css("w-[92px] text-xs text-muted-foreground")
+priv const FACT_VALUE: bloodyui.Class = bloodyui.css("w-full text-xs")
+priv const FIELD_TEXT: bloodyui.Class = bloodyui.css("text-xs rounded-md border border-input bg-background")
+priv const GROUP: bloodyui.Class = bloodyui.css("w-full pt-2 gap-1")
+
+pub fn metadata_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let set = app.library.prefs.metadata_set
+    let titles = [option.title() for option in METADATA_SETS]
+    let active: u64 = 0
+    for i in 0..METADATA_SETS.len() { if METADATA_SETS[i] == set { active = i } }
+    bloodyui.tabs(mut v, t, "sets", titles, active, { index => .Library(.Metadata(.PickSet(index))) })
+    let photos = app.browse.selection()
+    if photos.is_empty() { return }
+    let group = GROUP.frame(mut v, t)
+    v.col("facts", group) { mut v =>
+        for fact in set.facts() {
+            let value = shared_of(app.catalog, photos, { photo => fact.read(app.catalog, photo) })
+            if value != .Empty { draw_fact(mut v, t, fact.title(), value) }
+        }
+    }
+    v.col("fields", group) { mut v =>
+        for field in set.fields() { draw_metadata_field(app, mut v, t, photos, field) }
+    }
+}
+
+priv fn draw_fact(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Shared) {
+    let row = FACT_ROW.frame(mut v, t)
+    let text: str = if value == .Mixed { "Mixed" } else { value.text() }
+    v.row(title, row) { mut v =>
+        bloodyui.text(mut v, t, "name", title, FACT_NAME)
+        bloodyui.text(mut v, t, "value", text, if value == .Mixed { FACT_VALUE.with("text-muted-foreground") } else { FACT_VALUE.clone() })
+    }
+}
+
+priv fn draw_metadata_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: catalog.MetadataField) {
+    let saved = shared_of(app.catalog, photos, { photo => field.read(photo.metadata).to_owned() })
+    let value = saved.text()
+    if app.library.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }
+    let row = FACT_ROW.frame(mut v, t)
+    let style = v.style(ui.Style {
+        color: .Some(t.foreground), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
+        ..FIELD_TEXT.style(t)
+    })
+    v.row(field.title(), row) { mut v =>
+        bloodyui.text(mut v, t, "name", field.title(), FACT_NAME)
+        v.decorative()
+        let placeholder: str = if saved == .Mixed { "Mixed" } else { "" }
+        v.field("input", placeholder, value, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style }, { move text => Msg.Library(.Metadata(.Type { field, text })) })
+        v.describe_label(field.title())
+        v.on_input_masked(ui.InputMask.of(.Blur)) { move _event => .Send(.Library(.Metadata(.Save))) }
+        v.on_key(.Enter, ui.Mods {}, .Library(.Metadata(.Save)))
+        v.on_key(.Escape, ui.Mods {}, .Library(.Metadata(.Drop)))
+    }
+}
