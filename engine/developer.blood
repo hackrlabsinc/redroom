@@ -45,7 +45,8 @@ pub struct RenderOptions {
     pub area: Region = Region {}
     /// Trades quality for speed, while someone drags a slider.
     pub is_draft: bool = false
-    /// Renders what is outside the crop too, for the crop tool. The angle still applies.
+    /// Renders what is outside the crop too, for the crop tool. The angle still applies, and what is outside
+    /// the photo is dark instead of white.
     pub ignores_crop: bool = false
     pub shown: Shown = .Photo
     pub warns_about_shadows: bool = false

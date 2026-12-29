@@ -210,6 +210,17 @@ test "rendering again gives the same, whatever came between" {
     }
 }
 
+test "the outside of a turned photo is dark only while cropping" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: flat(0.5, 0.5, 0.5) })
+        let s = Settings { crop: Crop { angle: 20.0 } }
+        let o = RenderOptions { width: 48, height: 32 }
+        assert d.render(s, o).pixels[0] == 255
+        let cropping = d.render(s, RenderOptions { ignores_crop: true, ..o })
+        assert cropping.pixels[0] < 30 && cropping.pixels[(16 * 48 + 24) * 4] > 100
+    }
+}
+
 test "the histogram counts every pixel" {
     provide { std.tasks.PoolTasks } {
         let d = Developer.new(Source { photo: chart(90, 60) })

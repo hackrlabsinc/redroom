@@ -7,6 +7,9 @@ priv const BRIGHT: u8 = 254
 priv const DARK: u8 = 253
 priv const OUT_OF_GAMUT: u8 = 252
 
+/// Around a turned photo while someone crops it, so that the edges of the photo stand out. Results have white there.
+priv const DARK_OUTSIDE: f32 = 0.06
+
 /// Everything about the last step that is the same for all pixels.
 pub struct Encoder {
     /// Whether the pixels are encoded, for sharpening.
@@ -20,6 +23,8 @@ pub struct Encoder {
     proof: Option<Proof>
     to_proof: [f32; 9]
     from_proof: [f32; 9]
+    /// The gray level of what is outside the photo, encoded.
+    outside: f32
     warns_about_shadows: bool
     warns_about_highlights: bool
 }
@@ -37,6 +42,7 @@ pub fn Encoder.new(s: Settings, o: RenderOptions, g: Geometry, scale: f32, is_en
         to_space: o.space.from_photo()
         transfer: if o.space is .Srgb | .DisplayP3 { .None } else { .Some(Table.new({ x => o.space.encode(lower(x, 1.0)) })) }
         proof: o.proof, to_proof, from_proof: inverse(to_proof)
+        outside: if o.ignores_crop { DARK_OUTSIDE } else { 1.0 }
         warns_about_shadows: o.warns_about_shadows, warns_about_highlights: o.warns_about_highlights
     }
 }
@@ -94,7 +100,7 @@ priv fn Encoder.finish8(e: Encoder, color: Colors8, x: simd<f32, 8>, y: simd<f32
     }
     if e.geometry.has_outside {
         let covered = e.geometry.coverage8(x, y)
-        encoded = encoded.spread(all8(1.0), covered)
+        encoded = encoded.spread(all8(e.outside), covered)
         marks = std.simd.u32x8.select(covered < all8(0.5), std.simd.u32x8.splat(OPAQUE.to_u32()), marks)
     }
     (encoded, marks)
