@@ -1,0 +1,32 @@
+/// Finds what masks and the lens blur need, with the models in docs/models.md.
+namespace vision
+
+/// Finds what `s` needs in the photo of `d` and it doesn't know yet. Call it before a render with
+/// the same settings, away from the thread of the window: the first time takes a second or more.
+/// Without the models, the engine finds everything by itself.
+pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
+    let wanted = [selection for selection in d.wanted_selections(s, o) if has_models_for(selection)]
+    if wanted.is_empty() || is_too_small(d.selection_photo()) { return }
+    let shown = as_shown(d.selection_photo())
+    for selection in wanted {
+        if find(shown, selection) is .Some(plane) { d.supply(selection, plane) }
+    }
+}
+
+priv fn is_too_small(photo: engine.Photo) -> bool { photo.width < 32 || photo.height < 32 }
+
+priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } {
+    match selection {
+        .Sky => has_model("sky") && has_model("scene")
+        .Subject => has_model("subject")
+        .Object { .. } | .Depth => false
+    }
+}
+
+priv fn find(shown: engine.Photo, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+    match selection {
+        .Sky => find_sky(shown)
+        .Subject => find_subject(shown)
+        .Object { .. } | .Depth => .None
+    }
+}

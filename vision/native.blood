@@ -1,0 +1,42 @@
+/// The C code of this package, which calls ONNX Runtime.
+namespace vision
+
+pub shareable extern service Native {
+    priv fn has(name: [u8]) -> u32 = "redroom_vision_has"
+    /// Returns a handle for the results, or 0.
+    priv fn run(name: [u8], threads: u32, values: [f32], shapes: [i64]) -> u64 = "redroom_vision_run"
+    priv fn length(results: u64, index: u32) -> u64 = "redroom_vision_length"
+    priv fn copy(results: u64, index: u32, mut out: [f32]) = "redroom_vision_copy"
+    priv fn close(results: u64) = "redroom_vision_close"
+}
+
+/// More threads than this don't make the models faster.
+priv const MOST_THREADS: u64 = 8
+
+/// The inputs of a model, one after the other.
+priv struct Inputs { values: Vec<f32> = [], shapes: Vec<i64> = [] }
+
+priv fn add_input(mut i: Inputs, values: [f32], shape: [u64]) {
+    i.values.append_copy(values.to_vec())
+    i.shapes.push(shape.len().to_i64())
+    for side in shape { i.shapes.push(side.to_i64()) }
+}
+
+priv fn has_model(name: str) -> bool needs { Native } { Native.has(std.bytes.of_str(name)) != 0 }
+
+/// Runs the model called `name`, and returns the results with these indices. Nothing if the model
+/// is missing or damaged, or if a result doesn't have the length it should.
+priv fn run_model(name: str, inputs: Inputs, wanted: [(u32, u64)]) -> Option<Vec<Vec<f32>>> needs { Native, std.tasks.Tasks } {
+    let threads = std.num.clamp(std.tasks.Tasks.width() / 2, 1, MOST_THREADS)
+    let handle = Native.run(std.bytes.of_str(name), threads.to_u32(), inputs.values, inputs.shapes)
+    if handle == 0 { return .None }
+    defer Native.close(handle)
+    let results: Vec<Vec<f32>> = []
+    for (index, length) in wanted {
+        if Native.length(handle, index) != length { return .None }
+        let values: Vec<f32> = Vec.filled(length, 0.0)
+        Native.copy(handle, index, mut values.view_of_mut())
+        results.push(move values)
+    }
+    .Some(move results)
+}

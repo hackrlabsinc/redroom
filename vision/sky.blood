@@ -1,0 +1,74 @@
+/// The sky. One model has clean edges, but also takes plain walls and blurred backgrounds for sky.
+/// Another knows what a scene has in it, but not where exactly. What both see is the sky.
+namespace vision
+
+priv const SKY_SIDE: u64 = 320
+priv const SCENE_SIDE: u64 = 512
+/// How many kinds of things `scene` tells apart, and which one is the sky.
+priv const SCENE_KINDS: u64 = 150
+priv const SKY_KIND: u64 = 2
+/// How much `scene` has to agree with a part, on average, before some and all of it counts.
+priv const LEAST_AGREEMENT: f32 = 0.2
+priv const FULL_AGREEMENT: f32 = 0.45
+/// Soft edges reach this far out of a part, in pixels.
+priv const EDGE_REACH: i64 = 5
+
+priv fn find_sky(shown: engine.Photo) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+    let inputs = Inputs {}
+    add_input(mut inputs, usual_planes(resized(shown, SKY_SIDE, SKY_SIDE)), [1, 3, SKY_SIDE, SKY_SIDE])
+    let results = run_model("sky", inputs, [(0, SKY_SIDE * SKY_SIDE)])?
+    let sky = std.mem.take(mut results[0])
+    if !(sky.any { value => value > 0.5 }) { return .Some(engine.Plane { width: SKY_SIDE, height: SKY_SIDE, values: Vec.filled(SKY_SIDE * SKY_SIDE, 0.0) }) }
+    let scene = sky_of_scene(shown)?
+    .Some(engine.Plane { width: SKY_SIDE, height: SKY_SIDE, values: agreed_parts(sky, scene) })
+}
+
+/// How likely `scene` finds sky in each pixel, at `SKY_SIDE`.
+priv fn sky_of_scene(shown: engine.Photo) -> Option<Vec<f32>> needs { Native, std.tasks.Tasks } {
+    let inputs = Inputs {}
+    add_input(mut inputs, usual_planes(resized(shown, SCENE_SIDE, SCENE_SIDE)), [1, 3, SCENE_SIDE, SCENE_SIDE])
+    let count = SCENE_SIDE * SCENE_SIDE
+    let results = run_model("scene", inputs, [(0, SCENE_KINDS * count)])?
+    let scores = results[0]
+    .Some(Vec.from_fn(SKY_SIDE * SKY_SIDE) { i =>
+        let x = (i % SKY_SIDE * 2 + 1) * SCENE_SIDE / (SKY_SIDE * 2)
+        let y = (i / SKY_SIDE * 2 + 1) * SCENE_SIDE / (SKY_SIDE * 2)
+        let at = y * SCENE_SIDE + x
+        let own = scores[SKY_KIND * count + at]
+        // The share of the sky among all kinds.
+        let total: f32 = 0.0
+        for kind in 0..SCENE_KINDS { total += std.f32.exp(std.f32.min(scores[kind * count + at] - own, 40.0)) }
+        1.0 / total
+    })
+}
+
+/// `sky` without the parts that `scene` doesn't see as sky.
+priv fn agreed_parts(sky: [f32], scene: [f32]) -> Vec<f32> {
+    let is_inside = [value > 0.5 for value in sky]
+    let labels: Vec<u32> = Vec.filled(sky.len(), 0)
+    let sizes = engine.label_parts(is_inside, SKY_SIDE, true, mut labels)
+    let agreement: Vec<f32> = Vec.filled(sizes.len(), 0.0)
+    for i in 0..sky.len() { agreement[labels[i].to_u64()] += scene[i] }
+    for i in 1..sizes.len() {
+        let t = std.f32.clamp((agreement[i] / sizes[i].to_f32() - LEAST_AGREEMENT) / (FULL_AGREEMENT - LEAST_AGREEMENT), 0.0, 1.0)
+        agreement[i] = t * t * (3.0 - 2.0 * t)
+    }
+    agreement[0] = 0.0
+    Vec.from_fn(sky.len()) { i =>
+        if labels[i] != 0 { return sky[i] * agreement[labels[i].to_u64()] }
+        if sky[i] < 0.004 { return 0.0f32 }
+        sky[i] * best_nearby(agreement, labels, (i % SKY_SIDE).to_i64(), (i / SKY_SIDE).to_i64())
+    }
+}
+
+/// The largest agreement of the parts around a pixel.
+priv fn best_nearby(agreement: [f32], labels: [u32], x: i64, y: i64) -> f32 {
+    let last = SKY_SIDE.to_i64() - 1
+    let best: f32 = 0.0
+    for row in std.num.max(y - EDGE_REACH, 0)..=std.num.min(y + EDGE_REACH, last) {
+        for column in std.num.max(x - EDGE_REACH, 0)..=std.num.min(x + EDGE_REACH, last) {
+            best = std.f32.max(best, agreement[labels[(row * SKY_SIDE.to_i64() + column).to_u64()].to_u64()])
+        }
+    }
+    best
+}

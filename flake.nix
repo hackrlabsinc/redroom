@@ -18,7 +18,7 @@
     version = lib.head (builtins.match ".*\n    version: \"([^\"]+)\".*" (builtins.readFile ./app/package.blood));
     forAllSystems = lib.genAttrs (builtins.attrNames blood-nix.packages);
 
-    # What a build or shell needs to compile Blood's `ui` package and `codec`.
+    # What a build or shell needs to compile Blood's `ui` package, `codec` and `vision`.
     toolchain = system: let
       pkgs = nixpkgs.legacyPackages.${system};
       # This snapshot opens the Sony A7 V and Nikon's high-efficiency files, which 0.22 doesn't. With
@@ -35,7 +35,7 @@
         patches = [];
         buildInputs = (previous.buildInputs or []) ++ [pkgs.zlib pkgs.libjpeg];
       });
-      codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp zlib]);
+      codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp onnxruntime zlib]);
       uiLibraries = with pkgs; [
         fontconfig
         freetype
@@ -66,8 +66,30 @@
         # Library outputs only: the `dev` outputs would add refused header paths.
         buildInputs = map lib.getLib nativeLibraries;
         BLOOD_CC = "${clang}/bin/clang";
+        REDROOM_MODELS = models pkgs;
       }
-      else {buildInputs = codecLibraries;};
+      else {
+        buildInputs = codecLibraries;
+        REDROOM_MODELS = models pkgs;
+      };
+
+    # The trained models that find skies, subjects and objects. docs/models.md has their sources,
+    # licenses and sizes.
+    models = pkgs: let
+      model = name: repository: revision: file: hash: {
+        name = "${name}.onnx";
+        path = pkgs.fetchurl {
+          name = "${name}.onnx";
+          url = "https://huggingface.co/${repository}/resolve/${revision}/${file}";
+          inherit hash;
+        };
+      };
+    in
+      pkgs.linkFarm "redroom-models" [
+        (model "subject" "senty-au/BiRefNet_lite-ONNX-dynamic" "173d635935b93839608b9b9039da8d1d212471e9" "onnx/model.onnx" "sha256-Hg2kLw/eAQ4y6Ti604hFfs7+NYBv3p2SNCGZeGGuk5E=")
+        (model "sky" "voyagerfromeast/skyseg" "d76f97cf68f049654f087d78d071dfd7505b2561" "skyseg_fp16.onnx" "sha256-dNh/Smk3imEKa+Zi+FnDjPvf3XX/dLv8VIQpZe1vyfc=")
+        (model "scene" "srom5/pp-mobileseg-base-ade20k-onnx" "3d2263fef56e6e9ad46292c76df5bde354ff9261" "pp-mobileseg-base.onnx" "sha256-fOXm3VykSWurW5ldwUtsUhjUj3XAq7tckAk0c2FMAz8=")
+      ];
 
     # Draws `sans-serif` as Inter and `monospace` as Geist Mono on Linux.
     fontsConf = pkgs:
@@ -106,6 +128,7 @@
             for program in "$out"/bin/*; do
               wrapProgram "$program" \
                 --set-default FONTCONFIG_FILE ${fontsConf pkgs} \
+                --set-default REDROOM_MODELS ${models pkgs} \
                 --prefix PATH : ${lib.makeBinPath [pkgs.curl]}
             done
           '';

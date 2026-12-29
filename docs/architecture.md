@@ -6,6 +6,7 @@ Redroom is a photo library and raw developer. It is written in [Blood](https://b
 | --- | --- |
 | `engine` | Everything that develops a photo. No files and no window. |
 | `codec` | Photo files: opening, metadata, XMP, and encoding. Its C code calls LibRaw, libheif and Lensfun. |
+| `vision` | The [trained models](models.md) that find skies and subjects. Its C code calls ONNX Runtime. |
 | `catalog` | The library, in one SQLite file: photos, folders, collections, keywords, presets, settings and history |
 | `lettering` | Text as pixels, for watermarks and pages. Its C code calls Fontconfig, HarfBuzz and FreeType. |
 | `app` | The window, and the background tasks that open and render photos |
@@ -19,6 +20,8 @@ A package only uses the ones above it.
 3. The window uploads the pixels with `ui.Window.replace_image`.
 
 Steps 1 and 2 run on background tasks. The window's `on` sends a job through a channel, and the function that `bloodyui.run_with` calls before each frame collects the results. A newer job for the same purpose replaces an older one that hasn't started.
+
+`Developer.wanted_selections` says what a render needs to find in the photo, such as its sky. `vision.supply` finds that before the render and hands it over with `Developer.supply`. The engine finds the rest by itself, with simpler methods. Each photo keeps what was found until its spots change.
 
 Positions of masks, spots and guides go from 0 to 1 across the source, so they stay on the same part of the photo when the crop or transform changes. Sizes are fractions of the longer side of the source.
 
