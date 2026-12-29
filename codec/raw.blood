@@ -1,6 +1,6 @@
 /// Raw files, through LibRaw.
 namespace codec
 
-pub extern service Native {
+pub shareable extern service Native {
     fn raw_version() -> u32 = "redroom_raw_version"
 }
