@@ -1,0 +1,127 @@
+namespace codec
+
+/// Red goes up to the right, green goes up downward, and blue is steady.
+priv fn sample_picture(w: u64, h: u64) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h { for x in 0..w { pixels.push_bytes([(x * 255 / (w - 1)).to_u8(), (y * 255 / (h - 1)).to_u8(), 128, 255]) } }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+priv fn assert_is_sample(photo: engine.Photo, tolerance: f32) {
+    let to_srgb = space_to_photo(.Srgb).inverse() ?? Matrix.identity()
+    for (x, y) in [(3u64, 4u64), (30u64, 5u64), (17u64, 20u64)] {
+        let at = (y * photo.width + x) * 3
+        let v = to_srgb.apply([photo.pixels[at].to_f64(), photo.pixels[at + 1].to_f64(), photo.pixels[at + 2].to_f64()])
+        let expected: [f64; 3] = [x.to_f64() / (photo.width - 1).to_f64(), y.to_f64() / (photo.height - 1).to_f64(), 128.0 / 255.0]
+        for c in 0..3u64 { assert std.f64.abs(space_encode(.Srgb, std.f64.max(v[c], 0.0)) - expected[c]) < tolerance.to_f64() }
+    }
+}
+
+priv fn decoded(d: [u8]) -> Option<engine.Photo> needs { Native, std.tasks.Tasks } {
+    let picked = decode_picture(d, 0, false)?
+    defer picked.colors.close()
+    .Some(turned(picked.raster.to_photo(picked.colors), picked.orientation))
+}
+
+priv fn sample_files() -> Vec<Vec<u8>> fails { image.Error } {
+    let picture = sample_picture(40, 24)
+    [
+        image.png_encode(picture)?, image.tiff_encode(picture, .Rgba, image.TiffEncodeOptions { compression: .Deflate, byte_order: .Big })?, image.tiff_encode(picture, .Rgb, image.TiffEncodeOptions { compression: .PackBits, planar: .Planar })?,
+        image.jpeg_encode(picture, 98)?, image.bmp_encode(picture)?, image.qoi_encode(picture)?, image.ppm_encode(picture)?,
+    ]
+}
+
+test "every format decodes to the same light" {
+    provide { std.tasks.PoolTasks, Native } {
+        for file in sample_files()? {
+            let .Some(photo) = decoded(file) else { fail image.Error.Malformed }
+            assert photo.width == 40 && photo.height == 24
+            assert_is_sample(photo, 0.03)
+        }
+    }
+}
+
+test "files that are cut or broken never trap" {
+    provide { std.tasks.PoolTasks, Native } {
+        for file in sample_files()? {
+            for i in 0..40u64 {
+                let at = i * file.len() / 40
+                let _ = decoded(file.view_of()[0..at])
+                let broken = file.clone()
+                broken[at] = broken[at] ^ 0xff
+                let _ = decoded(broken)
+                let _ = parts_of(broken, kind_of(broken))
+            }
+        }
+    }
+}
+
+test "our profiles read back, and agree with Little CMS" {
+    provide { std.tasks.PoolTasks, Native } {
+        let spaces: [engine.ColorSpace; 5] = [.Srgb, .DisplayP3, .AdobeRgb, .ProPhoto, .Rec2020]
+        let input: [u16; 6] = [60000, 20000, 5000, 32768, 32768, 32768]
+        for space in spaces {
+            let profile = make_profile(space)
+            let .Some(colors) = read_profile(profile, 3, false) else { fail image.Error.Malformed }
+            let ours: Vec<f32> = Vec.filled(6, 0.0)
+            for i in 0..2u64 {
+                let v: [f64; 3] = [0.0; 3]
+                for c in 0..3u64 { v[c] = colors.curves[c].decode(input[i * 3 + c].to_f64() / 65535.0) }
+                let out = colors.matrix.apply(v)
+                for c in 0..3u64 { ours[i * 3 + c] = out[c].to_f32() }
+            }
+            // Grays stay gray.
+            assert std.f32.abs(ours[3] - ours[4]) < 1e-4 && std.f32.abs(ours[4] - ours[5]) < 1e-4
+            let handle = Native.icc_open(profile, 3, 0)
+            assert handle != 0
+            let theirs: Vec<f32> = Vec.filled(6, 0.0)
+            Native.icc_apply(handle, input, mut theirs.view_of_mut())
+            Native.icc_close(handle)
+            for i in 0..6u64 { assert std.f32.abs(ours[i] - theirs[i]) < 2e-3 }
+        }
+    }
+}
+
+test "known colors" {
+    // The red of sRGB in Rec. 2020, as in ITU-R BT.2087.
+    let red = space_to_photo(.Srgb).apply([1.0, 0.0, 0.0])
+    assert std.f64.abs(red[0] - 0.6274) < 1e-3 && std.f64.abs(red[1] - 0.0691) < 1e-3 && std.f64.abs(red[2] - 0.0164) < 1e-3
+    let spaces: [engine.ColorSpace; 5] = [.Srgb, .DisplayP3, .AdobeRgb, .ProPhoto, .Rec2020]
+    for space in spaces {
+        for i in 0..21u64 { assert std.f64.abs(space_encode(space, space_decode(space, i.to_f64() / 20.0)) - i.to_f64() / 20.0) < 1e-6 }
+    }
+    // White is 58% of the signal in PQ and 75% in HLG.
+    assert std.f64.abs(ToneCurve.Pq.decode(0.5807) - 1.0) < 0.01
+    assert std.f64.abs(ToneCurve.Hlg.decode(0.75) - 1.0) < 0.01
+}
+
+test "LZW" {
+    // The example of the TIFF specification.
+    assert unpack_lzw([0x80, 0x01, 0xe0, 0x40, 0x80, 0x44, 0x08, 0x0c, 0x06, 0x80, 0x80], 9) == [7, 7, 7, 8, 8, 7, 7, 6, 6]
+}
+
+test "turning is undone by the opposite turn" {
+    provide { std.tasks.PoolTasks } {
+        let back: [u32; 9] = [1, 1, 2, 3, 4, 5, 8, 7, 6]
+        for orientation in 1..9u32 {
+            let pixels: Vec<f32> = []
+            for i in 0..37 * 21 * 3u64 { pixels.push(i.to_f32()) }
+            let once = turned(engine.Photo { width: 37, height: 21, pixels: pixels.clone() }, orientation)
+            assert once.width == if orientation > 4 { 21 } else { 37 }
+            assert turned(move once, back[orientation.to_u64()]).pixels == pixels
+        }
+    }
+}
+
+test "lens profiles come from the database" {
+    provide { Native } {
+        let m = Metadata { make: "Sony", model: "ILCE-7M3", lens: "FE 24-105mm F4 G OSS", focal_length: 24.0, aperture: 4.0, width: 6000, height: 4000, ..Metadata {} }
+        let .Some(lens) = find_lens(m) else { fail image.Error.Unsupported }
+        let corner: f32 = 1.803
+        let d = lens.distortion
+        let bend = 1.0 + corner * (d[0] + corner * (d[1] + corner * (d[2] + corner * d[3])))
+        assert bend > 0.94 && bend < 0.99
+        m.lens = "Nonsense 99mm"
+        assert find_lens(m) is .None
+    }
+}

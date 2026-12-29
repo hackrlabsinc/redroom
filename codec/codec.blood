@@ -37,7 +37,18 @@ pub fn is_photo(path: str) -> bool { is_raw(path) || has(IMAGE_EXTENSIONS, exten
 /// photo may be smaller than the file, but its longest side is at least that long. That is much
 /// faster for raw files and JPEGs.
 pub fn open(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    open_raw(path, longest)?
+    let source = if is_raw(path) { open_raw(path, longest)? } else { open_picture(path, longest)? }
+    let metadata = try read_metadata(path)
+    if metadata is .Ok(m) { source.lens = find_lens(m) }
+    move source
+}
+
+priv fn open_picture(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let d = read_file(path)?
+    let .Some(picked) = decode_picture(d, longest, false) else { fail .Damaged { path: path.clone() } }
+    defer picked.colors.close()
+    let photo = shrunk(picked.raster.to_photo(picked.colors), longest)
+    engine.Source { photo: turned(move photo, picked.orientation), as_shot: engine.White { temperature: 0.0 } }
 }
 
 priv fn unreadable(path: str, why: std.sys.IoError) -> Error { .Unreadable { path: path.clone(), why: std.text.show(why.kind) } }

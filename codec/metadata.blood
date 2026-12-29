@@ -133,6 +133,7 @@ priv fn read_picture_metadata(path: str) -> Metadata needs { Native, std.sys.Fs 
         if kind == .Heif || kind == .Jxl { m.orientation = 1 }
     }
     if m.width == 0 || m.height == 0 {
+        if !is_whole { d = read_file(path)? }
         match try image.inspect(d, CAPS) {
             .Ok(header) => {
                 m.width = header.w.to_u64()
