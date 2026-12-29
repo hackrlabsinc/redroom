@@ -33,6 +33,7 @@ pub struct LibraryState {
     pub prefs: LibraryPrefs = LibraryPrefs {}
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
+    pub grid: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
     pub draft: Option<FieldDraft> = .None
     pub typed_keywords: str = ""
     /// The open menu of the filter bar or a panel.
@@ -70,6 +71,10 @@ pub enum LibraryMsg {
     AutoStack(i64)
     ToggleStacks
     Reveal(u64)
+    Grid(bloodyui.PhotoGridEvent)
+    /// These change one photo, whatever is selected.
+    RatePhoto { photo: u64, rating: u32 }
+    FlagPhoto { photo: u64, flag: catalog.Flag }
     Metadata(MetadataMsg)
     Keywords(KeywordMsg)
     OpenMenu(FilterMenu)
@@ -119,6 +124,9 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .Reveal(photo) => { let _ = jobs.side.try_send(.Reveal(app.catalog.photo_path(photo))) }
         .OpenMenu(menu) => app.library.menu = if app.library.menu == menu { .None } else { menu }
         .Keywords(msg) => app.update_keywords(move msg)?
+        .Grid(event) => app.update_grid(event)
+        .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
+        .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
         .Metadata(msg) => app.update_metadata(move msg)?
     }
 }
@@ -137,7 +145,7 @@ priv fn App.load_library(mut app: App) needs { std.sys.Clock } {
     app.refresh()
 }
 
-priv fn App.show_library_view(mut app: App, view: LibraryView) {
+fn App.show_library_view(mut app: App, view: LibraryView) {
     if view == .Compare {
         // The first two selected photos, or the active one and the next.
         let others = [photo for photo in app.browse.selection() if photo != app.browse.active]
@@ -220,6 +228,7 @@ fn keep_facets(filter: catalog.Filter, facets: [catalog.Facet]) -> catalog.Filte
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     app.load_library()
+    if app.library.view == .Grid { app.prepare_grid() }
 }
 
 pub fn library_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
@@ -230,6 +239,7 @@ pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let column = CENTER_COLUMN.frame(mut v, t)
     v.col("library", column) { mut v =>
         if app.library.view == .Grid && app.library.prefs.shows_filter { filter_bar(app, mut v, t) }
+        if app.library.view == .Grid { draw_grid(app, mut v, t) }
     }
 }
 

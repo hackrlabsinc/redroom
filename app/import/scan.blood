@@ -13,10 +13,12 @@ priv const SCAN_BATCH: u64 = 32
 
 pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs } {
     for folder in job.folders {
-        let found = try { catalog.scan_folder(folder, job.includes_subfolders)? } catch { e => {
+        let all = try { catalog.scan_folder(folder, job.includes_subfolders)? } catch { e => {
             let _ = jobs.done.try_send(.Side(.ScanFailed { serial: job.serial, why: e.message() }))
             return
         } }
+        // Both files of a pair name each other. The raw one stands for them.
+        let found = [file.clone() for file in all if file.pair.is_empty() || codec.is_raw(file.path)]
         let from: u64 = 0
         while from < found.len() {
             if jobs.scan_serial.load(.Acquire) != job.serial { return }
