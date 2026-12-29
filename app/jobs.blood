@@ -16,6 +16,8 @@ pub enum Slot {
     Try
     /// The part in the window of the Detail panel, at full size.
     Closeup
+    /// The whole photo with one of the profiles, for the list of them.
+    Profile(u64)
 }
 
 pub struct RenderJob {

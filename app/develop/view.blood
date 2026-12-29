@@ -197,6 +197,7 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     if tile is .None || !work.is_live || !has_after { app.previews.request(jobs, .Fit, photo, path, settings, whole, longest) }
     app.request_trial(jobs, path, longest)
     app.request_closeup(jobs, path, longest, whole)
+    app.request_profiles(jobs, path, longest)
     match app.develop.view.compare {
         .Off => ()
         .Reference => {

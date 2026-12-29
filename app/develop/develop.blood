@@ -33,6 +33,8 @@ pub struct DevelopState {
     sliding: Option<Slider> = .None
     pub histogram: HistogramState = HistogramState {}
     pub past: Past = Past {}
+    /// Whether the profiles show as pictures.
+    pub shows_profiles: bool = false
     pub trial: Option<Origin> = .None
     pub applied: Option<AppliedPreset> = .None
     pub dialog: DevelopDialog = .None
@@ -71,6 +73,7 @@ pub enum DevelopMsg {
     SetMonochrome(bool)
     PickWhite(engine.WhiteMode)
     PickProfile(engine.Profile)
+    ToggleProfiles
     PickUpright(engine.Upright)
     PickVignetteStyle(engine.VignetteStyle)
     PickBokeh(engine.Bokeh)
@@ -133,6 +136,7 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
             app.develop.menu = .None
             app.edit("Profile", profile_title(profile), .Now, mut cmds) { mut s => s.profile = profile }?
         }
+        .ToggleProfiles => app.develop.shows_profiles = !app.develop.shows_profiles
         .PickUpright(upright) => {
             app.develop.menu = .None
             app.edit("Upright", upright_title(upright), .Now, mut cmds) { mut s => s.transform.upright = upright }?

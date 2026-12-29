@@ -104,6 +104,9 @@ priv fn basic_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         bloodyui.tabs(mut v, t, "treatment", ["Color", "Black and white"], if s.is_monochrome { 1 } else { 0 }, { index => .Develop(.SetMonochrome(index == 1)) })
         let profiles = [profile_title(profile) for profile in PROFILES]
         menu_line(app, mut v, t, .Profile, "Profile", profiles, place_of(PROFILES, s.profile), { index => .Develop(.PickProfile(PROFILES[index])) })
+        let browse = bloodyui.ButtonOptions { variant: if app.develop.shows_profiles { .Secondary } else { .Ghost }, size: .Small }
+        bloodyui.button(mut v, t, "browse", if app.develop.shows_profiles { "Hide profiles" } else { "Browse profiles" }, browse, .Develop(.ToggleProfiles))
+        if app.develop.shows_profiles { profile_browser(app, mut v, t) }
         if is_creative(s.profile) { sliders(app, mut v, t, "profile", [.ProfileAmount]) }
         let whites: Vec<engine.WhiteMode> = if app.develop.work.facts.is_raw { RAW_WHITES.to_vec() } else { OTHER_WHITES.to_vec() }
         menu_line(app, mut v, t, .White, "White balance", [white_title(mode) for mode in whites], place_of(whites, s.white.mode), { index => .Develop(.PickWhite(whites[index])) })

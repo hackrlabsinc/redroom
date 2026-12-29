@@ -25,6 +25,8 @@ pub struct Previews {
     pub trial: Preview = Preview {}
     /// The part of the photo in the window of the Detail panel.
     pub closeup: Preview = Preview {}
+    /// One for each of `PROFILES`.
+    profiles: Vec<Preview> = []
     pub histogram: engine.Histogram = engine.Histogram {}
     /// The histogram as it is drawn.
     pub bins: bloodyui.HistogramBins = bloodyui.HistogramBins {}
@@ -41,11 +43,13 @@ pub struct Previews {
 priv struct Sent { photo: u64, options: engine.RenderOptions, settings: engine.Settings, serial: u64 }
 
 pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
-    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup }
+    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} } }
 }
 
 priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
-    match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview, .Closeup => p.closeup = preview }
+    match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview, .Closeup => p.closeup = preview
+        .Profile(index) => { while p.profiles.len() <= index { p.profiles.push(Preview {}) }; p.profiles[index] = preview }
+    }
 }
 
 /// Asks for a render, unless the last one for the slot was the same.

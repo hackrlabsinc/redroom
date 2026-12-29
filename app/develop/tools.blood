@@ -473,33 +473,11 @@ priv fn App.soften_brush(mut app: App, change: f32) {
     if app.develop.tool == .Heal { app.develop.tools.new_spot.feather = std.num.clamp(app.develop.tools.new_spot.feather + change, 0.0, 100.0) }
 }
 
-/// Binds the module's shortcuts. A letter with Shift arrives as a capital.
+/// Binds the shortcuts that aren't in a menu. A letter with Shift arrives as a capital.
 pub fn develop_keys(app: App, mut v: ui.View<Msg>) {
     if app.develop.dialog != .None || app.import.is_open || app.export.is_open || app.command.is_open { return }
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
-    let ctrl = ui.Mods { cmd: true }
-    develop_key(mut v, 'r', plain, .PickTool(.Crop))
-    develop_key(mut v, 'q', plain, .PickTool(.Heal))
-    develop_key(mut v, 'w', plain, .Tools(.Pick(.White)))
-    develop_key(mut v, 'W', shift, .PickTool(.Mask))
-    develop_key(mut v, 'k', plain, .Tools(.Mask(.Create(.Brush))))
-    develop_key(mut v, 'm', plain, .Tools(.Mask(.Create(.Linear))))
-    develop_key(mut v, 'M', shift, .Tools(.Mask(.Create(.Radial))))
-    develop_key(mut v, 'J', shift, .Tools(.Mask(.Create(.ColorRange))))
-    develop_key(mut v, 'Q', shift, .Tools(.Mask(.Create(.LuminanceRange))))
-    develop_key(mut v, 'v', plain, .SetMonochrome(!app.develop.work.now.is_monochrome))
-    develop_key(mut v, 'j', plain, .View(.ToggleWarnings))
-    develop_key(mut v, '\\', plain, .View(.ToggleCompare(.Before)))
-    develop_key(mut v, 'y', plain, .View(.ToggleCompare(.SideBySide)))
-    develop_key(mut v, 'Y', shift, .View(.ToggleCompare(.SplitSide)))
-    develop_key(mut v, 'y', ui.Mods { opt: true }, .View(.ToggleCompare(.TopBottom)))
-    develop_key(mut v, 'R', shift, .View(.ToggleCompare(.Reference)))
-    develop_key(mut v, 's', plain, .View(.ToggleProof))
-    develop_key(mut v, 'z', plain, .View(.ToggleZoom))
-    develop_key(mut v, '=', ctrl, .View(.ZoomBy(1.5)))
-    develop_key(mut v, '-', ctrl, .View(.ZoomBy(1.0 / 1.5)))
-    develop_key(mut v, 'o', ui.Mods { cmd: true, opt: true }, .View(.ToggleGrid))
     develop_key(mut v, 'h', plain, .Tools(.ToggleMarks))
     develop_key(mut v, '[', plain, .Tools(.Resize(1.0 / 1.15)))
     develop_key(mut v, ']', plain, .Tools(.Resize(1.15)))
@@ -512,12 +490,6 @@ pub fn develop_keys(app: App, mut v: ui.View<Msg>) {
     develop_key(mut v, '+', shift, .Tools(.NudgeSlider(4.0)))
     develop_key(mut v, '_', shift, .Tools(.NudgeSlider(-4.0)))
     develop_key(mut v, ';', plain, .Tools(.ResetKeyed))
-    develop_key(mut v, 'U', shift, .PickWhite(.Auto))
-    develop_key(mut v, 'u', ctrl, .AutoTone)
-    develop_key(mut v, 'n', ctrl, .OpenDialog(.CreateSnapshot))
-    develop_key(mut v, 'n', ui.Mods { cmd: true, shift: true }, .OpenDialog(.CreatePreset))
-    develop_key(mut v, 's', ui.Mods { cmd: true, shift: true }, .OpenDialog(.Sync))
-    develop_key(mut v, 'v', ui.Mods { cmd: true, opt: true }, .UsePrevious)
     if app.develop.tool == .Crop {
         develop_key(mut v, 'o', plain, .Tools(.Crop(.NextGuide)))
         develop_key(mut v, 'O', shift, .Tools(.Crop(.TurnGuide)))

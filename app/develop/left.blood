@@ -13,7 +13,7 @@ const FAVORITES: str = "Favorites"
 
 /// Something that settings can come from, which the navigator shows while the pointer is over it.
 @derive(Copy, Eq, Show)
-pub enum Origin { Preset(u64), Snapshot(u64), Step(u64) }
+pub enum Origin { Preset(u64), Snapshot(u64), Step(u64), Profile(engine.Profile) }
 
 /// What the panels list for the open photo. The catalog has to read it from its file.
 pub struct Past {
@@ -40,6 +40,7 @@ fn App.settings_from(app: App, origin: Origin) -> Option<engine.Settings> {
             for preset in app.catalog.presets { if preset.id == id { return .Some(preset.parts.apply(preset.settings, app.develop.work.now)) } }
         }
         .Snapshot(id) => for snapshot in app.develop.past.snapshots { if snapshot.id == id { return .Some(snapshot.settings.clone()) } }
+        .Profile(profile) => { let settings = app.develop.work.now.clone(); settings.profile = profile; return .Some(settings) }
         .Step(index) => if index < app.develop.past.steps.len() { return .Some(app.develop.past.steps[index].settings.clone()) }
     }
     .None
@@ -61,6 +62,7 @@ fn App.apply_origin(mut app: App, origin: Origin, mut cmds: ui.Cmds<Msg>) needs 
             for snapshot in app.develop.past.snapshots { if snapshot.id == id { name = snapshot.name.clone() } }
             app.edit("Snapshot:", name, .Now, mut cmds) { mut s => s = settings.clone() }?
         }
+        .Profile(profile) => app.edit("Profile", profile_title(profile), .Now, mut cmds) { mut s => s.profile = profile }?
         // Stays out of the history until something else happens, so that looking around adds nothing.
         .Step(index) => {
             let name = app.develop.past.steps[index].name.clone()
@@ -123,12 +125,15 @@ priv fn origin_row(
         if v.hover_within(v.scope_id()) { buttons(mut v) }
     }
     // Only a finished node can have a handler.
-    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event =>
-        match event.kind {
-            .Move => if is_tried { .Pass } else { .Send(.Develop(.Try(.Some(origin)))) }
-            .Leave => if is_tried { .Send(.Develop(.Try(.None))) } else { .Pass }
-            _ => .Pass
-        }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event => try_reply(event, origin, is_tried) }
+}
+
+/// Shows `origin` in the navigator while the pointer is over its control.
+fn try_reply(event: ui.InputEvent, origin: Origin, is_tried: bool) -> ui.Reply<Msg> {
+    match event.kind {
+        .Move => if is_tried { .Pass } else { .Send(.Develop(.Try(.Some(origin)))) }
+        .Leave => if is_tried { .Send(.Develop(.Try(.None))) } else { .Pass }
+        _ => .Pass
     }
 }
 
