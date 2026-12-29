@@ -91,7 +91,13 @@ int32_t redroom_heif_decode(uint64_t handle, uint16_t *out, size_t length, uint3
     int bits = heif_image_handle_get_luma_bits_per_pixel(heif->image);
     bool is_deep = bits > 8;
     heif_image *image = nullptr;
-    heif_error error = heif_decode_image(heif->image, &image, heif_colorspace_RGB, is_deep ? heif_chroma_interleaved_RRGGBBAA_LE : heif_chroma_interleaved_RGBA, nullptr);
+    heif_decoding_options *options = heif_decoding_options_alloc();
+#if LIBHEIF_HAVE_VERSION(1, 23, 0)
+    // Sony's files say the wrong range of brightness.
+    if (options && options->version >= 9) options->autocorrect_broken_input = 1;
+#endif
+    heif_error error = heif_decode_image(heif->image, &image, heif_colorspace_RGB, is_deep ? heif_chroma_interleaved_RRGGBBAA_LE : heif_chroma_interleaved_RGBA, options);
+    heif_decoding_options_free(options);
     if (!is_ok(error)) return 0;
     size_t stride = 0;
     const uint8_t *plane = heif_image_get_plane_readonly2(image, heif_channel_interleaved, &stride);

@@ -1,0 +1,13 @@
+/// Lens profiles, from the database of Lensfun.
+namespace codec
+
+/// How the lens of `m` bends and darkens a photo, or `None` if it isn't known.
+priv fn find_lens(m: Metadata) -> Option<engine.LensModel> needs { Native } {
+    if m.focal_length <= 0.0 || m.make.is_empty() || m.model.is_empty() || m.width == 0 || m.height == 0 { return .None }
+    let answer = LensAnswer {}
+    let found = Native.lens_find(
+        std.bytes.of_str(m.make), std.bytes.of_str(m.model), std.bytes.of_str(m.lens), m.focal_length, m.aperture, m.width.to_u32(), m.height.to_u32(), mut answer,
+    )
+    if found == 0 { return .None }
+    .Some(engine.LensModel { distortion: answer.distortion, red_scale: answer.red_scale, blue_scale: answer.blue_scale, vignetting: answer.vignetting })
+}
