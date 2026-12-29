@@ -1,0 +1,46 @@
+/// Turns pictures upright.
+namespace codec
+
+/// Whether the Exif `orientation` swaps width and height.
+priv fn swaps_sides(orientation: u32) -> bool { orientation >= 5 && orientation <= 8 }
+
+/// Where the pixel at `(x, y)` of the upright picture is in the stored one of `width` by `height`.
+@inline
+priv fn stored_at(orientation: u32, x: u64, y: u64, width: u64, height: u64) -> (u64, u64) {
+    match orientation {
+        2 => (width - 1 - x, y),
+        3 => (width - 1 - x, height - 1 - y),
+        4 => (x, height - 1 - y),
+        5 => (y, x),
+        6 => (y, height - 1 - x),
+        7 => (width - 1 - y, height - 1 - x),
+        8 => (width - 1 - y, x),
+        _ => (x, y),
+    }
+}
+
+priv const TURN_ROWS: u64 = 16
+
+/// Fills `TURN_ROWS` rows of the upright picture from the row `top`, with `channels` numbers per
+/// pixel. It goes down each column first, so a quarter turn reads each line of memory once.
+priv fn turn_rows<T: std.Copy>(pixels: [T], mut out: [T], top: u64, width: u64, height: u64, channels: u64, orientation: u32) {
+    let out_width = if swaps_sides(orientation) { height } else { width }
+    for x in 0..out_width {
+        for row in 0..out.len() / (out_width * channels) {
+            let (sx, sy) = stored_at(orientation, x, top + row, width, height)
+            let from = (sy * width + sx) * channels
+            let to = (row * out_width + x) * channels
+            for c in 0..channels { out[to + c] = pixels[from + c] }
+        }
+    }
+}
+
+priv fn turned(move photo: engine.Photo, orientation: u32) -> engine.Photo needs { std.tasks.Tasks } {
+    if orientation < 2 || orientation > 8 { return move photo }
+    let out: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
+    let (width, height) = if swaps_sides(orientation) { (photo.height, photo.width) } else { (photo.width, photo.height) }
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), width * 3 * TURN_ROWS) { block, mut part =>
+        turn_rows<f32>(photo.pixels, mut part, block * TURN_ROWS, photo.width, photo.height, 3, orientation)
+    }
+    engine.Photo { width, height, pixels: move out }
+}

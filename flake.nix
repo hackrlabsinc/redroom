@@ -21,7 +21,11 @@
     # What a build or shell needs to compile Blood's `ui` package and `codec`.
     toolchain = system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      codecLibraries = with pkgs; [libraw libheif lensfun];
+      # With zlib and libjpeg, LibRaw also opens DNG files with compressed floats or lossy pixels.
+      libraw = pkgs.libraw.overrideAttrs (previous: {
+        buildInputs = (previous.buildInputs or []) ++ [pkgs.zlib pkgs.libjpeg];
+      });
+      codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp]);
       uiLibraries = with pkgs; [
         fontconfig
         freetype

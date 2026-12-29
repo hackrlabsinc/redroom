@@ -9,7 +9,7 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["redroom_*"]
         common: Link { c_sources: ["native/raw.c"], c_flags: ["-std=c23"] }
-        linux: Link { libs: ["optional=raw", "optional=heif", "optional=lensfun"] }
-        macos: Link { libs: ["raw", "heif", "lensfun"] }
+        linux: Link { libs: ["optional=raw_r", "optional=heif", "optional=lensfun"] }
+        macos: Link { libs: ["raw_r", "heif", "lensfun"] }
     } }
 }
