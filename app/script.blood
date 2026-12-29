@@ -4,6 +4,7 @@
 /// - `click KEYS` and `double KEYS` click the middle of a node, from its keys: `root/top/develop`
 /// - `press LABEL` clicks the front node with that label
 /// - `down X Y`, `move X Y` and `up X Y` use the pointer, in points
+/// - `right X Y` clicks there with the right button
 /// - `scroll X Y DY` turns the wheel there
 /// - `key NAME`, such as `key Right`, `key g` or `key ctrl+z`
 /// - `type TEXT` types into the focused field
@@ -41,6 +42,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
                 settle(mut turns, mut window, mut scene, mut app, jobs, 3000)
             }
             "nodes" => print_nodes(scene, rest)
+            "right" => if !right_click(mut turns, mut window, mut scene, mut app, jobs, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, jobs, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
         settle(mut turns, mut window, mut scene, mut app, jobs, 60)
@@ -73,6 +75,21 @@ priv fn send(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, move input: ui.
 
 priv fn pass_on(mut scene: ui.Scene<Msg>, mut app: App, input: ui.Input, on: (mut App, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg>) {
     scene.input_with(mut app, input, draw, on)
+}
+
+/// The other steps can't say which button they press.
+priv fn right_click(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str]) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, bloodyui.NativeHost
+} {
+    if words.len() != 3 { return false }
+    // Events count in sixteenths of a point.
+    let x = std.f64.round((std.num.parse_f64(words[1]) ?? return false) * 16.0).to_i32()
+    let y = std.f64.round((std.num.parse_f64(words[2]) ?? return false) * 16.0).to_i32()
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let event = ui.engine.HostEvent { kind, mods: 1 << ui.engine.BUTTON_SHIFT, a: x, b: y, t_ns: std.perf.now_ns() }
+        let _ = turns.handle_event(mut window, mut scene, mut app, event, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) })
+    }
+    true
 }
 
 /// Does one step, and returns whether it could.
