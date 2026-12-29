@@ -36,7 +36,7 @@ priv fn LocalTone.bend(t: LocalTone, x: f32, contrast: f32, whites: f32, blacks:
         let stronger = t.contrast[next] + (t.contrast[next + 1] - t.contrast[next]) * part
         v = weaker + (stronger - weaker) * (row - row.to_u64().to_f32())
     }
-    t.decode.at(std.f32.min(bend_ends(v, whites, blacks), 1.0))
+    t.decode.at(lower(bend_ends(v, whites, blacks), 1.0))
 }
 
 /// Everything that turns the light of the scene into the picture, for one photo.
@@ -77,7 +77,7 @@ pub fn Recipe.new(source: Source, s: Settings, white: White, locals: Option<view
         curve: if s.panels.curve { CurveStage.new(s.curve) } else { .None }
         color: ColorStage.new(s, style, has_local_color)
         local_tone: if has_local_tone { .Some(LocalTone.new()) } else { .None }
-        tone_offset: tone.exposure + if source.is_raw { 0.6 } else { 0.0 }
+        tone_offset: tone.exposure + if source.is_raw { 0.95 } else { 0.0 }
         changes_regions: tone.highlights != 0.0 || tone.shadows != 0.0 || has_local_regions
     }
 }
@@ -98,9 +98,9 @@ pub fn Recipe.expose_row(r: Recipe, from: [f32], tones: [f32], locals: Option<vi
         let blue = from[at + 2]
         let gain: f32 = 1.0
         if r.changes_regions { gain = fast_exp2(region_stops(tones[i] + r.tone_offset, r.tone.highlights, r.tone.shadows)) }
-        out[at] = std.f32.max((m[0] * red + m[1] * green + m[2] * blue) * gain, 0.0)
-        out[at + 1] = std.f32.max((m[3] * red + m[4] * green + m[5] * blue) * gain, 0.0)
-        out[at + 2] = std.f32.max((m[6] * red + m[7] * green + m[8] * blue) * gain, 0.0)
+        out[at] = higher((m[0] * red + m[1] * green + m[2] * blue) * gain, 0.0)
+        out[at + 1] = higher((m[3] * red + m[4] * green + m[5] * blue) * gain, 0.0)
+        out[at + 2] = higher((m[6] * red + m[7] * green + m[8] * blue) * gain, 0.0)
     }
 }
 
@@ -128,9 +128,9 @@ priv fn Recipe.expose_row_locally(r: Recipe, from: [f32], tones: [f32], l: Local
         let red = from[at]
         let green = from[at + 1]
         let blue = from[at + 2]
-        out[at] = std.f32.max((m[0] * red + m[1] * green + m[2] * blue) * red_gain, 0.0)
-        out[at + 1] = std.f32.max((m[3] * red + m[4] * green + m[5] * blue) * green_gain, 0.0)
-        out[at + 2] = std.f32.max((m[6] * red + m[7] * green + m[8] * blue) * blue_gain, 0.0)
+        out[at] = higher((m[0] * red + m[1] * green + m[2] * blue) * red_gain, 0.0)
+        out[at + 1] = higher((m[3] * red + m[4] * green + m[5] * blue) * green_gain, 0.0)
+        out[at + 2] = higher((m[6] * red + m[7] * green + m[8] * blue) * blue_gain, 0.0)
     }
 }
 
@@ -155,8 +155,8 @@ priv fn Recipe.bend_row_locally(r: Recipe, mut row: [f32], l: LocalPlanes, first
         let index = first + i
         let c = [row[at], row[at + 1], row[at + 2]]
         if !r.tone.has_own_shoulder {
-            let brightest = fast_exp2(std.f32.max(r.tone.exposure + local_at(l.exposure, index), 0.0))
-            let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+            let brightest = fast_exp2(higher(r.tone.exposure + local_at(l.exposure, index), 0.0))
+            let high = higher(c[0], higher(c[1], c[2]))
             if high > SHOULDER_START && brightest > 1.0 {
                 let scale = shoulder(high, brightest) / high
                 for k in 0..3u64 { c[k] *= scale }
@@ -168,8 +168,8 @@ priv fn Recipe.bend_row_locally(r: Recipe, mut row: [f32], l: LocalPlanes, first
             let whites = local_at(l.whites, index) * 0.01
             let blacks = local_at(l.blacks, index) * 0.01
             if contrast != 0.0 || whites != 0.0 || blacks != 0.0 {
-                let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
-                let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+                let high = higher(c[0], higher(c[1], c[2]))
+                let low = lower(c[0], lower(c[1], c[2]))
                 let new_low = t.bend(low, contrast, whites, blacks)
                 let slope = if high > low * 1.000001 { (t.bend(high, contrast, whites, blacks) - new_low) / (high - low) } else { 0.0 }
                 for k in 0..3u64 { c[k] = new_low + (c[k] - low) * slope }

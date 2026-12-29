@@ -1,0 +1,45 @@
+namespace engine
+
+test "curves through rising points never fall" {
+    let points = [
+        CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 40.0, y: 10.0 }, CurvePoint { x: 60.0, y: 150.0 }, CurvePoint { x: 200.0, y: 160.0 },
+        CurvePoint { x: 255.0, y: 255.0 },
+    ]
+    let spline = Spline.new(points)
+    let last = spline.at(0.0)
+    for i in 1..=2550u64 {
+        let y = spline.at(i.to_f32() / 10.0)
+        assert y >= last - 0.0001
+        last = y
+    }
+    for point in points { assert std.f32.abs(spline.at(point.x) - point.y) < 0.001 }
+}
+
+test "the region sliders keep the order of tones" {
+    for high in [-100.0f32, 0.0, 100.0] {
+        for low in [-100.0f32, 0.0, 100.0] {
+            let c = Curve { highlights: high, lights: low, darks: high, shadows: low, shadow_split: 15.0, midtone_split: 40.0, highlight_split: 85.0 }
+            let last: f32 = 0.0
+            for i in 0..=500u64 {
+                let x = i.to_f32() / 500.0
+                let y = x + c.region_change(x)
+                assert y >= last - 0.0005 && y <= 1.0001
+                last = y
+            }
+        }
+    }
+}
+
+test "a straight curve is no curve" {
+    assert CurveStage.new(Curve {}) is .None
+    assert CurveStage.new(Curve { rgb: [CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 128.0, y: 128.0 }, CurvePoint { x: 255.0, y: 255.0 }] }) is .None
+}
+
+test "less refined saturation keeps the ratio of the channels" {
+    let c = Curve { rgb: [CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 100.0, y: 60.0 }, CurvePoint { x: 255.0, y: 255.0 }], refine_saturation: 0.0 }
+    let .Some(stage) = CurveStage.new(c) else { assert false; return }
+    let row: [f32; 3] = [0.2, 0.1, 0.05]
+    stage.apply_row(mut row)
+    assert std.f32.abs(row[0] / row[1] - 2.0) < 0.01 && std.f32.abs(row[1] / row[2] - 2.0) < 0.01
+    assert row[1] < 0.1
+}

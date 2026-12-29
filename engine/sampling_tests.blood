@@ -1,0 +1,47 @@
+namespace engine
+
+test "a render at full size keeps every pixel" {
+    provide { std.tasks.PoolTasks } {
+        let photo = blank_photo(40, 30)
+        for i in 0..photo.pixels.len() { photo.pixels[i] = ((i * 7919) % 101).to_f32() / 101.0 }
+        let source = Source { photo: move photo }
+        let g = Geometry.new(40, 30, Settings {}, .None, IDENTITY, false)
+        let out = blank_photo(0, 0)
+        Sampling.new(1.0, false, Settings {}, source, g).fill(source.photo, g, 40, 30, Region { width: 40, height: 30 }, mut out)
+        for i in 0..out.pixels.len() { assert std.f32.abs(out.pixels[i] - source.photo.pixels[i]) < 0.00001 }
+    }
+}
+
+test "smaller renders keep the mean and the place of things" {
+    provide { std.tasks.PoolTasks } {
+        let photo = blank_photo(403, 301)
+        for y in 0..301u64 {
+            for x in 0..403u64 { for c in 0..3u64 { photo.pixels[(y * 403 + x) * 3 + c] = x.to_f32() / 403.0 } }
+        }
+        let d = Developer.new(Source { photo: move photo })
+        for width in [50u64, 100, 170, 300] {
+            let height = width * 301 / 403
+            let r = d.render(Settings {}, RenderOptions { width, height })
+            for x in width / 10..width - width / 10 {
+                let wanted = encode_srgb((x.to_f32() + 0.5) / width.to_f32()) * 255.0
+                assert std.f32.abs(r.pixels[(height / 2 * width + x) * 4].to_f32() - wanted) < 1.6
+            }
+        }
+    }
+}
+
+test "a profile takes the vignette out" {
+    provide { std.tasks.PoolTasks } {
+        let photo = blank_photo(90, 60)
+        for y in 0..60u64 {
+            for x in 0..90u64 {
+                let dx = (x.to_f32() + 0.5 - 45.0) / 30.0
+                let dy = (y.to_f32() + 0.5 - 30.0) / 30.0
+                for c in 0..3u64 { photo.pixels[(y * 90 + x) * 3 + c] = 0.3 * (1.0 - 0.15 * (dx * dx + dy * dy)) }
+            }
+        }
+        let d = Developer.new(Source { photo: move photo, lens: .Some(LensModel { vignetting: [-0.15, 0.0, 0.0] }) })
+        let r = d.render(Settings { lens: LensCorrections { uses_profile: true } }, RenderOptions { width: 90, height: 60 })
+        assert std.i64.abs(r.pixels[(2 * 90 + 2) * 4].to_i64() - r.pixels[(30 * 90 + 45) * 4].to_i64()) <= 1
+    }
+}

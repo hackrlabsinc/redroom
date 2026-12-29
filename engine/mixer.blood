@@ -11,7 +11,7 @@ priv const HUE_STEPS: u64 = 256
 priv const DEGREE: f32 = 0.017453293
 
 /// The most that a hue slider turns a color, in degrees.
-priv const HUE_REACH: f32 = 38.0
+priv const HUE_REACH: f32 = 32.0
 
 /// What happens to one hue. A list of them goes once around the wheel.
 @derive(Copy)
@@ -119,7 +119,7 @@ pub fn ColorStage.new(s: Settings, style: Style, is_needed: bool) -> Option<Colo
     })
 }
 
-priv fn saturation_factor(amount: f32) -> f32 { std.f32.max(1.0 + amount * (if amount > 0.0 { 0.9 } else { 1.0 }), 0.0) }
+priv fn saturation_factor(amount: f32) -> f32 { higher(1.0 + amount * (if amount > 0.0 { 0.85 } else { 1.0 }), 0.0) }
 
 priv fn hue_table(hue: Band, saturation: Band, brightness: Band, gray: Band) -> Vec<HueChange> {
     let hues = hue.to_array()
@@ -142,9 +142,9 @@ priv fn hue_table(hue: Band, saturation: Band, brightness: Band, gray: Band) -> 
 priv fn fast_turn(y: f32, x: f32) -> f32 {
     let ax = std.f32.abs(x)
     let ay = std.f32.abs(y)
-    let high = std.f32.max(ax, ay)
+    let high = higher(ax, ay)
     if high <= 0.0000001 { return 0.0 }
-    let t = std.f32.min(ax, ay) / high
+    let t = lower(ax, ay) / high
     let t2 = t * t
     let eighth = t * (0.15913397 + t2 * (-0.05257473 + t2 * (0.02869068 + t2 * (-0.01356938 + t2 * 0.00331946))))
     let quarter = if ay > ax { 0.25 - eighth } else { eighth }
@@ -178,11 +178,11 @@ priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [
         let chroma = std.f32.sqrt(a * a + b * b)
         let certainty = chroma * chroma / (chroma * chroma + 0.0012)
         if s.is_gray {
-            light *= 1.0 + 0.45 * (low.gray + (high.gray - low.gray) * part) * std.f32.min(chroma * 7.0, 1.0)
+            light *= 1.0 + 0.45 * (low.gray + (high.gray - low.gray) * part) * lower(chroma * 7.0, 1.0)
         } else {
             let (turned_a, turned_b) = turn_a_little(a, b, low.turn + (high.turn - low.turn) * part)
             let factor = 1.0 + (low.factor + (high.factor - low.factor) * part - 1.0) * certainty
-            let scale = 1.0 + 0.3 * (low.brightness + (high.brightness - low.brightness) * part) * std.f32.min(chroma * 7.0, 1.0)
+            let scale = 1.0 + 0.3 * (low.brightness + (high.brightness - low.brightness) * part) * lower(chroma * 7.0, 1.0)
             light *= scale
             a = turned_a * factor * scale
             b = turned_b * factor * scale
@@ -196,7 +196,7 @@ priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [
             let spread = 1.0 + target.variance * share * (if target.variance < 0.0 { 1.0 } else { 0.8 })
             let (turned_a, turned_b) = turn_a_little(target.a + (a - target.a) * spread, target.b + (b - target.b) * spread, target.turn * share)
             let scale = 1.0 + 0.35 * target.brightness * share
-            let factor = std.f32.max(1.0 + target.saturation * share, 0.0) * scale
+            let factor = higher(1.0 + target.saturation * share, 0.0) * scale
             light = (target.light + (light - target.light) * (1.0 + (spread - 1.0) * 0.5)) * scale
             a = turned_a * factor
             b = turned_b * factor
@@ -211,12 +211,12 @@ priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [
     let factor = s.saturation
     if s.vibrance != 0.0 {
         let chroma = std.f32.sqrt(a * a + b * b)
-        let rest = std.f32.max(1.0 - chroma * 3.2, 0.0)
+        let rest = higher(1.0 - chroma * 3.2, 0.0)
         // Skin is between red and yellow, so `a` and `b` are both positive and similar.
         let skin = if a > 0.0 && b > 0.0 { 2.0 * a * b / (a * a + b * b + 0.00001) } else { 0.0 }
         factor *= if s.vibrance > 0.0 { 1.0 + s.vibrance * 1.1 * rest * (1.0 - 0.6 * skin * skin) } else { 1.0 + s.vibrance * (0.35 + 0.55 * rest) }
     }
-    if local.saturation != 0.0 { factor *= std.f32.max(1.0 + local.saturation * 0.01, 0.0) }
+    if local.saturation != 0.0 { factor *= higher(1.0 + local.saturation * 0.01, 0.0) }
     a *= factor
     b *= factor
     if s.is_gray {
@@ -230,13 +230,13 @@ priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [
         b = b * grade.scale + grade.b
     }
     if local.color_a != 0.0 || local.color_b != 0.0 {
-        let strength = std.f32.min(std.f32.sqrt(local.color_a * local.color_a + local.color_b * local.color_b) * 0.01, 1.0)
-        let envelope = 0.0016 * std.f32.min(light, 1.0) * (1.25 - 0.55 * std.f32.min(light, 1.0))
+        let strength = lower(std.f32.sqrt(local.color_a * local.color_a + local.color_b * local.color_b) * 0.01, 1.0)
+        let envelope = 0.0016 * lower(light, 1.0) * (1.25 - 0.55 * lower(light, 1.0))
         a = a * (1.0 - 0.65 * strength) + local.color_a * envelope
         b = b * (1.0 - 0.65 * strength) + local.color_b * envelope
     }
     let (red, green, blue) = from_oklab(light, a, b)
-    [std.f32.max(red, 0.0), std.f32.max(green, 0.0), std.f32.max(blue, 0.0)]
+    [higher(red, 0.0), higher(green, 0.0), higher(blue, 0.0)]
 }
 
 /// Applies the stage to a row. `first` is the index in `locals` of its first pixel.

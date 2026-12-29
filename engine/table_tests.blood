@@ -1,0 +1,33 @@
+namespace engine
+
+test "tables are close to their functions" {
+    let table = Table.new({ x => std.f32.cbrt(x) })
+    for i in 1..2000u64 {
+        let x = i.to_f32() * i.to_f32() * 0.00001
+        assert std.f32.abs(table.at(x) - std.f32.cbrt(x)) < 0.00005 * std.f32.cbrt(x)
+    }
+    assert table.at(0.0) == 0.0 && table.at(-1.0) == 0.0
+}
+
+test "a table of a straight line is exact" {
+    let table = Table.new({ x => x })
+    for i in 0..1000u64 {
+        let x = i.to_f32() * 0.001
+        assert std.f32.abs(table.at(x) - x) <= 0.0000001
+    }
+}
+
+test "fast logarithms and powers" {
+    for i in 1..500u64 {
+        let x = i.to_f32() * 0.037
+        assert std.f32.abs(fast_log2(x) - std.f32.log2(x)) < 0.0001
+        assert std.f32.abs(fast_exp2(x - 9.0) / std.f32.exp2(x - 9.0) - 1.0) < 0.00001
+    }
+}
+
+test "fast angles" {
+    for i in 0..360u64 {
+        let angle = i.to_f32() * DEGREE
+        assert std.f32.abs(fast_turn(std.f32.sin(angle), std.f32.cos(angle)) - i.to_f32() / 360.0) < 0.0001
+    }
+}

@@ -23,7 +23,7 @@ pub fn Vignette.new(e: Effects, aspect: f32) -> Option<Vignette> {
     if e.vignette == 0.0 { return .None }
     let roundness = std.f32.clamp(e.vignette_roundness / 100.0, -1.0, 1.0)
     // At a roundness of 0, the shape follows the frame. At 100, it is a circle.
-    let round = std.f32.max(roundness, 0.0)
+    let round = higher(roundness, 0.0)
     let mean = std.f32.sqrt(aspect)
     let feather = std.f32.clamp(e.vignette_feather / 100.0, 0.0, 1.0)
     let middle = 0.35 + std.f32.clamp(e.vignette_midpoint / 100.0, 0.0, 1.0) * 0.9
@@ -31,7 +31,7 @@ pub fn Vignette.new(e: Effects, aspect: f32) -> Option<Vignette> {
     .Some(Vignette {
         style: e.vignette_style, amount: std.f32.clamp(e.vignette / 100.0, -1.0, 1.0), start: middle - width * 0.5, width
         stretch_x: 1.0 + (mean - 1.0) * round, stretch_y: 1.0 + (1.0 / mean - 1.0) * round
-        squareness: std.f32.max(-roundness, 0.0), highlights: std.f32.clamp(e.vignette_highlights / 100.0, 0.0, 1.0)
+        squareness: higher(-roundness, 0.0), highlights: std.f32.clamp(e.vignette_highlights / 100.0, 0.0, 1.0)
     })
 }
 
@@ -41,11 +41,11 @@ pub fn Vignette.apply(v: Vignette, c: [f32; 3], x: f32, y: f32) -> [f32; 3] {
     let dx = x * v.stretch_x
     let dy = y * v.stretch_y
     let round = std.f32.sqrt(dx * dx + dy * dy)
-    let square = std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) * 1.15
+    let square = higher(std.f32.abs(dx), std.f32.abs(dy)) * 1.15
     let radius = round + (square - round) * v.squareness
     let share = rise(v.start, v.start + v.width, radius)
     if share == 0.0 { return c }
-    let high = std.f32.min(std.f32.max(c[0], std.f32.max(c[1], c[2])), 1.0)
+    let high = lower(higher(c[0], higher(c[1], c[2])), 1.0)
     let strength = std.f32.abs(v.amount) * share
     if v.style is .PaintOverlay {
         let kept = (1.0 - strength) * (1.0 - strength)
@@ -85,7 +85,7 @@ pub fn Grain.new(e: Effects, scale: f32) -> Grain {
     let pitch = 1.0 + std.f32.clamp(e.grain_size / 100.0, 0.0, 1.0) * 5.0
     Grain {
         strength: std.f32.clamp(e.grain / 100.0, 0.0, 1.0) * 0.55, pitch, roughness: std.f32.clamp(e.grain_roughness / 100.0, 0.0, 1.0)
-        coarse_share: std.f32.min(pitch * scale, 1.0), fine_share: std.f32.min(pitch * scale * 0.45, 1.0)
+        coarse_share: lower(pitch * scale, 1.0), fine_share: lower(pitch * scale * 0.45, 1.0)
     }
 }
 
@@ -125,7 +125,7 @@ pub fn Grain.apply(g: Grain, c: [f32; 3], x: f32, y: f32, more: f32) -> [f32; 3]
     let coarse = smooth_noise(tx, ty) * g.coarse_share
     let fine = smooth_noise(tx * 2.17 + 91.7, ty * 2.17 + 37.3) * g.fine_share
     let noise = coarse * (1.0 - 0.45 * g.roughness) + fine * (0.35 + 0.75 * g.roughness)
-    let light = std.f32.min(luminance(c[0], c[1], c[2]), 1.0)
+    let light = lower(luminance(c[0], c[1], c[2]), 1.0)
     let gain = fast_exp2(noise * strength * 1.9 * (1.0 - 0.75 * light))
     [c[0] * gain, c[1] * gain, c[2] * gain]
 }

@@ -33,7 +33,7 @@ pub fn defringe(mut photo: Photo, s: LensCorrections, local: [f32], scale: f32) 
     let reach = std.f32.clamp(4.0 * scale, 1.0, 8.0).to_i64()
     let cube_root = Table.new({ x => std.f32.cbrt(x) })
     let width = photo.width
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
         for x in 0..width {
             let more = local_at(local, y * width + x) * 0.01
             let purple_amount = std.f32.clamp(s.defringe_purple / 20.0 + more, 0.0, 1.0)
@@ -81,7 +81,7 @@ pub fn remove_moire(mut photo: Photo, amounts: [f32], scale: f32) needs { std.ta
     let light = luminance_plane(photo)
     let red = box_blur(box_blur(difference(photo, light, 0), radius), radius)
     let blue = box_blur(box_blur(difference(photo, light, 2), radius), radius)
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
         let lights = row_of(light, y)
         let reds = row_of(red, y)
         let blues = row_of(blue, y)

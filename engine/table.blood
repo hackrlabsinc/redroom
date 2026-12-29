@@ -22,15 +22,25 @@ pub fn Table.new(f: |f32| -> f32 from { f }) -> Table {
     Table { values: move values, start: f(0.0) }
 }
 
+/// The higher of two numbers, and the lower. Unlike those in `std`, they are one instruction, and
+/// they give `b` if `a` isn't a number.
+@inline(always)
+fn higher(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+fn lower(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
 /// The value at `x`, or at the nearest end of the table.
 @inline(always)
 pub fn Table.at(t: Table, x: f32) -> f32 {
-    if !(x > LOWEST) { return if x > 0.0 { t.start + (t.values[0] - t.start) * x * LOWEST_INVERSE } else { t.start } }
-    let bits = std.f32.to_bits(std.f32.min(x, HIGHEST))
-    let index = ((bits >> 17) - FIRST_BITS).to_u64()
-    let part = (bits & 0x1ffff).to_f32() * 0.00000762939453125
-    let low = t.values[index]
-    low + (t.values[index + 1] - low) * part
+    if x > LOWEST {
+        let bits = std.f32.to_bits(lower(x, HIGHEST))
+        let index = ((bits >> 17) - FIRST_BITS).to_u64()
+        let part = (bits & 0x1ffff).to_f32() * 0.00000762939453125
+        let pair = t.values.view_of()[index..index + 2]
+        return pair[0] + (pair[1] - pair[0]) * part
+    }
+    if x > 0.0 { t.start + (t.values[0] - t.start) * x * LOWEST_INVERSE } else { t.start }
 }
 
 /// Within 0.0001 of the logarithm. `x` must be above 0.

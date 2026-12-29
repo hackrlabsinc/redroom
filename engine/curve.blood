@@ -48,14 +48,19 @@ priv fn hill(x: f32, from: f32, peak: f32, to: f32) -> f32 {
 }
 
 /// How much the sliders of the regions add at `x`, from 0 to 1.
-priv fn Curve.region_change(c: Curve, x: f32) -> f32 {
+fn Curve.region_change(c: Curve, x: f32) -> f32 {
     let dark = std.f32.clamp(c.shadow_split / 100.0, 0.05, 0.85)
     let middle = std.f32.clamp(c.midtone_split / 100.0, dark + 0.05, 0.9)
     let light = std.f32.clamp(c.highlight_split / 100.0, middle + 0.05, 0.95)
-    let shadows = hill(x, 0.0, dark * 0.6, middle) * std.f32.min(dark * 0.6, 0.16)
-    let darks = hill(x, 0.0, (dark + middle) * 0.5, light) * 0.13
-    let lights = hill(x, dark, (middle + light) * 0.5, 1.0) * 0.13
-    let highlights = hill(x, middle, 1.0 - (1.0 - light) * 0.6, 1.0) * std.f32.min((1.0 - light) * 0.6, 0.16)
+    // Heights in proportion to the widths, so that no mix of the four turns the order of tones around.
+    let near = dark * 0.7
+    let far = 1.0 - (1.0 - light) * 0.7
+    let low = (dark + middle) * 0.5
+    let high = (middle + light) * 0.5
+    let shadows = hill(x, 0.0, near, middle) * near * 0.36
+    let darks = hill(x, 0.0, low, light) * lower(low, light - low) * 0.3
+    let lights = hill(x, dark, high, 1.0) * lower(high - dark, 1.0 - high) * 0.3
+    let highlights = hill(x, middle, far, 1.0) * (1.0 - far) * 0.36
     (c.shadows * shadows + c.darks * darks + c.lights * lights + c.highlights * highlights) / 100.0
 }
 

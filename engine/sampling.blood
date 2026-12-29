@@ -51,7 +51,7 @@ pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: 
         let total: f32 = 0.0
         for tap in 0..TAPS {
             let distance = tap.to_f32() - 3.0 - part
-            weights[tap] = if shrinks { cubic(distance / std.f32.min(ratio, 2.0)) } else { interpolating_cubic(distance) }
+            weights[tap] = if shrinks { cubic(distance / lower(ratio, 2.0)) } else { interpolating_cubic(distance) }
             total += weights[tap]
         }
         for tap in 0..TAPS {
@@ -85,7 +85,7 @@ priv fn vignetting_gains(s: LensCorrections, model: LensModel, g: Geometry) -> V
     for i in 0..=VIGNETTE_STEPS {
         let share = i.to_f32() / VIGNETTE_STEPS.to_f32()
         let r2 = share * farthest
-        let left = std.f32.max(1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[2])), 0.05)
+        let left = higher(1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[2])), 0.05)
         gains.push(std.f32.pow(left, -strength) * std.f32.exp2(s.vignetting / 100.0 * 1.6 * std.f32.pow(share, steepness)))
     }
     gains
@@ -163,9 +163,9 @@ priv fn read_bilinear(photo: Photo, left: i64, top: i64, part_x: f32, part_y: f3
 /// Where the sensor was full, the ratio of the channels means nothing, so colors go to neutral.
 @inline(always)
 priv fn recover_highlight(c: [f32; 3]) -> [f32; 3] {
-    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let high = higher(c[0], higher(c[1], c[2]))
     if high < 0.9 { return c }
-    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let low = lower(c[0], lower(c[1], c[2]))
     // A strong color can be bright without being clipped. Its lowest channel tells them apart.
     let share = rise(0.9, 1.15, high) * rise(0.2, 0.55, low / high)
     let gray = (high + luminance(c[0], c[1], c[2])) * 0.5
@@ -183,7 +183,7 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
     let to_level_y = half / g.source_height * level_scale(g.source_height, level.height)
     let middle_x = 0.5 * level_scale(g.source_width, level.width)
     let middle_y = 0.5 * level_scale(g.source_height, level.height)
-    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), area.width * 3) { row, mut pixels =>
+    std.tasks.par_for_chunks_mut(mut out.pixels.view_of_mut(), area.width * 3) { row, mut pixels =>
         let v = ((row + area.y).to_f32() + 0.5) / height.to_f32()
         for i in 0..area.width {
             let u = ((i + area.x).to_f32() + 0.5) / width.to_f32()
@@ -204,13 +204,13 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
             if s.recovers_highlights { c = recover_highlight(c) }
             let gain: f32 = 1.0
             if !s.vignetting.is_empty() {
-                let step = std.f32.min((x * x + y * y) / s.farthest, 0.9999) * VIGNETTE_STEPS.to_f32()
+                let step = lower((x * x + y * y) / s.farthest, 0.9999) * VIGNETTE_STEPS.to_f32()
                 let index = step.to_u64()
                 gain = s.vignetting[index] + (s.vignetting[index + 1] - s.vignetting[index]) * (step - index.to_f32())
             }
-            pixels[i * 3] = std.f32.max(c[0] * gain, 0.0)
-            pixels[i * 3 + 1] = std.f32.max(c[1] * gain, 0.0)
-            pixels[i * 3 + 2] = std.f32.max(c[2] * gain, 0.0)
+            pixels[i * 3] = higher(c[0] * gain, 0.0)
+            pixels[i * 3 + 1] = higher(c[1] * gain, 0.0)
+            pixels[i * 3 + 2] = higher(c[2] * gain, 0.0)
         }
     }
 }
