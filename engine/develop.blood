@@ -196,7 +196,25 @@ priv fn Developer.sample(mut d: Developer, s: Settings, o: RenderOptions, g: Geo
     d.build_levels(index)
     d.repair_level(index, s)
     let level_ratio = ratio * std.f32.exp2(-(index.to_f32()))
-    Sampling.new(level_ratio, o.is_draft, s, d.source, g).fill(d.level(index), g, o.width, o.height, area, mut out)
+    let colors = d.color_scales_for(s, ratio)
+    Sampling.new(level_ratio, o.is_draft, s, d.source, g, colors).fill(d.level(index), g, o.width, o.height, area, mut out)
+}
+
+/// Shifts between the colors that are smaller than this, in pixels of the result, don't show.
+priv const LEAST_COLOR_SHIFT: f32 = 0.1
+
+/// How much to scale red and blue. `ratio` is how many pixels of the source one of the result covers.
+priv fn Developer.color_scales_for(mut d: Developer, s: Settings, ratio: f32) -> ColorScales needs { std.tasks.Tasks } {
+    if !s.panels.lens || !s.lens.removes_chromatic_aberration { return ColorScales {} }
+    let scales = ColorScales {}
+    if d.source.lens is .Some(lens) { scales = ColorScales { red: lens.red_scale, blue: lens.blue_scale } }
+    if scales.is_even() {
+        if d.color_scales is .None { d.color_scales = .Some(estimate_color_scales(d.source.photo)) }
+        scales = d.color_scales ?? ColorScales {}
+    }
+    let corner = std.f32.hypot(d.source.photo.width.to_f32(), d.source.photo.height.to_f32()) * 0.5 / ratio
+    let shift = std.f32.max(std.f32.abs(scales.red - 1.0), std.f32.abs(scales.blue - 1.0)) * corner
+    if shift < LEAST_COLOR_SHIFT { ColorScales {} } else { scales }
 }
 
 /// Finds the surroundings of each pixel of the base, for highlights and shadows.

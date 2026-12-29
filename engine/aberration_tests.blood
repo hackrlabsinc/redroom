@@ -1,0 +1,53 @@
+namespace engine
+
+/// Tilted stripes and squares, with red and blue drawn at other scales than green.
+priv fn fringed_photo(red: f32, blue: f32) -> Photo {
+    let photo = blank_photo(900, 600)
+    let scales = [red, 1.0, blue]
+    let gains = [0.7f32, 0.5, 0.3]
+    for y in 0..600u64 {
+        for x in 0..900u64 {
+            for c in 0..3u64 {
+                let px = (x.to_f32() - 449.5) / scales[c]
+                let py = (y.to_f32() - 299.5) / scales[c]
+                let wave = std.f32.sin(px * 0.11 + py * 0.03) + std.f32.sin(py * 0.13 - px * 0.02)
+                photo.pixels[(y * 900 + x) * 3 + c] = gains[c] * (0.5 + 0.45 * std.f32.clamp(wave * 1.5, -1.0, 1.0))
+            }
+        }
+    }
+    photo
+}
+
+test "color scales are found from the photo" {
+    provide { std.tasks.PoolTasks } {
+        let found = estimate_color_scales(fringed_photo(1.003, 0.998))
+        assert std.f32.abs(found.red - 1.003) < 0.0004
+        assert std.f32.abs(found.blue - 0.998) < 0.0004
+        let nothing = estimate_color_scales(fringed_photo(1.0, 1.0))
+        assert std.f32.abs(nothing.red - 1.0) < 0.0002 && std.f32.abs(nothing.blue - 1.0) < 0.0002
+    }
+}
+
+test "a photo without edges keeps its colors in place" {
+    provide { std.tasks.PoolTasks } {
+        assert estimate_color_scales(blank_photo(400, 300)) == ColorScales {}
+    }
+}
+
+test "removing chromatic aberration lines the channels up" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: fringed_photo(1.004, 0.996) })
+        let clean = Developer.new(Source { photo: fringed_photo(1.0, 1.0) })
+        let o = RenderOptions { width: 900, height: 600 }
+        let wanted = clean.render(Settings {}, o)
+        let before = d.render(Settings {}, o)
+        let after = d.render(Settings { lens: LensCorrections { removes_chromatic_aberration: true } }, o)
+        let miss_before: i64 = 0
+        let miss_after: i64 = 0
+        for i in 0..wanted.pixels.len() {
+            miss_before += std.i64.abs(before.pixels[i].to_i64() - wanted.pixels[i].to_i64())
+            miss_after += std.i64.abs(after.pixels[i].to_i64() - wanted.pixels[i].to_i64())
+        }
+        assert miss_after * 5 < miss_before
+    }
+}

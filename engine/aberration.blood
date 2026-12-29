@@ -1,0 +1,153 @@
+/// Finds how much larger or smaller the lens drew red and blue than green, from the photo itself.
+///
+/// At an edge that crosses the way out from the middle, red and blue are shifted along that way,
+/// and the shift grows with the distance. So many edges, each a rough measurement, agree on a scale.
+namespace engine
+
+/// The best edge of each cell of this grid counts.
+priv const EDGE_COLUMNS: u64 = 36
+priv const EDGE_ROWS: u64 = 24
+/// Pixels on each side of an edge that are compared.
+priv const PROFILE_REACH: i64 = 7
+/// The largest shift to look for, in quarters of a pixel.
+priv const SHIFT_STEPS: i64 = 16
+/// Fewer edges than this say nothing.
+priv const FEWEST_EDGES: u64 = 24
+/// Edges nearer to the middle than this part of the way to the corner are hardly shifted.
+priv const NEAREST_EDGE: f32 = 0.3
+
+/// How much larger the lens drew red and blue than green.
+@derive(Copy, Eq, Show)
+pub struct ColorScales { pub red: f32 = 1.0, pub blue: f32 = 1.0 }
+
+pub fn ColorScales.is_even(s: ColorScales) -> bool { s.red == 1.0 && s.blue == 1.0 }
+
+/// The scale that one edge asks for, or nothing if it has no clear answer.
+@derive(Copy)
+priv struct EdgeShift { red: Option<f32> = .None, blue: Option<f32> = .None }
+
+/// `photo` has to be at its full size: smaller ones hide the shift.
+pub fn estimate_color_scales(photo: Photo) -> ColorScales needs { std.tasks.Tasks } {
+    if photo.width < 256 || photo.height < 256 { return ColorScales {} }
+    let shifts: Vec<EdgeShift> = Vec.filled(EDGE_COLUMNS * EDGE_ROWS, EdgeShift {})
+    std.tasks.par_for_chunks_mut<EdgeShift>(mut shifts.view_of_mut(), 1) { cell, mut out =>
+        if strongest_edge(photo, cell % EDGE_COLUMNS, cell / EDGE_COLUMNS) is .Some(edge) {
+            out[0] = EdgeShift { red: edge.scale_of(photo, 0), blue: edge.scale_of(photo, 2) }
+        }
+    }
+    let reds: Vec<f32> = []
+    let blues: Vec<f32> = []
+    for shift in shifts {
+        if shift.red is .Some(scale) { reds.push(scale) }
+        if shift.blue is .Some(scale) { blues.push(scale) }
+    }
+    ColorScales { red: agreed_scale(move reds), blue: agreed_scale(move blues) }
+}
+
+/// The median, if the edges mostly agree that there is a shift, and otherwise 1.
+priv fn agreed_scale(move scales: Vec<f32>) -> f32 {
+    let count = scales.len()
+    if count < FEWEST_EDGES { return 1.0 }
+    scales.sort()
+    let middle = scales[count / 2]
+    let is_sure = if middle > 1.0 { scales[count * 3 / 10] > 1.0 } else { scales[count * 7 / 10] < 1.0 }
+    if is_sure { middle } else { 1.0 }
+}
+
+/// A place in pixels, and the way from the middle of the photo to it.
+@derive(Copy)
+priv struct RadialEdge { x: f32, y: f32, out_x: f32, out_y: f32, distance: f32 }
+
+priv fn green_at(photo: Photo, x: u64, y: u64) -> f32 { photo.pixels[(y * photo.width + x) * 3 + 1] }
+
+/// The place in a cell of the grid where green changes most on the way out.
+priv fn strongest_edge(photo: Photo, column: u64, row: u64) -> Option<RadialEdge> {
+    let margin = PROFILE_REACH.to_u64() + 8
+    let middle_x = photo.width.to_f32() * 0.5
+    let middle_y = photo.height.to_f32() * 0.5
+    let nearest = std.f32.hypot(middle_x, middle_y) * NEAREST_EDGE
+    let left = std.num.max(photo.width * column / EDGE_COLUMNS, margin)
+    let right = std.num.min(photo.width * (column + 1) / EDGE_COLUMNS, photo.width - margin)
+    let top = std.num.max(photo.height * row / EDGE_ROWS, margin)
+    let bottom = std.num.min(photo.height * (row + 1) / EDGE_ROWS, photo.height - margin)
+    let best: f32 = 0.08
+    let found: Option<RadialEdge> = .None
+    let y = top
+    while y < bottom {
+        let x = left
+        while x < right {
+            let dx = x.to_f32() + 0.5 - middle_x
+            let dy = y.to_f32() + 0.5 - middle_y
+            let distance = std.f32.sqrt(dx * dx + dy * dy)
+            if distance > nearest {
+                let across = green_at(photo, x + 2, y) - green_at(photo, x - 2, y)
+                let down = green_at(photo, x, y + 2) - green_at(photo, x, y - 2)
+                // Compared to its own light, so that shadows count too.
+                let change = std.f32.abs(across * dx + down * dy) / distance / (green_at(photo, x, y) + 0.05)
+                if change > best {
+                    best = change
+                    found = .Some(RadialEdge { x: x.to_f32() + 0.5, y: y.to_f32() + 0.5, out_x: dx / distance, out_y: dy / distance, distance })
+                }
+            }
+            x += 2
+        }
+        y += 2
+    }
+    found
+}
+
+priv fn RadialEdge.read(e: RadialEdge, photo: Photo, along: f32, channel: u64) -> f32 {
+    let x = e.x + e.out_x * along - 0.5
+    let y = e.y + e.out_y * along - 0.5
+    let left = std.f32.floor(x)
+    let top = std.f32.floor(y)
+    read_bilinear(photo, left.to_i64(), top.to_i64(), x - left, y - top)[channel]
+}
+
+/// How much farther out `channel` has what green has here, as a scale of the whole photo.
+priv fn RadialEdge.scale_of(e: RadialEdge, photo: Photo, channel: u64) -> Option<f32> {
+    let green: Vec<f32> = []
+    for i in -PROFILE_REACH..=PROFILE_REACH {
+        let value = e.read(photo, i.to_f32(), 1)
+        // A full sensor cuts the channels off at different places of an edge.
+        if value > 0.85 || e.read(photo, i.to_f32(), channel) > 0.85 { return .None }
+        green.push(value)
+    }
+    let likeness: Vec<f32> = []
+    let best: u64 = 0
+    for step in -SHIFT_STEPS..=SHIFT_STEPS {
+        let other = [e.read(photo, i.to_f32() + step.to_f32() * 0.25, channel) for i in -PROFILE_REACH..=PROFILE_REACH]
+        likeness.push(correlation(green, other))
+        if likeness[likeness.len() - 1] > likeness[best] { best = likeness.len() - 1 }
+    }
+    if likeness[best] < 0.97 || best == 0 || best + 1 == likeness.len() { return .None }
+    // The top of the parabola through the best shift and its neighbors.
+    let before = likeness[best - 1]
+    let after = likeness[best + 1]
+    let bend = before + after - 2.0 * likeness[best]
+    let part = if bend < -0.0000001 { 0.5 * (before - after) / bend } else { 0.0 }
+    let shift = (best.to_f32() - SHIFT_STEPS.to_f32() + part) * 0.25
+    .Some(1.0 + shift / e.distance)
+}
+
+/// How alike two profiles are, whatever their brightness and contrast. 1 is the same.
+priv fn correlation(a: [f32], b: [f32]) -> f32 {
+    let count = a.len().to_f32()
+    let sum_a: f32 = 0.0
+    let sum_b: f32 = 0.0
+    for i in 0..a.len() {
+        sum_a += a[i]
+        sum_b += b[i]
+    }
+    let both: f32 = 0.0
+    let own_a: f32 = 0.0
+    let own_b: f32 = 0.0
+    for i in 0..a.len() {
+        let da = a[i] - sum_a / count
+        let db = b[i] - sum_b / count
+        both += da * db
+        own_a += da * da
+        own_b += db * db
+    }
+    both / std.f32.sqrt(own_a * own_b + 0.000000000001)
+}
