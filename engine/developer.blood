@@ -56,20 +56,6 @@ pub struct RenderOptions {
     pub sharpening_amount: Amount = .Standard
 }
 
-/// Where each part of the source is in the result.
-@derive(Copy, Eq, Show)
-pub struct Geometry {
-    pub source_width: f32 = 1.0
-    pub source_height: f32 = 1.0
-}
-
-/// The point of the source, from 0 to 1 across it, that shows at `(x, y)`, from 0 to 1 across the
-/// result. Masks, spots and guides use positions in the source.
-pub fn Geometry.to_source(_g: Geometry, x: f32, y: f32) -> (f32, f32) { (x, y) }
-
-/// The opposite of `to_source`.
-pub fn Geometry.to_result(_g: Geometry, x: f32, y: f32) -> (f32, f32) { (x, y) }
-
 /// Straight RGBA, 8 bits per channel, in the `space` of its options.
 pub struct Rendered {
     pub width: u64

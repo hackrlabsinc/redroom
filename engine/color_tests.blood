@@ -1,0 +1,14 @@
+namespace engine
+
+test "color samples round trip" {
+    let s = ColorSample { hue: 210.0, saturation: 0.6, luminance: 0.4 }
+    let c = s.to_linear()
+    let back = ColorSample.from_linear(c[0], c[1], c[2])
+    assert std.f32.abs(back.hue - s.hue) < 0.1
+    assert std.f32.abs(back.saturation - s.saturation) < 0.002
+    assert std.f32.abs(back.luminance - s.luminance) < 0.002
+}
+
+test "neutral colors have no saturation" {
+    assert ColorSample.from_linear(0.3, 0.3, 0.3).saturation == 0.0
+}

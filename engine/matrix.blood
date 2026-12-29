@@ -1,0 +1,51 @@
+/// 3 by 3 matrices, row by row, for colors and for positions with perspective.
+namespace engine
+
+pub const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+/// The matrix that applies `b` and then `a`.
+pub fn multiply(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let out: [f32; 9] = [0.0; 9]
+    for row in 0..3u64 {
+        for column in 0..3u64 {
+            out[row * 3 + column] = a[row * 3] * b[column] + a[row * 3 + 1] * b[3 + column] + a[row * 3 + 2] * b[6 + column]
+        }
+    }
+    out
+}
+
+/// `m` must have an inverse.
+pub fn inverse(m: [f32; 9]) -> [f32; 9] {
+    let n: [f64; 9] = [0.0; 9]
+    for i in 0..9u64 { n[i] = m[i].to_f64() }
+    let c0 = n[4] * n[8] - n[5] * n[7]
+    let c1 = n[5] * n[6] - n[3] * n[8]
+    let c2 = n[3] * n[7] - n[4] * n[6]
+    let scale = 1.0 / (n[0] * c0 + n[1] * c1 + n[2] * c2)
+    [
+        (c0 * scale).to_f32(), ((n[2] * n[7] - n[1] * n[8]) * scale).to_f32(), ((n[1] * n[5] - n[2] * n[4]) * scale).to_f32(),
+        (c1 * scale).to_f32(), ((n[0] * n[8] - n[2] * n[6]) * scale).to_f32(), ((n[2] * n[3] - n[0] * n[5]) * scale).to_f32(),
+        (c2 * scale).to_f32(), ((n[1] * n[6] - n[0] * n[7]) * scale).to_f32(), ((n[0] * n[4] - n[1] * n[3]) * scale).to_f32(),
+    ]
+}
+
+pub fn transform_color(m: [f32; 9], c: [f32; 3]) -> [f32; 3] {
+    [m[0] * c[0] + m[1] * c[1] + m[2] * c[2], m[3] * c[0] + m[4] * c[1] + m[5] * c[2], m[6] * c[0] + m[7] * c[1] + m[8] * c[2]]
+}
+
+/// Where `m` moves a point, with its perspective.
+pub fn transform_point(m: [f32; 9], x: f32, y: f32) -> (f32, f32) {
+    let w = m[6] * x + m[7] * y + m[8]
+    let scale = 1.0 / if w > 0.0001 { w } else { 0.0001 }
+    ((m[0] * x + m[1] * y + m[2]) * scale, (m[3] * x + m[4] * y + m[5]) * scale)
+}
+
+pub fn scaling(x: f32, y: f32) -> [f32; 9] { [x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 1.0] }
+
+pub fn translation(x: f32, y: f32) -> [f32; 9] { [1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0] }
+
+/// Turns clockwise, because `y` grows downward.
+pub fn rotation(degrees: f32) -> [f32; 9] {
+    let (sin, cos) = std.f32.sin_cos(degrees * std.f32.PI / 180.0)
+    [cos, -sin, 0.0, sin, cos, 0.0, 0.0, 0.0, 1.0]
+}

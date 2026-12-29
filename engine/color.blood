@@ -1,0 +1,44 @@
+/// Color spaces, and the conversions between them.
+namespace engine
+
+/// How bright each channel of `Photo` looks.
+pub const LUMINANCE: [f32; 3] = [0.2627, 0.6780, 0.0593]
+
+@inline
+pub fn luminance(r: f32, g: f32, b: f32) -> f32 { 0.2627 * r + 0.6780 * g + 0.0593 * b }
+
+/// The curve of sRGB, for screens. It goes on above 1.
+pub fn encode_srgb(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+pub fn decode_srgb(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+/// Linear sRGB from the channels of `Photo`, and back.
+pub const TO_SRGB: [f32; 9] = [1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+pub const FROM_SRGB: [f32; 9] = [0.6274039, 0.3292830, 0.0433131, 0.0690973, 0.9195404, 0.0113623, 0.0163914, 0.0880133, 0.8955953]
+
+/// The sample for a linear color of `Photo` between 0 and 1: hue, saturation and lightness of the
+/// color in sRGB, as in HSL.
+pub fn ColorSample.from_linear(r: f32, g: f32, b: f32) -> ColorSample {
+    let c = transform_color(TO_SRGB, [r, g, b])
+    for i in 0..3u64 { c[i] = encode_srgb(std.f32.clamp(c[i], 0.0, 1.0)) }
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let lightness = (high + low) * 0.5
+    let spread = high - low
+    if spread < 0.0001 { return ColorSample { hue: 0.0, saturation: 0.0, luminance: lightness } }
+    let sixth = if high == c[0] { (c[1] - c[2]) / spread } else if high == c[1] { (c[2] - c[0]) / spread + 2.0 } else { (c[0] - c[1]) / spread + 4.0 }
+    let saturation = spread / (1.0 - std.f32.abs(2.0 * lightness - 1.0))
+    ColorSample { hue: std.f32.rem_euclid(sixth * 60.0, 360.0), saturation: std.f32.min(saturation, 1.0), luminance: lightness }
+}
+
+/// The opposite of `from_linear`.
+pub fn ColorSample.to_linear(s: ColorSample) -> [f32; 3] {
+    let reach = s.saturation * std.f32.min(s.luminance, 1.0 - s.luminance)
+    let out: [f32; 3] = [0.0; 3]
+    let offsets: [f32; 3] = [0.0, 8.0, 4.0]
+    for i in 0..3u64 {
+        let k = std.f32.rem_euclid(offsets[i] + s.hue / 30.0, 12.0)
+        out[i] = decode_srgb(s.luminance - reach * std.f32.clamp(std.f32.min(k - 3.0, 9.0 - k), -1.0, 1.0))
+    }
+    transform_color(FROM_SRGB, out)
+}
