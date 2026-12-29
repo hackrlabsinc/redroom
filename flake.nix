@@ -21,8 +21,18 @@
     # What a build or shell needs to compile Blood's `ui` package and `codec`.
     toolchain = system: let
       pkgs = nixpkgs.legacyPackages.${system};
-      # With zlib and libjpeg, LibRaw also opens DNG files with compressed floats or lossy pixels.
+      # This snapshot opens the Sony A7 V and Nikon's high-efficiency files, which 0.22 doesn't. With
+      # zlib and libjpeg, LibRaw also opens DNG files with compressed floats or lossy pixels.
       libraw = pkgs.libraw.overrideAttrs (previous: {
+        version = "0.23.0-unstable-2026-12-29";
+        src = pkgs.fetchFromGitHub {
+          owner = "LibRaw";
+          repo = "LibRaw";
+          rev = "b2065d21f2fa40c732d7b2eccb04ddf097366659";
+          hash = "sha256-jspx6HHKXYhxXrlhMEllkom64Cif2b2qhwU4yLNjHd0=";
+        };
+        # The snapshot has the fixes that nixpkgs adds to 0.22.
+        patches = [];
         buildInputs = (previous.buildInputs or []) ++ [pkgs.zlib pkgs.libjpeg];
       });
       codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp]);

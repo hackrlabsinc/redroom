@@ -10,6 +10,7 @@
 /// - `wait` lets the background tasks finish, and `wait MS` waits that long
 /// - `shot PATH` saves a PNG, at two pixels per point
 /// - `import FOLDER` adds the photos of a folder to the catalog, where they are
+/// - `look FOLDER` shows a folder in the import dialog
 /// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
 namespace redroom
 
@@ -32,6 +33,11 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
                 tell(mut scene, mut app, jobs, .Import(.Look([rest.clone()])))
                 settle(mut turns, mut window, mut scene, mut app, jobs, 1500)
                 tell(mut scene, mut app, jobs, .Import(.Start))
+                settle(mut turns, mut window, mut scene, mut app, jobs, 3000)
+            }
+            "look" => {
+                tell(mut scene, mut app, jobs, .Import(.Open))
+                tell(mut scene, mut app, jobs, .Import(.Look([rest.clone()])))
                 settle(mut turns, mut window, mut scene, mut app, jobs, 3000)
             }
             "nodes" => print_nodes(scene, rest)
