@@ -55,10 +55,11 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         }
         .ToggleQuickCollection => {
             let ids = app.targets()
-            let .Some(quick) = app.catalog.collection(catalog.QUICK_COLLECTION) else { return }
+            let target = app.target_collection()
+            let .Some(quick) = app.catalog.collection(target) else { return }
             let has_all = true
             for id in ids { if !quick.photos.contains(id) { has_all = false } }
-            if has_all { app.catalog.remove_from_collection(catalog.QUICK_COLLECTION, ids)? } else { app.catalog.add_to_collection(catalog.QUICK_COLLECTION, ids)? }
+            if has_all { app.catalog.remove_from_collection(target, ids)? } else { app.catalog.add_to_collection(target, ids)? }
             app.refresh()
         }
         .ToggleTheme => { app.is_dark = !app.is_dark; app.save_shell()? }

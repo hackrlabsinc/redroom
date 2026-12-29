@@ -15,7 +15,11 @@ pub enum LibraryDialog {
     MetadataPreset
     /// Names the choices of the import dialog.
     ImportPreset
+    /// Names the filter and its columns.
+    FilterPreset
     AutoImport
+    /// Stacks the photos that were taken close together.
+    AutoStack
 }
 
 /// What the open dialog holds so far.
@@ -210,6 +214,7 @@ fn App.open_library_dialog(mut app: App, dialog: LibraryDialog) {
             app.library.form.name = free_collection_name(app.catalog.collections, 0, "Smart collection")
             app.library.form.rules.rules.push(catalog.RuleField.Rating.default_rule())
         }
+        .AutoStack => app.library.form.seconds = "60"
         .MetadataPreset => {
             let texts: Vec<str> = []
             for field in catalog.METADATA_FIELDS {
@@ -235,7 +240,8 @@ fn App.library_dialog_obstacle(app: App) -> str {
             .None => if form.is_exact && app.active_time() == 0 { "This photo has no capture time" } else if form.is_exact { "Enter a time such as 2026-12-31 18:30:00" } else { "Enter whole numbers" }
         }
         .Smart { .. } => if form.name.trim().is_empty() { "Enter a name" } else { "" }
-        .ImportPreset => if form.name.trim().is_empty() { "Enter a name" } else { "" }
+        .AutoStack => if (whole_number(form.seconds) ?? 0) == 0 { "Enter a number of seconds" } else { "" }
+        .ImportPreset | .FilterPreset => if form.name.trim().is_empty() { "Enter a name" } else { "" }
         .MetadataPreset => if form.name.trim().is_empty() { "Enter a name" } else if form.texts.find_index({ text => !text.is_empty() }) is .None { "Fill in a field" } else { "" }
         _ => ""
     }
@@ -263,6 +269,13 @@ priv fn App.confirm_library_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs {
                 if app.catalog.collection(id) is .Some(one) && one.name != name { app.catalog.rename_collection(id, name)? }
                 app.refresh()
             }
+        }
+        .AutoStack => { app.catalog.auto_stack(app.browse.photos, (whole_number(app.library.form.seconds) ?? 0).to_i64())?; app.refresh() }
+        .FilterPreset => {
+            let name = app.library.form.name.trim()
+            app.library.prefs.filter_presets.retain { preset => preset.name != name }
+            app.library.prefs.filter_presets.push(FilterPreset { name, filter: app.browse.filter.clone(), facets: app.library.prefs.facets.clone() })
+            app.save_library()?
         }
         .ImportPreset => {
             let name = app.library.form.name.trim()

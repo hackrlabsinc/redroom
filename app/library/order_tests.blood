@@ -1,0 +1,58 @@
+namespace redroom
+
+priv fn set_of(ids: [u64]) -> Set<u64> { let set: Set<u64> = Set.new(); for id in ids { let _ = set.insert(id) }; set }
+
+priv fn rating_of(app: App, photo: u64) -> u32 { if app.catalog.photo(photo) is .Some(found) { found.metadata.rating } else { 99 } }
+
+test "dragged photos keep their order in the new place" {
+    assert moved_before([1, 2, 3, 4, 5], set_of([5, 2]), 4) == [1, 3, 2, 5, 4]
+    assert moved_before([1, 2, 3], set_of([1]), 0) == [2, 3, 1]
+    assert moved_before([1, 2, 3], set_of([3]), 1) == [3, 1, 2]
+}
+
+test "dragging in a collection saves a custom order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-order")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("o.catalog")?)?
+        let ids = c.add_photos([catalog.NewFile { path: "/p/$i.jpg", size_bytes: i + 1 } for i in 0..4])?
+        let made = c.add_collection("Best", 0, .Manual, catalog.RuleSet {})?
+        c.add_to_collection(made, ids)?
+        let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+        app.show_source(.Collection(made))
+        let was = app.browse.photos.clone()
+        app.browse.select(was[3], .Only)
+        app.reorder_dragged(1)?
+        assert app.browse.photos == [was[0], was[3], was[1], was[2]]
+        assert app.browse.sort.by == .Custom
+        app.catalog.close()
+    }
+}
+
+test "a stroke of the painter does the same to every photo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-paint")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("p.catalog")?)?
+        let _ = c.add_photos([catalog.NewFile { path: "/p/$i.jpg", size_bytes: i + 1 } for i in 0..3])?
+        let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+        app.refresh()
+        let photos = app.browse.photos.clone()
+        app.catalog.set_rating([photos[1]], 3)?
+        app.library.painter = Painter { is_on: true, paint: .Rating(3) }
+        assert app.paint_with(.Press { index: .Some(0), x: 0.0, y: 0.0, mods: ui.Mods {} })?
+        assert app.paint_with(.Hover(.Some(1)))?
+        assert app.paint_with(.Hover(.Some(2)))?
+        assert app.paint_with(.Lift)?
+        assert !app.paint_with(.Hover(.Some(0)))?
+        for id in photos { assert rating_of(app, id) == 3 }
+        // Starting on one that has it takes it off.
+        let _ = app.paint_with(.Press { index: .Some(1), x: 0.0, y: 0.0, mods: ui.Mods {} })?
+        let _ = app.paint_with(.Lift)?
+        assert rating_of(app, photos[1]) == 0
+        app.library.painter = Painter { is_on: true, words: "Birds|Heron, Lake" }
+        let _ = app.paint_with(.Press { index: .Some(0), x: 0.0, y: 0.0, mods: ui.Mods {} })?
+        assert keyword_counts(app.catalog, [photos[0]]).len() == 2
+        app.catalog.close()
+    }
+}
