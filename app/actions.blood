@@ -118,6 +118,7 @@ priv fn view_actions(app: App) -> Vec<Action> {
     actions.push(Action { label: "Side panels", msg: .Shell(.ToggleSides), keys: .Some(Keys { key: .Tab }), is_checked: !app.shell.left.is_collapsed || !app.shell.right.is_collapsed })
     actions.push(Action { label: "All panels", msg: .Shell(.ToggleAll), keys: .Some(Keys { key: .Tab, mods: SHIFT }) })
     actions.push(Action { label: "Lights out", msg: .Shell(.DimLights), keys: letter('l', PLAIN), is_checked: app.shell.lights != .On })
+    actions.push(Action { label: "Full screen", msg: .Shell(.ToggleFull), keys: letter('f', PLAIN), is_checked: app.shell.is_full })
     actions.push(Action { label: "Toolbar", msg: .Shell(.ToggleToolbar), keys: letter('t', PLAIN), is_checked: app.shell.has_toolbar })
     actions.push(Action { label: if app.is_dark { "Light theme" } else { "Dark theme" }, msg: .ToggleTheme, starts_group: true })
     actions
@@ -125,6 +126,8 @@ priv fn view_actions(app: App) -> Vec<Action> {
 
 /// Binds the shortcuts of all enabled commands. Call it in the root of the window.
 pub fn bind_shortcuts(app: App, mut v: ui.View<Msg>) {
+    // The first binding of a key wins.
+    if app.shell.is_full { v.key(.Escape, PLAIN, .Shell(.ToggleFull)) } else if app.shell.lights != .On { v.key(.Escape, PLAIN, .Shell(.LightsOn)) }
     for menu in app.menus() {
         for action in menu.actions {
             if action.is_disabled { continue }

@@ -5,12 +5,30 @@ namespace redroom
 @derive(Copy, Eq, Show, std.Json)
 pub enum Lights { On, Dim, Off }
 
+priv const SHELL_PREFS: str = "shell"
+
+/// What the window looks like the next time.
+@derive(Eq, Show, std.Json)
+priv struct ShellPrefs {
+    module: Module = .Library
+    is_dark: bool = true
+    left: f32 = 280.0
+    right: f32 = 300.0
+    film: f32 = 112.0
+    hides_left: bool = false
+    hides_right: bool = false
+    hides_film: bool = false
+    has_toolbar: bool = true
+}
+
 pub struct ShellState {
     pub left: bloodyui.PaneState = bloodyui.PaneState {}
     pub right: bloodyui.PaneState = bloodyui.PaneState { size: 300.0, snap_size: 300.0 }
     pub film: bloodyui.PaneState = bloodyui.PaneState { size: 112.0, min_size: 84.0, max_size: 220.0, snap_size: 112.0 }
     pub has_toolbar: bool = true
     pub lights: Lights = .On
+    /// The photo fills the screen.
+    pub is_full: bool = false
     pub strip: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
 }
 
@@ -23,6 +41,7 @@ pub enum ShellMsg {
     ToggleToolbar
     DimLights
     LightsOn
+    ToggleFull
     Strip(bloodyui.PhotoGridEvent)
 }
 
@@ -40,6 +59,11 @@ pub fn App.update_shell(mut app: App, move msg: ShellMsg, mut cmds: ui.Cmds<Msg>
         .ToggleToolbar => app.shell.has_toolbar = !app.shell.has_toolbar
         .DimLights => app.shell.lights = match app.shell.lights { .On => .Dim, .Dim => .Off, .Off => .On }
         .LightsOn => app.shell.lights = .On
+        .ToggleFull => {
+            app.shell.is_full = !app.shell.is_full
+            if app.shell.is_full && app.module == .Library && app.library.view == .Grid { app.library.view = .Loupe }
+            cmds.fullscreen()
+        }
         .Strip(event) => app.follow_strip(event)
     }
 }
@@ -49,4 +73,38 @@ priv fn ShellState.has_side(s: ShellState) -> bool { !s.left.is_collapsed || !s.
 priv fn ShellState.collapse_sides(mut s: ShellState, is_collapsed: bool) {
     s.left.is_collapsed = is_collapsed
     s.right.is_collapsed = is_collapsed
+}
+
+/// Keeps the panels, the theme and the open module for the next time.
+pub fn App.save_shell(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let prefs = ShellPrefs {
+        module: app.module, is_dark: app.is_dark, left: app.shell.left.size, right: app.shell.right.size, film: app.shell.film.size
+        hides_left: app.shell.left.is_collapsed, hides_right: app.shell.right.is_collapsed, hides_film: app.shell.film.is_collapsed, has_toolbar: app.shell.has_toolbar
+    }
+    let text = std.json.encode(prefs)
+    if app.catalog.preference(SHELL_PREFS) is .Some(kept) && kept == text { return }
+    app.catalog.set_preference(SHELL_PREFS, text)?
+}
+
+pub fn App.load_shell(mut app: App) {
+    let prefs = app.saved(SHELL_PREFS, ShellPrefs {})
+    app.module = prefs.module
+    app.is_dark = prefs.is_dark
+    restore_pane(mut app.shell.left, prefs.left, prefs.hides_left)
+    restore_pane(mut app.shell.right, prefs.right, prefs.hides_right)
+    restore_pane(mut app.shell.film, prefs.film, prefs.hides_film)
+    app.shell.has_toolbar = prefs.has_toolbar
+}
+
+priv fn restore_pane(mut s: bloodyui.PaneState, size: f32, is_collapsed: bool) {
+    s.size = std.num.clamp(size, s.min_size, s.max_size)
+    s.is_collapsed = is_collapsed
+}
+
+test "a saved window looks the same after a restart" {
+    let kept = ShellPrefs { module: .Print, is_dark: false, left: 240.0, hides_film: true, has_toolbar: false }
+    assert try { std.json.decode<ShellPrefs>(std.json.encode(kept))? == kept } catch { std.json.Bad { .. } => false }
+    let pane = bloodyui.PaneState {}
+    restore_pane(mut pane, 9000.0, true)
+    assert pane.size == pane.max_size && pane.is_collapsed
 }

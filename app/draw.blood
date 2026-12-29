@@ -9,8 +9,14 @@ priv const MODULE: bloodyui.Class = bloodyui.css("w-fit h-7 px-2.5 items-center 
 priv const MODULE_OPEN: bloodyui.Class = MODULE.with("text-foreground font-medium")
 priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
 priv const PANELS: bloodyui.Class = bloodyui.css("w-full pb-6")
+priv const WINDOW_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px]")
+priv const HEADER_AREA: bloodyui.Class = bloodyui.css("w-full h-10")
 priv const CENTER: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const TOOLBAR_AREA: bloodyui.Class = bloodyui.css("w-full h-10")
 priv const VIEW: bloodyui.Class = bloodyui.css("w-full h-full overflow-hidden")
+priv const ACTIVITY: bloodyui.Class = bloodyui.css("w-fit h-full gap-2 items-center")
+priv const ACTIVITY_TEXT: bloodyui.Class = bloodyui.css("text-[12px] text-muted-foreground")
+priv const ACTIVITY_BAR: bloodyui.Class = bloodyui.css("w-32 h-fit")
 priv const TOOLBAR: bloodyui.Class = bloodyui.css("w-full h-10 px-3 gap-2 items-center bg-sidebar")
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
@@ -24,8 +30,9 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         }
         let column = PAGE.frame(mut v, t)
         v.col("window", column) { mut v =>
-            draw_header(app, mut v, t)
-            bloodyui.separator(mut v, t, "line")
+            if app.shell.is_full { return draw_module(app, mut v, t) }
+            under_lights(app, mut v, t, "header-lights", HEADER_AREA) { mut v => draw_header(app, mut v, t) }
+            draw_line(app, mut v, t)
             draw_body(app, mut v, t)
         }
         if app.module == .Library { library_menu(app, mut v, t) }
@@ -42,6 +49,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
 priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.window_drag_area(mut v, t, "header", HEADER) { mut v =>
         bloodyui.text(mut v, t, "name", "Redroom", NAME)
+        if app.activity is .Some(running) { draw_activity(mut v, t, running) }
         let space = SPACE.frame(mut v, t)
         v.rect("space", space)
         for module in MODULES {
@@ -49,6 +57,37 @@ priv fn draw_header(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             draw_tab(mut v, t, class, module, app.module == module)
         }
     }
+}
+
+/// The running task, with a button that stops it.
+priv fn draw_activity(mut v: ui.View<Msg>, t: bloodyui.Theme, running: Activity) {
+    let row = ACTIVITY.frame(mut v, t)
+    v.row("activity", row) { mut v =>
+        bloodyui.text(mut v, t, "title", running.title, ACTIVITY_TEXT)
+        let bar = ACTIVITY_BAR.frame(mut v, t)
+        v.col("bar", bar) { mut v => bloodyui.progress(mut v, t, "progress", running.title, running.share) }
+        bloodyui.icon_button(mut v, t, "stop", "Stop", .X, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .CancelTask)
+    }
+}
+
+/// Darkens what `body` draws while the lights are dim or off. It still takes the pointer.
+priv fn under_lights(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, class: bloodyui.Class, body: (mut ui.View<Msg>) -> ()) {
+    let area = class.frame(mut v, t)
+    v.stack(key, area) { mut v =>
+        body(mut v)
+        if app.shell.lights == .On { return }
+        let veil = v.style(ui.Style { bg: .Some(app.shell.lights.shade()), overlay: true, blocks_input: false })
+        v.rect("veil", ui.Box { style: veil, w: .Fill, h: .Fill })
+        v.decorative()
+    }
+}
+
+priv fn draw_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    under_lights(app, mut v, t, "line", WINDOW_LINE) { mut v => bloodyui.separator(mut v, t, "line") }
+}
+
+priv fn Lights.shade(lights: Lights) -> ui.Color {
+    ui.Color.from_rgb(0x000000, match lights { .On => 0.0, .Dim => 0.8, .Off => 1.0 })
 }
 
 priv fn draw_tab(mut v: ui.View<Msg>, t: bloodyui.Theme, class: bloodyui.Class, module: Module, is_open: bool) {
@@ -61,11 +100,10 @@ priv fn draw_tab(mut v: ui.View<Msg>, t: bloodyui.Theme, class: bloodyui.Class, 
 
 priv fn draw_body(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.split(mut v, t, "film", .Bottom, app.shell.film, { event => .Shell(.Film(event)) }, { mut v =>
-        let film = SIDE.frame(mut v, t)
-        v.stack("film", film) { mut v => draw_filmstrip(app, mut v, t) }
+        under_lights(app, mut v, t, "film", SIDE) { mut v => draw_filmstrip(app, mut v, t) }
     }) { mut v =>
-        bloodyui.split(mut v, t, "left", .Left, app.shell.left, { event => .Shell(.Left(event)) }, { mut v => draw_side(app, mut v, t, true) }) { mut v =>
-            bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => draw_side(app, mut v, t, false) }) { mut v =>
+        bloodyui.split(mut v, t, "left", .Left, app.shell.left, { event => .Shell(.Left(event)) }, { mut v => under_lights(app, mut v, t, "lights", SIDE) { mut v => draw_side(app, mut v, t, true) } }) { mut v =>
+            bloodyui.split(mut v, t, "right", .Right, app.shell.right, { event => .Shell(.Right(event)) }, { mut v => under_lights(app, mut v, t, "lights", SIDE) { mut v => draw_side(app, mut v, t, false) } }) { mut v =>
                 draw_center(app, mut v, t)
             }
         }
@@ -96,34 +134,45 @@ priv fn draw_side(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_left: boo
     }
 }
 
+priv fn draw_module(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let view = VIEW.frame(mut v, t)
+    v.stack("view", view) { mut v =>
+        let shade = v.style(ui.Style { bg: .Some(if app.shell.is_full { Lights.Off.shade() } else { app.shell.lights.shade() }) })
+        v.rect("shade", ui.Box { style: shade, w: .Fill, h: .Fill })
+        v.decorative()
+        match app.module {
+            .Library => library_center(app, mut v, t)
+            .Develop => develop_center(app, mut v, t)
+            .Map => map_center(app, mut v, t)
+            .Book => book_center(app, mut v, t)
+            .Slideshow => slideshow_center(app, mut v, t)
+            .Print => print_center(app, mut v, t)
+            .Web => web_center(app, mut v, t)
+        }
+    }
+}
+
 priv fn draw_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let center = CENTER.frame(mut v, t)
     v.col("center", center) { mut v =>
-        let view = VIEW.frame(mut v, t)
-        v.stack("view", view) { mut v =>
-            match app.module {
-                .Library => library_center(app, mut v, t)
-                .Develop => develop_center(app, mut v, t)
-                .Map => map_center(app, mut v, t)
-                .Book => book_center(app, mut v, t)
-                .Slideshow => slideshow_center(app, mut v, t)
-                .Print => print_center(app, mut v, t)
-                .Web => web_center(app, mut v, t)
-            }
-        }
+        draw_module(app, mut v, t)
         if !app.shell.has_toolbar { return }
-        bloodyui.separator(mut v, t, "line")
-        let toolbar = TOOLBAR.frame(mut v, t)
-        v.row("toolbar", toolbar) { mut v =>
-            match app.module {
-                .Library => library_toolbar(app, mut v, t)
-                .Develop => develop_toolbar(app, mut v, t)
-                .Map => map_toolbar(app, mut v, t)
-                .Book => book_toolbar(app, mut v, t)
-                .Slideshow => slideshow_toolbar(app, mut v, t)
-                .Print => print_toolbar(app, mut v, t)
-                .Web => web_toolbar(app, mut v, t)
-            }
+        draw_line(app, mut v, t)
+        under_lights(app, mut v, t, "toolbar-lights", TOOLBAR_AREA) { mut v => draw_toolbar(app, mut v, t) }
+    }
+}
+
+priv fn draw_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let toolbar = TOOLBAR.frame(mut v, t)
+    v.row("toolbar", toolbar) { mut v =>
+        match app.module {
+            .Library => library_toolbar(app, mut v, t)
+            .Develop => develop_toolbar(app, mut v, t)
+            .Map => map_toolbar(app, mut v, t)
+            .Book => book_toolbar(app, mut v, t)
+            .Slideshow => slideshow_toolbar(app, mut v, t)
+            .Print => print_toolbar(app, mut v, t)
+            .Web => web_toolbar(app, mut v, t)
         }
     }
 }

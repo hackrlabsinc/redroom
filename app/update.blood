@@ -10,7 +10,7 @@ pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: Jobs) -> u
 
 fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { catalog.Error } {
     match move msg {
-        .Open(module) => app.module = module
+        .Open(module) => { app.module = module; app.save_shell()? }
         .Select { photo, how } => app.browse.select(photo, how)
         .Step { offset, extends } => app.browse.step(offset, extends)
         .SelectAll => app.browse.select_all()
@@ -61,7 +61,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
             if has_all { app.catalog.remove_from_collection(catalog.QUICK_COLLECTION, ids)? } else { app.catalog.add_to_collection(catalog.QUICK_COLLECTION, ids)? }
             app.refresh()
         }
-        .ToggleTheme => app.is_dark = !app.is_dark
+        .ToggleTheme => { app.is_dark = !app.is_dark; app.save_shell()? }
         .CancelTask => jobs.is_cancelled.store(true, .Release)
         .Library(msg) => app.update_library(move msg, mut cmds, jobs)?
         .Develop(msg) => app.update_develop(move msg, mut cmds, jobs)?
@@ -74,7 +74,12 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .Export(msg) => app.update_export(move msg, mut cmds, jobs)?
         .Merge(msg) => app.update_merge(move msg, mut cmds, jobs)
         .Toasts(event) => app.toasts.update(move event, { move event => Msg.Toasts(move event) }, mut cmds)
-        .Shell(msg) => app.update_shell(move msg, mut cmds)
+        .Shell(msg) => {
+            // A drag changes the size many times.
+            let is_moving = msg is .Left(.Drag(_)) | .Right(.Drag(_)) | .Film(.Drag(_)) | .Strip(_)
+            app.update_shell(move msg, mut cmds)
+            if !is_moving { app.save_shell()? }
+        }
         .Command(event) => {
             let picked = app.command.update(move event, app.commands(), ui.key("root").child("command"), mut cmds)
             if picked is .Some(index) {
