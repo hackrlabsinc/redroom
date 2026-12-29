@@ -49,6 +49,7 @@ pub fn library_keys(app: App, mut v: ui.View<Msg>) {
 pub fn library_actions(app: App) -> Vec<Action> {
     let has_photo = app.browse.active != 0
     let has_several = app.browse.selected.len() > 1
+    let has_set = app.library.prefs.keyword_set > 0 && app.library.prefs.keyword_set <= app.library.prefs.keyword_sets.len()
     let is_folder = app.browse.source is .Folder { .. }
     let open = app.open_collection()
     let is_manual = if open is .Some(one) { one.kind == .Manual } else { false }
@@ -73,12 +74,17 @@ pub fn library_actions(app: App) -> Vec<Action> {
         Action { label: "Move to top of stack", msg: .Library(.StackOnTop(app.browse.active)), keys: letter('S', SHIFT), is_disabled: !has_photo }
         Action { label: "Stack by capture time…", msg: .Library(.Dialog(.Open(.AutoStack))), is_disabled: !has_photo }
         Action { label: "Collapse stacks", msg: .Library(.ToggleStacks), keys: letter('s', PLAIN), is_checked: app.browse.collapses_stacks }
+        Action { label: "Previous photo", msg: .Step { offset: -1, extends: false }, keys: .Some(Keys { key: .Left, mods: CTRL }), is_disabled: !has_photo, starts_group: true }
+        Action { label: "Next photo", msg: .Step { offset: 1, extends: false }, keys: .Some(Keys { key: .Right, mods: CTRL }), is_disabled: !has_photo }
         Action { label: "Rename photos…", msg: .Library(.Dialog(.Open(.Rename))), keys: .Some(Keys { key: .F { n: 2 } }), is_disabled: !has_photo, starts_group: true }
         Action { label: "Change capture time…", msg: .Library(.Dialog(.Open(.CaptureTime))), is_disabled: !has_photo }
         Action { label: "Synchronize metadata…", msg: .Library(.Dialog(.Open(.SyncMetadata))), keys: letter('s', ui.Mods { cmd: true, opt: true }), is_disabled: !has_several }
         Action { label: "Save metadata to files", msg: .Library(.Sidecars(.Save)), keys: letter('s', CTRL), is_disabled: !has_photo }
         Action { label: "Read metadata from files", msg: .Library(.Sidecars(.Read)), is_disabled: !has_photo }
         Action { label: "Write changes to XMP files", msg: .Library(.Sidecars(.ToggleAuto)), is_checked: app.library.prefs.writes_xmp }
+        Action { label: "New keyword set…", msg: .Library(.Dialog(.Open(.KeywordSet { index: 0 }))), starts_group: true }
+        Action { label: "Edit keyword set…", msg: .Library(.Dialog(.Open(.KeywordSet { index: app.library.prefs.keyword_set }))), is_disabled: !has_set }
+        Action { label: "Delete keyword set", msg: .Library(.Keywords(.DeleteSet)), is_disabled: !has_set }
         Action { label: "Find duplicates", msg: .Library(.Dialog(.FindDuplicates)) }
         Action { label: "Delete photos…", msg: .Library(.Dialog(.Open(.Delete))), keys: .Some(Keys { key: .Delete }), is_disabled: !has_photo }
         Action { label: "Show in file manager", msg: .Library(.Reveal(app.browse.active)), keys: letter('r', CTRL), is_disabled: !has_photo, starts_group: true }

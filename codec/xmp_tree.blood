@@ -265,7 +265,10 @@ fn XmpNode.push_description(n: XmpNode, mut out: str, depth: u64) {
 fn XmpNode.uses(n: XmpNode, prefix: str) -> bool { n.name.starts_with(prefix) || n.children.any { child => child.uses(prefix) } }
 
 /// The packet with the properties of `n`.
-fn XmpNode.to_packet(n: XmpNode) -> str {
+fn XmpNode.to_packet(n: XmpNode) -> str { n.to_packet_with("") }
+
+/// The same with `more` elements after them.
+fn XmpNode.to_packet_with(n: XmpNode, more: str) -> str {
     let out = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"$RDF\">\n  <rdf:Description rdf:about=\"\""
     for (prefix, uri) in NAMESPACES {
         if prefix != "rdf" && prefix != "x" && prefix != "xml" && n.uses("$prefix:") {
@@ -274,6 +277,7 @@ fn XmpNode.to_packet(n: XmpNode) -> str {
         }
     }
     if n.push_fields(mut out, 3) { out.push("\n  </rdf:Description>") } else { out.push("/>") }
+    out.push(more)
     out.push("\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>")
     move out
 }

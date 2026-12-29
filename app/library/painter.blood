@@ -112,7 +112,7 @@ priv fn App.paint_photo(mut app: App, photo: u64) needs { std.sys.Clock, std.sys
 pub fn App.target_collection(app: App) -> u64 { if app.catalog.collection(app.library.prefs.target) is .Some(_) { app.library.prefs.target } else { catalog.QUICK_COLLECTION } }
 
 fn App.rotate_photo(mut app: App, photo: u64, is_clockwise: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
-    let settings = app.settings_of(photo)
+    let settings = app.catalog.settings(photo)?
     settings.crop.turns = (settings.crop.turns + if is_clockwise { 1 } else { 3 }) % 4
     app.catalog.set_settings(photo, settings, if is_clockwise { "Rotate right" } else { "Rotate left" })?
 }

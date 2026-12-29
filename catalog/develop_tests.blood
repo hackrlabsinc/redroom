@@ -1,0 +1,14 @@
+namespace catalog
+
+test "damaged settings are an error, not the defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-damaged")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        let id = c.add_photos([NewFile { path: "/photos/a.cr3", size_bytes: 3 }])?[0]
+        c.set_settings(id, engine.Settings { tone: engine.Tone { exposure: 1.0 }, ..engine.Settings {} }, "Exposure")?
+        c.write("UPDATE settings SET settings = 'x' WHERE photo = ?", [integer(id)])?
+        assert (try c.settings(id)).ok() is .None
+        c.close()
+    }
+}

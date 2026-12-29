@@ -51,6 +51,7 @@ pub fn library_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             draw_footer(app, mut v, t, "Create")
         }
         .AutoImport => framed(mut v, t, "Auto import", 480.0) { mut v => draw_auto_import(app, mut v, t) }
+        .KeywordSet { index } => framed(mut v, t, if index == 0 { "New keyword set" } else { "Edit keyword set" }, 520.0) { mut v => draw_keyword_set(app, mut v, t, index == 0) }
         .MetadataPreset => framed(mut v, t, "New metadata preset", 720.0) { mut v => draw_metadata_preset(app, mut v, t) }
     }
 }
@@ -252,6 +253,24 @@ priv fn draw_sync_metadata(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         }
     }
     draw_footer(app, mut v, t, "Synchronize")
+}
+
+/// The words lie as in the panel.
+priv fn draw_keyword_set(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_new: bool) {
+    let form = app.library.form
+    bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: form.name.clone() }, { move text => typed(.Name, move text) })
+    let row = LIBRARY_FORM_ROW.frame(mut v, t)
+    let part = LIBRARY_FORM_PART.frame(mut v, t)
+    for start in 0..(form.texts.len() + 2) / 3 {
+        v.row_ix(start, row) { mut v =>
+            for index in start * 3..std.num.min(start * 3 + 3, form.texts.len()) {
+                v.col_ix(index, part) { mut v =>
+                    bloodyui.input(mut v, t, "word", bloodyui.Field { label: "Keyword ${index + 1}", value: form.texts[index].clone() }, { move text => typed(.Metadata { index }, move text) })
+                }
+            }
+        }
+    }
+    draw_footer(app, mut v, t, if is_new { "Create" } else { "Save" })
 }
 
 priv fn draw_metadata_preset(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

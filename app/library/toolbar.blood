@@ -13,7 +13,7 @@ pub fn cell_slider() -> bloodyui.SliderRowOptions {
 
 priv const TOOL_GROUP: bloodyui.Class = bloodyui.css("w-fit items-center")
 /// How wide the center has to be for all tools.
-priv const LABELS_ROOM: f32 = 860.0
+priv const LABELS_ROOM: f32 = 895.0
 priv const LIBRARY_VIEWS: [LibraryView; 4] = [.Grid, .Loupe, .Compare, .Survey]
 
 priv fn view_segments() -> Vec<bloodyui.Segment> {
@@ -46,7 +46,13 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.row("stars", group) { mut v =>
         for star in 1..=5 {
             let value = star.to_u32()
-            toolbar_toggle(mut v, t, "star-$star", if star == 1 { "1 star" } else { "$star stars" }, .Star, value <= rating, .Rate(if value == rating { 0 } else { value }))
+            let button = TOOLBAR_TOGGLE.frame(mut v, t)
+            v.row("star-$star", button) { mut v =>
+                v.on_click(.Rate(if value == rating { 0 } else { value }))
+                v.describe_label(if star == 1 { "1 star" } else { "$star stars" })
+                v.describe_switch(value <= rating)
+                draw_star(mut v, t, 14.0, value <= rating)
+            }
         }
     }
     v.rect("line2", line)

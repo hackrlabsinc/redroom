@@ -21,7 +21,7 @@ pub enum SideDone {
     /// New photos in the watched folder.
     Watched { files: Vec<ImportFile> }
     SavedSidecars { failed: u64 }
-    ReadSidecars(Vec<SidecarFound>)
+    ReadSidecars { found: Vec<SidecarFound>, failed: u64 }
     /// The photos whose files are gone, and how many couldn't be moved.
     Trashed { photos: Vec<u64>, failed: u64 }
 }
@@ -33,7 +33,10 @@ pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.sys.Process, s
             .Scan(scan) => run_scan(scan, jobs)
             .Watch(watch) => run_watch(watch, jobs)
             .SaveSidecars(files) => { let _ = jobs.done.try_send(.Side(.SavedSidecars { failed: save_sidecars(files) })) }
-            .ReadSidecars(queries) => { let _ = jobs.done.try_send(.Side(.ReadSidecars(read_sidecars(queries)))) }
+            .ReadSidecars(queries) => {
+                let (found, failed) = read_sidecars(queries)
+                let _ = jobs.done.try_send(.Side(.ReadSidecars { found: move found, failed }))
+            }
             .Trash(files) => run_trash(files, jobs)
             .Reveal(path) => if !jobs.is_scripted { reveal(path) }
         }
@@ -79,7 +82,10 @@ pub fn App.receive_side(mut app: App, move done: SideDone, jobs: Jobs) needs { s
             app.import.scan_error = move why
         }
         .SavedSidecars { failed } => if failed > 0 { app.library.dialog = .SidecarsFailed { count: failed } }
-        .ReadSidecars(found) => try { app.receive_sidecars(found)? } catch { _ => app.library.dialog = .SidecarsFailed { count: found.len() } }
+        .ReadSidecars { found, failed } => {
+            let count = if (try app.receive_sidecars(found)).ok() is .None { failed + found.len() } else { failed }
+            if count > 0 { app.library.dialog = .SidecarsFailed { count } }
+        }
         .Watched { files } => app.receive_watched(move files, jobs)
         .Trashed { photos, failed } => {
             if failed > 0 { app.library.dialog = .TrashFailed { count: failed } }

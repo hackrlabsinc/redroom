@@ -147,7 +147,7 @@ priv fn draw_attributes(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             // The star that is chosen already takes the filter off.
             let next: u32 = if filter.min_rating == rating { 0 } else { rating }
             draw_chip(mut v, t, "star-$stars", if stars == 1 { "1 star" } else { "$stars stars" }, false, filter_with(filter, { mut f => f.min_rating = next })) { mut v =>
-                bloodyui.icon(mut v, "icon", .Star, 14.0, if is_on { t.foreground } else { t.muted_foreground.scale_alpha(0.5) })
+                draw_star(mut v, t, 14.0, is_on)
             }
         }
         v.rect("gap2", gap)

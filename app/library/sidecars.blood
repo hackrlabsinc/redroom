@@ -9,6 +9,7 @@ pub struct SidecarQuery { pub photo: u64, pub path: str, pub base: engine.Settin
 
 pub struct SidecarFound { pub photo: u64, pub xmp: codec.Xmp }
 
+@derive(Copy)
 pub enum SidecarMsg {
     /// Writes the files of the selected photos.
     Save
@@ -52,11 +53,11 @@ priv fn App.sidecar_files(app: App, photos: [u64]) -> Vec<SidecarFile> needs { s
 }
 
 /// The files of the photos that changed since the last time.
-fn App.take_changed_sidecars(mut app: App) -> Vec<SidecarFile> needs { std.sys.Fs } {
+fn App.take_changed_sidecars(mut app: App) -> Vec<SidecarFile> needs { std.sys.Fs } fails { catalog.Error } {
     let changed = std.mem.replace(mut app.catalog.touched, Set.new())
     if !app.library.prefs.writes_xmp { return [] }
     let photos: Vec<u64> = [photo for photo in changed.items_view()]
-    try { app.sidecar_files(photos)? } catch { _ => [] }
+    app.sidecar_files(photos)?
 }
 
 /// Runs before each frame, and writes the files of changed photos if someone wants that.
@@ -66,7 +67,8 @@ pub fn App.prepare_sidecars(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
     if app.library.save_at_ns == 0 { app.library.save_at_ns = now + SAVE_DELAY_NS; return }
     if now < app.library.save_at_ns { return }
     app.library.save_at_ns = 0
-    let files = app.take_changed_sidecars()
+    let count = app.catalog.touched.len()
+    let .Some(files) = (try app.take_changed_sidecars()).ok() else { app.library.dialog = .SidecarsFailed { count }; return }
     if !files.is_empty() { let _ = jobs.side.try_send(.SaveSidecars(move files)) }
 }
 
@@ -77,32 +79,36 @@ fn sidecar_target(path: str, is_raw: bool) -> str needs { std.sys.Fs } {
     if sidecar_of(path) is .Some(known) { known.clone() } else { std.path.join(folder_of(path), "${stem_of(file_name_of(path))}.xmp") }
 }
 
-/// Writes the files that say something new, and returns how many failed.
+/// Writes the files that say something new, and returns how many failed. Files that are there already
+/// keep what other apps wrote and we don't know. One that can't be read stays as it is, and counts as failed.
 pub fn save_sidecars(files: [SidecarFile]) -> u64 needs { std.sys.Fs } {
     let failed: u64 = 0
-    for file in files {
-        let path = sidecar_target(file.path, file.is_raw)
-        let text = codec.write_xmp(file.xmp, file.is_raw)
-        let old = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
-        if old == text { continue }
-        try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => failed += 1 }
-    }
+    for file in files { if (try save_sidecar(file)).ok() is .None { failed += 1 } }
     failed
 }
 
-/// What the photo files and their XMP files say now.
-pub fn read_sidecars(queries: [SidecarQuery]) -> Vec<SidecarFound> needs { codec.Native, std.sys.Fs } {
+priv fn save_sidecar(file: SidecarFile) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let path = sidecar_target(file.path, file.is_raw)
+    let old = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    let .Some(text) = codec.update_xmp(old, file.xmp, file.is_raw) else { fail std.NotFound {} }
+    if text != old { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+}
+
+/// What the photo files and their XMP files say now, and how many of them can't be read.
+pub fn read_sidecars(queries: [SidecarQuery]) -> (Vec<SidecarFound>, u64) needs { codec.Native, std.sys.Fs } {
     let found: Vec<SidecarFound> = []
+    let failed: u64 = 0
     for query in queries {
-        let own = try { codec.read_metadata(query.path)? } catch { _ => continue }
+        let .Some(own) = (try codec.read_metadata(query.path)).ok() else { failed += 1; continue }
         let xmp = codec.Xmp { metadata: own.clone() }
-        if sidecar_of(query.path) is .Some(path) && read_sidecar(path, query.base, own) is .Some(read) {
+        if sidecar_of(query.path) is .Some(path) {
+            let .Some(read) = read_sidecar(path, query.base, own) else { failed += 1; continue }
             merge_metadata(read.metadata, mut xmp.metadata)
             if read.settings is .Some(settings) { xmp.settings = .Some(settings.clone()) }
         }
         found.push(SidecarFound { photo: query.photo, xmp: move xmp })
     }
-    found
+    (move found, failed)
 }
 
 pub fn App.receive_sidecars(mut app: App, found: [SidecarFound]) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {

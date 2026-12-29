@@ -185,7 +185,7 @@ fn draw_stars(mut v: ui.View<Msg>, t: bloodyui.Theme, photo: catalog.Photo, is_h
         v.row_ix(star, button) { mut v =>
             v.on_click(.Library(.RatePhoto { photo: photo.id, rating: if value == rating { 0 } else { value } }))
             v.describe_label(if star == 1 { "1 star" } else { "$star stars" })
-            bloodyui.icon(mut v, "icon", .Star, 12.0, if value <= rating { t.foreground } else { t.muted_foreground.scale_alpha(0.5) })
+            draw_star(mut v, t, 12.0, value <= rating)
         }
     }
 }

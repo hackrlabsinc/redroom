@@ -1,0 +1,42 @@
+namespace redroom
+
+priv const MANY_PHOTOS: u64 = 50_000
+
+priv fn since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1_000_000.0 }
+
+test "the library keeps up with 50 000 photos" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-library-speed")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("many.catalog")?)?
+        let files: Vec<catalog.NewFile> = [catalog.NewFile {
+            path: "/photos/${n / 500}/IMG_$n.CR3", size_bytes: 1000 + n
+            metadata: codec.Metadata { model: "Camera ${n % 7}", lens: "Lens ${n % 23}", captured: 1_500_000_000 + (n * 700).to_i64(), rating: (n % 6).to_u32() }
+        } for n in 0..MANY_PHOTOS]
+        let ids = c.add_photos(files)?
+        let _ = c.add_collection("Half", 0, .Manual, catalog.RuleSet {})?
+        let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+        app.library.prefs.shows_filter = true
+
+        let start = std.perf.now_ns()
+        app.refresh()
+        std.sys.Stdio.eprintln("list photos: ${since(start)} ms")
+        start = std.perf.now_ns()
+        app.count_sources()
+        std.sys.Stdio.eprintln("count folders and collections: ${since(start)} ms")
+        start = std.perf.now_ns()
+        app.count_facets()
+        std.sys.Stdio.eprintln("count columns: ${since(start)} ms")
+        start = std.perf.now_ns()
+        app.catalog.set_rating([ids[7]], 4)?
+        app.refresh()
+        app.count_sources()
+        let rated = since(start)
+        std.sys.Stdio.eprintln("rate a photo and show it: $rated ms")
+        start = std.perf.now_ns()
+        let _ = duplicate_photos(app.catalog.photos)
+        std.sys.Stdio.eprintln("find duplicates: ${since(start)} ms")
+        app.catalog.close()
+        assert rated < 500.0
+    }
+}

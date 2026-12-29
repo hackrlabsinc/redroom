@@ -23,6 +23,23 @@ test "XMP files of a raw file and the JPEG next to it stay apart" {
     }
 }
 
+test "an XMP file of another app keeps its data, and a damaged one stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("a.xmp")?
+        put(path, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:o=\"http://other.example/\" o:note=\"Other\"/></rdf:RDF></x:xmpmeta>")?
+        for title in ["One", "Two"] {
+            assert save_sidecars([SidecarFile { photo: 1, path: dir.join("a.cr3")?, xmp: codec.Xmp { metadata: codec.Metadata { title: title.clone() } }, is_raw: true }]) == 0
+        }
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("o:note=\"Other\"") && text.contains("Two") && !text.contains("One")
+        put(path, "not XMP")?
+        assert save_sidecars([SidecarFile { photo: 1, path: dir.join("a.cr3")?, xmp: codec.Xmp {}, is_raw: true }]) == 1
+        assert std.sys.Fs.read_text(path)? == "not XMP"
+    }
+}
+
 test "settings and metadata come back from the XMP file" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("redroom-xmp")?
@@ -40,7 +57,7 @@ test "settings and metadata come back from the XMP file" {
         app.catalog.set_settings(id, settings, "Exposure")?
         app.catalog.set_rating([id], 4)?
         app.catalog.tag([id], app.catalog.add_keyword("Birds|Heron")?)?
-        assert save_sidecars(app.take_changed_sidecars()) == 0
+        assert save_sidecars(app.take_changed_sidecars()?) == 0
         assert app.catalog.touched.is_empty()
 
         let read = read_sidecar(dir.join("a.xmp")?, engine.Settings.initial(true), codec.Metadata {})
