@@ -14,7 +14,11 @@ priv const CAPS: image.Caps = image.Caps { max_pixels: 400_000_000 }
 priv fn decode_picture(d: [u8], longest: u64, for_thumbnail: bool) -> Option<Picked> needs { Native, std.tasks.Tasks } {
     let kind = kind_of(d)
     match kind {
-        .Heif => return decode_heif(d, if for_thumbnail { longest } else { 0 }),
+        .Heif => {
+            // The small versions in some of Sony's files are broken.
+            if for_thumbnail && decode_heif(d, longest) is .Some(small) { return .Some(move small) }
+            return decode_heif(d, 0)
+        },
         .Jxl => return decode_jxl(d),
         _ => {},
     }

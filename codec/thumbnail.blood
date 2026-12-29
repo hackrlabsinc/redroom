@@ -86,6 +86,12 @@ priv fn turned_image(move picture: image.Image, orientation: u32) -> image.Image
     image.Image { w, h, pixels: move out }
 }
 
+/// How to turn a preview for a raw file with this orientation. Some apps, such as Nikon Transfer,
+/// turn the preview but not the raw pixels.
+priv fn preview_orientation(orientation: u32, is_raw_wide: bool, is_preview_wide: bool) -> u32 {
+    if swaps_sides(orientation) && is_raw_wide != is_preview_wide { 1 } else { orientation }
+}
+
 /// The preview that the camera put into a raw file, or `None` if there is none that big.
 priv fn raw_preview(path: str, longest: u64) -> Option<image.Image> needs { Native, std.tasks.Tasks } {
     let handle = Native.raw_open(std.bytes.of_str(path))
@@ -112,6 +118,7 @@ priv fn raw_preview(path: str, longest: u64) -> Option<image.Image> needs { Nati
         return .None
     }
     // The raw file knows better than the preview, which often says nothing.
-    picked.orientation = orientation_of_flip(info.flip)
+    let is_raw_wide = info.width >= info.height
+    picked.orientation = preview_orientation(orientation_of_flip(info.flip), is_raw_wide, picked.raster.width >= picked.raster.height)
     small_picture(move picked, longest)
 }
