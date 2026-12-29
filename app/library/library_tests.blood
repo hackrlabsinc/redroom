@@ -1,0 +1,26 @@
+namespace redroom
+
+priv const TEST_FACETS: [catalog.Facet; 2] = [.Camera, .Lens]
+
+test "a facet value goes on and off" {
+    let filter = toggle_facet(catalog.Filter {}, TEST_FACETS, 0, "Canon EOS R5")
+    assert filter.columns.len() == 1
+    assert filter.columns[0].by == .Camera
+    filter = toggle_facet(filter, TEST_FACETS, 0, "Nikon D810")
+    assert filter.columns[0].values == ["Canon EOS R5", "Nikon D810"]
+    filter = toggle_facet(filter, TEST_FACETS, 0, "Canon EOS R5")
+    filter = toggle_facet(filter, TEST_FACETS, 0, "Nikon D810")
+    assert filter == catalog.Filter {}
+}
+
+test "a column that changes takes its filter along" {
+    let filter = toggle_facet(catalog.Filter { min_rating: 3 }, TEST_FACETS, 1, "50 mm")
+    let kept = keep_facets(filter, [.Camera, .Iso])
+    assert kept.columns.is_empty()
+    assert kept.min_rating == 3
+}
+
+test "preferences survive a restart" {
+    let prefs = LibraryPrefs { cell: 240.0, facets: [.Iso], target: 7, closed_sections: ["folders"] }
+    assert std.json.decode<LibraryPrefs>(std.json.encode(prefs))? == prefs
+}

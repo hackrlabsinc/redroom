@@ -1,0 +1,157 @@
+/// The last step: vignette and grain, then the color space and the numbers of the result.
+namespace engine
+
+/// Marks of pixels in the alpha channel, until `paint_warnings` replaces them.
+priv const OPAQUE: u8 = 255
+priv const BRIGHT: u8 = 254
+priv const DARK: u8 = 253
+priv const OUT_OF_GAMUT: u8 = 252
+
+/// Everything about the last step that is the same for all pixels.
+pub struct Encoder {
+    /// Undoes the encoding for sharpening, if the pixels have it.
+    decode: Option<Table>
+    vignette: Option<Vignette>
+    grain: Option<Grain>
+    geometry: Geometry
+    to_space: [f32; 9]
+    transfer: Table
+    proof: Option<Proof>
+    to_proof: [f32; 9]
+    from_proof: [f32; 9]
+    warns_about_shadows: bool
+    warns_about_highlights: bool
+}
+
+/// `scale` is how many pixels of the result one of the original covers.
+pub fn Encoder.new(s: Settings, o: RenderOptions, g: Geometry, scale: f32, is_encoded: bool, has_local_grain: bool) -> Encoder {
+    let effects = if s.panels.effects { s.effects } else { Effects {} }
+    let proof = o.proof ?? Proof {}
+    let to_proof = proof.space.from_photo()
+    Encoder {
+        decode: if is_encoded { .Some(Table.new({ x => decode_srgb(x) })) } else { .None }
+        vignette: if o.ignores_crop { .None } else { Vignette.new(effects, o.width.to_f32() / o.height.to_f32()) }
+        grain: if effects.grain > 0.0 || has_local_grain { .Some(Grain.new(effects, scale)) } else { .None }
+        geometry: g
+        to_space: o.space.from_photo()
+        transfer: Table.new({ x => o.space.encode(std.f32.min(x, 1.0)) })
+        proof: o.proof, to_proof, from_proof: inverse(to_proof)
+        warns_about_shadows: o.warns_about_shadows, warns_about_highlights: o.warns_about_highlights
+    }
+}
+
+/// Brings a linear color into 0 to 1. What a space can't show gets less saturated, but keeps its
+/// hue and most of its brightness.
+@inline(always)
+priv fn fit_gamut(c: [f32; 3], light: f32) -> [f32; 3] {
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    if low >= 0.0 && high <= 1.0 { return c }
+    let gray = std.f32.clamp(light, 0.0, 1.0)
+    let share: f32 = 1.0
+    if low < 0.0 { share = gray / (gray - low) }
+    if high > 1.0 { share = std.f32.min(share, (1.0 - gray) / (high - gray)) }
+    // Half of the way by clipping, which keeps more of the color's punch.
+    share = share + (1.0 - share) * 0.4
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { out[i] = std.f32.clamp(gray + (c[i] - gray) * share, 0.0, 1.0) }
+    out
+}
+
+/// How a print looks: its white isn't as bright as a screen, nor its black as dark.
+@inline
+priv fn on_paper(c: [f32; 3]) -> [f32; 3] { [0.006 + c[0] * 0.884, 0.006 + c[1] * 0.874, 0.006 + c[2] * 0.844] }
+
+/// A finished color, encoded from 0 to 1, and its mark. `x` and `y` go from 0 to 1 across the result.
+@inline
+priv fn Encoder.pixel(e: Encoder, color: [f32; 3], x: f32, y: f32, more_grain: f32) -> ([f32; 3], u8) {
+    let c = color
+    if e.decode is .Some(table) { c = [table.at(c[0]), table.at(c[1]), table.at(c[2])] }
+    if e.vignette is .Some(vignette) { c = vignette.apply(c, x * 2.0 - 1.0, y * 2.0 - 1.0) }
+    if e.grain is .Some(grain) {
+        let (sx, sy) = e.geometry.to_source(x, y)
+        c = grain.apply(c, sx * e.geometry.source_width, sy * e.geometry.source_height, more_grain)
+    }
+    let mark = OPAQUE
+    if e.warns_about_highlights || e.warns_about_shadows {
+        let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+        if e.warns_about_highlights && high >= 0.9985 { mark = BRIGHT }
+        if e.warns_about_shadows && high <= 0.00016 { mark = DARK }
+    }
+    if e.proof is .Some(proof) {
+        let shown = transform_color(e.to_proof, c)
+        let high = std.f32.max(shown[0], std.f32.max(shown[1], shown[2]))
+        let low = std.f32.min(shown[0], std.f32.min(shown[1], shown[2]))
+        if proof.warns_about_gamut && (low < -0.002 || high > 1.004) { mark = OUT_OF_GAMUT }
+        c = transform_color(e.from_proof, fit_gamut(shown, luminance(c[0], c[1], c[2])))
+        if proof.simulates_paper { c = on_paper(c) }
+    }
+    let fitted = fit_gamut(transform_color(e.to_space, c), luminance(c[0], c[1], c[2]))
+    ([e.transfer.at(fitted[0]), e.transfer.at(fitted[1]), e.transfer.at(fitted[2])], mark)
+}
+
+/// How much of a pixel shows the source, from 0 to 1. The rest is empty.
+priv fn Geometry.coverage(g: Geometry, x: f32, y: f32) -> f32 {
+    let (sx, sy) = g.to_source(x, y)
+    let inside_x = std.f32.min(sx, 1.0 - sx) * g.source_width
+    let inside_y = std.f32.min(sy, 1.0 - sy) * g.source_height
+    std.f32.clamp(std.f32.min(inside_x, inside_y) + 0.5, 0.0, 1.0)
+}
+
+/// What `Encoder` reads: `photo` shows `has`, and the result needs `area`, which is a part of it.
+/// `grain` is what masks add to it for each pixel of `photo`.
+pub struct Finished { photo: view Photo, has: Region, area: Region, width: u64, height: u64, grain: [f32] }
+
+/// The color of a pixel of `area`, encoded from 0 to 1, and its mark.
+@inline
+priv fn Encoder.pixel_at(e: Encoder, f: Finished, row: u64, column: u64) -> ([f32; 3], u8) {
+    let at = (f.area.y - f.has.y + row) * f.photo.width + (f.area.x - f.has.x) + column
+    let x = ((f.area.x + column).to_f32() + 0.5) / f.width.to_f32()
+    let y = ((f.area.y + row).to_f32() + 0.5) / f.height.to_f32()
+    let pixels = f.photo.pixels.view_of()[at * 3..at * 3 + 3]
+    let (c, mark) = e.pixel([pixels[0], pixels[1], pixels[2]], x, y, local_at(f.grain, at))
+    if e.geometry.has_outside {
+        let covered = e.geometry.coverage(x, y)
+        if covered < 1.0 {
+            for k in 0..3u64 { c[k] = 1.0 + (c[k] - 1.0) * covered }
+            if covered < 0.5 { mark = OPAQUE }
+        }
+    }
+    (c, mark)
+}
+
+pub fn Encoder.to_8_bits(e: Encoder, f: Finished) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(f.area.width * f.area.height * 4, 0)
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), f.area.width * 4) { row, mut line =>
+        for i in 0..f.area.width {
+            let (c, mark) = e.pixel_at(f, row, i)
+            for k in 0..3u64 { line[i * 4 + k] = (c[k] * 255.0 + 0.5).to_u8() }
+            line[i * 4 + 3] = mark
+        }
+    }
+    out
+}
+
+pub fn Encoder.to_16_bits(e: Encoder, f: Finished) -> Vec<u16> needs { std.tasks.Tasks } {
+    let out: Vec<u16> = Vec.filled(f.area.width * f.area.height * 3, 0)
+    std.tasks.par_for_chunks_mut<u16>(mut out.view_of_mut(), f.area.width * 3) { row, mut line =>
+        for i in 0..f.area.width {
+            let (c, _) = e.pixel_at(f, row, i)
+            for k in 0..3u64 { line[i * 3 + k] = (c[k] * 65535.0 + 0.5).to_u16() }
+        }
+    }
+    out
+}
+
+/// Colors the marked pixels: red for too bright, blue for too dark and gray for out of gamut.
+priv fn paint_warnings(mut pixels: [u8], width: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<u8>(mut pixels, width * 4) { _, mut line =>
+        for i in 0..line.len() / 4 {
+            let mark = line[i * 4 + 3]
+            if mark == OPAQUE { continue }
+            let color: [u8; 3] = if mark == BRIGHT { [235, 40, 40] } else if mark == DARK { [40, 80, 255] } else { [150, 150, 150] }
+            for k in 0..3u64 { line[i * 4 + k] = color[k] }
+            line[i * 4 + 3] = OPAQUE
+        }
+    }
+}

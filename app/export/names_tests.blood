@@ -1,0 +1,34 @@
+namespace redroom
+
+test "makes names safe" {
+    assert safe_file_name("a/b: c?") == "a-b- c-"
+    assert safe_file_name("Zürich\n") == "Zürich"
+    assert safe_file_name("..") == "photo"
+}
+
+test "chooses folders and extensions" {
+    let s = ExportSettings { folder: "/out/", uses_subfolder: true, subfolder: "web" }
+    assert s.folder_for("/photos/a.nef") == "/out/web"
+    assert ExportSettings { place: .SameFolder }.folder_for("/photos/a.nef") == "/photos"
+    assert s.file_name("a", "/photos/a.nef") == "a.jpg"
+    assert ExportSettings { format: .Original, has_uppercase_extension: true }.file_name("a", "/photos/a.nef") == "a.NEF"
+}
+
+priv fn nothing_there(_path: str) -> bool { false }
+
+priv fn there(path: str) -> bool { path == "/p/a.jpg" || path == "/p/a-2.jpg" }
+
+test "never writes a path twice, or over an original" {
+    let taken: Set<str> = Set.new()
+    let _ = taken.insert("/p/a.jpg")
+    assert choose_path("/p", "a.jpg", .Overwrite, mut taken, nothing_there) == .Some("/p/a-2.jpg")
+    assert choose_path("/p", "b.jpg", .Rename, mut taken, nothing_there) == .Some("/p/b.jpg")
+    assert choose_path("/p", "b.jpg", .Rename, mut taken, nothing_there) == .Some("/p/b-2.jpg")
+}
+
+test "treats files that exist as the settings say" {
+    let taken: Set<str> = Set.new()
+    assert choose_path("/p", "a.jpg", .Skip, mut taken, there) == .None
+    assert choose_path("/p", "a.jpg", .Rename, mut taken, there) == .Some("/p/a-3.jpg")
+    assert choose_path("/p", "a.jpg", .Overwrite, mut taken, there) == .Some("/p/a.jpg")
+}

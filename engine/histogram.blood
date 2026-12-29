@@ -1,0 +1,27 @@
+/// Counts of levels, for the histogram.
+namespace engine
+
+priv const HISTOGRAM_BAND: u64 = 65536
+
+/// Counts straight RGBA pixels. The luminance is that of the encoded channels.
+pub fn Histogram.of(pixels: [u8]) -> Histogram needs { std.tasks.Tasks } {
+    let count = pixels.len() / 4
+    let bands = [i for i in 0..(count + HISTOGRAM_BAND - 1) / HISTOGRAM_BAND]
+    let parts = std.tasks.par_map<u64, Vec<u32>>(bands) { band =>
+        let counts: Vec<u32> = Vec.filled(1024, 0)
+        let end = std.num.min((band + 1) * HISTOGRAM_BAND, count)
+        for i in band * HISTOGRAM_BAND..end {
+            let red = pixels[i * 4].to_u64()
+            let green = pixels[i * 4 + 1].to_u64()
+            let blue = pixels[i * 4 + 2].to_u64()
+            counts[red] += 1
+            counts[256 + green] += 1
+            counts[512 + blue] += 1
+            counts[768 + (red * 54 + green * 183 + blue * 19) / 256] += 1
+        }
+        counts
+    }
+    let total: Vec<u32> = Vec.filled(1024, 0)
+    for part in parts { for i in 0..1024u64 { total[i] += part[i] } }
+    Histogram { red: total.slice(0, 256), green: total.slice(256, 512), blue: total.slice(512, 768), luminance: total.slice(768, 1024) }
+}

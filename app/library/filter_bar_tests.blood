@@ -1,0 +1,9 @@
+namespace redroom
+
+test "a filter button goes on and off" {
+    let flags: Vec<catalog.Flag> = toggled([], catalog.Flag.Pick)
+    assert flags == [catalog.Flag.Pick]
+    flags = toggled(flags, catalog.Flag.Reject)
+    assert flags == [catalog.Flag.Pick, catalog.Flag.Reject]
+    assert toggled(flags, catalog.Flag.Pick) == [catalog.Flag.Reject]
+}

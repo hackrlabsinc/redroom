@@ -1,0 +1,280 @@
+/// Blurs and changes of size for planes, which the local tools share.
+namespace engine
+
+/// Rows that one task works on.
+priv const BAND_ROWS: u64 = 32
+
+priv fn blank_plane(width: u64, height: u64) -> Plane {
+    Plane { width, height, values: Vec.filled(width * height, 0.0) }
+}
+
+priv fn row_of(p: Plane, y: u64) -> [f32] { p.values.view_of()[y * p.width..(y + 1) * p.width] }
+
+/// The row at `y`, or the nearest one if `y` is outside the plane.
+priv fn row_near(p: Plane, y: i64) -> [f32] {
+    row_of(p, std.num.clamp(y, 0, p.height.to_i64() - 1).to_u64())
+}
+
+priv fn photo_row(p: Photo, y: u64) -> [f32] { p.pixels.view_of()[y * p.width * 3..(y + 1) * p.width * 3] }
+
+priv fn clamp_unit(x: f32) -> f32 { std.f32.min(std.f32.max(x, 0.0), 1.0) }
+
+/// Rises smoothly from 0 at `from` to 1 at `to`.
+priv fn ramp(from: f32, to: f32, x: f32) -> f32 {
+    let t = clamp_unit((x - from) / (to - from))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The luminance of a color with the primaries of Rec. 2020.
+@inline(always)
+priv fn luminance_of(red: f32, green: f32, blue: f32) -> f32 { red * 0.2627 + green * 0.678 + blue * 0.0593 }
+
+/// Makes a plane by calling `f` with each row's number and its pixels.
+priv fn plane_by_rows(width: u64, height: u64, f: |u64, mut [f32]| -> () from {}) -> Plane needs { std.tasks.Tasks } {
+    let result = blank_plane(width, height)
+    if width == 0 || height == 0 { return result }
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), width, f)
+    result
+}
+
+priv fn luminance_plane(photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        for x in 0..out.len() { out[x] = luminance_of(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]) }
+    }
+}
+
+/// `to[i] = from[i] * by`.
+priv fn set_scaled(mut to: [f32], from: [f32], by: f32) {
+    let count = to.len()
+    let factor = std.simd.f32x8.splat(by)
+    let i: u64 = 0
+    while i + 8 <= count {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(from, i) * factor, mut to, i)
+        i += 8
+    }
+    while i < count { to[i] = from[i] * by; i += 1 }
+}
+
+/// `to[i] += (a[i] + b[i]) * by`.
+priv fn add_scaled_pair(mut to: [f32], a: [f32], b: [f32], by: f32) {
+    let count = to.len()
+    let factor = std.simd.f32x8.splat(by)
+    let i: u64 = 0
+    while i + 8 <= count {
+        let sum = std.simd.f32x8.load_slice(a, i) + std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(sum, factor, std.simd.f32x8.load_slice(to, i)), mut to, i)
+        i += 8
+    }
+    while i < count { to[i] += (a[i] + b[i]) * by; i += 1 }
+}
+
+/// Half of a symmetric kernel, from its middle outwards. All of it adds up to 1.
+priv struct Kernel {
+    weights: Vec<f32>
+    /// How many pixels are between two weights.
+    step: u64 = 1
+}
+
+priv fn reach_of(k: Kernel) -> u64 { (k.weights.len() - 1) * k.step }
+
+/// Averages the bell curve over each pixel, so that a tiny `sigma` changes almost nothing.
+priv fn gaussian(sigma: f32) -> Kernel {
+    let deviation = std.f32.max(sigma, 0.05) * std.f32.sqrt(2.0)
+    let reach = std.f32.ceil(sigma * 2.6).to_u64()
+    let weights = [std.f32.erf((i.to_f32() + 0.5) / deviation) - std.f32.erf((i.to_f32() - 0.5) / deviation) for i in 0..=reach]
+    let total = -weights[0]
+    for weight in weights { total += weight * 2.0 }
+    Kernel { weights: [weight / total for weight in weights] }
+}
+
+/// Room for the pixels that `blur_row` reads, with those past the edges.
+priv fn scratch_for(k: Kernel, width: u64) -> Vec<f32> { Vec.filled(width + reach_of(k) * 2, 0.0) }
+
+/// Writes row `y` of the blurred `plane` to `out`.
+priv fn blur_row(plane: Plane, kernel: Kernel, y: u64, mut scratch: [f32], mut out: [f32]) {
+    let width = plane.width
+    let reach = reach_of(kernel)
+    let at = y.to_i64()
+    set_scaled(mut scratch[reach..reach + width], row_of(plane, y), kernel.weights[0])
+    for i in 1..kernel.weights.len() {
+        let distance = (i * kernel.step).to_i64()
+        add_scaled_pair(mut scratch[reach..reach + width], row_near(plane, at - distance), row_near(plane, at + distance), kernel.weights[i])
+    }
+    for i in 0..reach {
+        scratch[i] = scratch[reach]
+        scratch[reach + width + i] = scratch[reach + width - 1]
+    }
+    set_scaled(mut out, scratch[reach..reach + width], kernel.weights[0])
+    for i in 1..kernel.weights.len() {
+        let distance = i * kernel.step
+        add_scaled_pair(mut out, scratch[reach - distance..reach - distance + width], scratch[reach + distance..reach + distance + width], kernel.weights[i])
+    }
+}
+
+priv fn blur(plane: Plane, kernel: Kernel) -> Plane needs { std.tasks.Tasks } {
+    let result = blank_plane(plane.width, plane.height)
+    blur_into(plane, kernel, mut result)
+    result
+}
+
+/// Writes the blurred `plane` to `result`, which has the same size.
+priv fn blur_into(plane: Plane, kernel: Kernel, mut result: Plane) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), std.num.max(plane.width * BAND_ROWS, 1)) { band, mut rows =>
+        let scratch = scratch_for(kernel, plane.width)
+        for i in 0..rows.len() / plane.width {
+            blur_row(plane, kernel, band * BAND_ROWS + i, mut scratch, mut rows[i * plane.width..(i + 1) * plane.width])
+        }
+    }
+}
+
+/// The mean of the square of pixels up to `radius` away. It takes as long for any radius.
+priv fn box_blur(plane: Plane, radius: u64) -> Plane needs { std.tasks.Tasks } {
+    if radius == 0 { return Plane { width: plane.width, height: plane.height, values: plane.values.clone() } }
+    let width = plane.width
+    let span = (radius * 2 + 1).to_f32()
+    let last = width.to_i64() - 1
+    let reach = radius.to_i64()
+    let across = plane_by_rows(width, plane.height) { y, mut out =>
+        let row = row_of(plane, y)
+        let sum: f32 = 0.0
+        for i in -reach..=reach { sum += row[std.num.clamp(i, 0, last).to_u64()] }
+        for x in 0..width {
+            out[x] = sum / span
+            sum += row[std.num.min(x + radius + 1, width - 1)] - row[if x > radius { x - radius } else { 0 }]
+        }
+    }
+    let result = blank_plane(width, plane.height)
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), width * BAND_ROWS) { band, mut rows =>
+        let top = (band * BAND_ROWS).to_i64()
+        let sums: Vec<f32> = Vec.filled(width, 0.0)
+        for i in top - reach..=top + reach {
+            let row = row_near(across, i)
+            for x in 0..width { sums[x] += row[x] }
+        }
+        for i in 0..rows.len() / width {
+            let y = top + i.to_i64()
+            set_scaled(mut rows[i * width..(i + 1) * width], sums, 1.0 / span)
+            let next = row_near(across, y + reach + 1)
+            let previous = row_near(across, y - reach)
+            for x in 0..width { sums[x] += next[x] - previous[x] }
+        }
+    }
+    result
+}
+
+/// `plane` with each square of `by` pixels averaged into one.
+priv fn shrink(plane: Plane, by: u64) -> Plane needs { std.tasks.Tasks } {
+    let width = (plane.width + by - 1) / by
+    let height = (plane.height + by - 1) / by
+    plane_by_rows(width, height) { y, mut out =>
+        let bottom = std.num.min((y + 1) * by, plane.height)
+        for from in y * by..bottom {
+            let row = row_of(plane, from)
+            for x in 0..width {
+                for i in x * by..std.num.min((x + 1) * by, plane.width) { out[x] += row[i] }
+            }
+        }
+        let rows = bottom - y * by
+        for x in 0..width {
+            let columns = std.num.min((x + 1) * by, plane.width) - x * by
+            out[x] /= (rows * columns).to_f32()
+        }
+    }
+}
+
+/// Two neighbors in a smaller plane, and how much of the second one to take.
+@derive(Copy)
+priv struct Between { first: u64, second: u64, part: f32 }
+
+/// Where position `at` of a plane is in one that `shrink` made `by` times smaller.
+priv fn between(at: u64, by: u64, count: u64) -> Between {
+    let place = std.f32.max((at.to_f32() + 0.5) / by.to_f32() - 0.5, 0.0)
+    let first = std.num.min(place.to_u64(), count - 1)
+    Between { first, second: std.num.min(first + 1, count - 1), part: std.f32.min(place - first.to_f32(), 1.0) }
+}
+
+/// Writes row `y` of `small`, enlarged smoothly by `by`, to `out`.
+priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) {
+    let vertical = between(y, by, small.height)
+    let above = row_of(small, vertical.first)
+    let below = row_of(small, vertical.second)
+    let step = 1.0 / by.to_f32()
+    let x: u64 = 0
+    while x < out.len() {
+        let across = between(x, by, small.width)
+        let left = mix(above[across.first], below[across.first], vertical.part)
+        let right = mix(above[across.second], below[across.second], vertical.part)
+        // Up to the middle of the next small pixel, the two neighbors stay the same.
+        let end = std.num.min((across.first + 1) * by + by / 2, out.len())
+        let start = across.first.to_f32() + 0.5
+        while x < end {
+            out[x] = mix(left, right, clamp_unit((x.to_f32() + 0.5) * step - start))
+            x += 1
+        }
+    }
+}
+
+/// Values at a coarse grid as straight lines of the guide, `slope * guide + offset`: a guided
+/// filter, which smooths without crossing edges.
+priv struct EdgeFit { slope: Plane, offset: Plane }
+
+/// Smooths `guide` over `radius`. Differences whose square is well below `flatness` go away.
+priv fn fit_edges(guide: Plane, radius: u64, flatness: f32) -> EdgeFit needs { std.tasks.Tasks } {
+    let mean = box_blur(guide, radius)
+    let squares = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let row = row_of(guide, y)
+        for x in 0..out.len() { out[x] = row[x] * row[x] }
+    }
+    let mean_square = box_blur(squares, radius)
+    let slope = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let means = row_of(mean, y)
+        let mean_squares = row_of(mean_square, y)
+        for x in 0..out.len() {
+            let variance = std.f32.max(mean_squares[x] - means[x] * means[x], 0.0)
+            out[x] = variance / (variance + flatness)
+        }
+    }
+    let offset = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let means = row_of(mean, y)
+        let slopes = row_of(slope, y)
+        for x in 0..out.len() { out[x] = means[x] * (1.0 - slopes[x]) }
+    }
+    EdgeFit { slope: box_blur(slope, radius), offset: box_blur(offset, radius) }
+}
+
+/// Smooths `values` over `radius`, but keeps edges where `guide` has them.
+priv fn fit_to_guide(values: Plane, guide: Plane, radius: u64, flatness: f32) -> EdgeFit needs { std.tasks.Tasks } {
+    let mean_guide = box_blur(guide, radius)
+    let mean_value = box_blur(values, radius)
+    let products = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let guides = row_of(guide, y)
+        let row = row_of(values, y)
+        for x in 0..out.len() { out[x] = guides[x] * row[x] }
+    }
+    let squares = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let guides = row_of(guide, y)
+        for x in 0..out.len() { out[x] = guides[x] * guides[x] }
+    }
+    let mean_product = box_blur(products, radius)
+    let mean_square = box_blur(squares, radius)
+    let slope = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let guides = row_of(mean_guide, y)
+        let rows = row_of(mean_value, y)
+        let mean_products = row_of(mean_product, y)
+        let mean_squares = row_of(mean_square, y)
+        for x in 0..out.len() {
+            let variance = std.f32.max(mean_squares[x] - guides[x] * guides[x], 0.0)
+            out[x] = (mean_products[x] - guides[x] * rows[x]) / (variance + flatness)
+        }
+    }
+    let offset = plane_by_rows(guide.width, guide.height) { y, mut out =>
+        let guides = row_of(mean_guide, y)
+        let rows = row_of(mean_value, y)
+        let slopes = row_of(slope, y)
+        for x in 0..out.len() { out[x] = rows[x] - slopes[x] * guides[x] }
+    }
+    EdgeFit { slope: box_blur(slope, radius), offset: box_blur(offset, radius) }
+}

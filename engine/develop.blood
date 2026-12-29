@@ -1,0 +1,512 @@
+/// How `Developer` goes through the steps, and what it keeps of each for the next render.
+namespace engine
+
+/// Where the finished photo is, before it becomes numbers for a screen or a file.
+@derive(Copy)
+priv struct Frame {
+    geometry: Geometry
+    /// How many pixels of the result one of the original covers.
+    scale: f32
+    /// What `Developer.work` shows: the area to render, and what its filters read around it.
+    area: Region
+    /// Whether the pixels are encoded for a screen instead of linear.
+    is_encoded: bool
+}
+
+/// The upright matrix of the last render that needed one.
+struct KnownUpright { mode: Upright, guides: Vec<Guide>, matrix: [f32; 9] }
+
+pub fn KnownUpright.fits(k: KnownUpright, t: Transform) -> bool { k.mode == t.upright && (k.mode != .Guided || k.guides == t.guides) }
+
+/// What the pixels of `Base` depend on.
+@derive(Eq)
+priv struct BaseKey {
+    geometry: Geometry
+    width: u64
+    height: u64
+    area: Region
+    is_draft: bool
+    lens: LensCorrections
+    noise: NoiseReduction
+    spots: Vec<Spot>
+    eyes: Vec<RedEye>
+}
+
+/// The source at the size of the result, with the geometry, lens, noise and spots done.
+priv struct Base {
+    key: Option<BaseKey> = .None
+    photo: Photo = Photo { width: 0, height: 0, pixels: [] }
+    /// The surroundings of each pixel, if highlights or shadows needed them.
+    tones: Vec<f32> = []
+    /// Counts the changes, for the keys of later steps. 0 before the first.
+    revision: u64 = 0
+}
+
+/// The settings that change `Recipe` before its colors.
+@derive(Eq)
+priv struct ToneKey {
+    base: u64
+    white: White
+    tone: Tone
+    profile: Profile
+    profile_amount: f32
+    curve: Curve
+    calibration: Calibration
+    has_basic: bool
+    has_curve: bool
+    has_calibration: bool
+}
+
+/// The photo without masks and colors, for masks that go by what they cover.
+priv struct Look {
+    key: Option<ToneKey> = .None
+    photo: Photo = Photo { width: 0, height: 0, pixels: [] }
+    revision: u64 = 0
+}
+
+/// What one mask covers.
+priv struct KnownPlane { parts: Vec<MaskPart>, is_inverted: bool, base: u64, look: u64, plane: Plane, is_used: bool }
+
+/// The sums of all masks.
+priv struct Locals {
+    masks: Vec<Mask> = []
+    base: u64 = 0
+    look: u64 = 0
+    planes: LocalPlanes = LocalPlanes { width: 0, height: 0 }
+    is_active: bool = false
+    revision: u64 = 0
+}
+
+priv struct Touched { base: u64 = 0, locals: u64 = 0, photo: Photo = Photo { width: 0, height: 0, pixels: [] } }
+
+@derive(Eq)
+priv struct SceneKey { tone: ToneKey, locals: u64, texture: f32, clarity: f32, dehaze: f32 }
+
+/// The light after the exposure and `local_contrast`, which is slow enough to keep.
+priv struct Scene { key: Option<SceneKey> = .None, photo: Photo = Photo { width: 0, height: 0, pixels: [] } }
+
+/// The matrix that makes lines upright. It is slow to find, so it stays.
+priv fn Developer.find_upright(mut d: Developer, t: Transform) -> [f32; 9] needs { std.tasks.Tasks } {
+    if t.upright is .Off || (t.upright is .Guided && t.guides.is_empty()) { return IDENTITY }
+    if d.upright is .Some(known) { if known.fits(t) { return known.matrix } }
+    let index = d.small_level(1200)
+    let matrix = upright_matrix(luminance_plane(d.level(index)), t.upright, t.guides)
+    d.upright = .Some(KnownUpright { mode: t.upright, guides: t.guides.clone(), matrix })
+    matrix
+}
+
+/// How many pixels around an area the filters of `s` read.
+priv fn filter_reach(s: Settings, o: RenderOptions, scale: f32) -> u64 {
+    let reach: u64 = 0
+    let masks: [Mask] = if s.panels.masks { s.masks.view_of() } else { [] }
+    let has_texture = s.panels.basic && s.presence.texture != 0.0
+    let has_clarity = s.panels.basic && s.presence.clarity != 0.0
+    let has_dehaze = s.panels.basic && s.presence.dehaze != 0.0
+    let has_noise = s.panels.detail && s.noise.removes_noise()
+    let has_sharpening = (s.panels.detail && s.sharpening.amount > 0.0) || !(o.sharpening is .None) || o.shown is .SharpeningMask
+    for mask in masks {
+        let a = mask.adjustments
+        if a.texture != 0.0 { has_texture = true }
+        if a.clarity != 0.0 { has_clarity = true }
+        if a.dehaze != 0.0 { has_dehaze = true }
+        if a.noise != 0.0 { has_noise = true }
+        if a.sharpness != 0.0 { has_sharpening = true }
+        if a.moire != 0.0 { reach = std.num.max(reach, std.f32.ceil(18.0 * scale).to_u64() + 2) }
+    }
+    if has_noise { reach += noise_reach(scale) }
+    if has_texture || has_clarity || has_dehaze { reach += local_contrast_reach(has_clarity, has_dehaze, scale) }
+    if has_sharpening { reach += sharpening_reach(s.sharpening, scale) }
+    if s.panels.lens_blur && s.lens_blur.is_on { reach += std.num.max(o.width, o.height) / 40 }
+    // Steps of 32, so that a small change of a radius doesn't repeat the first steps.
+    (reach + 8 + 31) / 32 * 32
+}
+
+priv fn NoiseReduction.removes_noise(n: NoiseReduction) -> bool { n.luminance > 0.0 || n.color > 0.0 }
+
+/// `area` with `reach` more pixels on each side, as far as the result goes.
+priv fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Region {
+    let x = area.x - std.num.min(area.x, reach)
+    let y = area.y - std.num.min(area.y, reach)
+    Region {
+        x, y, width: std.num.min(area.x + area.width + reach, width) - x, height: std.num.min(area.y + area.height + reach, height) - y
+    }
+}
+
+/// Goes through all steps but the last one, and leaves the photo in `work`.
+fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame needs { std.tasks.Tasks } {
+    let upright = if s.panels.transform { d.find_upright(s.transform) } else { IDENTITY }
+    let source_width = d.source.photo.width
+    let geometry = Geometry.new(source_width, d.source.photo.height, s, d.source.lens, upright, o.ignores_crop)
+    let (full_width, full_height) = if o.ignores_crop { d.uncropped_size(s) } else { d.size(s) }
+    let scale = std.f32.max(o.width.to_f32() / full_width.to_f32(), o.height.to_f32() / full_height.to_f32())
+    let area = o.shown_area().grown(filter_reach(s, o, scale), o.width, o.height)
+    d.fill_base(s, o, geometry, area, scale)
+
+    let white = d.white(s)
+    let tone_key = tone_key_of(s, white, d.base.revision)
+    d.find_locals(s, o, geometry, area, white, tone_key)
+    d.touch_up(s, o, geometry, area, scale)
+    let is_encoded = d.finish_colors(s, o, white, move tone_key, geometry, area, scale)
+    Frame { geometry, scale, area, is_encoded }
+}
+
+priv fn tone_key_of(s: Settings, white: White, base: u64) -> ToneKey {
+    ToneKey {
+        base, white, tone: s.tone, profile: s.profile, profile_amount: s.profile_amount, curve: s.curve.clone(), calibration: s.calibration
+        has_basic: s.panels.basic, has_curve: s.panels.curve, has_calibration: s.panels.calibration
+    }
+}
+
+/// How many pixels of the source one pixel of the result covers, in the middle of the result.
+priv fn source_ratio(g: Geometry, width: u64, height: u64) -> f32 {
+    let (x, y) = g.to_source(0.5, 0.5)
+    let (right_x, right_y) = g.to_source(0.5 + 1.0 / width.to_f32(), 0.5)
+    let (down_x, down_y) = g.to_source(0.5, 0.5 + 1.0 / height.to_f32())
+    let across = std.f32.hypot((right_x - x) * g.source_width, (right_y - y) * g.source_height)
+    let down = std.f32.hypot((down_x - x) * g.source_width, (down_y - y) * g.source_height)
+    std.f32.max(across, down)
+}
+
+priv fn Developer.fill_base(mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, scale: f32) needs { std.tasks.Tasks } {
+    let spots: Vec<Spot> = if s.panels.spots { s.spots.clone() } else { [] }
+    let eyes: Vec<RedEye> = if s.panels.spots { s.red_eyes.clone() } else { [] }
+    let noise = if s.panels.detail { s.noise } else { NoiseReduction {} }
+    let key = BaseKey {
+        geometry: g, width: o.width, height: o.height, area, is_draft: false, lens: if s.panels.lens { s.lens } else { LensCorrections {} }
+        noise, spots: move spots, eyes: move eyes
+    }
+    if d.base.key is .Some(old) {
+        if old == key { return }
+        key.is_draft = o.is_draft
+        if o.is_draft && old == key { return }
+    }
+    key.is_draft = o.is_draft
+    let photo = std.mem.replace(mut d.base.photo, blank_photo(0, 0))
+    d.sample(s, o, g, area, mut photo)
+    if noise.removes_noise() && !o.is_draft { reduce_noise(mut photo, noise, scale) }
+    if key.lens.defringe_purple > 0.0 || key.lens.defringe_green > 0.0 { defringe(mut photo, key.lens, [], scale) }
+    d.base = Base { key: .Some(move key), photo: move photo, tones: [], revision: d.base.revision + 1 }
+}
+
+/// Brings the source to the size of the result.
+priv fn Developer.sample(mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, mut out: Photo) needs { std.tasks.Tasks } {
+    let ratio = source_ratio(g, o.width, o.height)
+    // A draft reads fewer pixels, so it needs a level that is closer to the result.
+    let index = d.level_for(std.num.max(d.source.photo.width, d.source.photo.height).to_f32() / (ratio * if o.is_draft { 1.41 } else { 1.0 }))
+    d.build_levels(index)
+    d.repair_level(index, s)
+    let level_ratio = ratio * std.f32.exp2(-(index.to_f32()))
+    Sampling.new(level_ratio, o.is_draft, s, d.source, g).fill(d.level(index), g, o.width, o.height, area, mut out)
+}
+
+/// Finds the surroundings of each pixel of the base, for highlights and shadows.
+priv fn Developer.find_tones(mut d: Developer, o: RenderOptions, g: Geometry, area: Region) needs { std.tasks.Tasks } {
+    if !d.base.tones.is_empty() { return }
+    if d.tone_fit is .None {
+        let index = d.small_level(TONE_FIT_SIDE)
+        d.tone_fit = .Some(fit_tones(d.level(index)))
+    }
+    if d.tone_fit is .Some(fit) { d.base.tones = surrounding_tones(d.base.photo, fit, g, o.width, o.height, area) }
+}
+
+priv fn MaskPart.goes_by_look(p: MaskPart) -> bool {
+    match p.shape {
+        .Linear { .. } | .Radial { .. } => false
+        .Brush { strokes } => {
+            for stroke in strokes { if stroke.auto_mask { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Whether the tone sliders change what the part covers. Objects stay the same at any exposure.
+priv fn MaskPart.goes_by_tone(p: MaskPart) -> bool { p.shape is .ColorRange { .. } | .LuminanceRange { .. } }
+
+/// Makes the planes of the masks, and their sums.
+priv fn Developer.find_locals(
+    mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, white: White, tone_key: ToneKey,
+) needs { std.tasks.Tasks } {
+    let shown: Option<u64> = match o.shown { .Mask(index) | .MaskOverlay(index) => .Some(index), _ => .None }
+    let applies = s.panels.masks && !s.masks.is_empty()
+    d.locals.is_active = false
+    for known in mut d.planes { known.is_used = false }
+    if !applies && shown is .None { return }
+
+    let needs_look = false
+    let needs_tone = false
+    for mask in s.masks {
+        for part in mask.parts {
+            if part.goes_by_look() { needs_look = true }
+            if part.goes_by_tone() { needs_tone = true }
+        }
+    }
+    if needs_look { d.find_look(s, o, g, area, white, tone_key) }
+    let look_revision = if needs_tone { d.look.revision } else { 0 }
+    for i in 0..s.masks.len() {
+        let mask = s.masks[i]
+        let is_shown = if shown is .Some(index) { index == i } else { false }
+        if !is_shown && (!applies || mask.is_hidden) { continue }
+        d.find_plane(mask, g, o, area)
+    }
+    d.planes.retain({ known => known.is_used })
+    if !applies { return }
+    let l = d.locals
+    let is_same = l.base == d.base.revision && l.look == look_revision && l.masks == s.masks
+    if !is_same {
+        let planes = LocalPlanes { width: area.width, height: area.height }
+        for mask in s.masks {
+            if mask.is_hidden { continue }
+            if d.plane_index(mask) is .Some(index) { planes.add(mask, d.planes[index].plane) }
+        }
+        d.locals = Locals { masks: s.masks.clone(), base: d.base.revision, look: look_revision, planes: move planes, revision: d.locals.revision + 1 }
+    }
+    d.locals.is_active = true
+}
+
+priv fn Developer.look_for(d: Developer, mask: Mask) -> u64 {
+    for part in mask.parts { if part.goes_by_tone() { return d.look.revision } }
+    0
+}
+
+fn Developer.plane_index(d: Developer, mask: Mask) -> Option<u64> {
+    let look = d.look_for(mask)
+    for i in 0..d.planes.len() {
+        let known = d.planes[i]
+        if known.base == d.base.revision && known.look == look && known.is_inverted == mask.is_inverted && known.parts == mask.parts { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Developer.find_plane(mut d: Developer, mask: Mask, g: Geometry, o: RenderOptions, area: Region) needs { std.tasks.Tasks } {
+    if d.plane_index(mask) is .Some(index) {
+        d.planes[index].is_used = true
+        return
+    }
+    let look = d.look_for(mask)
+    let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, mut d.selections)
+    d.planes.push(KnownPlane { parts: mask.parts.clone(), is_inverted: mask.is_inverted, base: d.base.revision, look, plane: move plane, is_used: true })
+}
+
+/// Adds the sliders of `mask` where it covers the photo.
+pub fn LocalPlanes.add(mut l: LocalPlanes, mask: Mask, plane: Plane) needs { std.tasks.Tasks } {
+    let share = mask.amount / 100.0
+    let a = mask.adjustments
+    add_scaled(mut l.temperature, plane, a.temperature * share)
+    add_scaled(mut l.tint, plane, a.tint * share)
+    add_scaled(mut l.exposure, plane, a.exposure * share)
+    add_scaled(mut l.contrast, plane, a.contrast * share)
+    add_scaled(mut l.highlights, plane, a.highlights * share)
+    add_scaled(mut l.shadows, plane, a.shadows * share)
+    add_scaled(mut l.whites, plane, a.whites * share)
+    add_scaled(mut l.blacks, plane, a.blacks * share)
+    add_scaled(mut l.texture, plane, a.texture * share)
+    add_scaled(mut l.clarity, plane, a.clarity * share)
+    add_scaled(mut l.dehaze, plane, a.dehaze * share)
+    add_scaled(mut l.hue, plane, a.hue * share)
+    add_scaled(mut l.saturation, plane, a.saturation * share)
+    add_scaled(mut l.sharpness, plane, a.sharpness * share)
+    add_scaled(mut l.noise, plane, a.noise * share)
+    add_scaled(mut l.moire, plane, a.moire * share)
+    add_scaled(mut l.defringe, plane, a.defringe * share)
+    add_scaled(mut l.grain, plane, a.grain * share)
+    if a.color_strength != 0.0 {
+        let (red, yellow) = hue_direction(a.color_hue)
+        // Even a direction without red needs its plane, because the two go together.
+        if l.color_a.is_empty() { l.color_a = Vec.filled(plane.values.len(), 0.0) }
+        if l.color_b.is_empty() { l.color_b = Vec.filled(plane.values.len(), 0.0) }
+        add_scaled(mut l.color_a, plane, red * a.color_strength * share)
+        add_scaled(mut l.color_b, plane, yellow * a.color_strength * share)
+    }
+}
+
+priv fn add_scaled(mut sums: Vec<f32>, plane: Plane, by: f32) needs { std.tasks.Tasks } {
+    if by == 0.0 || plane.width == 0 { return }
+    if sums.is_empty() { sums = Vec.filled(plane.values.len(), 0.0) }
+    std.tasks.par_for_chunks_mut<f32>(mut sums.view_of_mut(), plane.width) { y, mut out =>
+        let row = row_of(plane, y)
+        for x in 0..out.len() { out[x] += row[x] * by }
+    }
+}
+
+/// Develops the photo without masks and colors.
+priv fn Developer.find_look(
+    mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, white: White, key: ToneKey,
+) needs { std.tasks.Tasks } {
+    if d.look.key is .Some(old) { if old == key { return } }
+    let recipe = Recipe.new(d.source, s, white, .None).without_color()
+    if recipe.changes_regions { d.find_tones(o, g, area) }
+    let photo = std.mem.replace(mut d.look.photo, blank_photo(0, 0))
+    resize_photo(mut photo, area.width, area.height)
+    let tones = d.base.tones.view_of()
+    let base = d.base.photo
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+        recipe.expose_row(photo_row(base, y), row_or_nothing(tones, y, area.width), .None, 0, mut out)
+        recipe.finish_row(mut out, .None, 0)
+    }
+    d.look = Look { key: .Some(key.clone()), photo: move photo, revision: d.look.revision + 1 }
+}
+
+priv fn row_or_nothing(values: [f32], y: u64, width: u64) -> [f32] { if values.is_empty() { values } else { values[y * width..(y + 1) * width] } }
+
+/// Does what masks ask for in noise, moiré and fringes, on a copy of the base.
+priv fn Developer.touch_up(mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, scale: f32) needs { std.tasks.Tasks } {
+    if !d.is_touched() || (d.touched.base == d.base.revision && d.touched.locals == d.locals.revision) { return }
+    let photo = Photo { width: area.width, height: area.height, pixels: d.base.photo.pixels.clone() }
+    let l = d.locals.planes
+    if !l.noise.is_empty() {
+        let strongest: f32 = 0.0
+        let weakest: f32 = 0.0
+        for value in l.noise {
+            strongest = std.f32.max(strongest, value)
+            weakest = std.f32.min(weakest, value)
+        }
+        if strongest > 0.0 {
+            let clean = Photo { width: area.width, height: area.height, pixels: photo.pixels.clone() }
+            reduce_noise(mut clean, NoiseReduction { luminance: std.f32.min(strongest, 100.0), color: std.f32.min(strongest * 0.5, 100.0) }, scale)
+            blend_photo(mut photo, clean, l.noise, 1.0 / strongest)
+        }
+        if weakest < 0.0 && s.panels.detail && s.noise.removes_noise() {
+            let noisy = blank_photo(0, 0)
+            d.sample(s, o, g, area, mut noisy)
+            blend_photo(mut photo, noisy, d.locals.planes.noise, -0.01)
+        }
+    }
+    let planes = d.locals.planes
+    if !planes.moire.is_empty() { remove_moire(mut photo, planes.moire, scale) }
+    if !planes.defringe.is_empty() {
+        let lens = if s.panels.lens { s.lens } else { LensCorrections {} }
+        defringe(mut photo, LensCorrections { defringe_purple: 0.0, defringe_green: 0.0, ..lens }, planes.defringe, scale)
+    }
+    d.touched = Touched { base: d.base.revision, locals: d.locals.revision, photo: move photo }
+}
+
+priv fn Developer.is_touched(d: Developer) -> bool {
+    let l = d.locals.planes
+    d.locals.is_active && (!l.noise.is_empty() || !l.moire.is_empty() || !l.defringe.is_empty())
+}
+
+/// Moves `photo` toward `other` by `amounts * by`, which counts from 0 to 1.
+priv fn blend_photo(mut photo: Photo, other: Photo, amounts: [f32], by: f32) needs { std.tasks.Tasks } {
+    let width = photo.width
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+        let others = photo_row(other, y)
+        for x in 0..width {
+            let share = std.f32.clamp(amounts[y * width + x] * by, 0.0, 1.0)
+            for c in 0..3u64 { row[x * 3 + c] += (others[x * 3 + c] - row[x * 3 + c]) * share }
+        }
+    }
+}
+
+/// Everything from white balance to lens blur. Says whether the result is encoded for a screen.
+priv fn Developer.finish_colors(
+    mut d: Developer, s: Settings, o: RenderOptions, white: White, move tone_key: ToneKey, g: Geometry, area: Region, scale: f32,
+) -> bool needs { std.tasks.Tasks } {
+    let has_locals = d.locals.is_active
+    let recipe = Recipe.new(d.source, s, white, if has_locals { .Some(d.locals.planes) } else { .None })
+    if recipe.changes_regions { d.find_tones(o, g, area) }
+    let presence = if s.panels.basic { s.presence } else { Presence {} }
+    let has_contrast = presence.texture != 0.0 || presence.clarity != 0.0 || presence.dehaze != 0.0 || (has_locals && d.locals.planes.changes_contrast())
+    if has_contrast { d.fill_scene(recipe, presence, move tone_key, area, scale) }
+
+    let shows_mask = o.shown is .SharpeningMask
+    let sharpens = s.panels.detail && s.sharpening.amount > 0.0
+    let sharpens_locally = has_locals && !d.locals.planes.sharpness.is_empty()
+    let is_encoded = sharpens || sharpens_locally || shows_mask || !(o.sharpening is .None)
+    let encode = Table.new({ x => encode_srgb(x) })
+    let work = std.mem.replace(mut d.work, blank_photo(0, 0))
+    resize_photo(mut work, area.width, area.height)
+    let from = if has_contrast { d.scene.photo } else if d.is_touched() { d.touched.photo } else { d.base.photo }
+    let tones = d.base.tones.view_of()
+    let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
+    std.tasks.par_for_chunks_mut<f32>(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+        let row = photo_row(from, y)
+        if has_contrast { std.slice.copy_from(mut out, row) } else {
+            recipe.expose_row(row, row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
+        }
+        recipe.finish_row(mut out, locals, y * area.width)
+        if is_encoded { for i in 0..out.len() { out[i] = encode.at(out[i]) } }
+    }
+    d.work = move work
+    if shows_mask { return true }
+
+    if sharpens || sharpens_locally {
+        let amounts = if s.panels.detail { s.sharpening } else { Sharpening {} }
+        if sharpens_locally {
+            let plane = Plane { width: area.width, height: area.height, values: std.mem.take(mut d.locals.planes.sharpness) }
+            sharpen(mut d.work, amounts, .Some(plane), scale)
+            let Plane { values, .. } = move plane
+            d.locals.planes.sharpness = move values
+        } else { sharpen(mut d.work, amounts, .None, scale) }
+    }
+    if s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 {
+        if is_encoded { decode_photo(mut d.work) }
+        let depth = d.depth_of(g, o, area)
+        lens_blur(mut d.work, s.lens_blur, depth)
+        if is_encoded { encode_photo(mut d.work) }
+    }
+    if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, .None, 1.0) }
+    is_encoded
+}
+
+pub fn LocalPlanes.changes_contrast(l: LocalPlanes) -> bool { !l.texture.is_empty() || !l.clarity.is_empty() || !l.dehaze.is_empty() }
+
+priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move tone: ToneKey, area: Region, scale: f32) needs { std.tasks.Tasks } {
+    let has_locals = d.locals.is_active
+    let key = SceneKey { tone: move tone, locals: if has_locals { d.locals.revision } else { 0 }, texture: p.texture, clarity: p.clarity, dehaze: p.dehaze }
+    if d.scene.key is .Some(old) { if old == key { return } }
+    if d.airlight is .None {
+        let index = d.small_level(512)
+        d.airlight = .Some(estimate_airlight(d.level(index)))
+    }
+    let photo = std.mem.replace(mut d.scene.photo, blank_photo(0, 0))
+    resize_photo(mut photo, area.width, area.height)
+    let from = if d.is_touched() { d.touched.photo } else { d.base.photo }
+    let tones = d.base.tones.view_of()
+    let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
+        recipe.expose_row(photo_row(from, y), row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
+    }
+    let airlight = transform_color(recipe.matrix, d.airlight ?? [1.0, 1.0, 1.0])
+    for i in 0..3u64 { airlight[i] = std.f32.max(airlight[i], 0.01) }
+    local_contrast_in(mut photo, p.texture, p.clarity, p.dehaze, locals, airlight, scale)
+    d.scene = Scene { key: .Some(move key), photo: move photo }
+}
+
+priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, Table.new({ x => decode_srgb(x) })) }
+
+priv fn encode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, Table.new({ x => encode_srgb(x) })) }
+
+priv fn bend_photo(mut photo: Photo, table: Table) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
+        for i in 0..row.len() { row[i] = table.at(row[i]) }
+    }
+}
+
+/// How far away each pixel of `area` is, estimated once for the whole source.
+fn Developer.depth_of(mut d: Developer, g: Geometry, o: RenderOptions, area: Region) -> Plane needs { std.tasks.Tasks } {
+    if d.depth is .None {
+        let index = d.small_level(800)
+        d.depth = .Some(estimate_depth(d.level(index)))
+    }
+    let nothing = blank_plane(1, 1)
+    let depth = if d.depth is .Some(known) { known } else { nothing }
+    plane_by_rows(area.width, area.height) { row, mut out =>
+        let y = ((row + area.y).to_f32() + 0.5) / o.height.to_f32()
+        for x in 0..out.len() {
+            let (sx, sy) = g.to_source(((x + area.x).to_f32() + 0.5) / o.width.to_f32(), y)
+            out[x] = bilinear(depth, sx, sy)
+        }
+    }
+}
+
+/// Sharpening for where the result goes. Paper spreads the ink, so it needs more than a screen.
+priv fn RenderOptions.output_sharpening(o: RenderOptions) -> Option<Sharpening> {
+    let share: f32 = match o.sharpening_amount { .Low => 0.6, .Standard => 1.0, .High => 1.5 }
+    match o.sharpening {
+        .None => .None
+        .Screen => .Some(Sharpening { amount: 28.0 * share, radius: 0.5, detail: 40.0 })
+        .GlossyPaper => .Some(Sharpening { amount: 45.0 * share, radius: 0.8, detail: 40.0 })
+        .MattePaper => .Some(Sharpening { amount: 60.0 * share, radius: 1.0, detail: 40.0 })
+    }
+}

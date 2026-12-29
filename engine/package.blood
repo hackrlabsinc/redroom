@@ -3,4 +3,5 @@ Package {
     name: "engine"
     version: "0.1.0"
     caps: []
+    test_caps: [.Scheduler]
 }

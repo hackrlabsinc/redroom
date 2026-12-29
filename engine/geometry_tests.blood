@@ -1,0 +1,78 @@
+namespace engine
+
+priv fn near(a: f32, b: f32, slack: f32) -> bool { std.f32.abs(a - b) <= slack }
+
+priv fn round_trips(g: Geometry) -> bool {
+    for i in 0..=10u64 {
+        for j in 0..=10u64 {
+            let x = i.to_f32() / 10.0
+            let y = j.to_f32() / 10.0
+            let (sx, sy) = g.to_source(x, y)
+            let (bx, by) = g.to_result(sx, sy)
+            if !near(bx, x, 0.0005) || !near(by, y, 0.0005) { return false }
+        }
+    }
+    true
+}
+
+priv fn geometry_of(s: Settings) -> Geometry { Geometry.new(600, 400, s, .None, IDENTITY, false) }
+
+test "no settings leave every point in place" {
+    let g = geometry_of(Settings {})
+    let (x, y) = g.to_source(0.25, 0.75)
+    assert near(x, 0.25, 0.00001) && near(y, 0.75, 0.00001)
+    assert !g.has_outside
+}
+
+test "a quarter turn moves the top left corner to the top right" {
+    let g = geometry_of(Settings { crop: Crop { turns: 1 } })
+    let (x, y) = g.to_result(0.0, 0.0)
+    assert near(x, 1.0, 0.0001) && near(y, 0.0, 0.0001)
+    assert !g.has_outside
+}
+
+test "flips come after turns" {
+    let g = geometry_of(Settings { crop: Crop { turns: 1, flips_horizontally: true } })
+    let (x, y) = g.to_result(0.0, 0.0)
+    assert near(x, 0.0, 0.0001) && near(y, 0.0, 0.0001)
+}
+
+test "a positive angle turns the photo clockwise around the middle of the crop" {
+    let g = geometry_of(Settings { crop: Crop { left: 0.2, right: 0.6, top: 0.3, bottom: 0.7, angle: 10.0 } })
+    let (x, y) = g.to_result(0.4, 0.5)
+    assert near(x, 0.5, 0.0001) && near(y, 0.5, 0.0001)
+    let (_, right) = g.to_result(0.5, 0.5)
+    assert right > 0.5
+}
+
+test "every correction together has an exact inverse" {
+    let s = Settings {}
+    s.lens = LensCorrections { uses_profile: true, distortion: 60.0 }
+    s.transform = Transform { vertical: -40.0, horizontal: 25.0, rotate: 3.0, aspect: 20.0, scale: 90.0, offset_x: 5.0, offset_y: -4.0 }
+    s.crop = Crop { left: 0.1, right: 0.85, top: 0.15, bottom: 0.9, angle: -12.0, turns: 3, flips_vertically: true }
+    let lens = LensModel { distortion: [0.01, -0.05, 0.02, 0.0] }
+    let g = Geometry.new(600, 400, s, .Some(lens), IDENTITY, false)
+    assert round_trips(g)
+    assert round_trips(Geometry.new(600, 400, s, .Some(lens), IDENTITY, true))
+}
+
+test "distortion fills the frame" {
+    let up = geometry_of(Settings { lens: LensCorrections { distortion: 100.0 } })
+    let down = geometry_of(Settings { lens: LensCorrections { distortion: -100.0 } })
+    assert !up.has_outside && !down.has_outside
+}
+
+test "a constrained crop leaves nothing outside" {
+    let s = Settings { crop: Crop { angle: 20.0 } }
+    assert geometry_of(s).has_outside
+    s.transform.constrains_crop = true
+    s.transform.vertical = -50.0
+    assert !geometry_of(s).has_outside
+}
+
+test "the crop shows where it is in the uncropped photo" {
+    let s = Settings { crop: Crop { left: 0.2, right: 0.7, top: 0.1, bottom: 0.5, angle: 15.0 } }
+    let (x, y) = geometry_of(s).to_source(1.0, 0.0)
+    let (ux, uy) = Geometry.new(600, 400, s, .None, IDENTITY, true).to_result(x, y)
+    assert near(ux, 0.7, 0.0001) && near(uy, 0.1, 0.0001)
+}

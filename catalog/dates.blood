@@ -1,0 +1,92 @@
+/// Calendar dates, without time zones: a time is the seconds since 1970 that a clock on the wall
+/// would show.
+namespace catalog
+
+priv const DAY: i64 = 86400
+
+@derive(Copy, Eq, Show)
+priv struct Date { year: i64, month: i64, day: i64 }
+
+/// The date of a day counted from 1970-01-01, by Howard Hinnant's `civil_from_days`.
+priv fn date_of_day(day: i64) -> Date {
+    let shifted = day + 719468
+    let era = shifted.div_floor(146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_from_march = (5 * day_of_year + 2) / 153
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Date { year, month, day: day_of_year - (153 * month_from_march + 2) / 5 + 1 }
+}
+
+/// The opposite of `date_of_day`.
+priv fn day_of_date(date: Date) -> i64 {
+    let year = if date.month <= 2 { date.year - 1 } else { date.year }
+    let era = year.div_floor(400)
+    let year_of_era = year - era * 400
+    let month_from_march = if date.month > 2 { date.month - 3 } else { date.month + 9 }
+    let day_of_year = (153 * month_from_march + 2) / 5 + date.day - 1
+    era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468
+}
+
+/// The day of `YYYY-MM-DD`, counted from 1970-01-01.
+priv fn parse_day(text: str) -> Option<i64> {
+    let parts = text.trim().split("-")
+    if parts.len() != 3 { return .None }
+    let date = Date {
+        year: std.num.parse_i64(parts[0]) ?? 0
+        month: std.num.parse_i64(parts[1]) ?? 0
+        day: std.num.parse_i64(parts[2]) ?? 0
+    }
+    let day = day_of_date(date)
+    if date.month < 1 || date.month > 12 || date_of_day(day) != date { return .None }
+    .Some(day)
+}
+
+/// The parts of a date pattern, longest first where one starts with another.
+priv const DATE_PARTS: [str; 9] = ["YYYY", "YY", "MMMM", "MMM", "MM", "DD", "HH", "mm", "ss"]
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn date_part(part: str, time: i64) -> str {
+    let date = date_of_day(time.div_floor(DAY))
+    let second = time - time.div_floor(DAY) * DAY
+    match part {
+        "YYYY" => "${date.year}"
+        "YY" => two_digits(date.year % 100)
+        "MMMM" => MONTHS[(date.month - 1).to_u64()].clone()
+        "MMM" => MONTHS[(date.month - 1).to_u64()][0..3].clone()
+        "MM" => two_digits(date.month)
+        "DD" => two_digits(date.day)
+        "HH" => two_digits(second / 3600)
+        "mm" => two_digits(second / 60 % 60)
+        "ss" => two_digits(second % 60)
+        _ => ""
+    }
+}
+
+/// `pattern` with each of `DATE_PARTS` replaced, such as `YYYY-MM-DD` or `HHmmss`. The rest stays.
+priv fn date_text(time: i64, pattern: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let rest = pattern[at..pattern.len()]
+        let found: u64 = 0
+        for part in DATE_PARTS {
+            if found == 0 && rest.starts_with(part) {
+                out.push(date_part(part, time))
+                found = part.len()
+            }
+        }
+        if found == 0 {
+            found = std.text.decode_char(pattern, at).len
+            out.push(pattern[at..at + found])
+        }
+        at += found
+    }
+    out
+}

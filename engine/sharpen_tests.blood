@@ -1,0 +1,69 @@
+namespace engine
+
+priv fn gray_photo(width: u64, height: u64, f: (u64, u64) -> f32) -> Photo {
+    Photo { width, height, pixels: Vec.from_fn(width * height * 3) { i => f(i / 3 % width, i / 3 / width) } }
+}
+
+/// A soft edge from 0.3 to 0.7 in the middle.
+priv fn soft_edge() -> Photo {
+    gray_photo(64, 40) { x, _ => 0.3 + 0.4 * ramp(29.0, 34.0, x.to_f32()) }
+}
+
+priv fn hard_edge() -> Photo { gray_photo(64, 40) { x, _ => if x < 32 { 0.3 } else { 0.7 } } }
+
+priv fn red_at(p: Photo, x: u64) -> f32 { p.pixels[(20 * 64 + x) * 3] }
+
+priv fn steepness(p: Photo, y: u64) -> f32 { p.pixels[(y * 64 + 33) * 3] - p.pixels[(y * 64 + 30) * 3] }
+
+test "sharpening makes an edge steeper and leaves flat parts alone" {
+    provide { std.tasks.PoolTasks } {
+        let before = soft_edge()
+        let after = soft_edge()
+        sharpen(mut after, Sharpening { amount: 80.0, detail: 25.0 }, .None, 1.0)
+        assert red_at(after, 33) - red_at(after, 30) > (red_at(before, 33) - red_at(before, 30)) * 1.05
+        assert red_at(after, 5) == red_at(before, 5)
+        assert red_at(after, 60) == red_at(before, 60)
+    }
+}
+
+test "a low detail leaves no halo" {
+    provide { std.tasks.PoolTasks } {
+        let careful = hard_edge()
+        sharpen(mut careful, Sharpening { amount: 150.0, radius: 2.0, detail: 0.0 }, .None, 1.0)
+        let strong = hard_edge()
+        sharpen(mut strong, Sharpening { amount: 150.0, radius: 2.0, detail: 100.0 }, .None, 1.0)
+        assert careful.pixels[(20 * 64 + 32) * 3] < 0.715
+        assert strong.pixels[(20 * 64 + 32) * 3] > 0.8
+    }
+}
+
+test "sharpening adds the same to red, green and blue" {
+    provide { std.tasks.PoolTasks } {
+        let photo = soft_edge()
+        for i in 0..64u64 * 40 { photo.pixels[i * 3] += 0.1 }
+        sharpen(mut photo, Sharpening { amount: 100.0 }, .None, 1.0)
+        for i in 0..64u64 * 40 { assert std.f32.abs(photo.pixels[i * 3] - photo.pixels[i * 3 + 1] - 0.1) < 0.00001 }
+    }
+}
+
+test "masking keeps sharpening to edges" {
+    provide { std.tasks.PoolTasks } {
+        let photo = gray_photo(64, 40) { x, y => 0.3 + (if x < 32 { 0.0 } else { 0.4 }) + ((x + y) % 2).to_f32() * 0.004 }
+        let everywhere = sharpening_mask(photo, Sharpening {}, 1.0)
+        assert everywhere.values[20 * 64 + 5] > 0.999
+        let edges = sharpening_mask(photo, Sharpening { masking: 80.0 }, 1.0)
+        assert edges.values[20 * 64 + 5] < 0.01
+        assert edges.values[20 * 64 + 32] > 0.8
+    }
+}
+
+test "a local amount sharpens or blurs only its pixels" {
+    provide { std.tasks.PoolTasks } {
+        let before = soft_edge()
+        let photo = soft_edge()
+        let local = plane_of(64, 40) { _, y => if y < 20 { 100.0 } else { -100.0 } }
+        sharpen(mut photo, Sharpening { amount: 0.0 }, .Some(local), 1.0)
+        assert steepness(photo, 10) > steepness(before, 10)
+        assert steepness(photo, 30) < steepness(before, 30)
+    }
+}

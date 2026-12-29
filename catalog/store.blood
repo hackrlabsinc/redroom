@@ -1,0 +1,127 @@
+/// The SQLite file of a catalog: opening, its schema, and access to its database.
+namespace catalog
+
+/// Marks the file as a catalog: "RedR" in ASCII.
+priv const APPLICATION_ID: i64 = 0x52656452
+
+/// Each entry takes a file from the version of its index to the next. Never change an entry that
+/// was released: add one.
+priv const MIGRATIONS: [str; 1] = [
+    r#"
+    CREATE TABLE info(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+    CREATE TABLE preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE folders(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, path TEXT NOT NULL);
+    -- `flag` and `label` count from 0 in the order of the menus. `keywords` is a JSON array of ids.
+    -- `metadata` is a JSON object without the fields that have no value.
+    CREATE TABLE photos(
+        id INTEGER PRIMARY KEY,
+        folder INTEGER NOT NULL,
+        file_name TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        original_captured INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        modified_ns INTEGER NOT NULL,
+        added INTEGER NOT NULL,
+        is_raw INTEGER NOT NULL,
+        is_missing INTEGER NOT NULL,
+        rating INTEGER NOT NULL,
+        flag INTEGER NOT NULL,
+        label INTEGER NOT NULL,
+        keywords TEXT NOT NULL,
+        master INTEGER NOT NULL,
+        copy_name TEXT NOT NULL,
+        stack INTEGER NOT NULL,
+        stack_order INTEGER NOT NULL,
+        is_edited INTEGER NOT NULL,
+        is_cropped INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        metadata TEXT NOT NULL
+    );
+    -- Only for photos whose settings differ from those that a new photo gets.
+    CREATE TABLE settings(photo INTEGER PRIMARY KEY, settings TEXT NOT NULL);
+    CREATE TABLE history(id INTEGER PRIMARY KEY, photo INTEGER NOT NULL, name TEXT NOT NULL, made INTEGER NOT NULL, settings TEXT NOT NULL);
+    CREATE INDEX history_of_photo ON history(photo, id);
+    CREATE TABLE snapshots(id INTEGER PRIMARY KEY, photo INTEGER NOT NULL, name TEXT NOT NULL, made INTEGER NOT NULL, settings TEXT NOT NULL);
+    CREATE INDEX snapshots_of_photo ON snapshots(photo, id);
+    CREATE TABLE collections(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, rules TEXT NOT NULL, photos TEXT NOT NULL);
+    CREATE TABLE keywords(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL, synonyms TEXT NOT NULL, is_exported INTEGER NOT NULL);
+    CREATE TABLE presets(id INTEGER PRIMARY KEY, group_name TEXT NOT NULL, name TEXT NOT NULL, settings TEXT NOT NULL, parts TEXT NOT NULL);
+    "#,
+]
+
+/// Turns an error of the database into one for the person.
+priv fn storage_error(path: str, e: bsqlite.Error) -> Error {
+    match e {
+        .Busy => .InUse { path: path.clone() }
+        .Truncated | .Corrupt | .InvalidHeader => .Damaged { path: path.clone() }
+        .Full => .DiskFull { path: path.clone() }
+        .Io => .Unreadable { path: path.clone(), why: "it can't be read or written" }
+        _ => .Unreadable { path: path.clone(), why: "$e" }
+    }
+}
+
+priv fn file_error(e: std.sys.IoError) -> Error { .Unreadable { path: e.path.clone(), why: e.kind.message() } }
+
+/// Opens the file at `path`, and creates it and its folder if they are missing. The connection keeps
+/// the file to itself, so a second one fails with `InUse`.
+///
+/// Each change is on the disk when its transaction ends: a write-ahead log with a full flush for each
+/// commit, which takes one flush instead of the three or more of a rollback journal.
+priv fn open_database(path: str, migrations: [str]) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    } catch { e => fail file_error(e) }
+    let db = try { bsqlite.Database.open_writer_trusted(path, "")? } catch { e => fail storage_error(path, e) }
+    errdefer bsqlite.Database.close(move db)
+
+    let (version, is_ours, is_empty) = try { read_version(mut db)? } catch { e => fail storage_error(path, e) }
+    if !is_ours && !is_empty { fail .Refused { why: "$path isn't a catalog." } }
+    if version > migrations.len() { fail .TooNew { path: path.clone() } }
+    try { prepare(mut db, version, migrations)? } catch { e => fail storage_error(path, e) }
+    move db
+}
+
+/// The version of the file, whether a catalog made it, and whether it has no tables.
+priv fn read_version(mut db: bsqlite.Database) -> (u64, bool, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA locking_mode = EXCLUSIVE")?
+    let version = read_number(mut db, "PRAGMA user_version")?.to_u64()
+    let is_ours = read_number(mut db, "PRAGMA application_id")? == APPLICATION_ID
+    let is_empty = read_number(mut db, "SELECT count(*) FROM sqlite_schema")? == 0
+    (version, is_ours, is_empty)
+}
+
+/// Sets the journal up and brings the schema to the newest version.
+priv fn prepare(mut db: bsqlite.Database, version: u64, migrations: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL")?
+    for step in version..migrations.len() {
+        db.transaction { mut db =>
+            let _ = db.exec(migrations[step])?
+            let _ = db.exec("PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${step + 1}")?
+        }?
+    }
+}
+
+/// The first column of the only row of `sql`, or 0.
+priv fn read_number(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    if rows.cell(0, 0) is .Some(value) { value.as_i64() ?? 0 } else { 0 }
+}
+
+/// `json` without the fields that are the same in `defaults`, which must have the same fields in the
+/// same order. Decoding puts them back.
+priv fn compact_json(json: str, defaults: str) -> str {
+    let out: str = "{"
+    try {
+        let fields = std.json.Cursor.new(json)
+        let others = std.json.Cursor.new(defaults)
+        while fields.next_field()? is .Some(field) {
+            let .Some(other) = others.next_field()? else { return json.clone() }
+            let value = field.value.raw()?
+            if value == other.value.raw()? { continue }
+            if out.len() > 1 { out.push(",") }
+            out.push("\"${field.key_str()?}\":${std.text.from_utf8_slice(value)?}")
+        }
+        out.push("}")
+        out
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => json.clone() }
+}

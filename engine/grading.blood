@@ -1,0 +1,110 @@
+/// Tints for shadows, midtones and highlights, and the calibration of the primaries.
+namespace engine
+
+/// What grading does to one lightness.
+@derive(Copy)
+pub struct Grade {
+    a: f32 = 0.0
+    b: f32 = 0.0
+    scale: f32 = 1.0
+}
+
+priv const GRADE_STEPS: u64 = 128
+
+/// The strongest tint, as an Oklab chroma.
+priv const STRONGEST_TINT: f32 = 0.13
+
+/// Shares of shadows, midtones and highlights at a lightness.
+priv fn tone_shares(light: f32, g: Grading) -> [f32; 3] {
+    let middle = 0.55 - std.f32.clamp(g.balance / 100.0, -1.0, 1.0) * 0.25
+    let width = 0.12 + 0.6 * std.f32.clamp(g.blending / 100.0, 0.0, 1.0)
+    let shadows = 1.0 - rise(middle - 0.18 - width * 0.5, middle - 0.18 + width * 0.5, light)
+    let highlights = rise(middle + 0.18 - width * 0.5, middle + 0.18 + width * 0.5, light)
+    [shadows, std.f32.max(1.0 - shadows - highlights, 0.0), highlights]
+}
+
+/// The changes for lightnesses from 0 to 1, or nothing if there are none.
+priv fn grade_table(s: Settings, style: Style) -> Vec<Grade> {
+    let g = if s.panels.grading { s.grading } else { Grading {} }
+    let tint = if s.panels.calibration { s.calibration.shadow_tint / 100.0 } else { 0.0 }
+    let of_profile = Grading { shadows: style.shadows, midtones: style.midtones, highlights: style.highlights }
+    if tint == 0.0 && !g.has_tint() && !of_profile.has_tint() { return [] }
+    let table: Vec<Grade> = Vec.filled(GRADE_STEPS + 1, Grade {})
+    add_grades(mut table, g)
+    add_grades(mut table, of_profile)
+    if tint != 0.0 {
+        for i in 0..=GRADE_STEPS {
+            let light = i.to_f32() / GRADE_STEPS.to_f32()
+            let amount = tint * 0.05 * (1.0 - rise(0.2, 0.65, light)) * tint_room(light)
+            table[i].a += amount
+            table[i].b -= amount * 0.6
+        }
+    }
+    table
+}
+
+priv fn Grading.has_tint(g: Grading) -> bool {
+    for wheel in [g.shadows, g.midtones, g.highlights, g.global] { if wheel.saturation != 0.0 || wheel.luminance != 0.0 { return true } }
+    false
+}
+
+priv fn add_grades(mut table: Vec<Grade>, g: Grading) {
+    let wheels = [g.shadows, g.midtones, g.highlights, g.global]
+    for w in 0..4u64 {
+        let strength = wheels[w].saturation / 100.0 * STRONGEST_TINT
+        let brightness = wheels[w].luminance / 100.0
+        if strength == 0.0 && brightness == 0.0 { continue }
+        let (a, b) = hue_direction(wheels[w].hue)
+        for i in 0..=GRADE_STEPS {
+            let light = i.to_f32() / GRADE_STEPS.to_f32()
+            let shares = tone_shares(light, g)
+            let share = if w < 3 { shares[w] } else { 1.0 }
+            let amount = strength * share * tint_room(light)
+            table[i].a += a * amount
+            table[i].b += b * amount
+            table[i].scale += brightness * share * 0.22
+        }
+    }
+}
+
+/// Black and white can't hold much color.
+priv fn tint_room(light: f32) -> f32 { rise(0.0, 0.3, light) * (1.0 - 0.75 * rise(0.75, 1.0, light)) }
+
+@inline(always)
+priv fn grade_at(table: [Grade], light: f32) -> Grade {
+    let position = std.f32.clamp(light, 0.0, 0.9999) * GRADE_STEPS.to_f32()
+    let index = position.to_u64()
+    let part = position - index.to_f32()
+    let low = table[index]
+    let high = table[index + 1]
+    Grade { a: low.a + (high.a - low.a) * part, b: low.b + (high.b - low.b) * part, scale: low.scale + (high.scale - low.scale) * part }
+}
+
+priv const WHITE_X: f32 = 0.3127
+priv const WHITE_Y: f32 = 0.3290
+priv const PRIMARIES: [(f32, f32); 3] = [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046)]
+priv const FROM_XYZ: [f32; 9] = [1.7166512, -0.3556708, -0.2533663, -0.6666844, 1.6164812, 0.0157685, 0.0176399, -0.0427706, 0.9421031]
+
+/// Moves the primaries, and keeps white.
+pub fn calibration_matrix(c: Calibration) -> [f32; 9] {
+    let hues = [c.red_hue, c.green_hue, c.blue_hue]
+    let saturations = [c.red_saturation, c.green_saturation, c.blue_saturation]
+    if hues == [0.0; 3] && saturations == [0.0; 3] { return IDENTITY }
+    let m: [f32; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        // A positive hue goes the way of the mixer: red to yellow, green to aqua, blue to purple.
+        let turn = rotation(hues[i] / 100.0 * 14.0)
+        let reach = 1.0 + saturations[i] / 100.0 * 0.35
+        let (dx, dy) = transform_point(turn, (PRIMARIES[i].0 - WHITE_X) * reach, (PRIMARIES[i].1 - WHITE_Y) * reach)
+        let x = WHITE_X + dx
+        let y = std.f32.max(WHITE_Y + dy, 0.01)
+        m[i] = x / y
+        m[3 + i] = 1.0
+        m[6 + i] = (1.0 - x - y) / y
+    }
+    let levels = transform_color(inverse(m), [WHITE_X / WHITE_Y, 1.0, (1.0 - WHITE_X - WHITE_Y) / WHITE_Y])
+    for i in 0..3u64 {
+        for row in 0..3u64 { m[row * 3 + i] *= levels[i] }
+    }
+    multiply(FROM_XYZ, m)
+}

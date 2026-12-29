@@ -1,0 +1,74 @@
+/// Web Mercator, the projection of map tiles. The whole world is a square from 0 to 1.
+namespace redroom
+
+priv const PI: f64 = 3.141592653589793
+/// The projection ends here, where the world becomes a square.
+pub const MAX_LATITUDE: f64 = 85.05112878
+pub const TILE_SIZE: f64 = 256.0
+priv const EARTH_RADIUS: f64 = 6_371_008.8
+
+@derive(Copy, Eq, Show)
+pub struct WorldPoint { pub x: f64, pub y: f64 }
+
+pub fn to_world(latitude: f64, longitude: f64) -> WorldPoint {
+    let angle = std.num.clamp(latitude, -MAX_LATITUDE, MAX_LATITUDE) * PI / 180.0
+    let sine = std.f64.sin(angle)
+    WorldPoint {
+        x: (longitude + 180.0) / 360.0
+        y: 0.5 - std.f64.ln((1.0 + sine) / (1.0 - sine)) / (4.0 * PI)
+    }
+}
+
+/// The latitude and longitude of a point.
+pub fn to_degrees(p: WorldPoint) -> (f64, f64) {
+    let stretched = PI * (1.0 - 2.0 * p.y)
+    let latitude = std.f64.atan((std.f64.exp(stretched) - std.f64.exp(-stretched)) * 0.5) * 180.0 / PI
+    (latitude, (p.x - std.f64.floor(p.x)) * 360.0 - 180.0)
+}
+
+/// What the map shows: the point in the middle, and the zoom of its tiles, where each step
+/// doubles the size.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MapPlace { pub latitude: f64 = 25.0, pub longitude: f64 = 10.0, pub zoom: f64 = 2.0 }
+
+/// Points across the whole world at this zoom.
+pub fn MapPlace.world_size(m: MapPlace) -> f64 { TILE_SIZE * std.f64.pow(2.0, m.zoom) }
+
+/// Where a place is in a view of `width` by `height`. It takes the nearest copy of the world.
+pub fn MapPlace.to_view(m: MapPlace, latitude: f64, longitude: f64, width: f64, height: f64) -> (f64, f64) {
+    let middle = to_world(m.latitude, m.longitude)
+    let point = to_world(latitude, longitude)
+    let dx = point.x - middle.x
+    let nearest = dx - std.f64.round(dx)
+    (width * 0.5 + nearest * m.world_size(), height * 0.5 + (point.y - middle.y) * m.world_size())
+}
+
+/// The latitude and longitude at a point of the view.
+pub fn MapPlace.to_place(m: MapPlace, x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    let middle = to_world(m.latitude, m.longitude)
+    let size = m.world_size()
+    to_degrees(WorldPoint { x: middle.x + (x - width * 0.5) / size, y: std.num.clamp(middle.y + (y - height * 0.5) / size, 0.0, 1.0) })
+}
+
+/// Moves the map so that what was at `(x, y)` is `dx` and `dy` points further.
+pub fn MapPlace.pan(m: MapPlace, dx: f64, dy: f64) -> MapPlace {
+    let (latitude, longitude) = m.to_place(-dx, -dy, 0.0, 0.0)
+    MapPlace { latitude, longitude, zoom: m.zoom }
+}
+
+/// Zooms while the place at `(x, y)` stays where it is.
+pub fn MapPlace.zoom_at(m: MapPlace, zoom: f64, x: f64, y: f64, width: f64, height: f64) -> MapPlace {
+    let (latitude, longitude) = m.to_place(x, y, width, height)
+    let zoomed = MapPlace { latitude, longitude, zoom }
+    zoomed.pan(x - width * 0.5, y - height * 0.5)
+}
+
+/// Meters between two places.
+pub fn distance(latitude_a: f64, longitude_a: f64, latitude_b: f64, longitude_b: f64) -> f64 {
+    let to_radians = PI / 180.0
+    let half_latitude = std.f64.sin((latitude_b - latitude_a) * to_radians * 0.5)
+    let half_longitude = std.f64.sin((longitude_b - longitude_a) * to_radians * 0.5)
+    let h = half_latitude * half_latitude
+        + std.f64.cos(latitude_a * to_radians) * std.f64.cos(latitude_b * to_radians) * half_longitude * half_longitude
+    2.0 * EARTH_RADIUS * std.f64.asin(std.num.min(std.f64.sqrt(h), 1.0))
+}

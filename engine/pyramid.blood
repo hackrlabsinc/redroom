@@ -1,0 +1,130 @@
+/// Smaller versions of the source. A result reads from the one just above its size, so that a
+/// small result of a large photo is fast and doesn't flicker.
+namespace engine
+
+priv fn blank_photo(width: u64, height: u64) -> Photo { Photo { width, height, pixels: Vec.filled(width * height * 3, 0.0) } }
+
+/// Keeps the memory of `photo` if it already has that size.
+priv fn resize_photo(mut photo: Photo, width: u64, height: u64) {
+    if photo.width != width || photo.height != height { photo = blank_photo(width, height) }
+}
+
+/// `photo` at half its size. Each pixel is the mean of four, and an odd last row or column is left
+/// out, so positions only need a division by 2.
+pub fn halve(photo: Photo) -> Photo needs { std.tasks.Tasks } {
+    let width = std.num.max(photo.width / 2, 1)
+    let height = std.num.max(photo.height / 2, 1)
+    let half = blank_photo(width, height)
+    std.tasks.par_for_chunks_mut<f32>(mut half.pixels.view_of_mut(), width * 3) { y, mut out =>
+        let above = photo_row(photo, std.num.min(y * 2, photo.height - 1))
+        let below = photo_row(photo, std.num.min(y * 2 + 1, photo.height - 1))
+        for x in 0..width {
+            let left = std.num.min(x * 2, photo.width - 1) * 3
+            let right = std.num.min(x * 2 + 1, photo.width - 1) * 3
+            for c in 0..3u64 { out[x * 3 + c] = (above[left + c] + above[right + c] + below[left + c] + below[right + c]) * 0.25 }
+        }
+    }
+    half
+}
+
+/// A part of a photo as it was before a repair.
+priv struct Patch { x: u64, y: u64, width: u64, height: u64, pixels: Vec<f32> }
+
+/// Which repairs one level of the pyramid has at the moment, and what is under them.
+pub struct Repairs {
+    level: u64 = 0
+    spots: Vec<Spot> = []
+    eyes: Vec<RedEye> = []
+    patches: Vec<Patch> = []
+}
+
+priv fn Repairs.is_empty(r: Repairs) -> bool { r.spots.is_empty() && r.eyes.is_empty() }
+
+/// Copies the part of `photo` around positions from 0 to 1, with `reach` as a fraction of its
+/// longer side.
+priv fn Patch.around(photo: Photo, points: [Dab], reach: f32) -> Patch {
+    let low_x: f32 = 1.0
+    let low_y: f32 = 1.0
+    let high_x: f32 = 0.0
+    let high_y: f32 = 0.0
+    for point in points {
+        low_x = std.f32.min(low_x, point.x)
+        low_y = std.f32.min(low_y, point.y)
+        high_x = std.f32.max(high_x, point.x)
+        high_y = std.f32.max(high_y, point.y)
+    }
+    let width = photo.width.to_f32()
+    let height = photo.height.to_f32()
+    let far = reach * std.f32.max(width, height) + 8.0
+    let x = std.num.min((low_x * width - far).to_u64(), photo.width)
+    let y = std.num.min((low_y * height - far).to_u64(), photo.height)
+    let right = std.num.clamp((high_x * width + far).to_u64(), x, photo.width)
+    let bottom = std.num.clamp((high_y * height + far).to_u64(), y, photo.height)
+    let pixels: Vec<f32> = Vec.with_capacity((right - x) * (bottom - y) * 3)
+    for row in y..bottom { pixels.append_copy(photo_row(photo, row)[x * 3..right * 3].to_vec()) }
+    Patch { x, y, width: right - x, height: bottom - y, pixels: move pixels }
+}
+
+priv fn Patch.put_back(p: Patch, mut photo: Photo) {
+    for row in 0..p.height {
+        let to = ((p.y + row) * photo.width + p.x) * 3
+        let from = row * p.width * 3
+        for i in 0..p.width * 3 { photo.pixels[to + i] = p.pixels[from + i] }
+    }
+}
+
+/// The level of the pyramid at `index`, where 0 is the source.
+pub fn Developer.level(d: Developer, index: u64) -> view Photo { if index == 0 { d.source.photo } else { d.levels[index - 1] } }
+
+/// Makes the levels up to `index`, without repairs in them.
+fn Developer.build_levels(mut d: Developer, index: u64) needs { std.tasks.Tasks } {
+    if index <= d.levels.len() { return }
+    d.undo_repairs()
+    while d.levels.len() < index {
+        let next = halve(d.level(d.levels.len()))
+        d.levels.push(move next)
+    }
+}
+
+/// The smallest level whose longer side has at least `side` pixels.
+fn Developer.level_for(d: Developer, side: f32) -> u64 {
+    let longest = std.num.max(d.source.photo.width, d.source.photo.height).to_f32()
+    let shortest = std.num.min(d.source.photo.width, d.source.photo.height)
+    let index: u64 = 0
+    while longest * 0.5 >= side && shortest >> (index + 1) >= 16 {
+        longest *= 0.5
+        index += 1
+    }
+    index
+}
+
+/// Makes a level that is about `side` pixels long, for steps that look at the photo as a whole.
+fn Developer.small_level(mut d: Developer, side: u64) -> u64 needs { std.tasks.Tasks } {
+    let index = d.level_for(side.to_f32() * 0.7)
+    d.build_levels(index)
+    index
+}
+
+fn Developer.undo_repairs(mut d: Developer) {
+    let old = std.mem.replace(mut d.repairs, Repairs {})
+    let i = old.patches.len()
+    while i > 0 {
+        i -= 1
+        if old.level == 0 { old.patches[i].put_back(mut d.source.photo) } else { old.patches[i].put_back(mut d.levels[old.level - 1]) }
+    }
+}
+
+/// Applies the spots and red eyes to a level, in place: a copy of a large photo would take more
+/// time and memory than the few pixels under the repairs.
+fn Developer.repair_level(mut d: Developer, index: u64, s: Settings) needs { std.tasks.Tasks } {
+    let is_on = s.panels.spots && (!s.spots.is_empty() || !s.red_eyes.is_empty())
+    if is_on && d.repairs.level == index && d.repairs.spots == s.spots && d.repairs.eyes == s.red_eyes { return }
+    if !d.repairs.is_empty() { d.undo_repairs() }
+    if !is_on { return }
+    let repairs = Repairs { level: index, spots: s.spots.clone(), eyes: s.red_eyes.clone() }
+    let photo = d.level(index)
+    for spot in s.spots { repairs.patches.push(Patch.around(photo, spot.points, spot.size * 2.0)) }
+    for eye in s.red_eyes { repairs.patches.push(Patch.around(photo, [Dab { x: eye.x, y: eye.y }], eye.radius * 2.0)) }
+    if index == 0 { retouch(mut d.source.photo, s.spots, s.red_eyes) } else { retouch(mut d.levels[index - 1], s.spots, s.red_eyes) }
+    d.repairs = move repairs
+}

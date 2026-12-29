@@ -1,0 +1,56 @@
+namespace redroom
+
+fn is_near(a: f64, b: f64, most: f64) -> bool { std.f64.abs(a - b) <= most }
+
+test "places survive the projection" {
+    let point = to_world(59.9139, 10.7522)
+    let (latitude, longitude) = to_degrees(point)
+    assert is_near(latitude, 59.9139, 0.000001)
+    assert is_near(longitude, 10.7522, 0.000001)
+    let origin = to_world(0.0, 0.0)
+    assert is_near(origin.x, 0.5, 0.0000001) && is_near(origin.y, 0.5, 0.0000001)
+}
+
+test "a place stays under the pointer while zooming" {
+    let m = MapPlace { latitude: 48.0, longitude: 11.0, zoom: 5.0 }
+    let (latitude, longitude) = m.to_place(700.0, 100.0, 1000.0, 600.0)
+    let zoomed = m.zoom_at(8.0, 700.0, 100.0, 1000.0, 600.0)
+    let (x, y) = zoomed.to_view(latitude, longitude, 1000.0, 600.0)
+    assert is_near(x, 700.0, 0.01) && is_near(y, 100.0, 0.01)
+}
+
+test "panning moves what is on the map along" {
+    let m = MapPlace { latitude: 48.0, longitude: 11.0, zoom: 5.0 }
+    let (x, y) = m.pan(30.0, -20.0).to_view(48.0, 11.0, 1000.0, 600.0)
+    assert is_near(x, 530.0, 0.01) && is_near(y, 280.0, 0.01)
+}
+
+test "a place on the other side of the date line is near" {
+    let m = MapPlace { latitude: 0.0, longitude: 179.0, zoom: 4.0 }
+    let (x, _) = m.to_view(0.0, -179.0, 1000.0, 600.0)
+    assert x > 500.0 && x < 600.0
+}
+
+test "distances are in meters" {
+    assert is_near(distance(59.9139, 10.7522, 55.6761, 12.5683), 483_000.0, 2_000.0)
+    assert distance(10.0, 10.0, 10.0, 10.0) == 0.0
+}
+
+priv const GPX: str = "<gpx><trk><trkseg><trkpt lat=\"10.0\" lon=\"20.0\"><ele>100</ele><time>2026-05-01T10:00:00Z</time></trkpt><trkpt lon='22.0' lat='12.0'><ele>200</ele><time>2026-05-01T10:10:00Z</time></trkpt><trkpt lat=\"1\" lon=\"1\"></trkpt></trkseg></trk></gpx>"
+
+test "a tracklog finds the place between its points" {
+    let points = parse_gpx(GPX)
+    assert points.len() == 2
+    let .Some(place) = track_place(points, points[0].time + 300, 600) else { assert false; return }
+    assert is_near(place.latitude, 11.0, 0.000001)
+    assert is_near(place.longitude, 21.0, 0.000001)
+    assert is_near(place.altitude, 150.0, 0.000001)
+}
+
+test "a tracklog says nothing about times far from it" {
+    let points = parse_gpx(GPX)
+    assert track_place(points, points[0].time - 60, 120) is .Some(_)
+    assert track_place(points, points[0].time - 600, 120) is .None
+    assert track_place(points, points[1].time + 600, 120) is .None
+    assert track_place([], 0, 120) is .None
+}

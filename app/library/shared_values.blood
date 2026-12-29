@@ -1,0 +1,47 @@
+/// What the selected photos have in common, for panels that edit all of them at once.
+namespace redroom
+
+/// One value for several photos.
+@derive(Eq, Show)
+pub enum Shared {
+    /// No photo, or none of them has a value.
+    Empty
+    Same(str)
+    Mixed
+}
+
+pub fn Shared.add(mut s: Shared, value: str, is_first: bool) {
+    if is_first { s = if value.is_empty() { .Empty } else { .Same(value.clone()) }; return }
+    let is_same = match s {
+        .Empty => value.is_empty()
+        .Same(known) => known == value
+        .Mixed => false
+    }
+    if !is_same { s = .Mixed }
+}
+
+/// The text for a field, which is empty while the photos differ.
+pub fn Shared.text(s: Shared) -> str { if s is .Same(value) { value.clone() } else { "" } }
+
+/// The value that `read` gives for all of `photos`.
+pub fn shared_of(c: catalog.Catalog, photos: [u64], read: (catalog.Photo) -> str) -> Shared {
+    let shared: Shared = .Empty
+    let is_first = true
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        shared.add(read(photo), is_first)
+        is_first = false
+        if shared == .Mixed { break }
+    }
+    shared
+}
+
+/// How many of `photos` have each keyword.
+pub fn keyword_counts(c: catalog.Catalog, photos: [u64]) -> Map<u64, u64> {
+    let counts: Map<u64, u64> = Map.new()
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        for keyword in photo.keywords { let _ = counts.update_or_insert(keyword, { => 1 }, { mut count => count += 1 }) }
+    }
+    counts
+}

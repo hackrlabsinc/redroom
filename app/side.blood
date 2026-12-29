@@ -1,0 +1,70 @@
+/// Short work that doesn't wait for an import or an export, on tasks of its own: looking through
+/// folders and fetching parts of the map.
+namespace redroom
+
+pub enum SideJob {
+    Scan(ScanJob)
+    /// Puts the files of photos in the trash.
+    Trash(Vec<(u64, str)>)
+    /// Shows a file in the file manager.
+    Reveal(str)
+}
+
+pub enum SideDone {
+    /// Some of the files of a scan. The last batch is empty.
+    Scanned { serial: u64, files: Vec<ImportFile>, is_last: bool }
+    ScanFailed { serial: u64, why: str }
+    /// The photos whose files are gone, and how many couldn't be moved.
+    Trashed { photos: Vec<u64>, failed: u64 }
+}
+
+pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.side.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Scan(scan) => run_scan(scan, jobs)
+            .Trash(files) => run_trash(files, jobs)
+            .Reveal(path) => reveal(path)
+        }
+    }
+}
+
+priv fn run_trash(files: [(u64, str)], jobs: Jobs) needs { std.sys.Process } {
+    let photos: Vec<u64> = []
+    for file in files {
+        try { trash_file(file.1)?; photos.push(file.0) } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => continue }
+    }
+    let failed = files.len() - photos.len()
+    let _ = jobs.done.try_send(.Side(.Trashed { photos: move photos, failed }))
+}
+
+/// Selects the file where the system can, or else opens its folder.
+priv fn reveal(path: str) needs { std.sys.Process } {
+    let command = match std.os.target_os() {
+        1 => std.sys.command("open")
+        2 => std.sys.command("explorer")
+        _ => std.sys.command("xdg-open")
+    }
+    match std.os.target_os() {
+        1 => { std.sys.arg(mut command, "-R"); std.sys.arg(mut command, path) }
+        2 => std.sys.arg(mut command, "/select,$path")
+        _ => std.sys.arg(mut command, folder_of(path))
+    }
+    // Explorer reports a failure even when it worked.
+    let _ = try std.sys.Process.run_status(command)
+}
+
+pub fn App.receive_side(mut app: App, move done: SideDone) needs { std.sys.Clock, std.sys.Fs } {
+    match move done {
+        .Scanned { serial, files, is_last } => app.receive_scan(serial, move files, is_last)
+        .ScanFailed { serial, why } => if serial == app.import.serial {
+            app.import.is_scanning = false
+            app.import.scan_error = move why
+        }
+        .Trashed { photos, .. } => {
+            // A photo that the catalog can't let go of shows up as missing.
+            try { app.catalog.remove_photos(photos)? } catch { _ => () }
+            app.refresh()
+        }
+    }
+}

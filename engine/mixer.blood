@@ -1,0 +1,261 @@
+/// Hue, saturation and brightness of colors: profiles, the color mixer, point color, vibrance,
+/// saturation, black and white, grading, and what masks add to those.
+///
+/// It all happens in Oklab, where the same change looks equally strong for every hue.
+namespace engine
+
+/// Where the hues of `MIXER_HUES` are in Oklab, in degrees.
+priv const HUE_CENTERS: [f32; 8] = [25.0, 58.0, 105.0, 142.0, 195.0, 258.0, 308.0, 348.0]
+
+priv const HUE_STEPS: u64 = 256
+priv const DEGREE: f32 = 0.017453293
+
+/// The most that a hue slider turns a color, in degrees.
+priv const HUE_REACH: f32 = 38.0
+
+/// What happens to one hue. A list of them goes once around the wheel.
+@derive(Copy)
+priv struct HueChange {
+    /// In radians.
+    turn: f32
+    /// Of the saturation, from 0 to 2.
+    factor: f32
+    /// From -1 to 1.
+    brightness: f32
+    gray: f32
+}
+
+/// How much of each band's slider applies to a hue in degrees: a smooth mix of its two neighbors.
+priv fn band_value(values: [f32; 8], hue: f32) -> f32 {
+    let index: u64 = 7
+    for i in 0..8u64 { if hue >= HUE_CENTERS[i] { index = i } }
+    if hue < HUE_CENTERS[0] { index = 7 }
+    let next = (index + 1) % 8
+    let from = HUE_CENTERS[index]
+    let width = std.f32.rem_euclid(HUE_CENTERS[next] - from, 360.0)
+    let t = std.f32.rem_euclid(hue - from, 360.0) / width
+    let share = t * t * (3.0 - 2.0 * t)
+    (values[index] * (1.0 - share) + values[next] * share) / 100.0
+}
+
+/// A `PointColor`, ready for pixels.
+@derive(Copy)
+priv struct ColorTarget {
+    light: f32
+    a: f32
+    b: f32
+    /// The direction of its hue.
+    along_a: f32
+    along_b: f32
+    chroma: f32
+    reach_across: f32
+    reach_along: f32
+    reach_light: f32
+    turn: f32
+    saturation: f32
+    brightness: f32
+    variance: f32
+}
+
+priv fn ColorTarget.new(p: PointColor, cube_root: Table) -> ColorTarget {
+    let c = ColorSample { hue: p.hue, saturation: p.saturation, luminance: p.luminance }.to_linear()
+    let (light, a, b) = to_oklab(cube_root, c[0], c[1], c[2])
+    let chroma = std.f32.sqrt(a * a + b * b)
+    let (along_a, along_b): (f32, f32) = if chroma > 0.0001 { (a / chroma, b / chroma) } else { (1.0, 0.0) }
+    let range = std.f32.clamp(p.range / 100.0, 0.0, 1.0)
+    ColorTarget {
+        light, a, b, along_a, along_b, chroma
+        reach_across: 0.02 + chroma * (0.15 + 0.9 * range)
+        reach_along: 0.04 + 0.22 * range
+        reach_light: 0.12 + 0.75 * range
+        turn: p.hue_shift / 100.0 * 60.0 * DEGREE
+        saturation: p.saturation_shift / 100.0
+        brightness: p.luminance_shift / 100.0
+        variance: p.variance / 100.0
+    }
+}
+
+@inline(always)
+priv fn fall(distance: f32, reach: f32) -> f32 {
+    let t = distance / reach
+    let rest = 1.0 - t * t
+    if rest > 0.0 { rest * rest } else { 0.0 }
+}
+
+pub struct ColorStage {
+    cube_root: Table
+    hues: Vec<HueChange>
+    changes_hues: bool
+    targets: Vec<ColorTarget>
+    is_gray: bool
+    /// From -1 to 1.
+    vibrance: f32
+    /// 1 for no change.
+    saturation: f32
+    grades: Vec<Grade>
+}
+
+/// `None` if nothing in it changes colors. Masks need it even then, so `is_needed` forces it.
+pub fn ColorStage.new(s: Settings, style: Style, is_needed: bool) -> Option<ColorStage> {
+    let mixer = if s.panels.mixer { s.mixer } else { Mixer {} }
+    let hue = mixer.hue.combined(style.hue, 1.0)
+    let saturation = mixer.saturation.combined(style.saturations, 1.0)
+    let brightness = mixer.luminance.combined(style.luminance, 1.0)
+    let is_gray = s.is_monochrome || style.is_gray
+    let gray = mixer.gray.combined(style.gray, 1.0)
+    let changes_hues = if is_gray { gray != Band {} } else { hue != Band {} || saturation != Band {} || brightness != Band {} }
+    let presence = if s.panels.basic { s.presence } else { Presence {} }
+    let vibrance = std.f32.clamp((presence.vibrance + style.vibrance) / 100.0, -1.0, 1.0)
+    let factor = saturation_factor(presence.saturation / 100.0) * saturation_factor(style.saturation / 100.0)
+    let points: [PointColor] = if s.panels.mixer { s.point_colors.view_of() } else { [] }
+    let grades = grade_table(s, style)
+    if !is_needed && !changes_hues && !is_gray && vibrance == 0.0 && factor == 1.0 && points.is_empty() && grades.is_empty() { return .None }
+    let cube_root = Table.new({ x => std.f32.cbrt(x) })
+    let targets = [ColorTarget.new(p, cube_root) for p in points]
+    .Some(ColorStage {
+        cube_root: move cube_root
+        hues: hue_table(hue, saturation, brightness, gray)
+        changes_hues, targets: move targets, is_gray, vibrance, saturation: factor, grades: move grades
+    })
+}
+
+priv fn saturation_factor(amount: f32) -> f32 { std.f32.max(1.0 + amount * (if amount > 0.0 { 0.9 } else { 1.0 }), 0.0) }
+
+priv fn hue_table(hue: Band, saturation: Band, brightness: Band, gray: Band) -> Vec<HueChange> {
+    let hues = hue.to_array()
+    let saturations = saturation.to_array()
+    let lights = brightness.to_array()
+    let grays = gray.to_array()
+    let table: Vec<HueChange> = []
+    for i in 0..=HUE_STEPS {
+        let degrees = (i % HUE_STEPS).to_f32() * 360.0 / HUE_STEPS.to_f32()
+        table.push(HueChange {
+            turn: std.f32.clamp(band_value(hues, degrees), -1.5, 1.5) * HUE_REACH * DEGREE
+            factor: saturation_factor(band_value(saturations, degrees)), brightness: band_value(lights, degrees), gray: band_value(grays, degrees)
+        })
+    }
+    table
+}
+
+/// The angle of `(x, y)` in turns, from 0 to 1, within 0.00001.
+@inline(always)
+priv fn fast_turn(y: f32, x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    let ay = std.f32.abs(y)
+    let high = std.f32.max(ax, ay)
+    if high <= 0.0000001 { return 0.0 }
+    let t = std.f32.min(ax, ay) / high
+    let t2 = t * t
+    let eighth = t * (0.15913397 + t2 * (-0.05257473 + t2 * (0.02869068 + t2 * (-0.01356938 + t2 * 0.00331946))))
+    let quarter = if ay > ax { 0.25 - eighth } else { eighth }
+    let half = if x < 0.0 { 0.5 - quarter } else { quarter }
+    if y < 0.0 { 1.0 - half } else { half }
+}
+
+/// Turns `(a, b)` by an angle of up to about 1.2 radians.
+@inline(always)
+priv fn turn_a_little(a: f32, b: f32, angle: f32) -> (f32, f32) {
+    let q = angle * angle
+    let sin = angle * (1.0 - q * (0.16666667 - q * (0.008333333 - q * 0.00019841270)))
+    let cos = 1.0 - q * (0.5 - q * (0.041666667 - q * (0.0013888889 - q * 0.0000248016)))
+    (a * cos - b * sin, a * sin + b * cos)
+}
+
+/// What masks add to a pixel's color.
+@derive(Copy)
+priv struct LocalColor { hue: f32 = 0.0, saturation: f32 = 0.0, color_a: f32 = 0.0, color_b: f32 = 0.0 }
+
+@inline(always)
+priv fn ColorStage.apply(s: ColorStage, color: [f32; 3], local: LocalColor) -> [f32; 3] {
+    let (light, a, b) = to_oklab(s.cube_root, color[0], color[1], color[2])
+    if s.changes_hues {
+        let position = fast_turn(b, a) * 256.0
+        let index = std.num.min(position.to_u64(), HUE_STEPS - 1)
+        let part = position - index.to_f32()
+        let low = s.hues[index]
+        let high = s.hues[index + 1]
+        // Grays have no hue to go by.
+        let chroma = std.f32.sqrt(a * a + b * b)
+        let certainty = chroma * chroma / (chroma * chroma + 0.0012)
+        if s.is_gray {
+            light *= 1.0 + 0.45 * (low.gray + (high.gray - low.gray) * part) * std.f32.min(chroma * 7.0, 1.0)
+        } else {
+            let (turned_a, turned_b) = turn_a_little(a, b, low.turn + (high.turn - low.turn) * part)
+            let factor = 1.0 + (low.factor + (high.factor - low.factor) * part - 1.0) * certainty
+            let scale = 1.0 + 0.3 * (low.brightness + (high.brightness - low.brightness) * part) * std.f32.min(chroma * 7.0, 1.0)
+            light *= scale
+            a = turned_a * factor * scale
+            b = turned_b * factor * scale
+        }
+    }
+    for target in s.targets {
+        let along = a * target.along_a + b * target.along_b - target.chroma
+        let across = b * target.along_a - a * target.along_b
+        let share = fall(along, target.reach_along) * fall(across, target.reach_across) * fall(light - target.light, target.reach_light)
+        if share > 0.0 {
+            let spread = 1.0 + target.variance * share * (if target.variance < 0.0 { 1.0 } else { 0.8 })
+            let (turned_a, turned_b) = turn_a_little(target.a + (a - target.a) * spread, target.b + (b - target.b) * spread, target.turn * share)
+            let scale = 1.0 + 0.35 * target.brightness * share
+            let factor = std.f32.max(1.0 + target.saturation * share, 0.0) * scale
+            light = (target.light + (light - target.light) * (1.0 + (spread - 1.0) * 0.5)) * scale
+            a = turned_a * factor
+            b = turned_b * factor
+        }
+    }
+    if local.hue != 0.0 {
+        let (sin, cos) = std.f32.sin_cos(local.hue * 1.8 * DEGREE)
+        let turned = a * cos - b * sin
+        b = a * sin + b * cos
+        a = turned
+    }
+    let factor = s.saturation
+    if s.vibrance != 0.0 {
+        let chroma = std.f32.sqrt(a * a + b * b)
+        let rest = std.f32.max(1.0 - chroma * 3.2, 0.0)
+        // Skin is between red and yellow, so `a` and `b` are both positive and similar.
+        let skin = if a > 0.0 && b > 0.0 { 2.0 * a * b / (a * a + b * b + 0.00001) } else { 0.0 }
+        factor *= if s.vibrance > 0.0 { 1.0 + s.vibrance * 1.1 * rest * (1.0 - 0.6 * skin * skin) } else { 1.0 + s.vibrance * (0.35 + 0.55 * rest) }
+    }
+    if local.saturation != 0.0 { factor *= std.f32.max(1.0 + local.saturation * 0.01, 0.0) }
+    a *= factor
+    b *= factor
+    if s.is_gray {
+        a = 0.0
+        b = 0.0
+    }
+    if !s.grades.is_empty() {
+        let grade = grade_at(s.grades, light)
+        light *= grade.scale
+        a = a * grade.scale + grade.a
+        b = b * grade.scale + grade.b
+    }
+    if local.color_a != 0.0 || local.color_b != 0.0 {
+        let strength = std.f32.min(std.f32.sqrt(local.color_a * local.color_a + local.color_b * local.color_b) * 0.01, 1.0)
+        let envelope = 0.0016 * std.f32.min(light, 1.0) * (1.25 - 0.55 * std.f32.min(light, 1.0))
+        a = a * (1.0 - 0.65 * strength) + local.color_a * envelope
+        b = b * (1.0 - 0.65 * strength) + local.color_b * envelope
+    }
+    let (red, green, blue) = from_oklab(light, a, b)
+    [std.f32.max(red, 0.0), std.f32.max(green, 0.0), std.f32.max(blue, 0.0)]
+}
+
+/// Applies the stage to a row. `first` is the index in `locals` of its first pixel.
+pub fn ColorStage.apply_row(s: ColorStage, mut row: [f32], locals: Option<view LocalPlanes>, first: u64) {
+    let has_local = if locals is .Some(l) { l.changes_color() } else { false }
+    for i in 0..row.len() / 3 {
+        let local = LocalColor {}
+        if has_local && locals is .Some(l) {
+            local = LocalColor {
+                hue: local_at(l.hue, first + i), saturation: local_at(l.saturation, first + i)
+                color_a: local_at(l.color_a, first + i), color_b: local_at(l.color_b, first + i)
+            }
+        }
+        let at = i * 3
+        let c = s.apply([row[at], row[at + 1], row[at + 2]], local)
+        row[at] = c[0]
+        row[at + 1] = c[1]
+        row[at + 2] = c[2]
+    }
+}
+
+pub fn LocalPlanes.changes_color(l: LocalPlanes) -> bool { !l.hue.is_empty() || !l.saturation.is_empty() || !l.color_a.is_empty() }

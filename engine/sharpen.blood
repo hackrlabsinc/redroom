@@ -1,0 +1,102 @@
+/// Sharpening of the luminance, so that edges get no colored fringes.
+namespace engine
+
+/// The radius of the blur that finds edges, in pixels of the original.
+priv const EDGE_RADIUS: f32 = 1.2
+
+/// How many pixels of the result around an area `sharpen` reads.
+pub fn sharpening_reach(s: Sharpening, scale: f32) -> u64 {
+    let blurs = reach_of(gaussian(s.radius * scale * 1.42))
+    std.num.max(blurs, reach_of(gaussian(EDGE_RADIUS * scale)) * 2 + 1)
+}
+
+/// Where sharpening applies, from 0 to 1. All of the photo at a masking of 0, and only strong
+/// edges at 100. `photo` has display-encoded values.
+pub fn sharpening_mask(photo: Photo, s: Sharpening, scale: f32) -> Plane needs { std.tasks.Tasks } {
+    edge_mask(luminance_plane(photo), s.masking, scale)
+}
+
+priv fn edge_mask(luminance: Plane, masking: f32, scale: f32) -> Plane needs { std.tasks.Tasks } {
+    let kernel = gaussian(EDGE_RADIUS * scale)
+    let smooth = blur(luminance, kernel)
+    let strength = std.f32.clamp(masking / 100.0, 0.0, 1.0)
+    let low = 0.05 * strength * strength
+    let high = low + 0.004 + 0.06 * strength
+    let blend = std.f32.min(strength * 6.0, 1.0)
+    let edges = plane_by_rows(luminance.width, luminance.height) { y, mut out =>
+        let row = row_of(smooth, y)
+        let above = row_near(smooth, y.to_i64() - 1)
+        let below = row_near(smooth, y.to_i64() + 1)
+        for x in 0..out.len() {
+            let dx = row[std.num.min(x + 1, out.len() - 1)] - row[if x > 0 { x - 1 } else { 0 }]
+            let dy = below[x] - above[x]
+            out[x] = mix(1.0, ramp(low, high, std.f32.sqrt(dx * dx + dy * dy)), blend)
+        }
+    }
+    blur(edges, kernel)
+}
+
+/// Sharpens `photo`, whose values are display-encoded, from 0 to 1. `scale` is how many pixels of
+/// `photo` one of the original covers. `local` adds to the amount of each pixel, from -100 to 100,
+/// and an amount below 0 blurs.
+///
+/// At a low detail, only edges get sharper, and none gets a halo. At a high one, fine texture does
+/// too, by undoing a blur of that radius.
+pub fn sharpen(mut photo: Photo, s: Sharpening, local: Option<view Plane>, scale: f32) needs { std.tasks.Tasks } {
+    if photo.width == 0 || photo.height == 0 || (s.amount <= 0.0 && local is .None) { return }
+    let width = photo.width
+    let luminance = luminance_plane(photo)
+    let mask = if s.masking > 0.0 { edge_mask(luminance, s.masking, scale) } else { blank_plane(0, 0) }
+    let near = gaussian(s.radius * scale)
+    // Blurring twice is one blur with a radius that is a square root of 2 larger.
+    let twice = gaussian(s.radius * scale * std.f32.sqrt(2.0))
+    let detail = std.f32.clamp(s.detail / 100.0, 0.0, 1.0)
+    // Weaker differences than this are texture or noise.
+    let faint = 0.022 * (1.0 - detail) * (1.0 - detail)
+    let overshoot = 0.012 + 0.35 * detail * detail
+
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
+        let scratch = scratch_for(twice, width)
+        let blurred: Vec<f32> = Vec.filled(width, 0.0)
+        let blurred_twice: Vec<f32> = Vec.filled(width, 0.0)
+        for i in 0..rows.len() / (width * 3) {
+            let y = band * BAND_ROWS + i
+            let row = row_of(luminance, y)
+            let above = row_near(luminance, y.to_i64() - 1)
+            let below = row_near(luminance, y.to_i64() + 1)
+            blur_row(luminance, near, y, mut scratch, mut blurred)
+            blur_row(luminance, twice, y, mut scratch, mut blurred_twice)
+            for x in 0..width {
+                let covered = if mask.width > 0 { mask.values[y * width + x] } else { 1.0 }
+                let extra = if local is .Some(plane) { plane.values[y * width + x] } else { 0.0 }
+                let amount = (s.amount + extra) * covered / 100.0
+                let edge = row[x] - blurred[x]
+                let change = if amount <= 0.0 {
+                    std.f32.max(amount, -1.0) * edge
+                } else {
+                    let texture = edge * 2.0 - blurred[x] + blurred_twice[x]
+                    let signal = mix(edge, texture, detail)
+                    let kept = signal * signal / (signal * signal + faint * faint + 0.0000001)
+                    let left = if x > 0 { x - 1 } else { 0 }
+                    let right = std.num.min(x + 1, width - 1)
+                    let lowest = std.f32.min(std.f32.min(row[left], row[right]), std.f32.min(std.f32.min(above[x], below[x]), row[x]))
+                    let highest = std.f32.max(std.f32.max(row[left], row[right]), std.f32.max(std.f32.max(above[x], below[x]), row[x]))
+                    limit(signal * kept * amount * 1.8, lowest - row[x], highest - row[x], overshoot)
+                }
+                for c in 0..3u64 { rows[(i * width + x) * 3 + c] += change }
+            }
+        }
+    }
+}
+
+/// `change`, which slows down once it leaves `low..high` and never goes `overshoot` past it.
+@inline(always)
+priv fn limit(change: f32, low: f32, high: f32, overshoot: f32) -> f32 {
+    if change > high {
+        let past = change - high
+        high + past * overshoot / (past + overshoot)
+    } else if change < low {
+        let past = low - change
+        low - past * overshoot / (past + overshoot)
+    } else { change }
+}

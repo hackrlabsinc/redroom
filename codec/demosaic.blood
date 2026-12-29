@@ -1,0 +1,429 @@
+/// Turns the mosaic of a sensor into pixels with three colors.
+namespace codec
+
+/// One number per site, scaled so that 1.0 is the white level of the sensor, without balance.
+struct Mosaic {
+    width: u64
+    height: u64
+    sites: Vec<f32>
+    /// The color of each site in rows of 6, which repeat: 0 red, 1 green, 2 blue.
+    pattern: [u8; 36]
+    /// How much balance multiplies each color.
+    gains: [f32; 3]
+    /// How much brighter clipped parts of each color are than their neighbors say.
+    chroma: [f32; 3]
+}
+
+@inline
+priv fn Mosaic.color(m: Mosaic, x: u64, y: u64) -> u64 { m.pattern[y % 6 * 6 + x % 6].to_u64() }
+
+/// Sites at or above this are clipped.
+priv const CLIPPED: f32 = 0.985
+
+/// What the two other colors around a site say about it, all balanced. Averages of cube roots are
+/// close to how bright colors look.
+priv fn Mosaic.opposed(m: Mosaic, x: u64, y: u64) -> f32 {
+    let sums: [f32; 3] = [0.0; 3]
+    let counts: [f32; 3] = [0.0; 3]
+    let sites = m.sites.view_of()
+    for ny in (if y == 0 { 0 } else { y - 1 })..std.num.min(y + 2, m.height) {
+        for nx in (if x == 0 { 0 } else { x - 1 })..std.num.min(x + 2, m.width) {
+            let c = m.color(nx, ny)
+            sums[c] += std.f32.max(sites[ny * m.width + nx], 0.0)
+            counts[c] += 1.0
+        }
+    }
+    let own = m.color(x, y)
+    let total: f32 = 0.0
+    for c in 0..3u64 {
+        if c != own { total += std.f32.cbrt(sums[c] / std.f32.max(counts[c], 1.0) * m.gains[c]) }
+    }
+    let mean = total * 0.5
+    mean * mean * mean
+}
+
+/// One balanced site. Clipped ones get the value that their neighbors suggest.
+@inline
+priv fn Mosaic.balanced(m: Mosaic, x: u64, y: u64) -> f32 {
+    let raw = m.sites[y * m.width + x]
+    let c = m.color(x, y)
+    let value = raw * m.gains[c]
+    if raw < CLIPPED { return value }
+    std.f32.max(value, m.opposed(x, y) + m.chroma[c])
+}
+
+priv const CLIP_BLOCK: u64 = 16
+
+/// Measures `chroma` around the clipped parts of the photo.
+fn Mosaic.measure_chroma(mut m: Mosaic) needs { std.tasks.Tasks } {
+    let columns = (m.width + CLIP_BLOCK - 1) / CLIP_BLOCK
+    let rows = (m.height + CLIP_BLOCK - 1) / CLIP_BLOCK
+    let clipped: Vec<u8> = Vec.filled(columns * rows, 0)
+    let sites = m.sites.view_of()
+    let width = m.width
+    let height = m.height
+    std.tasks.par_for_chunks_mut<u8>(mut clipped.view_of_mut(), columns) { row, mut out =>
+        for y in row * CLIP_BLOCK..std.num.min((row + 1) * CLIP_BLOCK, height) {
+            let line = sites[y * width..(y + 1) * width]
+            for column in 0..columns {
+                for value in line[column * CLIP_BLOCK..std.num.min((column + 1) * CLIP_BLOCK, width)] {
+                    if value >= CLIPPED { out[column] = 1 }
+                }
+            }
+        }
+    }
+    if !clipped.contains(1) { return }
+
+    let bands: Vec<u64> = [y for y in 0..rows]
+    let lent = m
+    let sums = std.tasks.par_map(bands) { row =>
+        let sum: [f64; 6] = [0.0; 6]
+        for column in 0..columns {
+            let is_near = false
+            for y in (if row == 0 { 0 } else { row - 1 })..std.num.min(row + 2, rows) {
+                for x in (if column == 0 { 0 } else { column - 1 })..std.num.min(column + 2, columns) {
+                    if clipped[y * columns + x] != 0 { is_near = true }
+                }
+            }
+            if !is_near { continue }
+            for y in row * CLIP_BLOCK..std.num.min((row + 1) * CLIP_BLOCK, height) {
+                for x in column * CLIP_BLOCK..std.num.min((column + 1) * CLIP_BLOCK, width) {
+                    let raw = sites[y * width + x]
+                    if raw < 0.3 || raw >= CLIPPED { continue }
+                    let c = lent.color(x, y)
+                    sum[c] += (raw * lent.gains[c] - lent.opposed(x, y)).to_f64()
+                    sum[c + 3] += 1.0
+                }
+            }
+        }
+        sum
+    }
+    for c in 0..3u64 {
+        let total: f64 = 0.0
+        let count: f64 = 0.0
+        for sum in sums {
+            total += sum[c]
+            count += sum[c + 3]
+        }
+        if count > 100.0 { m.chroma[c] = (total / count).to_f32() }
+    }
+}
+
+/// Averages blocks of `size` by `size` sites into pixels, for a smaller photo without a demosaic.
+/// `size` is even, or a multiple of 3 for X-Trans.
+fn Mosaic.bin(m: Mosaic, size: u64) -> engine.Photo needs { std.tasks.Tasks } {
+    let width = m.width / size
+    let height = m.height / size
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { row, mut out =>
+        for column in 0..width {
+            let color = if size == 2 { m.around_pair(column * 2, row * 2) } else { m.block_mean(column * size, row * size, size) }
+            for c in 0..3u64 { out[column * 3 + c] = color[c] }
+        }
+    }
+    engine.Photo { width, height, pixels: move pixels }
+}
+
+priv fn Mosaic.block_mean(m: Mosaic, left: u64, top: u64, size: u64) -> [f32; 3] {
+    let sums: [f32; 3] = [0.0; 3]
+    let counts: [f32; 3] = [0.0; 3]
+    for y in top..top + size {
+        for x in left..left + size {
+            let c = m.color(x, y)
+            sums[c] += m.balanced(x, y)
+            counts[c] += 1.0
+        }
+    }
+    for c in 0..3u64 { sums[c] /= std.f32.max(counts[c], 1.0) }
+    sums
+}
+
+/// The color in the middle of a block of 2 by 2 sites. Each color is weighed around that point,
+/// or red and blue would be apart and leave fringes on edges.
+priv fn Mosaic.around_pair(m: Mosaic, left: u64, top: u64) -> [f32; 3] {
+    let weights: [f32; 4] = [1.0, 3.0, 3.0, 1.0]
+    let sums: [f32; 3] = [0.0; 3]
+    let totals: [f32; 3] = [0.0; 3]
+    for dy in 0..4u64 {
+        let y = top + dy
+        if y < 1 || y > m.height { continue }
+        for dx in 0..4u64 {
+            let x = left + dx
+            if x < 1 || x > m.width { continue }
+            let c = m.color(x - 1, y - 1)
+            let is_inside = (dx == 1 || dx == 2) && (dy == 1 || dy == 2)
+            // The block itself always has green, which holds most of the detail.
+            if c == 1 && !is_inside { continue }
+            let weight = weights[dx] * weights[dy]
+            sums[c] += m.balanced(x - 1, y - 1) * weight
+            totals[c] += weight
+        }
+    }
+    for c in 0..3u64 { sums[c] /= std.f32.max(totals[c], 1.0) }
+    sums
+}
+
+/// The part of a tile that is written, and what around it the demosaic reads.
+priv const TILE: u64 = 104
+priv const MARGIN: u64 = 12
+priv const SIDE: u64 = TILE + 2 * MARGIN
+priv const AREA: u64 = SIDE * SIDE
+priv const EPSILON: f32 = 1e-5
+
+/// The planes of one tile.
+priv struct Tile {
+    /// For even and odd rows, the first site that isn't green, and its color.
+    starts: [u64; 2]
+    row_colors: [u64; 2]
+    mosaic: Vec<f32>
+    red: Vec<f32>
+    green: Vec<f32>
+    blue: Vec<f32>
+    /// Whether details run across (1) or down (0).
+    across: Vec<f32>
+    /// The same for the two diagonals.
+    diagonal: Vec<f32>
+    low: Vec<f32>
+    first: Vec<f32>
+    second: Vec<f32>
+}
+
+priv fn Tile.new(m: Mosaic) -> Tile {
+    let starts: [u64; 2] = [0; 2]
+    let row_colors: [u64; 2] = [0; 2]
+    for y in 0..2u64 {
+        starts[y] = if m.color(0, y) == 1 { 1 } else { 0 }
+        row_colors[y] = m.color(starts[y], y)
+    }
+    Tile {
+        starts, row_colors, mosaic: Vec.filled(AREA, 0.0), red: Vec.filled(AREA, 0.0), green: Vec.filled(AREA, 0.0), blue: Vec.filled(AREA, 0.0),
+        across: Vec.filled(AREA, 0.5), diagonal: Vec.filled(AREA, 0.5), low: Vec.filled(AREA, 0.0), first: Vec.filled(AREA, 0.0),
+        second: Vec.filled(AREA, 0.0),
+    }
+}
+
+/// `at - MARGIN` within `length`, mirrored at both ends, which keeps the color of each site.
+@inline
+priv fn mirrored(at: u64, length: u64) -> u64 {
+    if at < MARGIN { return std.num.min(MARGIN - at, length - 1) }
+    let i = at - MARGIN
+    if i < length { return i }
+    let back = i - (length - 1)
+    if back < length { length - 1 - back } else { 0 }
+}
+
+/// Demosaics a Bayer sensor with RCD, by Luis Sanz Rodriguez: ratio corrected demosaicing.
+fn Mosaic.demosaic(m: Mosaic) -> engine.Photo needs { std.tasks.Tasks } {
+    let pixels: Vec<f32> = Vec.filled(m.width * m.height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), m.width * 3 * TILE) { band, mut out =>
+        let tile = Tile.new(m)
+        let left: u64 = 0
+        while left < m.width {
+            tile.load(m, left, band * TILE)
+            tile.find_directions()
+            tile.fill_green()
+            tile.fill_opposite()
+            tile.fill_rest()
+            tile.store(mut out, left, m.width)
+            left += TILE
+        }
+    }
+    engine.Photo { width: m.width, height: m.height, pixels: move pixels }
+}
+
+/// Tiles start at even positions, so the pattern of the sensor is the pattern of each tile.
+priv fn Tile.load(mut t: Tile, m: Mosaic, left: u64, top: u64) {
+    for y in 0..SIDE {
+        let sy = mirrored(top + y, m.height)
+        let line = m.sites.view_of()[sy * m.width..(sy + 1) * m.width]
+        let gains = [m.gains[m.color(0, y)], m.gains[m.color(1, y)]]
+        let out = t.mosaic.slice_mut(y * SIDE, (y + 1) * SIDE)
+        for x in 0..SIDE {
+            let sx = if left + x >= MARGIN && left + x < m.width + MARGIN { left + x - MARGIN } else { mirrored(left + x, m.width) }
+            let raw = line[sx]
+            out[x] = std.f32.max(if raw < CLIPPED { raw * gains[x & 1] } else { m.balanced(sx, sy) }, 0.0)
+        }
+    }
+    copy_plane(t.mosaic, mut t.red)
+    copy_plane(t.mosaic, mut t.green)
+    copy_plane(t.mosaic, mut t.blue)
+}
+
+priv fn copy_plane(from: [f32], mut to: [f32]) {
+    for i in 0..std.num.min(from.len(), to.len()) { to[i] = from[i] }
+}
+
+/// The square of a high-pass filter along a line of sites that are `step` apart.
+@inline(always)
+priv fn detail(p: [f32], at: u64, step: u64) -> f32 {
+    let d = p[at - 3 * step] - p[at - step] - p[at + step] + p[at + 3 * step] - 3.0 * (p[at - 2 * step] + p[at + 2 * step]) + 6.0 * p[at]
+    d * d
+}
+
+priv fn Tile.find_directions(mut t: Tile) {
+    let p = t.mosaic.view_of()
+    let down = t.first.view_of_mut()
+    let along = t.second.view_of_mut()
+    for y in 3..SIDE - 3 {
+        for at in y * SIDE + 3..(y + 1) * SIDE - 3 {
+            down[at] = detail(p, at, SIDE)
+            along[at] = detail(p, at, 1)
+        }
+    }
+    let across = t.across.view_of_mut()
+    let low = t.low.view_of_mut()
+    for y in 4..SIDE - 4 {
+        for at in y * SIDE + 4..(y + 1) * SIDE - 4 {
+            let v = std.f32.max(down[at - SIDE] + down[at] + down[at + SIDE], 1e-10)
+            let h = std.f32.max(along[at - 1] + along[at] + along[at + 1], 1e-10)
+            across[at] = v / (v + h)
+        }
+    }
+    for y in 1..SIDE - 1 {
+        for at in y * SIDE + 1..(y + 1) * SIDE - 1 {
+            low[at] = p[at] + 0.5 * (p[at - SIDE] + p[at + SIDE] + p[at - 1] + p[at + 1])
+                + 0.25 * (p[at - SIDE - 1] + p[at - SIDE + 1] + p[at + SIDE - 1] + p[at + SIDE + 1])
+        }
+    }
+}
+
+/// The direction at a site, or around it where that is clearer.
+@inline(always)
+priv fn direction(p: [f32], at: u64) -> f32 {
+    let own = p[at]
+    let around = 0.25 * (p[at - SIDE - 1] + p[at - SIDE + 1] + p[at + SIDE - 1] + p[at + SIDE + 1])
+    if std.f32.abs(0.5 - own) < std.f32.abs(0.5 - around) { around } else { own }
+}
+
+/// Between `a` and `b`, closer to the one with the smaller gradient.
+@inline(always)
+priv fn weighted(a: f32, a_gradient: f32, b: f32, b_gradient: f32) -> f32 {
+    (a_gradient * b + b_gradient * a) / (a_gradient + b_gradient)
+}
+
+/// How much sites change from `at` towards one side, for sites that are `step` apart.
+@inline(always)
+priv fn change_back(p: [f32], at: u64, step: u64) -> f32 {
+    std.f32.abs(p[at - step] - p[at + step]) + std.f32.abs(p[at] - p[at - 2 * step])
+        + std.f32.abs(p[at - step] - p[at - 3 * step]) + std.f32.abs(p[at - 2 * step] - p[at - 4 * step]) + EPSILON
+}
+
+@inline(always)
+priv fn change_ahead(p: [f32], at: u64, step: u64) -> f32 {
+    std.f32.abs(p[at - step] - p[at + step]) + std.f32.abs(p[at] - p[at + 2 * step])
+        + std.f32.abs(p[at + step] - p[at + 3 * step]) + std.f32.abs(p[at + 2 * step] - p[at + 4 * step]) + EPSILON
+}
+
+/// Green at red and blue sites, from the ratio of green to all colors nearby.
+priv fn Tile.fill_green(mut t: Tile) {
+    let p = t.mosaic.view_of()
+    let low = t.low.view_of()
+    let across = t.across.view_of()
+    let green = t.green.view_of_mut()
+    for y in 5..SIDE - 5 {
+        let at = y * SIDE + 6 + t.starts[y & 1]
+        let end = (y + 1) * SIDE - 6
+        while at < end {
+            let own = 2.0 * low[at]
+            let base = EPSILON + low[at]
+            let up = p[at - SIDE] * own / (base + low[at - 2 * SIDE])
+            let down = p[at + SIDE] * own / (base + low[at + 2 * SIDE])
+            let left = p[at - 1] * own / (base + low[at - 2])
+            let right = p[at + 1] * own / (base + low[at + 2])
+            let vertical = weighted(up, change_back(p, at, SIDE), down, change_ahead(p, at, SIDE))
+            let horizontal = weighted(left, change_back(p, at, 1), right, change_ahead(p, at, 1))
+            let d = direction(across, at)
+            green[at] = vertical + (horizontal - vertical) * d
+            at += 2
+        }
+    }
+}
+
+/// Red at blue sites and blue at red sites, along the diagonals.
+priv fn Tile.fill_opposite(mut t: Tile) {
+    let p = t.mosaic.view_of()
+    let falling = t.first.view_of_mut()
+    let rising = t.second.view_of_mut()
+    let green = t.green.view_of()
+    for y in 3..SIDE - 3 {
+        let at = y * SIDE + 4 + t.starts[y & 1]
+        while at < (y + 1) * SIDE - 3 {
+            falling[at] = detail(p, at, SIDE + 1)
+            rising[at] = detail(p, at, SIDE - 1)
+            at += 2
+        }
+    }
+    let diagonal = t.diagonal.view_of_mut()
+    for y in 4..SIDE - 4 {
+        let at = y * SIDE + 6 + t.starts[y & 1]
+        while at < (y + 1) * SIDE - 5 {
+            let f = std.f32.max(falling[at - SIDE - 1] + falling[at] + falling[at + SIDE + 1], 1e-10)
+            let r = std.f32.max(rising[at - SIDE + 1] + rising[at] + rising[at + SIDE - 1], 1e-10)
+            diagonal[at] = f / (f + r)
+            at += 2
+        }
+    }
+    for y in 7..SIDE - 7 {
+        let plane = if t.row_colors[y & 1] == 0 { t.blue.view_of_mut() } else { t.red.view_of_mut() }
+        let at = y * SIDE + 8 + t.starts[y & 1]
+        while at < (y + 1) * SIDE - 7 {
+            let nw = at - SIDE - 1
+            let ne = at - SIDE + 1
+            let sw = at + SIDE - 1
+            let se = at + SIDE + 1
+            let fall = EPSILON + std.f32.abs(plane[nw] - plane[se])
+            let rise = EPSILON + std.f32.abs(plane[ne] - plane[sw])
+            let nw_change = fall + std.f32.abs(plane[nw] - plane[at - 3 * SIDE - 3]) + std.f32.abs(green[at] - green[at - 2 * SIDE - 2])
+            let se_change = fall + std.f32.abs(plane[se] - plane[at + 3 * SIDE + 3]) + std.f32.abs(green[at] - green[at + 2 * SIDE + 2])
+            let ne_change = rise + std.f32.abs(plane[ne] - plane[at - 3 * SIDE + 3]) + std.f32.abs(green[at] - green[at - 2 * SIDE + 2])
+            let sw_change = rise + std.f32.abs(plane[sw] - plane[at + 3 * SIDE - 3]) + std.f32.abs(green[at] - green[at + 2 * SIDE - 2])
+            let falls = weighted(plane[nw] - green[nw], nw_change, plane[se] - green[se], se_change)
+            let rises = weighted(plane[ne] - green[ne], ne_change, plane[sw] - green[sw], sw_change)
+            let d = direction(diagonal, at)
+            plane[at] = green[at] + falls + (rises - falls) * d
+            at += 2
+        }
+    }
+}
+
+/// Red and blue at green sites.
+priv fn Tile.fill_rest(mut t: Tile) {
+    fill_plane(mut t.red, t.green, t.across, t.starts)
+    fill_plane(mut t.blue, t.green, t.across, t.starts)
+}
+
+priv fn fill_plane(mut plane: [f32], green: [f32], across: [f32], starts: [u64; 2]) {
+    for y in 11..SIDE - 11 {
+        let at = y * SIDE + 12 - starts[(y + 1) & 1]
+        while at < (y + 1) * SIDE - 11 {
+            let vertical = EPSILON + std.f32.abs(plane[at - SIDE] - plane[at + SIDE])
+            let horizontal = EPSILON + std.f32.abs(plane[at - 1] - plane[at + 1])
+            let up_change = vertical + std.f32.abs(green[at] - green[at - 2 * SIDE]) + std.f32.abs(plane[at - SIDE] - plane[at - 3 * SIDE])
+            let down_change = vertical + std.f32.abs(green[at] - green[at + 2 * SIDE]) + std.f32.abs(plane[at + SIDE] - plane[at + 3 * SIDE])
+            let left_change = horizontal + std.f32.abs(green[at] - green[at - 2]) + std.f32.abs(plane[at - 1] - plane[at - 3])
+            let right_change = horizontal + std.f32.abs(green[at] - green[at + 2]) + std.f32.abs(plane[at + 1] - plane[at + 3])
+            let down = weighted(plane[at - SIDE] - green[at - SIDE], up_change, plane[at + SIDE] - green[at + SIDE], down_change)
+            let along = weighted(plane[at - 1] - green[at - 1], left_change, plane[at + 1] - green[at + 1], right_change)
+            let d = direction(across, at)
+            plane[at] = green[at] + down + (along - down) * d
+            at += 2
+        }
+    }
+}
+
+priv fn Tile.store(t: Tile, mut out: [f32], left: u64, width: u64) {
+    let columns = std.num.min(TILE, width - left)
+    let rows = out.len() / (width * 3)
+    for y in 0..rows {
+        let from = (y + MARGIN) * SIDE + MARGIN
+        let red = t.red.view_of()[from..from + columns]
+        let green = t.green.view_of()[from..from + columns]
+        let blue = t.blue.view_of()[from..from + columns]
+        let to = (y * width + left) * 3
+        for x in 0..columns {
+            out[to + x * 3] = std.f32.max(red[x], 0.0)
+            out[to + x * 3 + 1] = std.f32.max(green[x], 0.0)
+            out[to + x * 3 + 2] = std.f32.max(blue[x], 0.0)
+        }
+    }
+}

@@ -1,0 +1,108 @@
+/// Reads the whole catalog into memory, except settings, history and snapshots.
+namespace catalog
+
+priv fn number(row: bsqlite.OutRow, column: u64) -> i64 { row.vals[column].as_i64() ?? 0 }
+priv fn id_at(row: bsqlite.OutRow, column: u64) -> u64 { number(row, column).to_u64() }
+priv fn flag_at(row: bsqlite.OutRow, column: u64) -> bool { number(row, column) != 0 }
+priv fn text_at(row: bsqlite.OutRow, column: u64) -> str { (row.vals[column].as_str() ?? "").clone() }
+
+/// The JSON at `column` as a `T`, or `fallback` if it can't be read.
+priv fn json_at<T: std.Json>(row: bsqlite.OutRow, column: u64, move fallback: T) -> T {
+    match row.vals[column] {
+        .Text(bytes) => std.json.decode_bytes<T>(bytes) ?? fallback
+        _ => fallback
+    }
+}
+
+fn Catalog.load(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    for row in c.query("SELECT key, value FROM preferences", [])?.rows { c.preferences.insert(text_at(row, 0), text_at(row, 1)) }
+    for row in c.query("SELECT value FROM info WHERE key = 'next_id'", [])?.rows { c.next_id = id_at(row, 0) }
+
+    for row in c.query("SELECT id, parent, path FROM folders", [])?.rows {
+        let path = text_at(row, 2)
+        c.folders.push(Folder { id: id_at(row, 0), parent: id_at(row, 1), name: folder_name(path), path })
+    }
+    for row in c.query("SELECT id, parent, name, kind, rules, photos FROM collections", [])?.rows {
+        c.collections.push(Collection {
+            id: id_at(row, 0)
+            parent: id_at(row, 1)
+            name: text_at(row, 2)
+            kind: json_at<CollectionKind>(row, 3, .Manual)
+            rules: json_at(row, 4, RuleSet {})
+            photos: json_at<Vec<u64>>(row, 5, [])
+        })
+    }
+    for row in c.query("SELECT id, parent, name, synonyms, is_exported FROM keywords", [])?.rows {
+        c.keywords.push(Keyword {
+            id: id_at(row, 0)
+            parent: id_at(row, 1)
+            name: text_at(row, 2)
+            synonyms: json_at<Vec<str>>(row, 3, [])
+            is_exported: flag_at(row, 4)
+        })
+    }
+    c.presets = built_in_presets()
+    for row in c.query("SELECT id, group_name, name, settings, parts FROM presets", [])?.rows {
+        c.presets.push(Preset {
+            id: id_at(row, 0)
+            group: text_at(row, 1)
+            name: text_at(row, 2)
+            settings: json_at(row, 3, engine.Settings {})
+            parts: json_at(row, 4, SettingsParts {})
+        })
+    }
+    c.show_favorites()
+    c.load_photos()?
+    c.sort_lists()
+    c.count_photos()
+}
+
+fn Catalog.load_photos(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    let rows = c.query("SELECT * FROM photos", [])?.rows
+    c.photos = Vec.with_capacity<Photo>(rows.len())
+    for row in rows {
+        let photo = read_photo(row)
+        c.revision = std.num.max(c.revision, photo.revision)
+        c.photos.push(move photo)
+    }
+    c.index_photos()
+    c.index_texts()
+}
+
+/// The columns are those of the table `photos`.
+priv fn read_photo(row: bsqlite.OutRow) -> Photo {
+    let metadata = json_at(row, 21, codec.Metadata {})
+    metadata.rating = number(row, 10).to_u32()
+    Photo {
+        id: id_at(row, 0)
+        folder: id_at(row, 1)
+        file_name: text_at(row, 2)
+        original_name: text_at(row, 3)
+        original_captured: number(row, 4)
+        size_bytes: id_at(row, 5)
+        modified_ns: number(row, 6)
+        added: number(row, 7)
+        is_raw: flag_at(row, 8)
+        is_missing: flag_at(row, 9)
+        metadata
+        flag: FLAGS[std.num.min(id_at(row, 11), FLAGS.len() - 1)]
+        label: LABELS[std.num.min(id_at(row, 12), LABELS.len() - 1)]
+        keywords: json_at<Vec<u64>>(row, 13, [])
+        master: id_at(row, 14)
+        copy_name: text_at(row, 15)
+        stack: id_at(row, 16)
+        stack_order: number(row, 17).to_u32()
+        is_edited: flag_at(row, 18)
+        is_cropped: flag_at(row, 19)
+        revision: id_at(row, 20)
+    }
+}
+
+/// Deletes what `save_photo` left of removed photos, which nothing can bring back anymore.
+fn Catalog.finish_removals(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    if c.query("SELECT value FROM info WHERE key = 'has_removed'", [])?.is_empty() { return }
+    for table in ["settings", "history", "snapshots"] {
+        c.write("DELETE FROM $table WHERE photo NOT IN (SELECT id FROM photos)", [])?
+    }
+    c.write("DELETE FROM info WHERE key = 'has_removed'", [])?
+}

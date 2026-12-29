@@ -1,0 +1,54 @@
+/// The brightness of the surroundings of each pixel, for highlights and shadows. It follows edges,
+/// so that those sliders keep details and don't draw halos.
+namespace engine
+
+/// The longest side of the photo that `fit_tones` works on. It doesn't depend on the size of the
+/// result, so that a photo looks the same at any zoom.
+priv const TONE_FIT_SIDE: u64 = 1400
+
+/// In stops, squared. Smaller differences count as detail.
+priv const TONE_FLATNESS: f32 = 0.35
+priv const DARKEST: f32 = 0.0001
+
+priv fn log_light(r: f32, g: f32, b: f32) -> f32 { fast_log2(std.f32.max(luminance(r, g, b), DARKEST)) }
+
+/// The logarithm of the surroundings' light as lines of the pixel's own, across the source.
+priv fn fit_tones(small: Photo) -> EdgeFit needs { std.tasks.Tasks } {
+    let logs = plane_by_rows(small.width, small.height) { y, mut out =>
+        let row = photo_row(small, y)
+        for x in 0..out.len() { out[x] = log_light(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]) }
+    }
+    let radius = std.num.max(std.num.max(small.width, small.height) / 60, 2)
+    fit_edges(logs, radius, TONE_FLATNESS)
+}
+
+/// A plane's value at a position from 0 to 1 across it.
+@inline(always)
+priv fn bilinear(p: Plane, x: f32, y: f32) -> f32 {
+    let fx = std.f32.clamp(x * p.width.to_f32() - 0.5, 0.0, (p.width - 1).to_f32())
+    let fy = std.f32.clamp(y * p.height.to_f32() - 0.5, 0.0, (p.height - 1).to_f32())
+    let left = fx.to_u64()
+    let top = fy.to_u64()
+    let right = std.num.min(left + 1, p.width - 1)
+    let bottom = std.num.min(top + 1, p.height - 1)
+    let part = fx - left.to_f32()
+    let above = p.values[top * p.width + left] * (1.0 - part) + p.values[top * p.width + right] * part
+    let below = p.values[bottom * p.width + left] * (1.0 - part) + p.values[bottom * p.width + right] * part
+    above + (below - above) * (fy - top.to_f32())
+}
+
+/// The logarithm of the light around each pixel of `photo`, which shows `area` of a result of
+/// `width` by `height` pixels.
+priv fn surrounding_tones(photo: Photo, fit: EdgeFit, g: Geometry, width: u64, height: u64, area: Region) -> Vec<f32> needs { std.tasks.Tasks } {
+    let tones = plane_by_rows(photo.width, photo.height) { row, mut out =>
+        let pixels = photo_row(photo, row)
+        let y = ((row + area.y).to_f32() + 0.5) / height.to_f32()
+        for x in 0..out.len() {
+            let (sx, sy) = g.to_source(((x + area.x).to_f32() + 0.5) / width.to_f32(), y)
+            let own = log_light(pixels[x * 3], pixels[x * 3 + 1], pixels[x * 3 + 2])
+            out[x] = bilinear(fit.slope, sx, sy) * own + bilinear(fit.offset, sx, sy)
+        }
+    }
+    let Plane { values, .. } = move tones
+    values
+}

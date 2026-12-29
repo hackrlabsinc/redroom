@@ -1,0 +1,237 @@
+/// Where each point of the source shows in the result: lens corrections, `Transform` and `Crop`.
+///
+/// Between the source and the result is the corrected photo, whose coordinates are centered: 1 is
+/// half of its longer side.
+namespace engine
+
+/// Where each part of the source is in the result.
+@derive(Copy, Eq, Show)
+pub struct Geometry {
+    pub source_width: f32 = 1.0
+    pub source_height: f32 = 1.0
+    /// From the result, from 0 to 1 across it, to the corrected photo, and back.
+    pub to_photo: [f32; 9] = [2.0, 0.0, -1.0, 0.0, 2.0, -1.0, 0.0, 0.0, 1.0]
+    pub from_photo: [f32; 9] = [0.5, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0]
+    /// The terms of `LensModel.distortion` that apply.
+    pub distortion: [f32; 4] = [0.0; 4]
+    /// The radius up to which those terms hold. Beyond it, the distortion goes on in a straight line,
+    /// because the terms would fold the photo back.
+    pub distortion_reach: f32 = 1000.0
+    /// Fills the frame after the distortion.
+    pub zoom: f32 = 1.0
+    /// Whether the result shows anything that is outside the source.
+    pub has_outside: bool = false
+}
+
+/// The point of the source, from 0 to 1 across it, that shows at `(x, y)`, from 0 to 1 across the
+/// result. Masks, spots and guides use positions in the source.
+pub fn Geometry.to_source(g: Geometry, x: f32, y: f32) -> (f32, f32) {
+    let (px, py) = transform_point(g.to_photo, x, y)
+    let (sx, sy) = g.distort(px, py)
+    let half = g.longer_side() * 0.5
+    (0.5 + sx * half / g.source_width, 0.5 + sy * half / g.source_height)
+}
+
+/// The opposite of `to_source`.
+pub fn Geometry.to_result(g: Geometry, x: f32, y: f32) -> (f32, f32) {
+    let half = g.longer_side() * 0.5
+    let (px, py) = g.undistort((x - 0.5) * g.source_width / half, (y - 0.5) * g.source_height / half)
+    transform_point(g.from_photo, px, py)
+}
+
+@inline
+pub fn Geometry.longer_side(g: Geometry) -> f32 { std.f32.max(g.source_width, g.source_height) }
+
+/// Half of the shorter side, where the radius of a lens model is 1.
+@inline
+pub fn Geometry.lens_radius(g: Geometry) -> f32 { std.f32.min(g.source_width, g.source_height) / g.longer_side() }
+
+pub fn Geometry.is_distorted(g: Geometry) -> bool { g.distortion != [0.0; 4] }
+
+/// From the corrected photo to the source, both centered.
+@inline
+pub fn Geometry.distort(g: Geometry, x: f32, y: f32) -> (f32, f32) {
+    let zx = x * g.zoom
+    let zy = y * g.zoom
+    let r = std.f32.sqrt(zx * zx + zy * zy) / g.lens_radius()
+    let factor = g.stretch(r)
+    (zx * factor, zy * factor)
+}
+
+/// How much farther from the middle the source has what shows at `r`.
+@inline
+priv fn Geometry.stretch(g: Geometry, r: f32) -> f32 {
+    let d = g.distortion
+    let inner = std.f32.min(r, g.distortion_reach)
+    let factor = 1.0 + inner * (d[0] + inner * (d[1] + inner * (d[2] + inner * d[3])))
+    if r <= g.distortion_reach { factor } else { (inner * factor + (r - inner) * g.slope(inner)) / r }
+}
+
+/// How much the radius in the source grows with `r`.
+priv fn Geometry.slope(g: Geometry, r: f32) -> f32 {
+    let d = g.distortion
+    1.0 + r * (2.0 * d[0] + r * (3.0 * d[1] + r * (4.0 * d[2] + r * 5.0 * d[3])))
+}
+
+priv const LEAST_SLOPE: f32 = 0.2
+
+priv fn Geometry.find_reach(g: Geometry) -> f32 {
+    for step in 1..=400u64 {
+        let r = step.to_f32() * 0.01
+        if g.slope(r) < LEAST_SLOPE { return r - 0.01 }
+    }
+    4.0
+}
+
+priv fn Geometry.undistort(g: Geometry, x: f32, y: f32) -> (f32, f32) {
+    let target = std.f32.sqrt(x * x + y * y) / g.lens_radius()
+    if target < 0.000001 { return (x / g.zoom, y / g.zoom) }
+    let r = target
+    for _ in 0..16u64 {
+        let miss = r * g.stretch(r) - target
+        let slope = g.slope(std.f32.min(r, g.distortion_reach))
+        r = std.f32.clamp(r - miss / std.f32.max(slope, LEAST_SLOPE), 0.0, target * 8.0)
+    }
+    let scale = r / target / g.zoom
+    (x * scale, y * scale)
+}
+
+/// The size of the photo in pixels, after quarter turns.
+pub fn turned_size(width: u64, height: u64, crop: Crop) -> (u64, u64) { if crop.turns % 2 == 1 { (height, width) } else { (width, height) } }
+
+/// `upright` is the matrix of `upright_matrix`.
+pub fn Geometry.new(width: u64, height: u64, s: Settings, lens: Option<LensModel>, upright: [f32; 9], ignores_crop: bool) -> Geometry {
+    let g = Geometry { source_width: width.to_f32(), source_height: height.to_f32() }
+    if s.panels.lens {
+        g.distortion = distortion_terms(s.lens, lens)
+        if g.is_distorted() { g.distortion_reach = g.find_reach() }
+        g.zoom = g.filling_zoom()
+    }
+    let corrected = if s.panels.transform { multiply(transform_matrix(s.transform), upright) } else { IDENTITY }
+    let turned = multiply(turn_matrix(s.crop), corrected)
+    let (turned_width, turned_height) = turned_size(width, height, s.crop)
+    let half_x = turned_width.to_f32() / g.longer_side()
+    let half_y = turned_height.to_f32() / g.longer_side()
+    let crop = if s.panels.transform && s.transform.constrains_crop && !ignores_crop {
+        constrain(g, s.crop, inverse(turned), half_x, half_y)
+    } else { s.crop }
+    g.to_photo = multiply(inverse(turned), crop_matrix(crop, half_x, half_y, ignores_crop))
+    g.from_photo = inverse(g.to_photo)
+    g.has_outside = !g.is_covered()
+    g
+}
+
+priv fn distortion_terms(s: LensCorrections, lens: Option<LensModel>) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    if s.uses_profile && lens is .Some(model) {
+        for i in 0..4u64 { out[i] = model.distortion[i] * s.profile_distortion / 100.0 }
+    }
+    out[1] -= s.distortion / 100.0 * 0.07
+    out
+}
+
+/// The largest zoom that leaves nothing empty after the distortion.
+priv fn Geometry.filling_zoom(g: Geometry) -> f32 {
+    if !g.is_distorted() { return 1.0 }
+    let half_x = g.source_width / g.longer_side()
+    let half_y = g.source_height / g.longer_side()
+    let zoomed = g
+    for _ in 0..12u64 {
+        let reach: f32 = 0.0
+        for step in 0..=16u64 {
+            let t = step.to_f32() / 8.0 - 1.0
+            let (ax, ay) = zoomed.distort(half_x * t, half_y)
+            let (bx, by) = zoomed.distort(half_x, half_y * t)
+            let a = std.f32.max(std.f32.abs(ax) / half_x, std.f32.abs(ay) / half_y)
+            let b = std.f32.max(std.f32.abs(bx) / half_x, std.f32.abs(by) / half_y)
+            reach = std.f32.max(reach, std.f32.max(a, b))
+        }
+        zoomed.zoom = std.f32.clamp(zoomed.zoom / std.f32.max(reach, 0.1), 0.25, 4.0)
+    }
+    zoomed.zoom * 0.9999
+}
+
+/// The sliders of the transform panel.
+priv fn transform_matrix(t: Transform) -> [f32; 9] {
+    let perspective = IDENTITY
+    perspective[6] = -t.horizontal / 100.0 * 0.45
+    perspective[7] = -t.vertical / 100.0 * 0.45
+    let stretch = std.f32.exp2(t.aspect / 100.0 * 0.5)
+    let zoom = std.f32.clamp(t.scale, 10.0, 400.0) / 100.0
+    let shaped = multiply(scaling(zoom / stretch, zoom * stretch), multiply(rotation(t.rotate), perspective))
+    multiply(translation(t.offset_x / 100.0, -t.offset_y / 100.0), shaped)
+}
+
+priv fn turn_matrix(crop: Crop) -> [f32; 9] {
+    let turns: [[f32; 9]; 4] = [
+        IDENTITY,
+        [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    ]
+    let flips = scaling(if crop.flips_horizontally { -1.0 } else { 1.0 }, if crop.flips_vertically { -1.0 } else { 1.0 })
+    multiply(flips, turns[(crop.turns % 4).to_u64()])
+}
+
+/// From the result to the turned photo, whose half sides are `half_x` and `half_y`.
+priv fn crop_matrix(crop: Crop, half_x: f32, half_y: f32, ignores_crop: bool) -> [f32; 9] {
+    let middle_x = (crop.left + crop.right - 1.0) * half_x
+    let middle_y = (crop.top + crop.bottom - 1.0) * half_y
+    let turned = multiply(translation(middle_x, middle_y), rotation(-crop.angle))
+    if ignores_crop {
+        let whole = [2.0 * half_x, 0.0, -half_x, 0.0, 2.0 * half_y, -half_y, 0.0, 0.0, 1.0]
+        return multiply(turned, multiply(translation(-middle_x, -middle_y), whole))
+    }
+    let width = (crop.right - crop.left) * half_x
+    let height = (crop.bottom - crop.top) * half_y
+    multiply(turned, [2.0 * width, 0.0, -width, 0.0, 2.0 * height, -height, 0.0, 0.0, 1.0])
+}
+
+/// Whether the edges of the result are all inside the source.
+priv fn Geometry.is_covered(g: Geometry) -> bool {
+    let slack_x = 0.01 / g.source_width + 0.00001
+    let slack_y = 0.01 / g.source_height + 0.00001
+    for step in 0..=24u64 {
+        let t = step.to_f32() / 24.0
+        let edges: [(f32, f32); 4] = [(t, 0.0), (t, 1.0), (0.0, t), (1.0, t)]
+        for edge in edges {
+            let (sx, sy) = g.to_source(edge.0, edge.1)
+            if sx < -slack_x || sy < -slack_y || sx > 1.0 + slack_x || sy > 1.0 + slack_y { return false }
+        }
+    }
+    true
+}
+
+/// `crop`, made smaller around its middle until nothing in it is outside the source.
+priv fn constrain(g: Geometry, crop: Crop, to_corrected: [f32; 9], half_x: f32, half_y: f32) -> Crop {
+    let tried = g
+    tried.to_photo = multiply(to_corrected, crop_matrix(crop, half_x, half_y, false))
+    if tried.is_covered() { return crop }
+    let low: f32 = 0.05
+    let high: f32 = 1.0
+    for _ in 0..16u64 {
+        let middle = (low + high) * 0.5
+        tried.to_photo = multiply(to_corrected, crop_matrix(crop.shrunk(middle), half_x, half_y, false))
+        if tried.is_covered() { low = middle } else { high = middle }
+    }
+    crop.shrunk(low)
+}
+
+/// `c` with its sides multiplied by `share`, around the same middle.
+priv fn Crop.shrunk(c: Crop, share: f32) -> Crop {
+    let x = (c.left + c.right) * 0.5
+    let y = (c.top + c.bottom) * 0.5
+    let width = (c.right - c.left) * 0.5 * share
+    let height = (c.bottom - c.top) * 0.5 * share
+    Crop { left: x - width, right: x + width, top: y - height, bottom: y + height, ..c }
+}
+
+/// The crop that `Transform.constrains_crop` would leave.
+pub fn constrained_crop(width: u64, height: u64, s: Settings, lens: Option<LensModel>, upright: [f32; 9]) -> Crop {
+    let g = Geometry.new(width, height, s, lens, upright, true)
+    let (turned_width, turned_height) = turned_size(width, height, s.crop)
+    let half_x = turned_width.to_f32() / g.longer_side()
+    let half_y = turned_height.to_f32() / g.longer_side()
+    let corrected = if s.panels.transform { multiply(transform_matrix(s.transform), upright) } else { IDENTITY }
+    constrain(g, s.crop, inverse(multiply(turn_matrix(s.crop), corrected)), half_x, half_y)
+}

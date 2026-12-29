@@ -1,0 +1,47 @@
+namespace lettering
+
+test "wider text covers more" {
+    provide { Native } {
+        let small = measure("Redroom", Type { size: 20.0 })
+        let large = measure("Redroom", Type { size: 40.0 })
+        assert small.width > 40.0
+        assert std.f32.abs(large.width - small.width * 2.0) < 1.0
+        assert small.ascent > 10.0 && small.descent > 2.0
+    }
+}
+
+test "draws ink inside the rectangle, and nothing in its padding" {
+    provide { Native } {
+        let drawn = draw(["Hill", "photo"], Type { size: 32.0, align: .Center }, 4)
+        let ink: u64 = 0
+        for level in drawn.pixels { ink += level.to_u64() }
+        assert ink > 100_000
+        for x in 0..drawn.width { assert drawn.pixels[x] == 0 }
+    }
+}
+
+test "wraps between words and keeps line breaks" {
+    provide { Native } {
+        let t = Type { size: 10.0 }
+        let lines = wrap("one two three four\nfive", t, measure("one two th", t).width)
+        assert lines == ["one two", "three", "four", "five"] || lines == ["one two", "three four", "five"]
+        assert wrap("one two three", t, 0.0) == ["one two three"]
+    }
+}
+
+test "draws scripts that the font lacks, from right to left" {
+    provide { Native } {
+        let word = measure("صورة", Type { size: 40.0 })
+        assert word.width > 20.0
+        // Letters that join are narrower than the same letters apart.
+        assert word.width < measure("ص و ر ة", Type { size: 40.0 }).width
+    }
+}
+
+test "lists the installed families once each" {
+    provide { Native } {
+        let names = families()
+        assert names.len() > 0
+        for i in 1..names.len() { assert names[i] != names[i - 1] }
+    }
+}

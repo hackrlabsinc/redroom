@@ -1,0 +1,71 @@
+/// Reads GPX files, and finds where a photo was taken from its time.
+namespace redroom
+
+/// `time` is in seconds since 1970, UTC.
+@derive(Copy, Eq, Show)
+pub struct TrackPoint { pub time: i64, pub latitude: f64, pub longitude: f64, pub altitude: f64 = 0.0 }
+
+/// The points of a GPX file that have a time, sorted by it.
+pub fn parse_gpx(text: str) -> Vec<TrackPoint> {
+    let points: Vec<TrackPoint> = []
+    let at: u64 = 0
+    loop {
+        let start = std.text.find_from(text, "<trkpt", at) ?? break
+        let end = std.text.find_from(text, "</trkpt>", start) ?? break
+        if read_track_point(text[start..end].clone()) is .Some(point) { points.push(point) }
+        at = end
+    }
+    points.sort_by { a, b => a.time.cmp(b.time) }
+    points
+}
+
+priv fn read_track_point(element: str) -> Option<TrackPoint> {
+    let latitude = std.num.parse_f64(attribute(element, "lat")?) ?? return .None
+    let longitude = std.num.parse_f64(attribute(element, "lon")?) ?? return .None
+    let time = std.time.parse_rfc3339(content(element, "time")?) ?? return .None
+    if std.f64.abs(latitude) > 90.0 || std.f64.abs(longitude) > 180.0 { return .None }
+    let altitude = std.num.parse_f64(content(element, "ele") ?? "0") ?? 0.0
+    .Some(TrackPoint { time: time.ns.div_floor(1_000_000_000), latitude, longitude, altitude })
+}
+
+priv fn attribute(element: str, name: str) -> Option<str> {
+    for quote in ["\"", "'"] {
+        let opening = " $name=$quote"
+        let from = (std.text.find(element, opening) ?? continue) + opening.len()
+        let to = std.text.find_from(element, quote, from) ?? continue
+        return .Some(element[from..to].trim())
+    }
+    .None
+}
+
+priv fn content(element: str, name: str) -> Option<str> {
+    let opening = "<$name>"
+    let from = (std.text.find(element, opening) ?? return .None) + opening.len()
+    let to = std.text.find_from(element, "</$name>", from) ?? return .None
+    .Some(element[from..to].trim())
+}
+
+/// Where the track was at `time`, between the two points around it. `None` if the nearer one is
+/// more than `most` seconds away.
+pub fn track_place(points: [TrackPoint], time: i64, most: i64) -> Option<TrackPoint> {
+    if points.len() == 0 { return .None }
+    let low: u64 = 0
+    let high = points.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if points[middle].time < time { low = middle + 1 } else { high = middle }
+    }
+    if low < points.len() && points[low].time == time { return .Some(points[low]) }
+    if low == 0 { return if points[0].time - time <= most { .Some(points[0]) } else { .None } }
+    let before = points[low - 1]
+    if low == points.len() { return if time - before.time <= most { .Some(before) } else { .None } }
+    let after = points[low]
+    if std.num.min(time - before.time, after.time - time) > most { return .None }
+    let share = (time - before.time).to_f64() / (after.time - before.time).to_f64()
+    .Some(TrackPoint {
+        time
+        latitude: before.latitude + (after.latitude - before.latitude) * share
+        longitude: before.longitude + (after.longitude - before.longitude) * share
+        altitude: before.altitude + (after.altitude - before.altitude) * share
+    })
+}

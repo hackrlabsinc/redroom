@@ -1,0 +1,203 @@
+/// Small pictures with transparency, such as text and logos, and drawing them onto a photo or page.
+namespace redroom
+
+/// Straight RGBA in the color space of what it is drawn onto.
+pub struct Stamp {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Red, green and blue from 0 to 255.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Ink { pub r: u8 = 255, pub g: u8 = 255, pub b: u8 = 255 }
+
+pub const WHITE: Ink = Ink {}
+pub const BLACK: Ink = Ink { r: 0, g: 0, b: 0 }
+
+pub fn Ink.color(ink: Ink) -> ui.Color {
+    ui.Color.from_rgb(ink.r.to_u32() * 65536 + ink.g.to_u32() * 256 + ink.b.to_u32(), 1.0)
+}
+
+/// Such as `#ff8800`.
+pub fn Ink.to_hex(ink: Ink) -> str {
+    let digits = "0123456789abcdef"
+    let text = "#"
+    for level in [ink.r, ink.g, ink.b] {
+        let high = level.to_u64() / 16
+        let low = level.to_u64() % 16
+        text.push(digits[high..high + 1])
+        text.push(digits[low..low + 1])
+    }
+    text
+}
+
+/// Reads `#ff8800`, `ff8800` or `#f80`.
+pub fn Ink.from_hex(text: str) -> Option<Ink> {
+    let digits: Vec<u8> = []
+    let bare = text.trim()
+    for i in 0..bare.len() {
+        let byte = bare.byte(i)
+        if i == 0 && byte == '#' { continue }
+        let digit: u8 = if byte >= '0' && byte <= '9' { byte - '0' } else if byte >= 'a' && byte <= 'f' { byte - 'a' + 10 } else if byte >= 'A' && byte <= 'F' { byte - 'A' + 10 } else { return .None }
+        digits.push(digit)
+    }
+    match digits.len() {
+        3 => .Some(Ink { r: digits[0] * 17, g: digits[1] * 17, b: digits[2] * 17 })
+        6 => .Some(Ink { r: digits[0] * 16 + digits[1], g: digits[2] * 16 + digits[3], b: digits[4] * 16 + digits[5] })
+        _ => .None
+    }
+}
+
+/// `coverage` in one color.
+pub fn Stamp.from_coverage(coverage: lettering.Coverage, ink: Ink) -> Stamp {
+    let pixels: Vec<u8> = Vec.with_capacity(coverage.pixels.len() * 4)
+    for level in coverage.pixels {
+        pixels.push(ink.r)
+        pixels.push(ink.g)
+        pixels.push(ink.b)
+        pixels.push(level)
+    }
+    Stamp { width: coverage.width, height: coverage.height, pixels: move pixels }
+}
+
+/// `stamp` after `turns` quarter turns clockwise.
+pub fn Stamp.turned(stamp: Stamp, turns: u32) -> Stamp {
+    let count = turns % 4
+    if count == 0 { return Stamp { width: stamp.width, height: stamp.height, pixels: stamp.pixels.clone() } }
+    let (width, height) = if count == 2 { (stamp.width, stamp.height) } else { (stamp.height, stamp.width) }
+    let pixels: Vec<u8> = Vec.filled(width * height * 4, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let (from_x, from_y) = match count {
+                1 => (y, stamp.height - 1 - x)
+                2 => (stamp.width - 1 - x, stamp.height - 1 - y)
+                _ => (stamp.width - 1 - y, x)
+            }
+            let from = (from_y * stamp.width + from_x) * 4
+            let to = (y * width + x) * 4
+            for c in 0..4u64 { pixels[to + c] = stamp.pixels[from + c] }
+        }
+    }
+    Stamp { width, height, pixels: move pixels }
+}
+
+/// How a shadow falls. Sizes are fractions of the height of what casts it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Shadow {
+    pub is_on: bool = false
+    pub opacity: f32 = 60.0
+    pub offset: f32 = 6.0
+    pub radius: f32 = 6.0
+    /// In degrees, counterclockwise from the right.
+    pub angle: f32 = -45.0
+}
+
+/// Three box blurs come close to a Gaussian one.
+priv const BLUR_PASSES: u64 = 3
+
+/// Blurs one channel, treating everything outside as empty.
+pub fn blur(mut levels: Vec<u8>, width: u64, height: u64, radius: u64) {
+    if radius == 0 || width == 0 || height == 0 { return }
+    for _ in 0..BLUR_PASSES {
+        for y in 0..height { blur_line(mut levels, y * width, 1, width, radius) }
+        for x in 0..width { blur_line(mut levels, x, width, height, radius) }
+    }
+}
+
+/// Blurs `count` levels that are `stride` apart.
+priv fn blur_line(mut levels: Vec<u8>, start: u64, stride: u64, count: u64, radius: u64) {
+    let line: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count { line.push(levels[start + i * stride]) }
+    let span = (radius * 2 + 1).to_u32()
+    let sum: u32 = 0
+    for i in 0..std.num.min(radius, count) { sum += line[i].to_u32() }
+    for i in 0..count {
+        if i + radius < count { sum += line[i + radius].to_u32() }
+        if i > radius { sum -= line[i - radius - 1].to_u32() }
+        levels[start + i * stride] = (sum / span).to_u8()
+    }
+}
+
+/// Draws the shadow of `coverage` below it, in one stamp of the same size. Make `coverage` with
+/// enough padding for the shadow.
+pub fn Stamp.with_shadow(coverage: lettering.Coverage, ink: Ink, shadow: Shadow, unit: f32) -> Stamp {
+    let top = Stamp.from_coverage(coverage, ink)
+    if !shadow.is_on { return top }
+    let radians = shadow.angle * 3.14159265 / 180.0
+    let distance = shadow.offset * 0.01 * unit
+    let dx = std.f32.round(std.f32.cos(radians) * distance).to_i64()
+    let dy = std.f32.round(0.0 - std.f32.sin(radians) * distance).to_i64()
+    let (width, height) = (coverage.width.to_i64(), coverage.height.to_i64())
+    let dark: Vec<u8> = Vec.filled(coverage.pixels.len(), 0)
+    for y in 0..height {
+        for x in 0..width {
+            let (from_x, from_y) = (x - dx, y - dy)
+            if from_x < 0 || from_y < 0 || from_x >= width || from_y >= height { continue }
+            dark[(y * width + x).to_u64()] = coverage.pixels[(from_y * width + from_x).to_u64()]
+        }
+    }
+    blur(mut dark, coverage.width, coverage.height, std.f32.round(shadow.radius * 0.01 * unit / 2.0).to_u64())
+    for i in 0..dark.len() {
+        let over = top.pixels[i * 4 + 3].to_f32() / 255.0
+        let under = dark[i].to_f32() / 255.0 * shadow.opacity * 0.01
+        let alpha = over + under * (1.0 - over)
+        if alpha <= 0.0 { continue }
+        for c in 0..3u64 { top.pixels[i * 4 + c] = (top.pixels[i * 4 + c].to_f32() * over / alpha + 0.5).to_u8() }
+        top.pixels[i * 4 + 3] = (alpha * 255.0 + 0.5).to_u8()
+    }
+    top
+}
+
+/// The part of a stamp at `(x, y)` that is inside a picture.
+priv struct Overlap { left: u64, top: u64, right: u64, bottom: u64 }
+
+priv fn Overlap.of(stamp: Stamp, x: i64, y: i64, width: u64, height: u64) -> Overlap {
+    Overlap {
+        left: inside(x, width), top: inside(y, height)
+        right: inside(x + stamp.width.to_i64(), width), bottom: inside(y + stamp.height.to_i64(), height)
+    }
+}
+
+priv fn inside(at: i64, limit: u64) -> u64 { std.num.clamp(at, 0, limit.to_i64()).to_u64() }
+
+/// Draws `stamp` with its corner at `(x, y)` onto RGBA pixels. `opacity` goes from 0 to 1.
+pub fn Stamp.draw_onto(stamp: Stamp, mut pixels: Vec<u8>, width: u64, height: u64, x: i64, y: i64, opacity: f32) {
+    let part = Overlap.of(stamp, x, y, width, height)
+    for row in part.top..part.bottom {
+        for column in part.left..part.right {
+            let from = (((row.to_i64() - y) * stamp.width.to_i64() + column.to_i64() - x) * 4).to_u64()
+            let over = stamp.pixels[from + 3].to_f32() / 255.0 * opacity
+            if over <= 0.0 { continue }
+            blend(mut pixels, (row * width + column) * 4, stamp.pixels[from], stamp.pixels[from + 1], stamp.pixels[from + 2], over)
+        }
+    }
+}
+
+/// Puts a color over the RGBA pixel at `at`, with `over` from 0 to 1.
+pub fn blend(mut pixels: Vec<u8>, at: u64, r: u8, g: u8, b: u8, over: f32) {
+    let under = pixels[at + 3].to_f32() / 255.0 * (1.0 - over)
+    let alpha = over + under
+    let levels = [r, g, b]
+    for c in 0..3u64 {
+        pixels[at + c] = ((levels[c].to_f32() * over + pixels[at + c].to_f32() * under) / alpha + 0.5).to_u8()
+    }
+    pixels[at + 3] = (alpha * 255.0 + 0.5).to_u8()
+}
+
+/// Like `draw_onto`, for RGB with 16 bits per channel.
+pub fn Stamp.draw_onto_16(stamp: Stamp, mut pixels: Vec<u16>, width: u64, height: u64, x: i64, y: i64, opacity: f32) {
+    let part = Overlap.of(stamp, x, y, width, height)
+    for row in part.top..part.bottom {
+        for column in part.left..part.right {
+            let from = (((row.to_i64() - y) * stamp.width.to_i64() + column.to_i64() - x) * 4).to_u64()
+            let over = stamp.pixels[from + 3].to_f32() / 255.0 * opacity
+            if over <= 0.0 { continue }
+            let to = (row * width + column) * 3
+            for c in 0..3u64 {
+                let level = stamp.pixels[from + c].to_f32() * 257.0
+                pixels[to + c] = (level * over + pixels[to + c].to_f32() * (1.0 - over) + 0.5).to_u16()
+            }
+        }
+    }
+}

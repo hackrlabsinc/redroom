@@ -116,7 +116,7 @@ pub fn RuleField.title(field: RuleField) -> str {
 @derive(Copy, Eq)
 priv enum FieldKind { Text, Number, Date, Choice, Reference, YesNo }
 
-priv fn RuleField.kind(field: RuleField) -> FieldKind {
+fn RuleField.kind(field: RuleField) -> FieldKind {
     match field {
         .Text | .FileName | .CopyName | .Title | .Caption | .Keywords | .Creator | .Copyright => .Text
         .Location | .Country | .State | .City | .Camera | .Lens => .Text

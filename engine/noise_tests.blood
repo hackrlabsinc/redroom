@@ -1,0 +1,79 @@
+namespace engine
+
+/// Repeatable noise around 0 with a standard deviation of about 1.
+priv fn noise(seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..4u64 {
+        let mixed = (seed * 4 + i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        let bits = (mixed ^ (mixed >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        sum += (bits >> 40).to_f32() / 16777216.0 - 0.5
+    }
+    sum * 1.732
+}
+
+/// Two flat halves with noise of `strength` in each channel.
+priv fn noisy_photo(strength: f32) -> Photo {
+    let pixels = Vec.from_fn(128 * 96 * 3) { i => (if i / 3 % 128 < 64 { 0.1f32 } else { 0.5f32 }) + noise(i) * strength }
+    Photo { width: 128, height: 96, pixels: move pixels }
+}
+
+/// How much `value` varies in the left half, away from edges.
+priv fn spread(photo: Photo, value: ([f32]) -> f32) -> f32 {
+    let sum: f32 = 0.0
+    let squares: f32 = 0.0
+    let count: f32 = 0.0
+    for y in 16..80u64 {
+        for x in 16..48u64 {
+            let at = (y * 128 + x) * 3
+            let v = value(photo.pixels.view_of()[at..at + 3])
+            sum += v
+            squares += v * v
+            count += 1.0
+        }
+    }
+    std.f32.sqrt(std.f32.max(squares / count - sum / count * sum / count, 0.0))
+}
+
+priv fn light_spread(photo: Photo) -> f32 { spread(photo) { c => luminance_of(c[0], c[1], c[2]) } }
+priv fn color_spread(photo: Photo) -> f32 { spread(photo) { c => c[0] - c[2] } }
+
+test "luminance noise reduction smooths the light and keeps edges" {
+    provide { std.tasks.PoolTasks } {
+        let before = noisy_photo(0.01)
+        let after = noisy_photo(0.01)
+        reduce_noise(mut after, NoiseReduction { luminance: 60.0 }, 1.0)
+        assert light_spread(after) < light_spread(before) * 0.35
+        let left = after.pixels[(48 * 128 + 62) * 3 + 1]
+        let right = after.pixels[(48 * 128 + 65) * 3 + 1]
+        assert right - left > 0.36
+    }
+}
+
+test "color noise reduction leaves the light alone" {
+    provide { std.tasks.PoolTasks } {
+        let before = noisy_photo(0.01)
+        let after = noisy_photo(0.01)
+        reduce_noise(mut after, NoiseReduction { color: 50.0 }, 1.0)
+        assert color_spread(after) < color_spread(before) * 0.3
+        assert light_spread(after) > light_spread(before) * 0.85
+    }
+}
+
+test "a clean photo stays the same" {
+    provide { std.tasks.PoolTasks } {
+        let before = noisy_photo(0.0)
+        let after = noisy_photo(0.0)
+        reduce_noise(mut after, NoiseReduction { luminance: 30.0, color: 30.0 }, 1.0)
+        assert largest_difference(before.pixels, after.pixels) < 0.02
+    }
+}
+
+test "more detail keeps more" {
+    provide { std.tasks.PoolTasks } {
+        let smooth = noisy_photo(0.01)
+        reduce_noise(mut smooth, NoiseReduction { luminance: 25.0, luminance_detail: 0.0 }, 1.0)
+        let detailed = noisy_photo(0.01)
+        reduce_noise(mut detailed, NoiseReduction { luminance: 25.0, luminance_detail: 100.0 }, 1.0)
+        assert light_spread(detailed) > light_spread(smooth) * 1.3
+    }
+}

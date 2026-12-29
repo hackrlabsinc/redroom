@@ -1,0 +1,180 @@
+/// White balance: from a temperature and a tint to a change of color, and back.
+namespace engine
+
+/// Each step of tint moves this far from the line of temperatures, in the CIE 1960 diagram.
+priv const TINT_STEP: f32 = 1.0 / 3000.0
+/// The temperature that stands for 0 in photos that aren't raw.
+priv const RELATIVE_WHITE: White = White { temperature: 6500.0 }
+/// How many millionths of a reciprocal kelvin each relative step is.
+priv const RELATIVE_STEP: f32 = 0.9
+
+/// Bradford's cone responses from the channels of `Photo`, and back.
+priv const TO_BRADFORD: [f32; 9] = [0.6401245, 0.3055343, -0.0042797, -0.0277091, 1.0542884, 0.0138571, 0.0067827, -0.0119136, 1.0948975]
+priv const FROM_BRADFORD: [f32; 9] = [1.5427251, -0.4469520, 0.0116868, 0.0406661, 0.9365898, -0.0116946, -0.0091144, 0.0129599, 0.9131278]
+priv const BRADFORD_OF_XYZ: [f32; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+
+/// A point of the CIE 1960 diagram.
+@derive(Copy)
+priv struct Chroma { u: f32, v: f32 }
+
+/// The color of a glowing black body, after Krystek.
+priv fn black_body(kelvin: f32) -> Chroma {
+    let t = std.f32.clamp(kelvin, 1000.0, 60000.0)
+    Chroma {
+        u: (0.860117757 + t * (0.000154118254 + t * 0.000000128641212)) / (1.0 + t * (0.000842420235 + t * 0.000000708145163))
+        v: (0.317398726 + t * (0.0000422806245 + t * 0.0000000420481691)) / (1.0 + t * (-0.0000289741816 + t * 0.000000161456053))
+    }
+}
+
+/// The direction in which the line of black bodies goes toward warmer light.
+priv fn warmer(mired: f32) -> Chroma {
+    let near = black_body(1000000.0 / (mired - 1.0))
+    let far = black_body(1000000.0 / (mired + 1.0))
+    let u = far.u - near.u
+    let v = far.v - near.v
+    let length = std.f32.sqrt(u * u + v * v)
+    Chroma { u: u / length, v: v / length }
+}
+
+/// The light that `w` describes. A positive tint is for greener light, so it makes photos magenta.
+priv fn White.light(w: White) -> Chroma {
+    let on_line = black_body(w.temperature)
+    let along = warmer(1000000.0 / std.f32.clamp(w.temperature, 1000.0, 60000.0))
+    let away = w.tint * TINT_STEP
+    Chroma { u: on_line.u - along.v * away, v: on_line.v + along.u * away }
+}
+
+priv fn White.from_light(c: Chroma) -> White {
+    let low: f32 = 18.0
+    let high: f32 = 600.0
+    for _ in 0..28u64 {
+        let middle = (low + high) * 0.5
+        let at = black_body(1000000.0 / middle)
+        let along = warmer(middle)
+        if (c.u - at.u) * along.u + (c.v - at.v) * along.v > 0.0 { low = middle } else { high = middle }
+    }
+    let mired = (low + high) * 0.5
+    let at = black_body(1000000.0 / mired)
+    let along = warmer(mired)
+    let away = (c.v - at.v) * along.u - (c.u - at.u) * along.v
+    White { mode: .Custom, temperature: std.f32.clamp(1000000.0 / mired, 2000.0, 50000.0), tint: std.f32.clamp(away / TINT_STEP, -150.0, 150.0) }
+}
+
+/// What the cones see of a light, with a luminance of 1.
+priv fn Chroma.cones(c: Chroma) -> [f32; 3] {
+    let scale = 1.0 / (2.0 * c.u - 8.0 * c.v + 4.0)
+    let x = 3.0 * c.u * scale
+    let y = 2.0 * c.v * scale
+    transform_color(BRADFORD_OF_XYZ, [x / y, 1.0, (1.0 - x - y) / y])
+}
+
+priv fn Chroma.from_cones(c: [f32; 3]) -> Chroma {
+    let xyz = transform_color(inverse(BRADFORD_OF_XYZ), c)
+    let scale = 1.0 / (xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2])
+    Chroma { u: 4.0 * xyz[0] * scale, v: 6.0 * xyz[1] * scale }
+}
+
+/// Changes a photo that is balanced for `from` into one that is balanced for `to`. Gray keeps its
+/// luminance.
+priv fn adaptation(from: White, to: White) -> [f32; 9] {
+    if from.temperature == to.temperature && from.tint == to.tint { return IDENTITY }
+    let before = from.light().cones()
+    let after = to.light().cones()
+    let gains = [before[0] / after[0], 0.0, 0.0, 0.0, before[1] / after[1], 0.0, 0.0, 0.0, before[2] / after[2]]
+    let m = multiply(FROM_BRADFORD, multiply(gains, TO_BRADFORD))
+    let gray = transform_color(m, [1.0, 1.0, 1.0])
+    let scale = 1.0 / luminance(gray[0], gray[1], gray[2])
+    for i in 0..9u64 { m[i] *= scale }
+    m
+}
+
+/// The white of a preset, or `None` for the modes that depend on the photo.
+pub fn WhiteMode.preset(mode: WhiteMode) -> Option<White> {
+    match mode {
+        .Daylight => .Some(White { mode, temperature: 5500.0, tint: 10.0 })
+        .Cloudy => .Some(White { mode, temperature: 6500.0, tint: 10.0 })
+        .Shade => .Some(White { mode, temperature: 7500.0, tint: 10.0 })
+        .Tungsten => .Some(White { mode, temperature: 2850.0, tint: 0.0 })
+        .Fluorescent => .Some(White { mode, temperature: 3800.0, tint: 21.0 })
+        .Flash => .Some(White { mode, temperature: 5500.0, tint: 0.0 })
+        .AsShot | .Auto | .Custom => .None
+    }
+}
+
+/// The kelvin for a relative temperature of a photo that isn't raw, and the opposite.
+priv fn White.from_relative(w: White) -> White {
+    White { mode: w.mode, temperature: 1000000.0 / (1000000.0 / RELATIVE_WHITE.temperature - w.temperature * RELATIVE_STEP), tint: w.tint }
+}
+
+priv fn White.to_relative(w: White) -> White {
+    let steps = (1000000.0 / RELATIVE_WHITE.temperature - 1000000.0 / w.temperature) / RELATIVE_STEP
+    White { mode: w.mode, temperature: std.f32.clamp(steps, -100.0, 100.0), tint: std.f32.clamp(w.tint, -100.0, 100.0) }
+}
+
+/// The temperature and tint of `w` for `source`, in the units of its sliders. `auto` is what
+/// `estimate_white` found.
+pub fn shown_white(source: Source, w: White, auto: White) -> White {
+    match w.mode {
+        .Custom => w
+        .Auto => White { mode: .Auto, ..auto }
+        .AsShot => if source.is_raw { White { mode: .AsShot, ..source.as_shot } } else { White { mode: .AsShot, temperature: 0.0, tint: 0.0 } }
+        _ => {
+            let preset = w.mode.preset() ?? w
+            if source.is_raw { preset } else {
+                // Those photos look right in daylight, so that preset leaves them as they are.
+                let daylight = WhiteMode.Daylight.preset() ?? preset
+                let moved = 1000000.0 / RELATIVE_WHITE.temperature + 1000000.0 / preset.temperature - 1000000.0 / daylight.temperature
+                White { mode: w.mode, temperature: 1000000.0 / moved, tint: preset.tint - daylight.tint }.to_relative()
+            }
+        }
+    }
+}
+
+/// The change of color for a white in the units of the sliders.
+pub fn white_matrix(source: Source, shown: White) -> [f32; 9] {
+    if source.is_raw { adaptation(source.as_shot, shown) } else { adaptation(RELATIVE_WHITE, shown.from_relative()) }
+}
+
+/// The white, in the units of the sliders, that makes a color of the source neutral.
+pub fn neutralizing_white(source: Source, color: [f32; 3]) -> White {
+    let balanced = if source.is_raw { source.as_shot } else { RELATIVE_WHITE }
+    let light = balanced.light().cones()
+    let seen = transform_color(TO_BRADFORD, color)
+    let gray = transform_color(TO_BRADFORD, [1.0, 1.0, 1.0])
+    let brightest = std.f32.max(seen[0], std.f32.max(seen[1], seen[2]))
+    if brightest <= 0.00001 { return shown_white(source, White {}, White {}) }
+    for i in 0..3u64 { light[i] *= std.f32.max(seen[i], brightest * 0.01) / gray[i] }
+    let found = White.from_light(Chroma.from_cones(light))
+    if source.is_raw { found } else { found.to_relative() }
+}
+
+/// The color of the light in `small`, a small version of the photo: the mean of colors that are
+/// close to it, starting from all that are near neutral.
+pub fn estimate_light(small: Photo) -> [f32; 3] {
+    let light: [f32; 3] = [1.0, 1.0, 1.0]
+    let reaches: [f32; 6] = [0.9, 0.7, 0.5, 0.4, 0.3, 0.3]
+    for reach in reaches {
+        let sums: [f32; 3] = [0.0; 3]
+        let total: f32 = 0.0
+        for i in 0..small.width * small.height {
+            let r = small.pixels[i * 3] / light[0]
+            let g = small.pixels[i * 3 + 1] / light[1]
+            let b = small.pixels[i * 3 + 2] / light[2]
+            let high = std.f32.max(r, std.f32.max(g, b))
+            let low = std.f32.min(r, std.f32.min(g, b))
+            if high < 0.01 || high > 0.95 || low <= 0.0 { continue }
+            let spread = 1.0 - low / high
+            if spread >= reach { continue }
+            // Bright pixels tell more about the light, but shouldn't decide alone.
+            let weight = (1.0 - spread / reach) * std.f32.sqrt(high) / high
+            sums[0] += r * weight
+            sums[1] += g * weight
+            sums[2] += b * weight
+            total += weight
+        }
+        if total < 1.0 { break }
+        let green = sums[1]
+        for c in 0..3u64 { light[c] = std.f32.clamp(light[c] * sums[c] / green, 0.2, 5.0) }
+    }
+    light
+}

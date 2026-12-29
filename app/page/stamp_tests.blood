@@ -1,0 +1,36 @@
+namespace redroom
+
+test "colors survive hex" {
+    assert Ink.from_hex("#FF8800") == .Some(Ink { r: 255, g: 136, b: 0 })
+    assert Ink.from_hex("f80") == .Some(Ink { r: 255, g: 136, b: 0 })
+    assert Ink.from_hex("12345") == .None
+    assert Ink { r: 1, g: 171, b: 254 }.to_hex() == "#01abfe"
+}
+
+test "a quarter turn moves the top left corner to the top right" {
+    let stamp = Stamp { width: 2, height: 1, pixels: [1, 1, 1, 1, 2, 2, 2, 2] }
+    let turned = stamp.turned(1)
+    assert (turned.width, turned.height) == (1, 2)
+    assert turned.pixels == [1, 1, 1, 1, 2, 2, 2, 2]
+    assert stamp.turned(2).pixels == [2, 2, 2, 2, 1, 1, 1, 1]
+    assert stamp.turned(3).turned(1).pixels == stamp.pixels
+}
+
+test "draws only what is inside" {
+    let stamp = Stamp { width: 2, height: 2, pixels: Vec.filled(16, 255) }
+    let pixels: Vec<u8> = Vec.filled(3 * 3 * 4, 0)
+    stamp.draw_onto(mut pixels, 3, 3, -1, 2, 1.0)
+    assert pixels[2 * 3 * 4] == 255
+    assert pixels[2 * 3 * 4 + 4] == 0
+    let half: Vec<u16> = Vec.filled(3, 0)
+    stamp.draw_onto_16(mut half, 1, 1, 0, 0, 0.5)
+    assert half[0] == 32768
+}
+
+test "a shadow darkens around the ink, and keeps the ink" {
+    let pixels: Vec<u8> = Vec.filled(400, 0)
+    pixels[210] = 255
+    let stamp = Stamp.with_shadow(lettering.Coverage { width: 20, height: 20, pixels: move pixels }, WHITE, Shadow { is_on: true, opacity: 100.0, offset: 20.0, radius: 0.0, angle: 0.0 }, 10.0)
+    assert stamp.pixels[210 * 4] == 255 && stamp.pixels[210 * 4 + 3] == 255
+    assert stamp.pixels[212 * 4] == 0 && stamp.pixels[212 * 4 + 3] == 255
+}

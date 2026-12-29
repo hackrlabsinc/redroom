@@ -1,0 +1,207 @@
+/// The bar above the grid that narrows down which photos show.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum FilterMenu { None, TextField, TextRule, RatingRule, Column(u64) }
+
+priv const FILTER_BAR: bloodyui.Class = bloodyui.css("w-full bg-sidebar")
+priv const BAR_ROW: bloodyui.Class = bloodyui.css("w-full px-3 py-2 gap-2 items-center")
+priv const TEXT_BOX: bloodyui.Class = bloodyui.css("w-full min-w-[120px]")
+priv const PICKER: bloodyui.Class = bloodyui.css("w-[188px]")
+priv const NARROW_PICKER: bloodyui.Class = bloodyui.css("w-[116px]")
+priv const CHIP: bloodyui.Class = bloodyui.css("w-[26px] h-[26px] items-center justify-center rounded-md hover:bg-accent")
+priv const CHIP_ON: bloodyui.Class = CHIP.with("bg-accent")
+priv const DOT: bloodyui.Class = bloodyui.css("w-[12px] h-[12px] rounded-full border")
+priv const FILTER_GAP: bloodyui.Class = bloodyui.css("w-[8px] h-[1px]")
+priv const FACET_ROW: bloodyui.Class = bloodyui.css("w-full px-3 pb-3 gap-3 items-start")
+priv const FACET_COLUMN: bloodyui.Class = bloodyui.css("w-full gap-1")
+priv const VALUES: bloodyui.Class = bloodyui.css("w-full h-[132px]")
+priv const VALUE: bloodyui.Class = bloodyui.css("w-full h-6 px-2 gap-2 items-center rounded-sm hover:bg-accent/60")
+priv const VALUE_ON: bloodyui.Class = VALUE.with("bg-accent")
+priv const VALUE_NAME: bloodyui.Class = bloodyui.css("w-full text-xs")
+priv const VALUE_COUNT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+
+priv const RATING_RULES: [catalog.Compare; 3] = [.AtLeast, .AtMost, .Is]
+
+pub fn label_color(label: catalog.Label) -> ui.Color {
+    match label {
+        .None => ui.Color.clear()
+        .Red => ui.Color.from_rgb(0xe5484d, 1.0)
+        .Yellow => ui.Color.from_rgb(0xe2b203, 1.0)
+        .Green => ui.Color.from_rgb(0x46a758, 1.0)
+        .Blue => ui.Color.from_rgb(0x3e8ee6, 1.0)
+        .Purple => ui.Color.from_rgb(0x8e5cd9, 1.0)
+    }
+}
+
+/// `list` without `value`, or with it if it wasn't there.
+fn toggled<T: std.Eq + std.Clone>(list: [T], value: T) -> Vec<T> {
+    let kept: Vec<T> = [other.clone() for other in list if other != value]
+    if kept.len() == list.len() { kept.push(value.clone()) }
+    kept
+}
+
+pub fn filter_bar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let bar = FILTER_BAR.frame(mut v, t)
+    v.stack("filter", ui.Box {}) { mut v =>
+        if app.library.menu != .None { bloodyui.click_away(mut v, "away", .Library(.OpenMenu(.None))) }
+        v.col("bar", bar) { mut v =>
+            draw_text_row(app, mut v, t)
+            draw_attributes(app, mut v, t)
+            draw_columns(app, mut v, t)
+            bloodyui.separator(mut v, t, "line")
+        }
+    }
+}
+
+priv fn draw_text_row(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let filter = app.browse.filter
+    let menu = app.library.menu
+    let row = BAR_ROW.frame(mut v, t)
+    let picker = PICKER.frame(mut v, t)
+    let grow = TEXT_BOX.frame(mut v, t)
+    v.row("text", row) { mut v =>
+        v.col("field", picker) { mut v =>
+            bloodyui.select(mut v, t, "select", "Search in", [field.title() for field in catalog.TEXT_FIELDS], place_of(catalog.TEXT_FIELDS, filter.text_field), menu == .TextField, .Library(.OpenMenu(.TextField))) { index =>
+                filter_with(filter, { mut f => f.text_field = catalog.TEXT_FIELDS[index] })
+            }
+        }
+        v.col("rule", picker) { mut v =>
+            bloodyui.select(mut v, t, "select", "Rule", [rule.title() for rule in catalog.TEXT_RULES], place_of(catalog.TEXT_RULES, filter.text_rule), menu == .TextRule, .Library(.OpenMenu(.TextRule))) { index =>
+                filter_with(filter, { mut f => f.text_rule = catalog.TEXT_RULES[index] })
+            }
+        }
+        v.col("search", grow) { mut v =>
+            bloodyui.search_input(mut v, t, "input", bloodyui.Field { placeholder: "Search photos", value: filter.text.clone() }) { move text =>
+                filter_with(filter, { mut f => f.text = text.clone() })
+            }
+        }
+    }
+}
+
+/// The message that shows the photos of a changed filter.
+priv fn filter_with(filter: catalog.Filter, change: (mut catalog.Filter) -> ()) -> Msg {
+    let changed = filter.clone()
+    change(mut changed)
+    .Library(.SetFilter(move changed))
+}
+
+priv fn draw_chip(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, is_on: bool, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let frame = if is_on { CHIP_ON.frame(mut v, t) } else { CHIP.frame(mut v, t) }
+    v.row(key, frame) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(is_on)
+        body(mut v)
+    }
+}
+
+priv fn draw_attributes(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let filter = app.browse.filter
+    let row = BAR_ROW.frame(mut v, t)
+    let gap = FILTER_GAP.frame(mut v, t)
+    let picker = NARROW_PICKER.frame(mut v, t)
+    v.row("attributes", row) { mut v =>
+        for flag in catalog.FLAGS {
+            let is_on = filter.flags.contains(flag)
+            let name: bloodyui.Icon = match flag { .Pick => .Flag, .None => .FlagOff, .Reject => .X }
+            draw_chip(mut v, t, flag.title(), flag.title(), is_on, filter_with(filter, { mut f => f.flags = toggled(filter.flags, flag) })) { mut v =>
+                bloodyui.icon(mut v, "icon", name, 14.0, if is_on { t.foreground } else { t.muted_foreground })
+            }
+        }
+        v.rect("gap", gap)
+        v.col("rule", picker) { mut v =>
+            bloodyui.select(mut v, t, "select", "Rating", ["At least", "At most", "Exactly"], place_of(RATING_RULES, filter.rating_rule), app.library.menu == .RatingRule, .Library(.OpenMenu(.RatingRule))) { index =>
+                filter_with(filter, { mut f => f.rating_rule = RATING_RULES[index] })
+            }
+        }
+        for stars in 1..=5 {
+            let rating = stars.to_u32()
+            let is_on = filter.min_rating >= rating
+            // The star that is chosen already takes the filter off.
+            let next: u32 = if filter.min_rating == rating { 0 } else { rating }
+            draw_chip(mut v, t, "star-$stars", if stars == 1 { "1 star" } else { "$stars stars" }, false, filter_with(filter, { mut f => f.min_rating = next })) { mut v =>
+                bloodyui.icon(mut v, "icon", .Star, 14.0, if is_on { t.foreground } else { t.muted_foreground.scale_alpha(0.5) })
+            }
+        }
+        v.rect("gap2", gap)
+        for label in catalog.LABELS {
+            let title: str = if label == .None { "No label" } else { label.title() }
+            draw_chip(mut v, t, "label-${label.title()}", title, filter.labels.contains(label), filter_with(filter, { mut f => f.labels = toggled(filter.labels, label) })) { mut v =>
+                let dot = DOT.frame_with(mut v, ui.Style { bg: .Some(label_color(label)), border: .Some(if label == .None { t.muted_foreground } else { label_color(label) }), ..DOT.style(t) })
+                v.rect("dot", dot)
+                v.decorative()
+            }
+        }
+        v.rect("gap3", gap)
+        draw_kind(mut v, t, "Edited", filter.is_edited, { value => filter_with(filter, { mut f => f.is_edited = value }) })
+        draw_kind(mut v, t, "Virtual copies", filter.is_copy, { value => filter_with(filter, { mut f => f.is_copy = value }) })
+        draw_kind(mut v, t, "Raw", filter.is_raw, { value => filter_with(filter, { mut f => f.is_raw = value }) })
+        v.space()
+        let is_locked = app.library.prefs.is_filter_locked
+        draw_chip(mut v, t, "lock", "Lock filter", is_locked, .Library(.ToggleFilterLock)) { mut v =>
+            bloodyui.icon(mut v, "icon", if is_locked { .Lock } else { .LockOpen }, 14.0, if is_locked { t.foreground } else { t.muted_foreground })
+        }
+        let options = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: filter == catalog.Filter {} }
+        bloodyui.button(mut v, t, "clear", "Clear", options, .Library(.ClearFilter))
+    }
+}
+
+/// A button for photos with or without something: first with, then without, then all.
+priv fn draw_kind(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Option<bool>, send: (Option<bool>) -> Msg) {
+    let next: Option<bool> = match value { .None => .Some(true), .Some(is_on) => if is_on { .Some(false) } else { .None } }
+    let label: str = if value is .Some(is_on) && !is_on { "Not ${std.text.lower(title)}" } else { title.clone() }
+    let options = bloodyui.ButtonOptions { variant: if value is .None { .Ghost } else { .Secondary }, size: .Small }
+    bloodyui.button(mut v, t, title, label, options, send(next))
+}
+
+priv fn draw_columns(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let row = FACET_ROW.frame(mut v, t)
+    let column = FACET_COLUMN.frame(mut v, t)
+    v.row("columns", row) { mut v =>
+        for i in 0..app.library.prefs.facets.len() {
+            v.col_ix(i, column) { mut v => draw_column(app, mut v, t, i) }
+        }
+    }
+}
+
+priv fn draw_column(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, i: u64) {
+    let by = app.library.prefs.facets[i]
+    let menu = FilterMenu.Column(i)
+    bloodyui.select(mut v, t, "by", "Column ${i + 1}", [facet.title() for facet in catalog.FACETS], place_of(catalog.FACETS, by), app.library.menu == menu, .Library(.OpenMenu(menu))) { index =>
+        .Library(.SetFacet { column: i, facet: catalog.FACETS[index] })
+    }
+    if i >= app.library.facet_values.len() { return }
+    let chosen: Vec<str> = []
+    for entry in app.browse.filter.columns { if entry.by == by { chosen = entry.values.clone() } }
+    bloodyui.scroll_area(mut v, t, "values", VALUES) { mut v =>
+        for (value, count) in app.library.facet_values[i] {
+            let is_on = chosen.contains(value)
+            let frame = if is_on { VALUE_ON.frame(mut v, t) } else { VALUE.frame(mut v, t) }
+            let name: str = if value.is_empty() { "None" } else { value.clone() }
+            v.row("value-$value", frame) { mut v =>
+                v.on_click(.Library(.ToggleFacet { column: i, value: value.clone() }))
+                v.describe_label("$name, $count")
+                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                bloodyui.text(mut v, t, "name", name, VALUE_NAME)
+                v.decorative()
+                bloodyui.text(mut v, t, "count", "$count", VALUE_COUNT)
+                v.decorative()
+            }
+        }
+    }
+}
+
+/// Counts the values of each column. Each one counts the photos that pass everything to its left,
+/// so that a choice narrows only the columns after it.
+pub fn App.count_facets(mut app: App) needs { std.sys.Clock } {
+    app.library.facet_values = []
+    if !app.library.prefs.shows_filter { return }
+    let filter = app.browse.filter.clone()
+    let columns = std.mem.replace(mut filter.columns, [])
+    for by in app.library.prefs.facets {
+        let photos = app.catalog.find(app.browse.source, filter, app.browse.sort, app.browse.collapses_stacks)
+        app.library.facet_values.push(app.catalog.facets(photos, by))
+        for entry in columns { if entry.by == by { filter.columns.push(entry.clone()) } }
+    }
+}

@@ -1,0 +1,108 @@
+/// Color errors along edges: fringes of the lens, and moiré.
+namespace engine
+
+/// Hues around the wheel from `from` to `to`, with soft ends, as shares of a turn in Oklab.
+@derive(Copy)
+priv struct HueRange { from: f32, width: f32 }
+
+priv const SOFT_END: f32 = 0.03
+
+priv fn HueRange.new(from: f32, to: f32) -> HueRange {
+    let (from_a, from_b) = hue_direction(from)
+    let (to_a, to_b) = hue_direction(to)
+    let start = fast_turn(from_b, from_a)
+    HueRange { from: start, width: std.f32.rem_euclid(fast_turn(to_b, to_a) - start, 1.0) }
+}
+
+@inline
+priv fn HueRange.share(r: HueRange, turn: f32) -> f32 {
+    let past = turn - r.from + SOFT_END
+    past -= std.f32.floor(past)
+    let total = r.width + 2.0 * SOFT_END
+    if past >= total { return 0.0 }
+    std.f32.min(std.f32.min(past, total - past) / SOFT_END, 1.0)
+}
+
+/// Takes the color out of purple and green fringes next to strong edges. `local` is what masks add,
+/// from -100 to 100 for each pixel, for both colors. `scale` is how many pixels of `photo` one of
+/// the original covers.
+pub fn defringe(mut photo: Photo, s: LensCorrections, local: [f32], scale: f32) needs { std.tasks.Tasks } {
+    let purple = HueRange.new(s.defringe_purple_from, s.defringe_purple_to)
+    let green = HueRange.new(s.defringe_green_from, s.defringe_green_to)
+    let light = luminance_plane(photo)
+    let reach = std.f32.clamp(4.0 * scale, 1.0, 8.0).to_i64()
+    let cube_root = Table.new({ x => std.f32.cbrt(x) })
+    let width = photo.width
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+        for x in 0..width {
+            let more = local_at(local, y * width + x) * 0.01
+            let purple_amount = std.f32.clamp(s.defringe_purple / 20.0 + more, 0.0, 1.0)
+            let green_amount = std.f32.clamp(s.defringe_green / 20.0 + more, 0.0, 1.0)
+            if purple_amount == 0.0 && green_amount == 0.0 { continue }
+            let (value, a, b) = to_oklab(cube_root, row[x * 3], row[x * 3 + 1], row[x * 3 + 2])
+            if a * a + b * b < 0.0002 { continue }
+            let turn = fast_turn(b, a)
+            let share = std.f32.max(purple.share(turn) * purple_amount, green.share(turn) * green_amount)
+            if share == 0.0 { continue }
+            let kept = 1.0 - share * rise(0.35, 0.75, edge_strength(light, x.to_i64(), y.to_i64(), reach))
+            let (red, green_channel, blue) = from_oklab(value, a * kept, b * kept)
+            row[x * 3] = std.f32.max(red, 0.0)
+            row[x * 3 + 1] = std.f32.max(green_channel, 0.0)
+            row[x * 3 + 2] = std.f32.max(blue, 0.0)
+        }
+    }
+}
+
+/// How much the light changes around a pixel, from 0 to 1.
+priv fn edge_strength(light: Plane, x: i64, y: i64, reach: i64) -> f32 {
+    let high: f32 = 0.0
+    let low: f32 = 1000000.0
+    let near = std.num.max(reach / 2, 1)
+    let steps: [(i64, i64); 12] = [
+        (reach, 0), (-reach, 0), (0, reach), (0, -reach), (near, near), (-near, near), (near, -near), (-near, -near), (near, 0), (-near, 0), (0, near),
+        (0, -near),
+    ]
+    let last_x = light.width.to_i64() - 1
+    let last_y = light.height.to_i64() - 1
+    for step in steps {
+        let sx = std.num.clamp(x + step.0, 0, last_x).to_u64()
+        let sy = std.num.clamp(y + step.1, 0, last_y).to_u64()
+        let value = light.values[sy * light.width + sx]
+        high = std.f32.max(high, value)
+        low = std.f32.min(low, value)
+    }
+    if high <= 0.0001 { 0.0 } else { (high - low) / high }
+}
+
+/// Smooths the colors, but not the light, where `amounts` is above 0. They go up to 100.
+pub fn remove_moire(mut photo: Photo, amounts: [f32], scale: f32) needs { std.tasks.Tasks } {
+    let radius = std.f32.clamp(std.f32.round(9.0 * scale), 1.0, 40.0).to_u64()
+    let width = photo.width
+    let light = luminance_plane(photo)
+    let red = box_blur(box_blur(difference(photo, light, 0), radius), radius)
+    let blue = box_blur(box_blur(difference(photo, light, 2), radius), radius)
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
+        let lights = row_of(light, y)
+        let reds = row_of(red, y)
+        let blues = row_of(blue, y)
+        for x in 0..width {
+            let amount = std.f32.clamp(amounts[y * width + x] * 0.01, 0.0, 1.0)
+            if amount == 0.0 { continue }
+            let value = lights[x]
+            let r = row[x * 3] + (value * (1.0 + reds[x]) - row[x * 3]) * amount
+            let b = row[x * 3 + 2] + (value * (1.0 + blues[x]) - row[x * 3 + 2]) * amount
+            row[x * 3] = std.f32.max(r, 0.0)
+            row[x * 3 + 1] = std.f32.max((value - 0.2627 * r - 0.0593 * b) / 0.6780, 0.0)
+            row[x * 3 + 2] = std.f32.max(b, 0.0)
+        }
+    }
+}
+
+/// How far a channel is from the luminance, as a share of it.
+priv fn difference(photo: Photo, light: Plane, channel: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        let lights = row_of(light, y)
+        for x in 0..out.len() { out[x] = row[x * 3 + channel] / std.f32.max(lights[x], 0.0001) - 1.0 }
+    }
+}

@@ -1,0 +1,223 @@
+/// The one step that reads the source: it corrects the lens, applies the geometry and brings the
+/// photo to the size of the result.
+namespace engine
+
+/// Pixels on each side that one pixel of the result reads.
+priv const TAPS: u64 = 8
+
+/// Positions between two pixels that have their own weights.
+priv const PHASES: u64 = 64
+priv const VIGNETTE_STEPS: u64 = 256
+
+/// What to read, and what to correct on the way.
+pub struct Sampling {
+    /// Three equal weights for each tap, one for each channel, for every phase.
+    across: Vec<f32>
+    down: Vec<f32>
+    is_draft: bool
+    red_scale: f32
+    blue_scale: f32
+    /// Gains by the square of the radius, or empty. The last one is for the corners.
+    vignetting: Vec<f32>
+    farthest: f32
+    recovers_highlights: bool
+}
+
+/// A cubic filter between a sharp one and a smooth one. It is 0 from 2 on.
+priv fn cubic(x: f32) -> f32 {
+    let b: f32 = 0.2
+    let c: f32 = 0.4
+    let t = std.f32.abs(x)
+    if t < 1.0 { return ((12.0 - 9.0 * b - 6.0 * c) * t * t * t + (-18.0 + 12.0 * b + 6.0 * c) * t * t + (6.0 - 2.0 * b)) / 6.0 }
+    if t >= 2.0 { return 0.0 }
+    ((-b - 6.0 * c) * t * t * t + (6.0 * b + 30.0 * c) * t * t + (-12.0 * b - 48.0 * c) * t + (8.0 * b + 24.0 * c)) / 6.0
+}
+
+/// Catmull and Rom's filter, which leaves pixels alone at their own places.
+priv fn interpolating_cubic(x: f32) -> f32 {
+    let t = std.f32.abs(x)
+    if t < 1.0 { return 1.0 + t * t * (1.5 * t - 2.5) }
+    if t >= 2.0 { 0.0 } else { 2.0 + t * (-4.0 + t * (2.5 - 0.5 * t)) }
+}
+
+/// `ratio` is how many pixels of the level one pixel of the result covers, up to 2.
+pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: Geometry) -> Sampling {
+    let across: Vec<f32> = []
+    let down: Vec<f32> = []
+    let shrinks = ratio > 1.02
+    for phase in 0..=PHASES {
+        let part = phase.to_f32() / PHASES.to_f32()
+        let weights: [f32; 8] = [0.0; 8]
+        let total: f32 = 0.0
+        for tap in 0..TAPS {
+            let distance = tap.to_f32() - 3.0 - part
+            weights[tap] = if shrinks { cubic(distance / std.f32.min(ratio, 2.0)) } else { interpolating_cubic(distance) }
+            total += weights[tap]
+        }
+        for tap in 0..TAPS {
+            down.push(weights[tap] / total)
+            for _ in 0..3u64 { across.push(weights[tap] / total) }
+        }
+    }
+    let fixes_color = s.panels.lens && s.lens.removes_chromatic_aberration
+    let model = source.lens ?? LensModel {}
+    let half_x = g.source_width / g.longer_side()
+    let half_y = g.source_height / g.longer_side()
+    Sampling {
+        across: move across, down: move down, is_draft
+        red_scale: if fixes_color { model.red_scale } else { 1.0 }, blue_scale: if fixes_color { model.blue_scale } else { 1.0 }
+        vignetting: if s.panels.lens { vignetting_gains(s.lens, model, g) } else { [] }
+        farthest: half_x * half_x + half_y * half_y
+        recovers_highlights: source.is_raw
+    }
+}
+
+/// The light that the lens took away, from the profile and the sliders.
+priv fn vignetting_gains(s: LensCorrections, model: LensModel, g: Geometry) -> Vec<f32> {
+    let strength = if s.uses_profile { s.profile_vignetting / 100.0 } else { 0.0 }
+    let k = model.vignetting
+    if (strength == 0.0 || k == [0.0; 3]) && s.vignetting == 0.0 { return [] }
+    let half_x = g.source_width / g.longer_side()
+    let half_y = g.source_height / g.longer_side()
+    let farthest = (half_x * half_x + half_y * half_y) / (g.lens_radius() * g.lens_radius())
+    let steepness = 1.0 + 2.5 * std.f32.clamp(s.vignetting_midpoint / 100.0, 0.0, 1.0)
+    let gains: Vec<f32> = []
+    for i in 0..=VIGNETTE_STEPS {
+        let share = i.to_f32() / VIGNETTE_STEPS.to_f32()
+        let r2 = share * farthest
+        let left = std.f32.max(1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[2])), 0.05)
+        gains.push(std.f32.pow(left, -strength) * std.f32.exp2(s.vignetting / 100.0 * 1.6 * std.f32.pow(share, steepness)))
+    }
+    gains
+}
+
+/// The weighted mean around `(x, y)`, in pixels of `photo`.
+@inline
+priv fn Sampling.read(s: Sampling, photo: Photo, x: f32, y: f32) -> [f32; 3] {
+    let fx = std.f32.clamp(x - 0.5, -1.0, photo.width.to_f32())
+    let fy = std.f32.clamp(y - 0.5, -1.0, photo.height.to_f32())
+    let left = std.f32.floor(fx)
+    let top = std.f32.floor(fy)
+    if s.is_draft { return read_bilinear(photo, left.to_i64(), top.to_i64(), fx - left, fy - top) }
+    let phase_x = ((fx - left) * PHASES.to_f32() + 0.5).to_u64() * TAPS * 3
+    let phase_y = ((fy - top) * PHASES.to_f32() + 0.5).to_u64() * TAPS
+    let across = s.across.view_of()[phase_x..phase_x + TAPS * 3]
+    let down = s.down.view_of()[phase_y..phase_y + TAPS]
+    let first_x = left.to_i64() - 3
+    let first_y = top.to_i64() - 3
+    let is_inside = first_x >= 0 && first_y >= 0 && first_x + 8 <= photo.width.to_i64() && first_y + 8 <= photo.height.to_i64()
+    if !is_inside { return read_near_edge(photo, first_x, first_y, across, down) }
+    let sum0 = std.simd.f32x8.splat(0.0)
+    let sum1 = sum0
+    let sum2 = sum0
+    let at = (first_y.to_u64() * photo.width + first_x.to_u64()) * 3
+    for tap in 0..TAPS {
+        let row = photo.pixels.view_of()[at + tap * photo.width * 3..at + tap * photo.width * 3 + 24]
+        let weight = std.simd.f32x8.splat(down[tap])
+        sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), weight, sum0)
+        sum1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 8), weight, sum1)
+        sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 16), weight, sum2)
+    }
+    let a = (sum0 * std.simd.f32x8.load_slice(across, 0)).to_array()
+    let b = (sum1 * std.simd.f32x8.load_slice(across, 8)).to_array()
+    let c = (sum2 * std.simd.f32x8.load_slice(across, 16)).to_array()
+    [
+        a[0] + a[3] + a[6] + b[1] + b[4] + b[7] + c[2] + c[5],
+        a[1] + a[4] + a[7] + b[2] + b[5] + c[0] + c[3] + c[6],
+        a[2] + a[5] + b[0] + b[3] + b[6] + c[1] + c[4] + c[7],
+    ]
+}
+
+/// The same with the nearest pixels in place of those outside.
+@inline(never)
+priv fn read_near_edge(photo: Photo, first_x: i64, first_y: i64, across: [f32], down: [f32]) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0; 3]
+    for tap_y in 0..TAPS {
+        let row = photo_row(photo, std.num.clamp(first_y + tap_y.to_i64(), 0, photo.height.to_i64() - 1).to_u64())
+        for tap_x in 0..TAPS {
+            let at = std.num.clamp(first_x + tap_x.to_i64(), 0, photo.width.to_i64() - 1).to_u64() * 3
+            let weight = across[tap_x * 3] * down[tap_y]
+            for c in 0..3u64 { sum[c] += row[at + c] * weight }
+        }
+    }
+    sum
+}
+
+@inline
+priv fn read_bilinear(photo: Photo, left: i64, top: i64, part_x: f32, part_y: f32) -> [f32; 3] {
+    let last_x = photo.width.to_i64() - 1
+    let last_y = photo.height.to_i64() - 1
+    let x0 = std.num.clamp(left, 0, last_x).to_u64() * 3
+    let x1 = std.num.clamp(left + 1, 0, last_x).to_u64() * 3
+    let above = photo_row(photo, std.num.clamp(top, 0, last_y).to_u64())
+    let below = photo_row(photo, std.num.clamp(top + 1, 0, last_y).to_u64())
+    let out: [f32; 3] = [0.0; 3]
+    for c in 0..3u64 {
+        let high = above[x0 + c] + (above[x1 + c] - above[x0 + c]) * part_x
+        let low = below[x0 + c] + (below[x1 + c] - below[x0 + c]) * part_x
+        out[c] = high + (low - high) * part_y
+    }
+    out
+}
+
+/// Where the sensor was full, the ratio of the channels means nothing, so colors go to neutral.
+@inline(always)
+priv fn recover_highlight(c: [f32; 3]) -> [f32; 3] {
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    if high < 0.9 { return c }
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    // A strong color can be bright without being clipped. Its lowest channel tells them apart.
+    let share = rise(0.9, 1.15, high) * rise(0.2, 0.55, low / high)
+    let gray = (high + luminance(c[0], c[1], c[2])) * 0.5
+    [c[0] + (gray - c[0]) * share, c[1] + (gray - c[1]) * share, c[2] + (gray - c[2]) * share]
+}
+
+/// Fills `out` with `area` of a result of `width` by `height` pixels, from a level of the pyramid.
+pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height: u64, area: Region, mut out: Photo) needs { std.tasks.Tasks } {
+    resize_photo(mut out, area.width, area.height)
+    let m = g.to_photo
+    let is_distorted = g.is_distorted()
+    let shifts_color = s.red_scale != 1.0 || s.blue_scale != 1.0
+    let half = g.longer_side() * 0.5
+    let to_level_x = half / g.source_width * level_scale(g.source_width, level.width)
+    let to_level_y = half / g.source_height * level_scale(g.source_height, level.height)
+    let middle_x = 0.5 * level_scale(g.source_width, level.width)
+    let middle_y = 0.5 * level_scale(g.source_height, level.height)
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), area.width * 3) { row, mut pixels =>
+        let v = ((row + area.y).to_f32() + 0.5) / height.to_f32()
+        for i in 0..area.width {
+            let u = ((i + area.x).to_f32() + 0.5) / width.to_f32()
+            let depth = m[6] * u + m[7] * v + m[8]
+            let scale = 1.0 / if depth > 0.0001 { depth } else { 0.0001 }
+            let x = (m[0] * u + m[1] * v + m[2]) * scale
+            let y = (m[3] * u + m[4] * v + m[5]) * scale
+            if is_distorted {
+                let (moved_x, moved_y) = g.distort(x, y)
+                x = moved_x
+                y = moved_y
+            }
+            let c = s.read(level, middle_x + x * to_level_x, middle_y + y * to_level_y)
+            if shifts_color {
+                c[0] = s.read(level, middle_x + x * s.red_scale * to_level_x, middle_y + y * s.red_scale * to_level_y)[0]
+                c[2] = s.read(level, middle_x + x * s.blue_scale * to_level_x, middle_y + y * s.blue_scale * to_level_y)[2]
+            }
+            if s.recovers_highlights { c = recover_highlight(c) }
+            let gain: f32 = 1.0
+            if !s.vignetting.is_empty() {
+                let step = std.f32.min((x * x + y * y) / s.farthest, 0.9999) * VIGNETTE_STEPS.to_f32()
+                let index = step.to_u64()
+                gain = s.vignetting[index] + (s.vignetting[index + 1] - s.vignetting[index]) * (step - index.to_f32())
+            }
+            pixels[i * 3] = std.f32.max(c[0] * gain, 0.0)
+            pixels[i * 3 + 1] = std.f32.max(c[1] * gain, 0.0)
+            pixels[i * 3 + 2] = std.f32.max(c[2] * gain, 0.0)
+        }
+    }
+}
+
+/// How many pixels of a level the whole source covers. A level can lack an odd last row or column.
+priv fn level_scale(source: f32, level: u64) -> f32 {
+    let size = source
+    while size * 0.5 >= level.to_f32() { size *= 0.5 }
+    size
+}

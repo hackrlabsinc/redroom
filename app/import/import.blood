@@ -1,20 +1,142 @@
 /// Bringing photos into the catalog.
 namespace redroom
 
-pub struct ImportState { pub is_open: bool = false }
+pub struct ImportState {
+    pub is_open: bool = false
+    pub options: ImportOptions = ImportOptions {}
+    /// The folders to look through.
+    pub sources: Vec<str> = []
+    pub files: Vec<ImportFile> = []
+    pub is_scanning: bool = false
+    pub scan_error: str = ""
+    /// Files that the last import left out, shown until someone closes the list.
+    pub failures: Vec<ImportFailure> = []
+    /// Whether an import is running.
+    pub is_running: bool = false
+    serial: u64 = 0
+    /// Whether the running import has added photos, so that the next ones join them.
+    has_added: bool = false
+}
 
-pub enum ImportMsg { Open, Close }
+pub enum ImportMsg {
+    Open
+    Close
+    /// Looks through these folders.
+    Look(Vec<str>)
+    SetOptions(ImportOptions)
+    Check { index: u64, is_checked: bool }
+    CheckAll(bool)
+    Start
+    CloseFailures
+}
 
-/// What the background task needs, without the catalog.
-pub struct ImportJob {}
+priv const IMPORT_OPTIONS: str = "import.options"
 
 pub fn App.update_import(mut app: App, move msg: ImportMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
     match move msg {
-        .Open => app.import.is_open = true
-        .Close => app.import.is_open = false
+        .Open => {
+            app.import.options = app.saved_import_options()
+            app.import.is_open = true
+        }
+        .Close => app.close_import(jobs)
+        .Look(folders) => app.start_scan(move folders, jobs)
+        .SetOptions(options) => {
+            let looks_again = options.includes_subfolders != app.import.options.includes_subfolders
+            let skips_changed = options.skips_duplicates != app.import.options.skips_duplicates
+            app.import.options = move options
+            if skips_changed { app.import.check_duplicates() }
+            if looks_again { app.start_scan(app.import.sources.clone(), jobs) }
+        }
+        .Check { index, is_checked } => if index < app.import.files.len() { app.import.files[index].is_checked = is_checked }
+        .CheckAll(is_checked) => for file in mut app.import.files { file.is_checked = is_checked && !(file.is_duplicate && app.import.options.skips_duplicates) }
+        .Start => app.start_import(jobs)?
+        .CloseFailures => app.import.failures = []
     }
+}
+
+/// The options of the last import, or ones that copy to the pictures folder.
+priv fn App.saved_import_options(app: App) -> ImportOptions needs { std.sys.Env } {
+    if app.catalog.preference(IMPORT_OPTIONS) is .Some(text) {
+        let saved = try { Option.Some(std.json.decode<ImportOptions>(text)?) } catch { std.json.Bad { .. } => Option<ImportOptions>.None }
+        if saved is .Some(options) { return options.clone() }
+    }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/"
+    ImportOptions { destination: std.path.join(home, "Pictures") }
+}
+
+priv fn App.close_import(mut app: App, jobs: Jobs) {
+    jobs.scan_serial.store(0, .Release)
+    app.import.is_open = false
+    app.import.is_scanning = false
+    app.import.sources = []
+    app.import.files = []
+    app.import.scan_error = ""
+}
+
+priv fn App.start_scan(mut app: App, move folders: Vec<str>, jobs: Jobs) {
+    app.import.serial += 1
+    let serial = app.import.serial
+    jobs.scan_serial.store(serial, .Release)
+    app.import.files = []
+    app.import.scan_error = ""
+    app.import.sources = move folders
+    app.import.is_scanning = !app.import.sources.is_empty()
+    if !app.import.is_scanning { return }
+    let job = ScanJob { serial, folders: app.import.sources.clone(), includes_subfolders: app.import.options.includes_subfolders }
+    let _ = jobs.side.try_send(.Scan(move job))
+}
+
+/// The files that an import would take: the checked ones, with the JPEGs of pairs if they count as
+/// photos of their own.
+pub fn ImportState.chosen(s: ImportState) -> Vec<ImportFile> {
+    let chosen: Vec<ImportFile> = []
+    for file in s.files {
+        if !file.is_checked { continue }
+        let one = file.clone()
+        if s.options.separates_pairs && !file.pair.is_empty() {
+            let jpeg = ImportFile { path: file.pair.clone(), pair: "", ..file.clone() }
+            one.pair = ""
+            chosen.push(move one)
+            chosen.push(move jpeg)
+        } else { chosen.push(move one) }
+    }
+    chosen
+}
+
+/// Why the import can't start yet, or empty.
+pub fn ImportState.obstacle(s: ImportState) -> str {
+    if s.is_running { return "Another import is running" }
+    if s.options.mode.has_destination() && s.options.destination.trim().is_empty() { return "Choose a destination" }
+    let has_checked = false
+    for file in s.files { if file.is_checked { has_checked = true } }
+    if has_checked { "" } else { "No photos are checked" }
+}
+
+/// Checks or unchecks the files that the catalog has already, as the options say.
+fn ImportState.check_duplicates(mut s: ImportState) {
+    let skips = s.options.skips_duplicates
+    for file in mut s.files { if file.is_duplicate { file.is_checked = !skips } }
+}
+
+priv fn App.start_import(mut app: App, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if !app.import.obstacle().is_empty() { return }
+    let options = app.import.options.clone()
+    app.catalog.set_preference(IMPORT_OPTIONS, std.json.encode(options))?
+    let settings: Option<engine.Settings> = .None
+    let parts = catalog.SettingsParts {}
+    for preset in app.catalog.presets {
+        if options.preset != 0 && preset.id == options.preset { settings = .Some(preset.settings.clone()); parts = preset.parts }
+    }
+    let job = ImportJob {
+        source: if app.import.sources.is_empty() { "" } else { app.import.sources[0].clone() }
+        files: app.import.chosen(), options: move options, settings: move settings, parts
+    }
+    app.import.failures = []
+    app.import.has_added = false
+    app.import.is_running = jobs.tasks.try_send(.Import(move job)) is .Ok(_)
+    app.close_import(jobs)
 }
 
 /// Runs before each frame while the dialog is open.
@@ -23,5 +145,40 @@ pub fn App.prepare_import(mut app: App, mut window: ui.Window, jobs: Jobs) needs
 /// Draws over the whole window while it is open.
 pub fn import_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
-/// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
-pub fn run_import(job: ImportJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {}
+/// Files of a scan. Those of an older one don't count anymore.
+pub fn App.receive_scan(mut app: App, serial: u64, move files: Vec<ImportFile>, is_last: bool) {
+    if serial != app.import.serial || !app.import.is_open { return }
+    for file in move files {
+        let found = move file
+        found.is_duplicate = app.catalog.find_duplicate(file_name_of(found.path), found.size_bytes, found.metadata.captured) != 0
+        found.is_checked = !(found.is_duplicate && app.import.options.skips_duplicates)
+        app.import.files.push(move found)
+    }
+    if is_last { app.import.is_scanning = false }
+}
+
+pub fn App.receive_import(mut app: App, move event: ImportEvent) needs { std.sys.Clock, std.sys.Fs } {
+    match move event {
+        .Imported { files, collection } => try { app.add_imported(files, collection)? } catch { e => {
+            // The files are in place, so say which ones the catalog doesn't have.
+            for file in files { app.import.failures.push(ImportFailure { path: file.path.clone(), why: e.message() }) }
+        } }
+        .Done { failures } => {
+            for failure in move failures { app.import.failures.push(move failure) }
+            app.import.is_running = false
+        }
+    }
+}
+
+/// Saves a batch, and shows the import from its first batch on.
+priv fn App.add_imported(mut app: App, files: [catalog.NewFile], collection: u64) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let is_first = !app.import.has_added
+    let added = if is_first { app.catalog.add_photos(files)? } else { app.catalog.continue_import(files)? }
+    app.import.has_added = true
+    if collection != 0 && !added.is_empty() { app.catalog.add_to_collection(collection, added)? }
+    if is_first {
+        app.module = .Library
+        app.browse.source = .Collection(catalog.PREVIOUS_IMPORT)
+    }
+    app.refresh()
+}

@@ -1,0 +1,108 @@
+/// Text as coverage: one byte for each pixel, from 0 for none to 255 for all of it.
+namespace lettering
+
+pub shareable extern service Native {
+    priv fn measure(text: [u8], family: [u8], style: u32, size: f32, tracking: f32, mut ascent: f32, mut descent: f32) -> f32 = "redroom_text_measure"
+    priv fn draw(text: [u8], family: [u8], style: u32, size: f32, tracking: f32, x: f32, baseline: f32, mut pixels: [u8], width: u64) = "redroom_text_draw"
+    priv fn families(mut out: [u8]) -> u64 = "redroom_text_families"
+}
+
+/// A font. `sans-serif`, `serif` and `monospace` are families that every system has.
+@derive(Eq, Show, std.Json)
+pub struct Face {
+    pub family: str = "sans-serif"
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+}
+
+priv fn Face.style(f: Face) -> u32 { (if f.is_bold { 1u32 } else { 0u32 }) + if f.is_italic { 2u32 } else { 0u32 } }
+
+/// Ends with a zero byte, for C.
+priv fn Face.name(f: Face) -> Vec<u8> {
+    let name = std.bytes.of_str(if f.family.is_empty() { "sans-serif" } else { f.family })
+    name.push(0)
+    name
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Align { Left, Center, Right }
+
+/// How to set some text. All sizes are in pixels.
+@derive(Eq, Show)
+pub struct Type {
+    pub face: Face = Face {}
+    pub size: f32
+    /// Between the baselines, as a multiple of `size`.
+    pub leading: f32 = 1.25
+    /// Added after each letter.
+    pub tracking: f32 = 0.0
+    pub align: Align = .Left
+}
+
+@derive(Copy, Eq, Show)
+pub struct Extent { pub width: f32, pub ascent: f32, pub descent: f32 }
+
+/// The size of one line.
+pub fn measure(line: str, t: Type) -> Extent needs { Native } {
+    let ascent: f32 = 0.0
+    let descent: f32 = 0.0
+    let width = Native.measure(line, t.face.name(), t.face.style(), t.size, t.tracking, mut ascent, mut descent)
+    Extent { width, ascent, descent }
+}
+
+/// Splits `text` at its line breaks, and between words so that no line is wider than `width`. A
+/// `width` of 0 only splits at line breaks.
+pub fn wrap(text: str, t: Type, width: f32) -> Vec<str> needs { Native } {
+    let lines: Vec<str> = []
+    for paragraph in text.lines() {
+        if width <= 0.0 || measure(paragraph, t).width <= width { lines.push(paragraph.clone()); continue }
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && measure(longer, t).width > width {
+                lines.push(move line)
+                line = word.clone()
+            } else { line = move longer }
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Coverage of a rectangle.
+pub struct Coverage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Draws `lines` in a rectangle that just fits them, with `pad` pixels to spare on each side for
+/// letters that lean out of it.
+pub fn draw(lines: [str], t: Type, pad: u64) -> Coverage needs { Native } {
+    let extents: Vec<Extent> = [measure(line, t) for line in lines]
+    let widest: f32 = 0.0
+    for extent in extents { widest = std.num.max(widest, extent.width) }
+    let first = measure("", t)
+    let step = t.size * t.leading
+    let tall = first.ascent + first.descent + step * std.num.max(lines.len().to_i64() - 1, 0).to_f32()
+    let width = std.f32.ceil(widest).to_u64() + 2 * pad
+    let height = std.f32.ceil(tall).to_u64() + 2 * pad
+    let pixels: Vec<u8> = Vec.filled(width * height, 0)
+    if width == 0 || height == 0 { return Coverage { width: 0, height: 0, pixels: [] } }
+    for i in 0..lines.len() {
+        let room = widest - extents[i].width
+        let left = match t.align { .Left => 0.0, .Center => room * 0.5, .Right => room }
+        let baseline = pad.to_f32() + first.ascent + step * i.to_f32()
+        Native.draw(lines[i], t.face.name(), t.face.style(), t.size, t.tracking, pad.to_f32() + left, baseline, mut pixels.view_of_mut(), width)
+    }
+    Coverage { width, height, pixels: move pixels }
+}
+
+priv const FAMILIES_SIZE: u64 = 262_144
+
+/// The names of the installed families, sorted.
+pub fn families() -> Vec<str> needs { Native } {
+    let names: Vec<u8> = Vec.filled(FAMILIES_SIZE, 0)
+    let length = Native.families(mut names.view_of_mut())
+    [name.clone() for name in std.text.from_utf8_lossy(names.view_of()[0..length]).lines() if !name.is_empty()]
+}

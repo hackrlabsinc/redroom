@@ -1,0 +1,459 @@
+/// Merges a bracket: photos of the same thing with different exposures.
+namespace engine
+
+@derive(Eq, Show)
+pub enum MergeError {
+    TooFew
+    SizesDiffer
+    /// The photo at `index` doesn't show a part of what the others show.
+    NoOverlap { index: u64 }
+}
+
+/// How eagerly to drop parts of a photo where something moved.
+@derive(Copy, Eq, Show)
+pub enum Deghost { None, Low, Medium, High }
+
+@derive(Copy, Eq, Show)
+pub struct HdrOptions {
+    pub aligns: bool = true
+    pub deghost: Deghost = .None
+}
+
+/// A photo of the bracket, and how it relates to the reference.
+struct Exposure {
+    index: u64
+    /// Leads from pixels of the reference to pixels of this photo.
+    map: Homography
+    /// Whether `map` changes nothing.
+    is_still: bool
+    /// What to multiply each channel by to get the light of the reference.
+    gains: [f32; 3]
+    /// How much light it got, in stops above the reference.
+    stops: f32
+    /// Where something moved, from 0 to 1 for each cell. Empty without deghosting.
+    ghosts: Vec<f32>
+}
+
+@inline
+priv fn brightest(c: [f32; 3]) -> f32 { std.f32.maximum(c[0], std.f32.maximum(c[1], c[2])) }
+
+/// How far to trust a pixel, from 1 to 0 for one that the sensor clipped or almost did.
+@inline
+priv fn unclipped(c: [f32; 3]) -> f32 {
+    let t = std.f32.clamp((0.95 - brightest(c)) * 5.0, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The median brightness of a photo, and the share of it that is clipped.
+priv fn brightness_of(photo: Photo) -> (f32, f32) {
+    let count = photo.width * photo.height
+    let step = std.num.max(count / 40000, 1)
+    let values: Vec<f32> = []
+    let clipped = 0.0f32
+    for i in 0..count / step {
+        let at = i * step * 3
+        let light = brightest([photo.pixels[at], photo.pixels[at + 1], photo.pixels[at + 2]])
+        values.push(light)
+        if light > 0.95 { clipped += 1.0 }
+    }
+    let share = clipped / std.num.max(values.len(), 1).to_f32()
+    (std.f32.maximum(median_of(mut values), 1e-6), share)
+}
+
+/// The photo with the most normal exposure: middle tones near middle gray, and few clipped pixels.
+priv fn pick_reference(brightness: [(f32, f32)]) -> u64 {
+    let best: u64 = 0
+    let best_score = std.f32.INFINITY
+    for i in 0..brightness.len() {
+        let (median, clipped) = brightness[i]
+        let score = distance(std.f32.log2(median), std.f32.log2(0.15)) + 2.0 * clipped
+        if score < best_score {
+            best_score = score
+            best = i
+        }
+    }
+    best
+}
+
+/// The most that hands move between two shots, as a part of the photo.
+const MOST_MOVE: f64 = 0.25
+
+/// Leads from pixels of `a` to pixels of `b`. None if they don't clearly show the same.
+priv fn align_photos(a: Photo, b: Photo, features_a: Features, features_b: Features, step: f64) -> Option<Homography> needs { std.tasks.Tasks } {
+    let pairs = at_full_size(match_features(features_a, features_b), step, step)
+    let fit = find_homography(pairs, 1.5 * step, 0.1)?
+    if fit.inliers.len() < 15 { return .None }
+    let (gray_a, _) = gray_plane(a, std.u64.MAX / 2)
+    let (gray_b, _) = gray_plane(b, std.u64.MAX / 2)
+    // The map says where every point of `a` is in `b`, so also use those that found no match. Dark
+    // photos are noisy, so compare them with a slight blur.
+    let everywhere = at_full_size([PointPair { ax: p.x, ay: p.y, bx: 0.0, by: 0.0 } for p in features_a.points], step, step)
+    let refined = refine_pairs(gaussian_blurred(gray_a, 1.2), gaussian_blurred(gray_b, 1.2), fit.map, everywhere)
+    let map = fit.map.clone()
+    if find_homography(refined, 1.0, 0.1) is .Some(better) {
+        if better.inliers.len() >= 10 {
+            // Noise alone makes a small move. Without one, pixels stay as sharp as they are.
+            let gained = mean_squared_error(Homography.identity(), better.inliers) - mean_squared_error(better.map, better.inliers)
+            map = if gained < 0.02 { Homography.identity() } else { better.map.clone() }
+        }
+    }
+    let limit = MOST_MOVE * std.num.max(a.width, a.height).to_f64()
+    if farthest_move(map, a.width, a.height) > limit { return .None }
+    .Some(move map)
+}
+
+priv fn mean_squared_error(map: Homography, pairs: [PointPair]) -> f64 {
+    let sum = 0.0f64
+    for p in pairs { sum += squared_error(map, p) }
+    sum / std.num.max(pairs.len(), 1).to_f64()
+}
+
+/// How far a map moves the corners and the middle of a photo at most, in pixels.
+priv fn farthest_move(map: Homography, width: u64, height: u64) -> f64 {
+    let far_x = (width - 1).to_f64()
+    let far_y = (height - 1).to_f64()
+    let farthest = 0.0f64
+    for (x, y) in [(0.0f64, 0.0f64), (far_x, 0.0), (0.0, far_y), (far_x, far_y), (0.5 * far_x, 0.5 * far_y)] {
+        let (u, v) = map.apply(x, y)
+        farthest = std.f64.maximum(farthest, std.f64.hypot(u - x, v - y))
+    }
+    farthest
+}
+
+/// What to multiply `b` by to get the light of `a`, for each channel, from places where both have
+/// good values. `map_a` and `map_b` lead from the reference to each. None if there are too few.
+priv fn measure_gains(a: Photo, map_a: Homography, b: Photo, map_b: Homography, is_b_brighter: bool) -> Option<[f32; 3]> {
+    let step = std.num.max(std.f64.sqrt((a.width * a.height).to_f64() / 60000.0).to_u64(), 1)
+    let ratios: [Vec<f32>; 3] = [[], [], []]
+    let limit_x = (a.width - 1).to_f64()
+    let limit_y = (a.height - 1).to_f64()
+    let y = step / 2
+    while y < a.height {
+        let x = step / 2
+        while x < a.width {
+            let (ax, ay) = map_a.apply(x.to_f64(), y.to_f64())
+            let (bx, by) = map_b.apply(x.to_f64(), y.to_f64())
+            x += step
+            if ax < 0.0 || ay < 0.0 || ax > limit_x || ay > limit_y || bx < 0.0 || by < 0.0 || bx > limit_x || by > limit_y { continue }
+            let first = sample_photo_linear(a.pixels, a.width, a.height, ax, ay)
+            let second = sample_photo_linear(b.pixels, b.width, b.height, bx, by)
+            if brightest(first) > 0.75 || brightest(second) > 0.75 { continue }
+            // Choosing by the photo with less noise, and dividing by it, keeps the median true.
+            for c in 0..3u64 {
+                if is_b_brighter && second[c] > 0.02 { ratios[c].push(first[c] / second[c]) }
+                if !is_b_brighter && first[c] > 0.02 { ratios[c].push(second[c] / first[c]) }
+            }
+        }
+        y += step
+    }
+    let gains = [1.0f32; 3]
+    for c in 0..3u64 {
+        if ratios[c].len() < 300 { return .None }
+        let ratio = std.f32.maximum(median_of(mut ratios[c]), 1e-6)
+        gains[c] = if is_b_brighter { ratio } else { 1.0 / ratio }
+    }
+    .Some(gains)
+}
+
+/// Whether measured gains agree with the exposure that the camera wrote down.
+priv fn agrees(gains: [f32; 3], stops: f32) -> bool {
+    let off = std.f32.log2(gains[1]) + stops
+    off < 0.7 && off > -0.7
+}
+
+@inline
+priv fn distance(a: f32, b: f32) -> f32 { std.f32.maximum(a - b, b - a) }
+
+/// Lines up every photo with the reference and finds its gains. The result starts with the
+/// reference, and goes on with the closest exposures.
+priv fn relate_exposures(sources: [Source], reference: u64, stops: [f32], are_stops_known: bool, aligns: bool) -> Vec<Exposure> needs { std.tasks.Tasks } {
+    let order = [i for i in 0..sources.len()]
+    order.sort_by { a, b =>
+        descending(distance(stops[b], stops[reference]), distance(stops[a], stops[reference]))
+    }
+    let features: Vec<Features> = []
+    let step = 1.0f64
+    if aligns {
+        for s in sources {
+            let (gray, reduced) = gray_plane(s.photo, 1600)
+            step = reduced
+            features.push(find_features(gray, 2500))
+        }
+    }
+    let related: Vec<Exposure> = [Exposure {
+        index: reference, map: Homography.identity(), is_still: true, gains: [1.0; 3], stops: 0.0, ghosts: [],
+    }]
+    for index in order {
+        if index == reference { continue }
+        let photo = sources[index].photo
+        let map = Homography.identity()
+        let nearest: u64 = 0
+        for i in 1..related.len() {
+            if distance(stops[related[i].index], stops[index]) < distance(stops[related[nearest].index], stops[index]) { nearest = i }
+        }
+        if aligns {
+            let known = related[nearest]
+            if align_photos(sources[known.index].photo, photo, features[known.index], features[index], step) is .Some(from_known) {
+                map = from_known.after(known.map)
+            } else if nearest != 0 && align_photos(sources[reference].photo, photo, features[reference], features[index], step) is .Some(direct) {
+                map = move direct
+            }
+        }
+        let move_size = farthest_move(map, photo.width, photo.height)
+        let is_still = move_size < 0.15 || move_size > MOST_MOVE * std.num.max(photo.width, photo.height).to_f64()
+        if is_still { map = Homography.identity() }
+        let known = related[nearest]
+        let difference = stops[index] - stops[known.index]
+        let gain = std.f32.exp2(-difference)
+        let gains = [gain; 3]
+        if measure_gains(sources[known.index].photo, known.map, photo, map, difference > 0.0) is .Some(measured) {
+            if !are_stops_known || agrees(measured, difference) { gains = measured }
+        }
+        for c in 0..3u64 { gains[c] *= known.gains[c] }
+        related.push(Exposure { index, map: move map, is_still, gains, stops: -std.f32.log2(gains[1]), ghosts: [] })
+    }
+    move related
+}
+
+/// The side of the squares in which movement is found, in pixels.
+const CELL: u64 = 4
+
+/// The mean light of each cell of a photo as the reference sees it, in that photo's own units.
+/// Cells outside of the photo get -1.
+priv fn cell_means(photo: Photo, e: Exposure, columns: u64, rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let means: Vec<f32> = Vec.filled(columns * rows * 3, 0.0)
+    let limit_x = (photo.width - 1).to_f64()
+    let limit_y = (photo.height - 1).to_f64()
+    std.tasks.par_for_chunks_mut(mut means.view_of_mut(), columns * 3) { row, mut out =>
+        for column in 0..columns {
+            for part in 0..4u64 {
+                let x = (column * CELL + 2 * (part % 2)).to_f64() + 0.5
+                let y = (row * CELL + 2 * (part / 2)).to_f64() + 0.5
+                let (u, v) = e.map.apply(x, y)
+                if u < 0.0 || v < 0.0 || u > limit_x || v > limit_y {
+                    for c in 0..3u64 { out[column * 3 + c] = -1.0 }
+                    break
+                }
+                let light = sample_photo_linear(photo.pixels, photo.width, photo.height, u, v)
+                for c in 0..3u64 { out[column * 3 + c] += 0.25 * light[c] }
+            }
+        }
+    }
+    move means
+}
+
+@inline
+priv fn color_at(values: [f32], at: u64) -> [f32; 3] { [values[at * 3], values[at * 3 + 1], values[at * 3 + 2]] }
+
+/// How different two lights are, as the largest natural logarithm of their ratio. `floor` is the
+/// light that noise hides.
+@inline
+priv fn log_difference(a: [f32; 3], b: [f32; 3], floor: f32) -> f32 {
+    let largest = 0.0f32
+    for c in 0..3u64 {
+        let ratio = (std.f32.maximum(a[c], 0.0) + floor) / (std.f32.maximum(b[c], 0.0) + floor)
+        largest = std.f32.maximum(largest, std.f32.maximum(ratio, 1.0 / ratio))
+    }
+    std.f32.ln(largest)
+}
+
+/// The least difference between a cell and any of the 9 around the same place in `known`, so that
+/// edges which don't line up exactly don't count as movement.
+priv fn nearby_difference(known: [f32], columns: u64, rows: u64, column: u64, row: u64, light: [f32; 3], floor: f32) -> f32 {
+    let least = std.f32.INFINITY
+    for y in std.num.max(row, 1) - 1..std.num.min(row + 2, rows) {
+        for x in std.num.max(column, 1) - 1..std.num.min(column + 2, columns) {
+            least = std.f32.minimum(least, log_difference(color_at(known, y * columns + x), light, floor))
+        }
+    }
+    least
+}
+
+/// Finds where each photo disagrees with those closer to the reference, and marks it in `ghosts`.
+/// What the reference shows wins, except where it is clipped.
+priv fn find_ghosts(sources: [Source], mut exposures: Vec<Exposure>, deghost: Deghost) needs { std.tasks.Tasks } {
+    let threshold: f32 = match deghost { .None => return, .Low => 0.5, .Medium => 0.3, .High => 0.17 }
+    let size = sources[exposures[0].index].photo
+    let columns = size.width / CELL
+    let rows = size.height / CELL
+    // What is known about the scene so far, in the units of the reference, and how far to trust it.
+    let known = cell_means(size, exposures[0], columns, rows)
+    let trust = [unclipped(color_at(known, i)) for i in 0..columns * rows]
+    for k in 1..exposures.len() {
+        let means = cell_means(sources[exposures[k].index].photo, exposures[k], columns, rows)
+        let gains = exposures[k].gains
+        let floor = 0.003 * std.f32.maximum(gains[1], 1.0)
+        let noise = usual_difference(known, trust, means, gains, floor)
+        let differs: Vec<f32> = Vec.filled(columns * rows, 0.0)
+        std.tasks.par_for_chunks_mut(mut differs.view_of_mut(), columns) { row, mut out =>
+            for column in 0..columns {
+                let at = row * columns + column
+                let raw = color_at(means, at)
+                if raw[0] < 0.0 && raw[1] < 0.0 && raw[2] < 0.0 { continue }
+                let light = [raw[0] * gains[0], raw[1] * gains[1], raw[2] * gains[2]]
+                let mine = unclipped(raw)
+                let before = color_at(known, at)
+                let limit = threshold + 3.0 * noise
+                let moved = if trust[at] > 0.5 && mine > 0.5 {
+                    nearby_difference(known, columns, rows, column, row, light, floor) > limit
+                } else if mine > 0.5 {
+                    // The scene is at least as bright here as where the known photo clips.
+                    brightest(light) < 0.75 * brightest(before)
+                } else if trust[at] > 0.5 {
+                    brightest(before) < 0.75 * brightest(light)
+                } else { false }
+                out[column] = if moved { 1.0 } else { 0.0 }
+            }
+        }
+        let ghosts = spread_ghosts(differs, columns, rows)
+        for at in 0..columns * rows {
+            let raw = color_at(means, at)
+            let mine = if raw[1] < 0.0 { 0.0 } else { unclipped(raw) * (1.0 - ghosts[at]) }
+            if mine > trust[at] {
+                for c in 0..3u64 { known[at * 3 + c] = raw[c] * gains[c] }
+                trust[at] = mine
+            }
+        }
+        exposures[k].ghosts = move ghosts
+    }
+}
+
+/// The median difference where both photos have good values: noise, mostly.
+priv fn usual_difference(known: [f32], trust: [f32], means: [f32], gains: [f32; 3], floor: f32) -> f32 {
+    let differences: Vec<f32> = []
+    let step = std.num.max(trust.len() / 20000, 1)
+    for i in 0..trust.len() / step {
+        let at = i * step
+        let raw = color_at(means, at)
+        if trust[at] < 0.5 || raw[1] < 0.0 || unclipped(raw) < 0.5 { continue }
+        let light = [raw[0] * gains[0], raw[1] * gains[1], raw[2] * gains[2]]
+        differences.push(log_difference(color_at(known, at), light, floor))
+    }
+    std.f32.minimum(median_of(mut differences), 0.2)
+}
+
+/// Drops lone cells, then grows and softens the others.
+priv fn spread_ghosts(move differs: Vec<f32>, columns: u64, rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let share = gaussian_blurred(Plane { width: columns, height: rows, values: move differs }, 1.5)
+    // A cell counts if a fair part of those around it moved too. The low limit grows the area.
+    for v in mut share.values { v = if v > 0.12 { 1.0 } else { 0.0 } }
+    let grown = gaussian_blurred(share, 2.5)
+    for v in mut grown.values { v = std.f32.clamp(3.0 * v - 0.5, 0.0, 1.0) }
+    let Plane { values, .. } = move grown
+    move values
+}
+
+/// The value between the middles of cells for a pixel.
+@inline
+priv fn ghost_at(ghosts: [f32], columns: u64, rows: u64, x: u64, y: u64) -> f32 {
+    let u = std.f32.maximum((x.to_f32() + 0.5) / CELL.to_f32() - 0.5, 0.0)
+    let v = std.f32.maximum((y.to_f32() + 0.5) / CELL.to_f32() - 0.5, 0.0)
+    let x0 = std.num.min(u.to_u64(), columns - 1)
+    let y0 = std.num.min(v.to_u64(), rows - 1)
+    let x1 = std.num.min(x0 + 1, columns - 1)
+    let y1 = std.num.min(y0 + 1, rows - 1)
+    let fx = std.f32.minimum(u - x0.to_f32(), 1.0)
+    let fy = std.f32.minimum(v - y0.to_f32(), 1.0)
+    let top = ghosts[y0 * columns + x0] * (1.0 - fx) + ghosts[y0 * columns + x1] * fx
+    let bottom = ghosts[y1 * columns + x0] * (1.0 - fx) + ghosts[y1 * columns + x1] * fx
+    top * (1.0 - fy) + bottom * fy
+}
+
+/// The part of the reference that every photo covers.
+priv fn common_area(exposures: [Exposure], width: u64, height: u64) -> Region {
+    let left = 0.0f64
+    let top = 0.0f64
+    let right = (width - 1).to_f64()
+    let bottom = (height - 1).to_f64()
+    let far_x = right
+    let far_y = bottom
+    for e in exposures {
+        if e.is_still { continue }
+        let back = e.map.inverse() ?? Homography.identity()
+        let (x0, y0) = back.apply(0.0, 0.0)
+        let (x1, y1) = back.apply(far_x, 0.0)
+        let (x2, y2) = back.apply(0.0, far_y)
+        let (x3, y3) = back.apply(far_x, far_y)
+        left = std.f64.maximum(left, std.f64.maximum(x0, x2))
+        top = std.f64.maximum(top, std.f64.maximum(y0, y1))
+        right = std.f64.minimum(right, std.f64.minimum(x1, x3))
+        bottom = std.f64.minimum(bottom, std.f64.minimum(y2, y3))
+    }
+    let x = std.f64.ceil(left).to_u64()
+    let y = std.f64.ceil(top).to_u64()
+    Region { x, y, width: std.f64.floor(right).to_u64() + 1 - x, height: std.f64.floor(bottom).to_u64() + 1 - y }
+}
+
+/// Merges photos of the same thing into one with less noise and more range. It looks as bright as
+/// the most normally exposed of them, and its highlights go above 1.0. It is slightly smaller than
+/// them if they had to be lined up.
+///
+/// `exposures` are the light each photo got, in stops relative to the first (from shutter, aperture
+/// and ISO). If they are missing or all the same, they are measured.
+pub fn merge_hdr(sources: [Source], exposures: [f32], o: HdrOptions) -> Source needs { std.tasks.Tasks } fails { MergeError } {
+    if sources.len() < 2 { fail .TooFew }
+    let width = sources[0].photo.width
+    let height = sources[0].photo.height
+    for s in sources {
+        if s.photo.width != width || s.photo.height != height { fail .SizesDiffer }
+    }
+    let brightness = std.tasks.par_map(sources) { s => brightness_of(s.photo) }
+    let reference = pick_reference(brightness)
+    let are_stops_known = false
+    if exposures.len() == sources.len() {
+        for e in exposures { if e != exposures[0] { are_stops_known = true } }
+    }
+    let stops = [if are_stops_known { exposures[i] } else { std.f32.log2(brightness[i].0) } for i in 0..sources.len()]
+    let related = relate_exposures(sources, reference, stops, are_stops_known, o.aligns)
+    find_ghosts(sources, mut related, o.deghost)
+
+    let darkest: u64 = 0
+    for i in 1..related.len() { if related[i].stops < related[darkest].stops { darkest = i } }
+    let area = common_area(related, width, height)
+    let columns = width / CELL
+    let rows = height / CELL
+    let limit_x = (width - 1).to_f64()
+    let limit_y = (height - 1).to_f64()
+    let pixels: Vec<f32> = Vec.filled(area.width * area.height * 3, 0.0)
+    let base: [f32] = sources[reference].photo.pixels
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), area.width * 3) { line, mut out =>
+        let y = line + area.y
+        for column in 0..area.width {
+            let x = column + area.x
+            let shown = color_at(base, y * width + x)
+            let light = std.f32.clamp(brightest(shown), 0.0, 1.0)
+            let sum = [0.0f32; 3]
+            let total = 0.0f32
+            for i in 0..related.len() {
+                let e = related[i]
+                let source: [f32] = sources[e.index].photo.pixels
+                let raw = shown
+                if i > 0 {
+                    if e.is_still {
+                        raw = color_at(source, y * width + x)
+                    } else {
+                        let (u, v) = e.map.apply(x.to_f64(), y.to_f64())
+                        if u < 0.0 || v < 0.0 || u > limit_x || v > limit_y { continue }
+                        raw = sample_photo(source, width, height, u, v)
+                    }
+                }
+                // Where all are clipped, the darkest is the least wrong, then the reference.
+                let least: f32 = if i == darkest { 1e-3 } else if i == 0 { 1e-6 } else { 0.0 }
+                let moved = if e.ghosts.is_empty() { 0.0 } else { ghost_at(e.ghosts, columns, rows, x, y) }
+                let trust = std.f32.maximum(unclipped(raw), least) * (1.0 - moved)
+                // The inverse of the noise: that of the light itself, and that of the sensor.
+                let gain = e.gains[1]
+                let weight = trust / (gain * (light + 0.0005 * gain) + 1e-9)
+                for c in 0..3u64 { sum[c] += weight * raw[c] * e.gains[c] }
+                total += weight
+            }
+            for c in 0..3u64 { out[column * 3 + c] = sum[c] / total }
+        }
+    }
+    Source {
+        photo: Photo { width: area.width, height: area.height, pixels: move pixels },
+        is_raw: sources[reference].is_raw,
+        as_shot: sources[reference].as_shot,
+        lens: sources[reference].lens,
+    }
+}

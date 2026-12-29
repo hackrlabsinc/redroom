@@ -1,0 +1,64 @@
+/// Where exported files go.
+namespace redroom
+
+/// `name` without the characters that file systems refuse.
+pub fn safe_file_name(name: str) -> str {
+    let safe = ""
+    let name = name.trim()
+    for i in 0..name.len() {
+        if !name.is_char_boundary(i) { continue }
+        let next = i + 1
+        while next < name.len() && !name.is_char_boundary(next) { next += 1 }
+        let letter = name[i..next]
+        let byte = name.byte(i)
+        let is_refused = byte < 32 || byte == '/' || byte == '\\' || byte == ':' || byte == '*' || byte == '?' || byte == '"' || byte == '<' || byte == '>' || byte == '|'
+        safe.push(if is_refused { "-" } else { letter })
+    }
+    let trimmed = safe.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." { "photo" } else { trimmed }
+}
+
+/// `~/Pictures` with the home folder written out.
+pub fn expand_home(path: str, home: str) -> str {
+    let trimmed = path.trim()
+    if trimmed == "~" { return home.clone() }
+    if trimmed.starts_with("~/") { return "$home/${trimmed[2..trimmed.len()]}" }
+    trimmed
+}
+
+/// The folder for a photo from `source`.
+pub fn ExportSettings.folder_for(s: ExportSettings, source: str) -> str {
+    let folder: str = if s.place == .SameFolder { std.path.parent(source) ?? "/" } else { s.folder.clone() }
+    while folder.len() > 1 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+    if s.uses_subfolder && !s.subfolder.trim().is_empty() { "$folder/${safe_file_name(s.subfolder)}" } else { folder }
+}
+
+/// The name with extension for the photo from `source`. `base` is what the template made.
+pub fn ExportSettings.file_name(s: ExportSettings, base: str, source: str) -> str {
+    let extension = if s.format == .Original { codec.extension(source) } else { s.format.extension() }
+    "${safe_file_name(base)}.${if s.has_uppercase_extension { std.text.upper(extension) } else { extension }}"
+}
+
+/// Decides the path of a new file, or `None` to skip it. `taken` has the paths that this export
+/// must not write: its other files, and the originals.
+pub fn choose_path(folder: str, name: str, existing: Existing, mut taken: Set<str>, exists: (str) -> bool) -> Option<str> {
+    let path = "$folder/$name"
+    let is_there = exists(path)
+    if is_there && existing == .Skip { return .None }
+    if !taken.contains(path) && (!is_there || existing == .Overwrite) {
+        let _ = taken.insert(path.clone())
+        return .Some(move path)
+    }
+    let extension = codec.extension(name)
+    let base = if extension.is_empty() { name.clone() } else { name[0..name.len() - extension.len() - 1].clone() }
+    let number: u64 = 2
+    loop {
+        let other = if extension.is_empty() { "$folder/$base-$number" } else { "$folder/$base-$number.${name[name.len() - extension.len()..name.len()]}" }
+        if !taken.contains(other) && !exists(other) {
+            let _ = taken.insert(other.clone())
+            break .Some(move other)
+        }
+        number += 1
+        continue()
+    }
+}

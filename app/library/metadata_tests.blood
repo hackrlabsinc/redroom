@@ -1,0 +1,23 @@
+namespace redroom
+
+test "exposure reads like a camera shows it" {
+    assert exposure_text(codec.Metadata {}) == ""
+    assert exposure_text(codec.Metadata { aperture: 2.8 }) == catalog.aperture_text(2.8)
+    let both = exposure_text(codec.Metadata { aperture: 2.8, exposure_time: 0.004 })
+    assert both == "${catalog.shutter_text(0.004)} at ${catalog.aperture_text(2.8)}"
+    assert signed_tenths(0.7) == "+0.7"
+    assert signed_tenths(-1.3) == "−1.3"
+}
+
+test "coordinates keep their zeros and their sign" {
+    assert degrees(59.00012) == "59.00012"
+    assert degrees(-0.5) == "−0.50000"
+    assert degrees(0.0) == "0.00000"
+}
+
+test "facts that a photo doesn't have are empty" {
+    let c = catalog.Catalog { path: "" }
+    let photo = catalog.Photo { id: 1, folder: 0, file_name: "a.cr3" }
+    assert Fact.FileName.read(c, photo) == "a.cr3"
+    for fact in MetadataSet.Exif.facts() { if fact != .FileName { assert fact.read(c, photo).is_empty() } }
+}

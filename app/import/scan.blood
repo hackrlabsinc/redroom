@@ -1,0 +1,36 @@
+/// Finds the photos in a folder, and reads when each was taken.
+namespace redroom
+
+pub struct ScanJob {
+    /// A newer scan ends an older one.
+    pub serial: u64
+    pub folders: Vec<str>
+    pub includes_subfolders: bool = true
+}
+
+/// Reading metadata from a slow card takes a while, so files arrive in batches.
+priv const SCAN_BATCH: u64 = 32
+
+pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs } {
+    for folder in job.folders {
+        let found = try { catalog.scan_folder(folder, job.includes_subfolders)? } catch { e => {
+            let _ = jobs.done.try_send(.Side(.ScanFailed { serial: job.serial, why: e.message() }))
+            return
+        } }
+        let from: u64 = 0
+        while from < found.len() {
+            if jobs.scan_serial.load(.Acquire) != job.serial { return }
+            let end = std.num.min(from + SCAN_BATCH, found.len())
+            let files = [read_found(entry) for entry in found.view_of()[from..end]]
+            let _ = jobs.done.try_send(.Side(.Scanned { serial: job.serial, files: move files, is_last: false }))
+            from = end
+        }
+    }
+    let _ = jobs.done.try_send(.Side(.Scanned { serial: job.serial, files: [], is_last: true }))
+}
+
+/// A file that can't tell about itself still shows up, with the date of the file.
+priv fn read_found(found: catalog.Found) -> ImportFile needs { codec.Native, std.sys.Fs } {
+    let metadata = try { codec.read_metadata(found.path)? } catch { codec.Error.Unreadable { .. } | codec.Error.Unsupported { .. } | codec.Error.Damaged { .. } => codec.Metadata {} }
+    ImportFile { path: found.path.clone(), pair: found.pair.clone(), size_bytes: found.size_bytes, modified_ns: found.modified_ns, metadata: move metadata }
+}

@@ -1,0 +1,197 @@
+/// Finds and sorts photos for the grid. Everything here works on a list with a `bool` for each of
+/// `Catalog.photos`, which says whether the photo is still in the result.
+namespace catalog
+
+/// What rules and filters need to know apart from the photo: today by the clock on the wall, as a
+/// day counted from 1970-01-01, and how many seconds that clock is ahead of UTC.
+@derive(Copy)
+struct Today { day: i64, offset: i64 }
+
+priv fn today() -> Today needs { std.sys.Clock } {
+    let local = local_now()
+    Today { day: local.div_floor(DAY), offset: local - now() }
+}
+
+/// The ids of photos in `source` that pass `filter`, in the order of `sort`. Stacks stay together
+/// where their top photo belongs, or show only that photo if `collapses_stacks`. If the top photo
+/// isn't in the result, the next one of the stack takes its place.
+pub fn Catalog.find(c: Catalog, source: Source, filter: Filter, sort: Sort, collapses_stacks: bool) -> Vec<u64> needs { std.sys.Clock } {
+    let keeps = c.source_mask(source, today())
+    c.apply_filter(filter, mut keeps)
+    let order = c.sorted([at.to_u32() for at in 0..keeps.len() if keeps[at]], source, sort)
+    let found = c.with_stacks(order, collapses_stacks)
+    [c.photos[at.to_u64()].id for at in found]
+}
+
+/// How many photos a collection has.
+pub fn Catalog.collection_count(c: Catalog, id: u64) -> u64 needs { std.sys.Clock } {
+    let .Some(collection) = c.collection(id) else { return 0 }
+    if collection.kind == .Manual { return collection.photos.len() }
+    let count: u64 = 0
+    for is_in in c.collection_mask(id, today(), []) { if is_in { count += 1 } }
+    count
+}
+
+priv fn Catalog.source_mask(c: Catalog, source: Source, today: Today) -> Vec<bool> {
+    match source {
+        .All => Vec.filled<bool>(c.photos.len(), true)
+        .Folder { id, includes_subfolders } => c.folder_mask(id, includes_subfolders)
+        .Collection(id) => c.collection_mask(id, today, [])
+        .Missing => [photo.is_missing for photo in c.photos]
+        .Rejected => [photo.flag == .Reject for photo in c.photos]
+    }
+}
+
+fn Catalog.folder_mask(c: Catalog, id: u64, includes_subfolders: bool) -> Vec<bool> {
+    if !includes_subfolders { return [photo.folder == id for photo in c.photos] }
+    let tree = c.folder_tree(id)
+    [tree.contains(photo.folder) for photo in c.photos]
+}
+
+/// The photos of a collection, or of all collections in a set. `inside` has the smart collections
+/// whose rules led here. Those have no photos, so rules that refer to each other end.
+fn Catalog.collection_mask(c: Catalog, id: u64, today: Today, inside: [u64]) -> Vec<bool> {
+    let mask = Vec.filled<bool>(c.photos.len(), false)
+    let .Some(collection) = c.collection(id) else { return mask }
+    match collection.kind {
+        .Manual => {
+            for photo in collection.photos { if c.places.lookup(photo) is .Some(at) { mask[at] = true } }
+        }
+        .Set => {
+            for child in c.collections {
+                if child.parent != id { continue }
+                let part = c.collection_mask(child.id, today, inside)
+                for at in 0..mask.len() { mask[at] = mask[at] || part[at] }
+            }
+        }
+        .Smart => {
+            for other in inside { if other == id { return mask } }
+            let path = inside.to_vec()
+            path.push(id)
+            let compiled = c.compile_rules(collection.rules, today, path)
+            for at in 0..mask.len() { mask[at] = compiled.matches(c, at) }
+        }
+    }
+    mask
+}
+
+priv fn Catalog.apply_filter(c: Catalog, filter: Filter, mut keeps: Vec<bool>) {
+    let kind: TextTest = match filter.text_rule {
+        .ContainsAll => .All
+        .Contains => .Any
+        .DoesNotContain => .None
+        .StartsWith => .Starts
+        .EndsWith => .Ends
+    }
+    let query = TextQuery.new(kind, filter.text)
+    for at in 0..keeps.len() {
+        if !keeps[at] { continue }
+        let has_text = query.is_empty() || query.matches(text_of(c.texts[at], filter.text_field))
+        keeps[at] = has_text && filter.passes_marks(c.photos[at])
+    }
+    for column in filter.columns {
+        if column.values.is_empty() { continue }
+        let wanted = Set.new<str>()
+        for value in column.values { let _ = wanted.insert(value.clone()) }
+        let paths = c.keyword_paths(column.by)
+        for at in 0..keeps.len() {
+            if keeps[at] { keeps[at] = c.photos[at].facet_values(column.by, paths).any { value => wanted.contains(value) } }
+        }
+    }
+}
+
+priv fn Filter.passes_marks(f: Filter, p: Photo) -> bool {
+    let has_rating = match f.rating_rule {
+        .AtLeast => p.metadata.rating >= f.min_rating
+        .AtMost => p.metadata.rating <= f.min_rating
+        .Is => p.metadata.rating == f.min_rating
+    }
+    has_rating
+        && (f.flags.is_empty() || f.flags.contains(p.flag))
+        && (f.labels.is_empty() || f.labels.contains(p.label))
+        && is_wanted(f.is_edited, p.is_edited)
+        && is_wanted(f.is_copy, p.master != 0)
+        && is_wanted(f.is_raw, p.is_raw)
+}
+
+priv fn is_wanted(wanted: Option<bool>, fact: bool) -> bool { if wanted is .Some(value) { value == fact } else { true } }
+
+/// Where a photo sorts: by `first`, then `second`, then its name.
+@derive(Copy)
+priv struct SortRow { first: u64, second: u64, at: u32 }
+
+priv fn unsigned(n: i64) -> u64 { (n + (1 << 62)).to_u64() }
+
+/// The start of `text` as a number that sorts the same way.
+priv fn leading_bytes(text: str) -> u64 {
+    let key: u64 = 0
+    for at in 0..8u64 { key = (key << 8) | (if at < text.len() { text.byte(at).to_u64() } else { 0 }) }
+    key
+}
+
+/// `found` are places in `photos`.
+priv fn Catalog.sorted(c: Catalog, found: [u32], source: Source, sort: Sort) -> Vec<u32> {
+    let custom = Map.new<u64, u64>()
+    if sort.by == .Custom && source is .Collection(id) && c.collection(id) is .Some(collection) {
+        for at in 0..collection.photos.len() { custom.insert(collection.photos[at], at) }
+    }
+    // Names are only worth preparing if the order is theirs. Otherwise few photos compare them.
+    let names: Vec<str> = if sort.by == .FileName { [natural_key(photo.file_name) for photo in c.photos] } else { [] }
+    let rows: Vec<SortRow> = []
+    for at in found {
+        let photo = c.photos[at.to_u64()]
+        let date = unsigned(photo.date())
+        let (first, second): (u64, u64) = match sort.by {
+            .Captured => (date, photo.metadata.captured_fraction.to_u64())
+            .Added => (unsigned(photo.added), photo.id)
+            .Edited => (photo.revision, date)
+            .Rating => (photo.metadata.rating.to_u64(), date)
+            .Pick => (match photo.flag { .Reject => 0, .None => 1, .Pick => 2 }, date)
+            .Label => (photo.label.index(), date)
+            .FileName => (leading_bytes(names[at.to_u64()]), 0)
+            .FileType => (leading_bytes(codec.extension(photo.file_name)), date)
+            .AspectRatio => (photo.metadata.width * 10_000 / std.num.max(photo.metadata.height, 1), date)
+            .Custom => (custom.lookup(photo.id) ?? std.u64.MAX, date)
+        }
+        rows.push(SortRow { first, second, at })
+    }
+    rows.sort_by { a, b =>
+        if a.first != b.first {
+            a.first.cmp(b.first)
+        } else if a.second != b.second {
+            a.second.cmp(b.second)
+        } else {
+            c.compare_photos(names, a.at.to_u64(), b.at.to_u64())
+        }
+    }
+    if sort.is_descending { rows.reverse() }
+    [row.at for row in rows]
+}
+
+priv fn Catalog.compare_photos(c: Catalog, names: [str], a: u64, b: u64) -> Ordering {
+    let by_name = if names.is_empty() { compare_names(c.photos[a].file_name, c.photos[b].file_name) } else { std.text.cmp(names[a], names[b]) }
+    if by_name != .Equal { by_name } else { c.photos[a].id.cmp(c.photos[b].id) }
+}
+
+/// Brings each stack together, or down to one photo.
+priv fn Catalog.with_stacks(c: Catalog, move order: Vec<u32>, collapses: bool) -> Vec<u32> {
+    let members = Map.new<u64, Vec<(u32, u32)>>()
+    for at in order {
+        let photo = c.photos[at.to_u64()]
+        if photo.stack != 0 { members.push_entry(photo.stack, (photo.stack_order, at)) }
+    }
+    if members.is_empty() { return order }
+    for stack in 0..members.len() { members.with_value_mut(stack) { mut stacked => stacked.sort() } }
+    let result = Vec.with_capacity<u32>(order.len())
+    for at in order {
+        let stack = c.photos[at.to_u64()].stack
+        if members.get_view(stack) is .Some(stacked) {
+            if stacked[0].1 != at { continue }
+            result.push(at)
+            if !collapses { for next in 1..stacked.len() { result.push(stacked[next].1) } }
+        } else {
+            result.push(at)
+        }
+    }
+    result
+}

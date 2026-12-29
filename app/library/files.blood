@@ -1,0 +1,90 @@
+/// Changes to photo files on disk. The catalog only follows once a file is in its new place.
+namespace redroom
+
+/// A photo's file and its new place.
+@derive(Eq, Show)
+pub struct FileMove { pub photo: u64, pub from: str, pub to: str }
+
+/// New names for `photos` from a template, with numbers where two would be the same. `is_taken`
+/// says whether a path belongs to a file that stays.
+pub fn plan_renames(
+    c: catalog.Catalog, photos: [u64], template: str, custom: str, first_number: u64, is_taken: (str) -> bool,
+) -> Vec<FileMove> {
+    let moves: Vec<FileMove> = []
+    let used: Set<str> = Set.new()
+    let leaving: Set<str> = Set.new()
+    for id in photos { let _ = leaving.insert(c.photo_path(id)) }
+    let sequence = first_number
+    for id in photos {
+        let .Some(photo) = c.photo(id) else { continue }
+        // A virtual copy has the file of its master, which gets its name once.
+        if photo.master != 0 { continue }
+        let from = c.photo_path(id)
+        let suffix = suffix_of(photo.file_name)
+        let expanded = catalog.expand_name(template, photo, sequence, custom)
+        let kind = codec.extension(expanded)
+        let stem = safe_name(if !kind.is_empty() && kind == codec.extension(photo.file_name) { stem_of(expanded) } else { move expanded })
+        sequence += 1
+        if stem.is_empty() { continue }
+        let name = "$stem$suffix"
+        let to = std.path.join(folder_of(from), name)
+        let number: u64 = 2
+        while used.contains(to) || is_taken(to) && !leaving.contains(to) {
+            to = std.path.join(folder_of(from), numbered_name(name, number))
+            number += 1
+        }
+        let _ = used.insert(to.clone())
+        if to != from { moves.push(FileMove { photo: id, from: move from, to: move to }) }
+    }
+    moves
+}
+
+/// The files that belong to a photo: the photo itself, and its XMP file if there is one.
+priv fn with_sidecar(m: FileMove) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = [(m.from.clone(), m.to.clone())]
+    if sidecar_of(m.from) is .Some(sidecar) {
+        let to = std.path.join(folder_of(m.to), "${stem_of(file_name_of(m.to))}.xmp")
+        files.push((sidecar.clone(), move to))
+    }
+    files
+}
+
+/// Moves files, first to names that nothing else has, so that two photos can trade theirs. Puts
+/// everything back if one of them fails.
+pub fn move_files(moves: [FileMove]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, str)> = []
+    for m in moves { for pair in with_sidecar(m) { files.push((pair.0.clone(), pair.1.clone())) } }
+    let done: Vec<(str, str)> = []
+    let failure: Option<std.sys.IoError> = .None
+    for pair in files {
+        let parked = "${pair.0}.redroom-moving"
+        try { std.sys.Fs.rename(pair.0, parked)?; done.push((pair.0.clone(), move parked)) } catch { e => { failure = .Some(move e); break } }
+    }
+    if failure is .None {
+        for i in 0..files.len() {
+            let parked = done[i].1.clone()
+            try {
+                std.sys.Fs.make_dir_all(folder_of(files[i].1))?
+                transfer(parked, files[i].1, true)?
+                done[i] = (files[i].0.clone(), files[i].1.clone())
+            } catch { e => { failure = .Some(move e); break } }
+        }
+    }
+    let .Some(why) = failure else { return }
+    put_back(done)
+    fail why
+}
+
+/// Undoes moves. A file that can't go back keeps its contents under the name it has now.
+priv fn put_back(done: [(str, str)]) needs { std.sys.Fs } {
+    for pair in done { try { transfer(pair.1, pair.0, true)? } catch { std.sys.IoError { .. } => continue } }
+}
+
+/// Puts files in the trash of the desktop, from which they can be restored.
+pub fn trash_file(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = if std.os.target_os() == 1 { std.sys.command("/usr/bin/trash") } else { std.sys.command("gio") }
+    if std.os.target_os() != 1 { std.sys.arg(mut command, "trash") }
+    if std.os.target_os() != 1 { std.sys.arg(mut command, "--") }
+    std.sys.arg(mut command, path)
+    let _ = std.sys.Process.run(command)?
+}

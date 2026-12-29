@@ -1,0 +1,58 @@
+/// The person's develop presets, and the favorites among all of them.
+namespace catalog
+
+/// Built-in presets aren't in the file, so the ids of favorites are in a preference.
+priv const FAVORITES: str = "favorite_presets"
+
+fn Catalog.show_favorites(mut c: Catalog) {
+    let favorites = std.json.decode<Vec<u64>>(c.preference(FAVORITES) ?? "[]") ?? []
+    for preset in mut c.presets { preset.is_favorite = favorites.contains(preset.id) }
+}
+
+pub fn Catalog.add_preset(mut c: Catalog, group: str, name: str, settings: engine.Settings, parts: SettingsParts) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let id = c.new_id()
+    c.commit("Create preset", [.Preset(added(Preset { id, group: group.clone(), name: name.clone(), settings: settings.clone(), parts }))])?
+    id
+}
+
+priv fn Catalog.change_preset(mut c: Catalog, name: str, id: u64, edit: |mut Preset| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let before = c.own_preset(id)?
+    let after = before.clone()
+    edit(mut after)
+    if after != before { c.commit(name, [.Preset(changed(move before, move after))])? }
+}
+
+priv fn Catalog.own_preset(c: Catalog, id: u64) -> Preset fails { Error } {
+    let preset = c.preset(id) ?? fail .NotFound { id }
+    if preset.is_built_in { fail .Refused { why: "This preset is built in." } }
+    preset.to_owned()
+}
+
+pub fn Catalog.update_preset(mut c: Catalog, id: u64, settings: engine.Settings, parts: SettingsParts) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_preset("Update preset", id) { mut preset =>
+        preset.settings = settings.clone()
+        preset.parts = parts
+    }?
+}
+
+/// Changes the name and the group.
+pub fn Catalog.rename_preset(mut c: Catalog, id: u64, group: str, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_preset("Rename preset", id) { mut preset =>
+        preset.group = group.clone()
+        preset.name = name.clone()
+    }?
+}
+
+pub fn Catalog.delete_preset(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let preset = c.own_preset(id)?
+    c.commit("Delete preset", [.Preset(removed(move preset))])?
+}
+
+/// Works for built-in presets too. Undoing doesn't change it.
+pub fn Catalog.set_favorite(mut c: Catalog, id: u64, is_favorite: bool) needs { std.sys.Fs } fails { Error } {
+    if c.preset(id) is .None { fail .NotFound { id } }
+    let favorites = [preset.id for preset in c.presets if preset.is_favorite && preset.id != id]
+    if is_favorite { favorites.push(id) }
+    c.set_preference(FAVORITES, std.json.encode(favorites))?
+    c.show_favorites()
+}

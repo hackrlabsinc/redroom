@@ -33,7 +33,10 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done) needs { ui
         .Task(event) => match move event {
             .Started { title } => app.activity = .Some(Activity { title: move title })
             .Progress { share, note } => if app.activity is .Some(running) { app.activity = .Some(Activity { title: running.title.clone(), share, note: move note }) }
+            .Export(event) => app.receive_export(move event)
             .Finished { .. } | .Failed { .. } => app.activity = .None
+            .Import(event) => app.receive_import(move event)
         }
+        .Side(done) => app.receive_side(move done)
     }
 }

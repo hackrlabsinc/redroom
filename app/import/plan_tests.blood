@@ -1,0 +1,63 @@
+namespace redroom
+
+priv const NOON: i64 = 1_798_545_600
+
+fn sample_file(path: str) -> ImportFile {
+    ImportFile { path: path.clone(), metadata: codec.Metadata { captured: NOON, ..codec.Metadata {} } }
+}
+
+test "photos go into folders by date" {
+    assert date_label(NOON, "%Y-%m-%d") == "2026-12-29"
+    let o = ImportOptions {}
+    assert target_folder(o, "/card", "/card/DCIM/a.cr3", NOON) == "2026/2026-12-29"
+    o.layout = .YearMonthDay
+    assert target_folder(o, "/card", "/card/DCIM/a.cr3", NOON) == "2026/12/29"
+    o.subfolder = "Trip"
+    assert target_folder(o, "/card", "/card/DCIM/a.cr3", NOON) == "Trip/2026/12/29"
+    o.layout = .OneFolder
+    assert target_folder(o, "/card", "/card/DCIM/a.cr3", NOON) == "Trip"
+}
+
+test "original folders keep their place below the source" {
+    let o = ImportOptions { layout: .OriginalFolders }
+    assert target_folder(o, "/card", "/card/DCIM/100/a.cr3", NOON) == "DCIM/100"
+    assert target_folder(o, "/card", "/card/a.cr3", NOON) == ""
+    assert target_folder(o, "/card", "/elsewhere/a.cr3", NOON) == ""
+}
+
+test "names keep their extension" {
+    let o = ImportOptions {}
+    assert target_name(o, sample_file("/card/IMG_1.CR3"), 1) == "IMG_1.CR3"
+    o.mode = .CopyAsDng
+    assert target_name(o, sample_file("/card/IMG_1.CR3"), 1) == "IMG_1.dng"
+    assert target_name(o, sample_file("/card/IMG_1.JPG"), 1) == "IMG_1.JPG"
+    assert numbered_name("IMG_1.CR3", 2) == "IMG_1-2.CR3"
+    assert numbered_name("notes", 3) == "notes-3"
+    assert suffix_of("archive.tar.JPG") == ".JPG"
+}
+
+test "names lose what file systems don't allow" {
+    assert safe_name("a/b:c?") == "a-b-c-"
+    assert safe_name("..") == ""
+    assert safe_name(" Zürich ") == "Zürich"
+}
+
+test "keywords come apart at commas" {
+    assert split_names("sea, sun,,sea\nboat ") == ["sea", "sun", "boat"]
+    assert split_names("").is_empty()
+}
+
+test "the preview counts only checked photos" {
+    let skipped = sample_file("/card/b.cr3")
+    skipped.is_checked = false
+    let files: Vec<ImportFile> = [sample_file("/card/a.cr3"), move skipped, sample_file("/card/c.cr3")]
+    let folders = planned_folders(ImportOptions { layout: .Day }, "/card", files)
+    assert folders.len() == 1
+    assert folders[0].0 == "2026-12-29"
+    assert folders[0].1 == 2
+}
+
+test "small pictures of files never share an id with a photo of the catalog" {
+    assert file_thumb_id("/a", 1, 1) > 0x7fff_ffff_ffff_ffff
+    assert file_thumb_id("/a", 1, 1) != file_thumb_id("/a", 1, 2)
+}

@@ -1,0 +1,139 @@
+namespace engine
+
+/// A scene from 0.02 to 6 times the light that clips, with a bright window on the right.
+priv fn window_photo(width: u64, height: u64, to_scene: Homography, gain: f32, seed: u64) -> Photo needs { std.tasks.Tasks } {
+    let photo = scene_photo(width, height, to_scene, 1.0)
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { row, mut out =>
+        for x in 0..width {
+            let (u, _) = to_scene.apply(x.to_f64(), row.to_f64())
+            let boost: f32 = if u > 500.0 { 8.0 } else { 0.5 }
+            for c in 0..3u64 { out[x * 3 + c] *= boost * gain }
+        }
+    }
+    add_noise(mut photo, 0.0004, 0.0015, seed)
+    for v in mut photo.pixels { v = std.f32.minimum(v, 1.0) }
+    move photo
+}
+
+/// The mean relative error of `photo` against the scene, from column `from` to column `to`.
+priv fn scene_error(photo: Photo, left: u64, top: u64, scale: f32, from: u64, to: u64) -> f32 needs { std.tasks.Tasks } {
+    let truth = scene_photo(to - from, photo.height, Homography.translation((left + from).to_f64(), top.to_f64()), 1.0)
+    let sum = 0.0f32
+    for y in 0..photo.height {
+        for x in from..to {
+            for c in 0..3u64 {
+                let boost: f32 = if x + left > 500 { 8.0 } else { 0.5 }
+                let want = truth.pixels[(y * truth.width + x - from) * 3 + c] * boost
+                let got = photo.pixels[(y * photo.width + x) * 3 + c] * scale
+                sum += std.f32.maximum(got - want, want - got) / want
+            }
+        }
+    }
+    sum / ((to - from) * photo.height * 3).to_f32()
+}
+
+test "a bracket keeps the light of the window and lowers noise in the shadows" {
+    provide { std.tasks.PoolTasks } {
+        let still = Homography.identity()
+        let sources: Vec<Source> = [
+            Source { photo: window_photo(800, 600, still, 1.0, 1) },
+            Source { photo: window_photo(800, 600, still, 0.0625, 2) },
+            Source { photo: window_photo(800, 600, still, 4.0, 3) },
+        ]
+        let merged = merge_hdr(sources, [0.0, -4.0, 2.0], HdrOptions {})?
+        assert merged.photo.width == 800 && merged.photo.height == 600
+        let alone = scene_error(sources[0].photo, 0, 0, 1.0, 20, 480)
+        let shadows = scene_error(merged.photo, 0, 0, 1.0, 20, 480)
+        let window = scene_error(merged.photo, 0, 0, 1.0, 520, 780)
+        let dark = scene_error(sources[1].photo, 0, 0, 16.0, 520, 780)
+        dbg((alone, shadows, dark, window))
+        assert shadows < 0.55 * alone
+        assert window < 1.01 * dark
+        let highest = 0.0f32
+        for v in merged.photo.pixels { highest = std.f32.maximum(highest, v) }
+        assert highest > 3.0
+    }
+}
+
+test "handheld photos are lined up, and a wrong exposure is corrected" {
+    provide { std.tasks.PoolTasks } {
+        let still = Homography.identity()
+        let down = Homography { m: [0.9998, 0.012, 5.3, -0.012, 0.9998, -7.6, 0.0, 0.0, 1.0] }
+        let up = Homography { m: [1.0, -0.007, -9.4, 0.007, 1.0, 3.2, 0.000002, 0.0, 1.0] }
+        let sources: Vec<Source> = [
+            Source { photo: window_photo(900, 700, still, 1.0, 1) },
+            Source { photo: window_photo(900, 700, down, 0.14, 2) },
+            Source { photo: window_photo(900, 700, up, 4.4, 3) },
+        ]
+        let merged = merge_hdr(sources, [0.0, -3.0, 2.0], HdrOptions {})?
+        let related = relate_exposures(sources, 0, [0.0, -3.0, 2.0], true, true)
+        for e in related {
+            if e.index == 0 { continue }
+            let exact = (if e.index == 1 { down } else { up }).inverse() ?? still
+            let off = largest_distance(e.map, exact, 900, 700)
+            dbg((e.index, off, e.gains[1]))
+            assert off < 0.4
+        }
+        let area = common_area(related, 900, 700)
+        assert area.width == merged.photo.width && area.width > 860 && area.height > 660
+        let shadows = scene_error(merged.photo, area.x, area.y, 1.0, 20, 450)
+        let window = scene_error(merged.photo, area.x, area.y, 1.0, 520, 840)
+        dbg((shadows, window))
+        assert shadows < 0.05 && window < 0.05
+    }
+}
+
+/// Paints a square that isn't in the other photos.
+priv fn paint_square(mut photo: Photo, left: u64, top: u64, light: f32) {
+    for y in top..top + 60 {
+        for x in left..left + 60 {
+            for c in 0..3u64 { photo.pixels[(y * photo.width + x) * 3 + c] = std.f32.minimum(light, 1.0) }
+        }
+    }
+}
+
+test "deghosting keeps what moved out of the photo" {
+    provide { std.tasks.PoolTasks } {
+        let still = Homography.identity()
+        let sources: Vec<Source> = [
+            Source { photo: window_photo(800, 600, still, 1.0, 1) },
+            Source { photo: window_photo(800, 600, still, 0.0625, 2) },
+            Source { photo: window_photo(800, 600, still, 4.0, 3) },
+        ]
+        // Someone walks through the room, and past the window.
+        paint_square(mut sources[2].photo, 100, 200, 0.02)
+        paint_square(mut sources[1].photo, 300, 300, 0.5)
+        paint_square(mut sources[1].photo, 600, 200, 0.01)
+        let stops: Vec<f32> = [0.0, -4.0, 2.0]
+        let blended = merge_hdr(sources, stops, HdrOptions {})?
+        assert dbg(scene_error(blended.photo, 0, 0, 1.0, 100, 160)) > 0.06
+        for deghost in [Deghost.Low, .Medium, .High] {
+            let merged = merge_hdr(sources, stops, HdrOptions { deghost })?
+            let first = scene_error(merged.photo, 0, 0, 1.0, 100, 160)
+            let second = scene_error(merged.photo, 0, 0, 1.0, 300, 360)
+            dbg((first, second))
+            assert first < 0.04 && second < 0.04
+            // Behind the person at the window the only good photo is the clipped one.
+            let at = (230 * 800 + 630) * 3
+            assert merged.photo.pixels[at] > 0.7
+        }
+        let calm: Vec<Source> = [
+            Source { photo: window_photo(800, 600, still, 1.0, 1) },
+            Source { photo: window_photo(800, 600, still, 4.0, 3) },
+        ]
+        let related = relate_exposures(calm, 0, [0.0, 2.0], true, false)
+        find_ghosts(calm, mut related, .High)
+        let marked = 0.0f32
+        for v in related[1].ghosts { marked += v }
+        assert dbg(marked / related[1].ghosts.len().to_f32()) < 0.01
+    }
+}
+
+test "photos that can't be merged are refused" {
+    provide { std.tasks.PoolTasks } {
+        let one: Vec<Source> = [Source { photo: Photo { width: 2, height: 2, pixels: Vec.filled(12, 0.5) } }]
+        assert (try merge_hdr(one, [], HdrOptions {})).err() == .Some(.TooFew)
+        one.push(Source { photo: Photo { width: 1, height: 2, pixels: Vec.filled(6, 0.5) } })
+        assert (try merge_hdr(one, [], HdrOptions {})).err() == .Some(.SizesDiffer)
+    }
+}

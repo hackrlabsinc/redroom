@@ -1,6 +1,231 @@
 /// Raw files, through LibRaw.
 namespace codec
 
-pub extern service Native {
-    fn raw_version() -> u32 = "redroom_raw_version"
+/// The C code of this package. Handles are pointers, which only this package makes and frees.
+pub shareable extern service Native {
+    priv fn raw_open(path: [u8]) -> u64 = "redroom_raw_open"
+    priv fn raw_close(handle: u64) = "redroom_raw_close"
+    priv fn raw_unpack(handle: u64) -> i32 = "redroom_raw_unpack"
+    priv fn raw_info(handle: u64, mut out: RawInfo) = "redroom_raw_info"
+    priv fn raw_text(handle: u64, which: u32, mut out: [u8]) -> u64 = "redroom_raw_text"
+    priv fn raw_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_row"
+    priv fn raw_processed_row(handle: u64, row: u32, mut out: [f32]) = "redroom_raw_processed_row"
+    priv fn raw_process(handle: u64, multipliers: [f32], half: u32, mut width: u32, mut height: u32) -> i32 = "redroom_raw_process"
+    priv fn raw_preview(handle: u64, longest: u32, mut width: u32, mut height: u32) -> u64 = "redroom_raw_preview"
+    priv fn raw_preview_copy(handle: u64, mut out: [u8]) = "redroom_raw_preview_copy"
+}
+
+/// `redroom_raw_info_t` in `native/raw.c`, which says what the fields mean.
+@repr(C)
+@derive(Copy)
+priv struct RawInfo {
+    width: u32 = 0
+    height: u32 = 0
+    kind: u32 = 0
+    is_xtrans: u32 = 0
+    flip: u32 = 0
+    focal_length_35: u32 = 0
+    iso: u32 = 0
+    dng_matrix_count: u32 = 0
+    exposure_time: f32 = 0.0
+    aperture: f32 = 0.0
+    focal_length: f32 = 0.0
+    exposure: f32 = 0.0
+    multipliers: [f32; 4] = [0.0; 4]
+    matrix: [f32; 12] = [0.0; 12]
+    dng_matrices: [f32; 24] = [0.0; 24]
+    dng_temperatures: [f32; 2] = [0.0; 2]
+    camera_to_srgb: [f32; 12] = [0.0; 12]
+    pattern: [u32; 36] = [0; 36]
+}
+
+priv const KIND_MOSAIC: u32 = 1
+priv const KIND_LINEAR: u32 = 2
+
+/// How to turn the balanced colors of a camera into those of `engine.Photo`.
+priv struct CameraColor {
+    gains: [f32; 3]
+    to_photo: Matrix
+    white: engine.White
+}
+
+priv fn matrix_at(numbers: [f32], from: u64) -> Matrix {
+    let m = Matrix.identity()
+    for i in 0..9u64 { m.rows[i / 3][i % 3] = numbers[from + i].to_f64() }
+    m
+}
+
+/// The chromaticity of what the camera calls neutral, for a matrix from XYZ to its colors.
+priv fn neutral_xy(matrix: Matrix, gains: [f32; 3]) -> Option<(f64, f64)> {
+    let inverse = matrix.inverse()?
+    let xyz = inverse.apply([1.0 / gains[0].to_f64(), 1.0 / gains[1].to_f64(), 1.0 / gains[2].to_f64()])
+    let sum = xyz[0] + xyz[1] + xyz[2]
+    if xyz[1] <= 0.0 || sum <= 0.0 { return .None }
+    .Some((xyz[0] / sum, xyz[1] / sum))
+}
+
+/// DNG files may have matrices for two lights. This mixes them for the light of the photo.
+priv fn RawInfo.dng_matrix(info: RawInfo, gains: [f32; 3]) -> Matrix {
+    let first = matrix_at(info.dng_matrices, 0)
+    let low = info.dng_temperatures[0].to_f64()
+    let high = info.dng_temperatures[1].to_f64()
+    if info.dng_matrix_count < 2 || low <= 0.0 || high <= 0.0 || low == high { return first }
+    let second = matrix_at(info.dng_matrices, 12)
+    let temperature: f64 = 5000.0
+    let mixed = first
+    for _ in 0..12u64 {
+        let share = std.f64.clamp((1.0 / temperature - 1.0 / high) / (1.0 / low - 1.0 / high), 0.0, 1.0)
+        for i in 0..3u64 {
+            for j in 0..3u64 { mixed.rows[i][j] = first.rows[i][j] * share + second.rows[i][j] * (1.0 - share) }
+        }
+        let .Some((x, y)) = neutral_xy(mixed, gains) else { break }
+        temperature = temperature_and_tint(x, y).0
+    }
+    mixed
+}
+
+priv fn RawInfo.color(info: RawInfo) -> CameraColor {
+    let gains: [f32; 3] = [1.0; 3]
+    let smallest = std.f32.min(info.multipliers[0], std.f32.min(info.multipliers[1], info.multipliers[2]))
+    if smallest > 0.0 {
+        for c in 0..3u64 { gains[c] = info.multipliers[c] / smallest }
+    }
+    let matrix = if info.dng_matrix_count > 0 { info.dng_matrix(gains) } else { matrix_at(info.matrix, 0) }
+    let white = engine.White {}
+    if neutral_xy(matrix, gains) is .Some((x, y)) {
+        let (temperature, tint) = temperature_and_tint(x, y)
+        white = engine.White {
+            temperature: std.f64.clamp(temperature, 2000.0, 50000.0).to_f32(),
+            tint: std.f64.clamp(tint, -150.0, 150.0).to_f32(),
+            ..white
+        }
+    }
+
+    // As dcraw does: rows that sum to one, so what the camera calls neutral is neutral.
+    let camera = matrix.after(primaries_to_xyz(space_primaries(.Rec2020), D65))
+    for i in 0..3u64 {
+        let sum = camera.rows[i][0] + camera.rows[i][1] + camera.rows[i][2]
+        if std.f64.abs(sum) > 1e-6 {
+            for j in 0..3u64 { camera.rows[i][j] /= sum }
+        }
+    }
+    let to_photo = match camera.inverse() {
+        .Some(inverse) => inverse,
+        .None => {
+            let to_srgb = Matrix.identity()
+            for i in 0..12u64 {
+                if i % 4 < 3 { to_srgb.rows[i / 4][i % 4] = info.camera_to_srgb[i].to_f64() }
+            }
+            space_to_photo(.Srgb).after(to_srgb)
+        },
+    }
+    CameraColor { gains, to_photo, white }
+}
+
+/// Multiplies pixels by a matrix and a gain. Pixels where every color is clipped become neutral,
+/// since only the balance would give them a tint. `gains` is what clipped colors have.
+priv fn finish_colors(mut photo: engine.Photo, matrix: Matrix, gain: f32, gains: [f32; 3]) needs { std.tasks.Tasks } {
+    let m = matrix.to_f32()
+    let width = photo.width
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3) { _, mut line =>
+        for x in 0..width {
+            let r = line[x * 3]
+            let g = line[x * 3 + 1]
+            let b = line[x * 3 + 2]
+            let least = std.f32.min(r / gains[0], std.f32.min(g / gains[1], b / gains[2]))
+            if least > 0.9 {
+                let share = std.f32.smoothstep(0.9, 1.0, least)
+                let mean = (r + g + b) / 3.0
+                r += (mean - r) * share
+                g += (mean - g) * share
+                b += (mean - b) * share
+            }
+            r *= gain
+            g *= gain
+            b *= gain
+            line[x * 3] = m[0] * r + m[1] * g + m[2] * b
+            line[x * 3 + 1] = m[3] * r + m[4] * g + m[5] * b
+            line[x * 3 + 2] = m[6] * r + m[7] * g + m[8] * b
+        }
+    }
+}
+
+/// The orientation of Exif for a flip of LibRaw.
+priv fn orientation_of_flip(flip: u32) -> u32 {
+    match flip { 3 => 3, 5 => 8, 6 => 6, _ => 1 }
+}
+
+priv fn open_raw(path: str, longest: u64) -> engine.Source needs { Native, std.tasks.Tasks } fails { Error } {
+    let handle = Native.raw_open(std.bytes.of_str(path))
+    if handle == 0 { fail .Unsupported { path: path.clone() } }
+    defer Native.raw_close(handle)
+    if Native.raw_unpack(handle) != 0 { fail .Damaged { path: path.clone() } }
+    let info = RawInfo {}
+    Native.raw_info(handle, mut info)
+    let color = info.color()
+    let gain = std.f32.exp2(info.exposure)
+    let photo = if info.kind == KIND_MOSAIC && (info.is_xtrans == 0 || bin_size(info, longest) > 1) {
+        develop_mosaic(handle, info, color, longest)
+    } else if info.kind == KIND_LINEAR {
+        read_linear(handle, info, color.gains)
+    } else {
+        let half = longest > 0 && std.num.max(info.width, info.height).to_u64() >= longest * 2
+        let largest = std.f32.max(color.gains[0], std.f32.max(color.gains[1], color.gains[2]))
+        let multipliers = [color.gains[0], color.gains[1], color.gains[2], color.gains[1]]
+        let width: u32 = 0
+        let height: u32 = 0
+        let result = Native.raw_process(handle, multipliers, if half { 1 } else { 0 }, mut width, mut height)
+        if result < 0 { fail .Damaged { path: path.clone() } }
+        let photo = read_processed(handle, width.to_u64(), height.to_u64())
+        if result == 2 {
+            finish_colors(mut photo, space_to_photo(.Srgb), 1.0, [1.0; 3])
+            return engine.Source { photo: turned(move photo, orientation_of_flip(info.flip)), is_raw: true, as_shot: color.white }
+        }
+        gain *= largest
+        color.gains = [color.gains[0] / largest, color.gains[1] / largest, color.gains[2] / largest]
+        move photo
+    }
+    finish_colors(mut photo, color.to_photo, gain, color.gains)
+    engine.Source { photo: turned(move photo, orientation_of_flip(info.flip)), is_raw: true, as_shot: color.white }
+}
+
+/// How many sites across become one pixel, for a photo that may be as small as `longest`.
+priv fn bin_size(info: RawInfo, longest: u64) -> u64 {
+    if longest == 0 { return 1 }
+    let most = std.num.max(info.width, info.height).to_u64() / longest
+    if info.is_xtrans != 0 && most >= 3 { return most / 3 * 3 }
+    std.num.max(most / 2 * 2, 1)
+}
+
+priv fn develop_mosaic(handle: u64, info: RawInfo, color: CameraColor, longest: u64) -> engine.Photo needs { Native, std.tasks.Tasks } {
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    let sites: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut sites.view_of_mut(), width) { row, mut out => Native.raw_row(handle, row.to_u32(), mut out) }
+    let pattern: [u8; 36] = [0; 36]
+    for i in 0..36u64 { pattern[i] = info.pattern[i].to_u8() }
+    let mosaic = Mosaic { width, height, sites: move sites, pattern, gains: color.gains, chroma: [0.0; 3] }
+    mosaic.measure_chroma()
+    let size = bin_size(info, longest)
+    if size > 1 { mosaic.bin(size) } else { mosaic.demosaic() }
+}
+
+/// Reads a file that has every color at each pixel, and balances it.
+priv fn read_linear(handle: u64, info: RawInfo, gains: [f32; 3]) -> engine.Photo needs { Native, std.tasks.Tasks } {
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { row, mut out =>
+        Native.raw_row(handle, row.to_u32(), mut out)
+        for x in 0..width {
+            for c in 0..3u64 { out[x * 3 + c] *= gains[c] }
+        }
+    }
+    engine.Photo { width, height, pixels: move pixels }
+}
+
+priv fn read_processed(handle: u64, width: u64, height: u64) -> engine.Photo needs { Native, std.tasks.Tasks } {
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { row, mut out => Native.raw_processed_row(handle, row.to_u32(), mut out) }
+    engine.Photo { width, height, pixels: move pixels }
 }

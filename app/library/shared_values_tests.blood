@@ -1,0 +1,17 @@
+namespace redroom
+
+fn shared_from(values: [str]) -> Shared {
+    let shared: Shared = .Empty
+    for i in 0..values.len() { shared.add(values[i], i == 0) }
+    shared
+}
+
+test "photos share a value only if all have it" {
+    assert shared_from([]) == .Empty
+    assert shared_from(["", ""]) == .Empty
+    assert shared_from(["Oslo", "Oslo"]) == .Same("Oslo")
+    assert shared_from(["Oslo", ""]) == .Mixed
+    assert shared_from(["", "Oslo"]) == .Mixed
+    assert shared_from(["a", "b", "a"]) == .Mixed
+    assert shared_from(["a", "b"]).text() == ""
+}

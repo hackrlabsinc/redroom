@@ -34,8 +34,8 @@ pub fn is_photo(path: str) -> bool { is_raw(path) || has(IMAGE_EXTENSIONS, exten
 /// Opens `path` upright, in the color space of `engine.Photo`. With a `longest` side above 0, the
 /// photo may be smaller than the file, but its longest side is at least that long. That is much
 /// faster for raw files and JPEGs.
-pub fn open(path: str, _longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    fail .Unsupported { path: path.clone() }
+pub fn open(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    open_raw(path, longest)?
 }
 
 /// An upright sRGB picture of `path` whose longest side is `longest` or less, from the preview in

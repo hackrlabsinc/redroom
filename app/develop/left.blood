@@ -148,7 +148,7 @@ priv fn presets_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 
 priv fn preset_group(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, group: str) {
     let is_favorites = group == FAVORITES
-    if is_favorites && !app.catalog.presets.any { preset => preset.is_favorite } { return }
+    if is_favorites && !(app.catalog.presets.any { preset => preset.is_favorite }) { return }
     let is_open = app.develop.prefs.preset_groups.contains(group)
     let row = GROUP_ROW.frame(mut v, t)
     let inside = PRESETS_IN_GROUP.frame(mut v, t)
@@ -186,7 +186,7 @@ priv fn snapshots_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
                 let id = snapshot.id
                 origin_row(app, mut v, t, .Snapshot(id), snapshot.name, snapshot.settings == app.develop.work.now) { mut v =>
                     bloodyui.icon_button(mut v, t, "edit", "Rename snapshot", .Pencil, SMALL_GHOST, .Develop(.OpenDialog(.RenameSnapshot(id))))
-                    bloodyui.icon_button(mut v, t, "delete", "Delete snapshot", .Trash2, SMALL_GHOST, .Develop(.DeleteSnapshot(id)))
+                    bloodyui.icon_button(mut v, t, "delete", "Delete snapshot", .Trash, SMALL_GHOST, .Develop(.DeleteSnapshot(id)))
                 }
             }
         }
@@ -194,7 +194,7 @@ priv fn snapshots_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 priv fn history_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    list_section(app, mut v, t, .History, .Trash2, "Clear history", .Develop(.ClearHistory)) { mut v =>
+    list_section(app, mut v, t, .History, .Trash, "Clear history", .Develop(.ClearHistory)) { mut v =>
         let list = LIST.frame(mut v, t)
         let steps = app.develop.past.steps
         // The newest step with the settings on the screen is the one that shows.
