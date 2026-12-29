@@ -1,0 +1,262 @@
+/// The import dialog, which covers the window: where from, which photos, and what happens to them.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum ImportMenu { None, Layout, Preset, Collection }
+
+priv const IMPORT_PAGE: bloodyui.Class = bloodyui.css("w-full h-full bg-background")
+priv const IMPORT_TOP: bloodyui.Class = bloodyui.css("w-full h-12 px-4 gap-3 items-center bg-sidebar")
+priv const IMPORT_TITLE: bloodyui.Class = bloodyui.css("text-sm font-semibold")
+priv const IMPORT_BODY: bloodyui.Class = bloodyui.css("w-full items-start")
+priv const IMPORT_LEFT: bloodyui.Class = bloodyui.css("w-[260px] h-full bg-sidebar")
+priv const IMPORT_RIGHT: bloodyui.Class = bloodyui.css("w-[300px] h-full bg-sidebar")
+priv const IMPORT_CENTER: bloodyui.Class = bloodyui.css("w-full h-full")
+priv const IMPORT_SCROLL: bloodyui.Class = bloodyui.css("w-full h-full p-4 gap-4")
+priv const IMPORT_GROUP: bloodyui.Class = bloodyui.css("w-full gap-2")
+priv const GROUP_TITLE: bloodyui.Class = bloodyui.css("w-full pb-1 text-sm font-semibold")
+priv const SMALL_NOTE: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const PLACE_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center rounded-md hover:bg-accent/60")
+priv const PLACE_OPEN: bloodyui.Class = PLACE_ROW.with("bg-accent")
+priv const PLACE_NAME: bloodyui.Class = bloodyui.css("w-full text-[13px]")
+priv const PLACE_LIST: bloodyui.Class = bloodyui.css("w-full")
+priv const PLAN_ROW: bloodyui.Class = bloodyui.css("w-full h-6 gap-2 items-center")
+priv const FILE_CELL: bloodyui.Class = bloodyui.css("w-full h-full rounded-md bg-card overflow-hidden")
+priv const FILE_BAR: bloodyui.Class = bloodyui.css("w-full h-7 px-2 gap-2 items-center")
+priv const FILE_PICTURE: bloodyui.Class = bloodyui.css("w-full items-center justify-center")
+priv const CHECK_BOX: bloodyui.Class = bloodyui.css("w-[16px] h-[16px] items-center justify-center rounded-sm border")
+priv const CHECK_BOX_ON: bloodyui.Class = CHECK_BOX.with("bg-primary border-primary")
+priv const FILE_BAR_HEIGHT: f32 = 28.0
+
+pub const IMPORT_GRID: bloodyui.PhotoGridOptions = bloodyui.PhotoGridOptions { label: "Photos to import", cell: 170.0, gap: 6.0, pad: 12.0 }
+
+/// The message for changed options.
+priv fn options_with(o: ImportOptions, change: (mut ImportOptions) -> ()) -> Msg {
+    let changed = o.clone()
+    change(mut changed)
+    .Import(.SetOptions(move changed))
+}
+
+pub fn import_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let page = IMPORT_PAGE.frame_with(mut v, ui.Style { overlay: true, ..IMPORT_PAGE.style(t) })
+    let column = IMPORT_PAGE.frame(mut v, t)
+    v.stack("import", page) { mut v =>
+        v.key(.Escape, ui.Mods {}, if app.import.menu == .None { .Import(.Close) } else { .Import(.OpenMenu(.None)) })
+        v.col("column", column) { mut v =>
+            v.describe_dialog()
+            draw_import_top(app, mut v, t)
+            bloodyui.separator(mut v, t, "line")
+            let body = IMPORT_BODY.frame(mut v, t)
+            v.row("body", ui.Box { h: .Fill, ..body }) { mut v =>
+                let left = IMPORT_LEFT.frame(mut v, t)
+                v.col("left", left) { mut v => bloodyui.scroll_area(mut v, t, "source", IMPORT_SCROLL) { mut v => draw_source(app, app.import, mut v, t) } }
+                let center = IMPORT_CENTER.frame(mut v, t)
+                v.stack("center", center) { mut v => draw_found(app, app.import, mut v, t) }
+                let right = IMPORT_RIGHT.frame(mut v, t)
+                v.stack("right", right) { mut v =>
+                    if app.import.menu != .None { bloodyui.click_away(mut v, "away", .Import(.OpenMenu(.None))) }
+                    bloodyui.scroll_area(mut v, t, "options", IMPORT_SCROLL) { mut v => draw_options(app, app.import, mut v, t) }
+                }
+            }
+            bloodyui.separator(mut v, t, "line2")
+            draw_import_bottom(app, app.import, mut v, t)
+        }
+    }
+}
+
+priv fn draw_import_top(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let o = app.import.options
+    let top = IMPORT_TOP.frame(mut v, t)
+    v.row("top", top) { mut v =>
+        bloodyui.text(mut v, t, "title", "Import photos", IMPORT_TITLE)
+        v.describe_heading()
+        v.space()
+        let active: u64 = 0
+        for i in 0..IMPORT_MODES.len() { if IMPORT_MODES[i] == o.mode { active = i } }
+        bloodyui.tabs(mut v, t, "mode", [mode.title() for mode in IMPORT_MODES], active, { index => options_with(o, { mut n => n.mode = IMPORT_MODES[index] }) })
+        v.space()
+        bloodyui.icon_button(mut v, t, "close", "Close", .X, bloodyui.ButtonOptions { variant: .Ghost, size: .Small }, .Import(.Close))
+    }
+}
+
+priv fn draw_source(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let group = IMPORT_GROUP.frame(mut v, t)
+    let list = PLACE_LIST.frame(mut v, t)
+    v.col("places", list) { mut v =>
+        for i in 0..s.places.len() {
+            let place = s.places[i]
+            draw_place(mut v, t, i, place.name, if place.is_drive { .HardDrive } else { .Folder }, place.path == s.folder, place.path)
+        }
+    }
+    v.col("here", group) { mut v =>
+        bloodyui.text(mut v, t, "title", if s.folder.is_empty() { "Folders" } else { file_name_of(s.folder) }, GROUP_TITLE)
+        v.col("list", list) { mut v =>
+            let above = folder_of(s.folder)
+            if above != s.folder { draw_place(mut v, t, 0, "Enclosing folder", .CornerLeftUp, false, above) }
+            for i in 0..s.folders.len() { draw_place(mut v, t, i + 1, file_name_of(s.folders[i]), .Folder, false, s.folders[i]) }
+        }
+        let options = bloodyui.CheckboxOptions { is_disabled: is_too_wide(s.folder, s.home) }
+        let o = s.options
+        bloodyui.checkbox(mut v, t, "below", "Include subfolders", bloodyui.CheckState.of(o.includes_subfolders && !options.is_disabled), options, options_with(o, { mut n => n.includes_subfolders = !n.includes_subfolders }))
+    }
+}
+
+priv fn draw_place(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, name: str, icon: bloodyui.Icon, is_open: bool, path: str) {
+    let row = if is_open { PLACE_OPEN.frame(mut v, t) } else { PLACE_ROW.frame(mut v, t) }
+    v.row_ix(index, row) { mut v =>
+        v.on_click(.Import(.Go(path.clone())))
+        v.describe_label(name)
+        v.describe(if is_open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.icon(mut v, "icon", icon, 14.0, t.muted_foreground)
+        bloodyui.text(mut v, t, "name", name, PLACE_NAME)
+        v.decorative()
+    }
+}
+
+priv fn draw_found(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if s.files.is_empty() {
+        let center = v.style(ui.Style {})
+        v.col("empty", ui.Box { style: center, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let text: str = if !s.scan_error.is_empty() { s.scan_error.clone() } else if s.is_scanning { "Looking for photos…" } else { "No photos in this folder" }
+            bloodyui.text(mut v, t, "text", text, SMALL_NOTE)
+        }
+        return
+    }
+    bloodyui.photo_grid(mut v, t, "files", s.files.len(), IMPORT_GRID, s.grid, { mut v, move cell => draw_file(app, mut v, t, s.files[cell.index], cell) }) { event => .Import(.Grid(event)) }
+}
+
+priv fn draw_file(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, file: ImportFile, cell: bloodyui.PhotoCell) {
+    let name = file_name_of(file.path)
+    v.describe_label(if file.is_duplicate { "$name, already imported" } else { name.clone() })
+    let frame = FILE_CELL.frame_with(mut v, ui.Style { opacity: if file.is_checked { 1.0 } else { 0.5 }, ..FILE_CELL.style(t) })
+    let bar = FILE_BAR.frame(mut v, t)
+    let picture = FILE_PICTURE.frame(mut v, t)
+    let room = std.num.max(cell.size - 2.0 * FILE_BAR_HEIGHT, 1.0)
+    v.col("cell", frame) { mut v =>
+        v.row("top", bar) { mut v =>
+            let box = if file.is_checked { CHECK_BOX_ON.frame(mut v, t) } else { CHECK_BOX.frame(mut v, t) }
+            v.row("check", box) { mut v =>
+                v.on_click(.Import(.Check { index: cell.index, is_checked: !file.is_checked }))
+                v.describe_label("Import $name")
+                v.describe_switch(file.is_checked)
+                if file.is_checked { bloodyui.icon(mut v, "mark", .Check, 12.0, t.primary_foreground) }
+            }
+            v.space()
+            if !file.pair.is_empty() { bloodyui.text(mut v, t, "pair", "Raw + JPEG", SMALL_NOTE) }
+        }
+        v.row("picture", ui.Box { h: .Fixed { pt: room }, ..picture }) { mut v =>
+            let .Some(thumb) = app.thumbs.get(file.thumb_id()) else { return }
+            if thumb.image.is_none() {
+                if thumb.has_failed() { bloodyui.icon(mut v, "failed", .ImageOff, 20.0, t.muted_foreground) }
+                return
+            }
+            let (w, h) = fit_shape(thumb.width.to_f32() / std.num.max(thumb.height, 1).to_f32(), cell.size - 12.0, room)
+            v.image("image", ui.Size { w, h }, thumb.image)
+            v.decorative()
+        }
+        v.row("bottom", bar) { mut v => bloodyui.fading_text(mut v, t, "name", name, SMALL_NOTE.with("w-full"), false) }
+    }
+}
+
+priv fn draw_options(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let o = s.options
+    let group = IMPORT_GROUP.frame(mut v, t)
+    if o.mode.has_destination() {
+        v.col("destination", group) { mut v =>
+            bloodyui.text(mut v, t, "title", "Destination", GROUP_TITLE)
+            let missing = if o.destination.trim().is_empty() { "Enter a folder" } else { "" }
+            draw_option(mut v, t, "folder", "Folder", o.destination, missing, { text => options_with(o, { mut n => n.destination = text.clone() }) })
+            draw_option(mut v, t, "into", "Into subfolder", o.subfolder, "", { text => options_with(o, { mut n => n.subfolder = text.clone() }) })
+            let sample = if s.files.is_empty() { 1_767_225_600 } else { s.files[0].date() }
+            let active: u64 = 0
+            for i in 0..FOLDER_LAYOUTS.len() { if FOLDER_LAYOUTS[i] == o.layout { active = i } }
+            bloodyui.select(mut v, t, "layout", "Organize", [layout.title(sample) for layout in FOLDER_LAYOUTS], active, s.menu == .Layout, .Import(.OpenMenu(.Layout))) { index =>
+                options_with(o, { mut n => n.layout = FOLDER_LAYOUTS[index] })
+            }
+            draw_plan(app, mut v, t)
+        }
+        bloodyui.separator(mut v, t, "line1")
+    }
+    v.col("files", group) { mut v =>
+        bloodyui.text(mut v, t, "title", "File handling", GROUP_TITLE)
+        bloodyui.checkbox(mut v, t, "duplicates", "Skip suspected duplicates", bloodyui.CheckState.of(o.skips_duplicates), bloodyui.CheckboxOptions {}, options_with(o, { mut n => n.skips_duplicates = !n.skips_duplicates }))
+        bloodyui.checkbox(mut v, t, "pairs", "Separate raw and JPEG", bloodyui.CheckState.of(o.separates_pairs), bloodyui.CheckboxOptions {}, options_with(o, { mut n => n.separates_pairs = !n.separates_pairs }))
+        draw_option(mut v, t, "backup", "Second copy in", o.backup, "", { text => options_with(o, { mut n => n.backup = text.clone() }) })
+        if o.mode.has_destination() {
+            draw_option(mut v, t, "rename", "Rename files", o.name_template, "", { text => options_with(o, { mut n => n.name_template = text.clone() }) })
+            if !o.name_template.trim().is_empty() && !s.files.is_empty() {
+                bloodyui.fading_text(mut v, t, "example", target_name(o, s.files[0], o.first_number), SMALL_NOTE.with("w-full"), false)
+            }
+        }
+    }
+    bloodyui.separator(mut v, t, "line2")
+    v.col("apply", group) { mut v =>
+        bloodyui.text(mut v, t, "title", "Apply during import", GROUP_TITLE)
+        draw_preset(app, mut v, t)
+        draw_option(mut v, t, "keywords", "Keywords", o.keywords, "", { text => options_with(o, { mut n => n.keywords = text.clone() }) })
+        draw_collection(app, mut v, t)
+    }
+}
+
+priv fn draw_option(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, value: str, error: str, send: (str) -> Msg) {
+    let field = bloodyui.Field { label: label.clone(), value: value.clone(), error: error.clone() }
+    bloodyui.input(mut v, t, key, field) { move text => send(text) }
+}
+
+/// The folders that this import would fill.
+priv fn draw_plan(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let source = app.import.folder
+    let list = PLACE_LIST.frame(mut v, t)
+    let row = PLAN_ROW.frame(mut v, t)
+    v.col("plan", list) { mut v =>
+        for (folder, count) in planned_folders(app.import.options, source, app.import.files) {
+            v.row("folder-$folder", row) { mut v =>
+                bloodyui.icon(mut v, "icon", .Folder, 13.0, t.muted_foreground)
+                bloodyui.fading_text(mut v, t, "name", if folder.is_empty() { file_name_of(app.import.options.destination) } else { folder.clone() }, SMALL_NOTE.with("w-full"), false)
+                bloodyui.text(mut v, t, "count", "$count", SMALL_NOTE)
+            }
+        }
+    }
+}
+
+priv fn draw_preset(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let o = app.import.options
+    let titles: Vec<str> = ["No develop preset"]
+    let active: u64 = 0
+    for i in 0..app.catalog.presets.len() {
+        let preset = app.catalog.presets[i]
+        titles.push(preset.name.clone())
+        if preset.id == o.preset { active = i + 1 }
+    }
+    bloodyui.select(mut v, t, "preset", "Develop preset", titles, active, app.import.menu == .Preset, .Import(.OpenMenu(.Preset))) { index =>
+        options_with(o, { mut n => n.preset = if index == 0 { 0 } else { app.catalog.presets[index - 1].id } })
+    }
+}
+
+priv fn draw_collection(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let o = app.import.options
+    let ids = [collection.id for collection in app.catalog.collections if collection.kind == .Manual && collection.id != catalog.PREVIOUS_IMPORT]
+    let titles: Vec<str> = ["No collection"]
+    let active: u64 = 0
+    for i in 0..ids.len() {
+        if app.catalog.collection(ids[i]) is .Some(collection) { titles.push(collection.name.clone()) }
+        if ids[i] == o.collection { active = i + 1 }
+    }
+    bloodyui.select(mut v, t, "collection", "Collection", titles, active, app.import.menu == .Collection, .Import(.OpenMenu(.Collection))) { index =>
+        options_with(o, { mut n => n.collection = if index == 0 { 0 } else { ids[index - 1] } })
+    }
+}
+
+priv fn draw_import_bottom(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let count: u64 = 0
+    for file in s.files { if file.is_checked { count += 1 } }
+    let bottom = IMPORT_TOP.frame(mut v, t)
+    v.row("bottom", bottom) { mut v =>
+        let small = bloodyui.ButtonOptions { variant: .Ghost, size: .Small, is_disabled: s.files.is_empty() }
+        bloodyui.button(mut v, t, "all", "Check all", small, .Import(.CheckAll(true)))
+        bloodyui.button(mut v, t, "none", "Uncheck all", small, .Import(.CheckAll(false)))
+        if !s.files.is_empty() { bloodyui.text(mut v, t, "count", "$count of ${s.files.len()} photos", SMALL_NOTE) }
+        v.space()
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Import(.Close))
+        bloodyui.button(mut v, t, "start", "Import", bloodyui.ButtonOptions { size: .Small, is_disabled: s.is_scanning || !s.obstacle().is_empty() }, .Import(.Start))
+    }
+}

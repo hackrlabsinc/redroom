@@ -1,0 +1,41 @@
+/// Finding the folder to import from.
+namespace redroom
+
+/// A folder that the dialog can go to at once.
+@derive(Eq, Show)
+pub struct Place { pub name: str, pub path: str, pub is_drive: bool = false }
+
+/// Where Linux and macOS put the drives that someone plugs in.
+priv const DRIVE_FOLDERS: [str; 4] = ["/run/media", "/media", "/Volumes", "/mnt"]
+
+/// The home folder, and every drive. On Linux, `/run/media` and `/media` have a folder for each
+/// person first.
+pub fn find_places(home: str, user: str) -> Vec<Place> needs { std.sys.Fs } {
+    let places: Vec<Place> = [Place { name: "Home", path: home.clone() }]
+    for name in ["Pictures", "Downloads", "Desktop"] {
+        let path = std.path.join(home, name)
+        if std.sys.Fs.exists(path) ?? false { places.push(Place { name: name.clone(), path }) }
+    }
+    for folder in DRIVE_FOLDERS {
+        for path in folders_in(folder) {
+            if file_name_of(path) == user {
+                for drive in folders_in(path) { places.push(Place { name: file_name_of(drive), path: drive.clone(), is_drive: true }) }
+            } else { places.push(Place { name: file_name_of(path), path: path.clone(), is_drive: true }) }
+        }
+    }
+    places
+}
+
+/// The folders in a folder, sorted and without hidden ones. None if it can't be read.
+pub fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return [] }
+    let folders: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .Dir && !entry.hidden && !entry.name.starts_with(".") { folders.push(std.path.join(path, entry.name)) }
+    }
+    folders.sort_by { a, b => std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+    folders
+}
+
+/// Looking through everything below these would take minutes.
+pub fn is_too_wide(path: str, home: str) -> bool { path == home || folder_of(path) == path || path == "/home" || path == "/Users" }
