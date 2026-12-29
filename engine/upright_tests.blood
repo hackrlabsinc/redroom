@@ -1,0 +1,163 @@
+namespace engine
+
+/// How a camera looks at a house front, in radians, and its focal length in halves of the longer side.
+@derive(Copy)
+struct Pose { yaw: f64 = 0.0, pitch: f64 = 0.0, roll: f64 = 0.0, focal: f64 = 1.6 }
+
+/// Leads from directions of the camera to those of the street, where y points down.
+fn Pose.turn(p: Pose) -> Homography {
+    rotation_about([0.0, p.yaw, 0.0]).after(rotation_about([p.pitch, 0.0, 0.0])).after(rotation_about([0.0, 0.0, p.roll]))
+}
+
+/// A photo of a front with windows and ledges, at a distance of 1.
+priv fn house_plane(p: Pose, width: u64, height: u64) -> Plane needs { std.tasks.Tasks } {
+    let turn = p.turn()
+    let half_long = 0.5 * std.num.max(width, height).to_f64()
+    let values: Vec<f32> = Vec.filled(width * height, 0.0)
+    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { row, mut out =>
+        for x in 0..width {
+            for part in 0..9u64 {
+                let u = (x.to_f64() + (part % 3).to_f64() / 3.0 + 0.17 - 0.5 * width.to_f64()) / half_long
+                let v = (row.to_f64() + (part / 3).to_f64() / 3.0 + 0.17 - 0.5 * height.to_f64()) / half_long
+                let d = turned(turn, [u, v, p.focal])
+                out[x] += front_light(d[0] / d[2], d[1] / d[2]) / 9.0
+            }
+        }
+    }
+    Plane { width, height, values: move values }
+}
+
+priv fn front_light(x: f64, y: f64) -> f32 {
+    let wall = 0.3 + 0.1 * noise_field(x * 60.0, y * 60.0, 8)
+    let across = std.f64.fract(x * 5.0 + 100.0)
+    let down = std.f64.fract(y * 4.0 + 100.0)
+    if down > 0.93 { return 0.5 }
+    if across > 0.3 && across < 0.65 && down > 0.2 && down < 0.75 { return 0.06 }
+    wall
+}
+
+/// The largest angle, in degrees, by which upright and level lines of the front lean after `matrix`.
+priv fn leaning(p: Pose, matrix: [f32; 9]) -> (f64, f64) {
+    let map = Homography { m: [0.0; 9] }
+    for i in 0..9u64 { map.m[i] = matrix[i].to_f64() }
+    let back = transposed(p.turn())
+    let upright = 0.0f64
+    let level = 0.0f64
+    for i in 0..5u64 {
+        let at = -0.3 + 0.15 * i.to_f64()
+        let a = place_in_photo(back, map, p.focal, at, -0.2)
+        let b = place_in_photo(back, map, p.focal, at, 0.2)
+        let c = place_in_photo(back, map, p.focal, -0.3, 0.7 * at)
+        let d = place_in_photo(back, map, p.focal, 0.3, 0.7 * at)
+        upright = std.f64.maximum(upright, distance_f64(std.f64.atan((b.0 - a.0) / (b.1 - a.1)), 0.0))
+        level = std.f64.maximum(level, distance_f64(std.f64.atan((d.1 - c.1) / (d.0 - c.0)), 0.0))
+    }
+    (upright * 57.29578, level * 57.29578)
+}
+
+priv fn place_in_photo(back: Homography, map: Homography, focal: f64, x: f64, y: f64) -> (f64, f64) {
+    let d = turned(back, [x, y, 1.0])
+    map.apply(focal * d[0] / d[2], focal * d[1] / d[2])
+}
+
+
+
+test "each mode straightens as much as it should" {
+    provide { std.tasks.PoolTasks } {
+        for pose in [
+            Pose { pitch: -0.2, roll: 0.03 }, Pose { yaw: 0.35, pitch: -0.25, roll: -0.05 },
+            Pose { yaw: -0.5, pitch: 0.12, roll: 0.08, focal: 2.4 }, Pose { yaw: 0.2, pitch: -0.35, focal: 1.3 },
+        ] {
+            let photo = house_plane(pose, 1100, 800)
+            let (before, before_level) = leaning(pose, IDENTITY)
+            let (vertical, _) = leaning(pose, upright_matrix(photo, .Vertical, []))
+            let (full, full_level) = leaning(pose, upright_matrix(photo, .Full, []))
+            let (auto, auto_level) = leaning(pose, upright_matrix(photo, .Auto, []))
+            dbg((before, vertical, full, auto))
+            dbg((before_level, full_level, auto_level))
+            assert vertical < 0.25 && full < 0.3 && full_level < 0.5
+            assert auto < 0.5 * before && auto_level < before_level + 0.5
+        }
+    }
+}
+
+test "level only turns the photo" {
+    provide { std.tasks.PoolTasks } {
+        let matrix = upright_matrix(house_plane(Pose { pitch: -0.15, roll: 0.06 }, 1100, 800), .Level, [])
+        let angle = std.f32.atan2(matrix[3], matrix[0])
+        dbg(angle)
+        assert distance(angle, 0.06) < 0.004
+        assert distance(matrix[6], 0.0) + distance(matrix[7], 0.0) < 1e-5
+        assert distance(matrix[0], matrix[4]) < 1e-5
+    }
+}
+
+test "a leaning horizon is leveled" {
+    provide { std.tasks.PoolTasks } {
+        let values: Vec<f32> = Vec.filled(900 * 600, 0.6)
+        for y in 0..600u64 {
+            for x in 0..900u64 {
+                let sea = std.f32.clamp((y.to_f64() - 280.0 - 0.05 * x.to_f64()).to_f32() + 0.5, 0.0, 1.0)
+                values[y * 900 + x] = 0.6 - sea * (0.45 - 0.03 * noise_field(x.to_f64() / 4.0, y.to_f64() / 2.0, 3))
+            }
+        }
+        let matrix = upright_matrix(Plane { width: 900, height: 600, values: move values }, .Auto, [])
+        assert dbg(distance(std.f32.atan2(matrix[3], matrix[0]), -0.05)) < 0.004
+    }
+}
+
+test "photos without clear lines stay as they are" {
+    provide { std.tasks.PoolTasks } {
+        let scene = scene_photo(900, 700, Homography.identity(), 1.0)
+        let leaves: Vec<f32> = []
+        for i in 0..900 * 700u64 { leaves.push(noise_field((i % 900).to_f64() / 7.0, (i / 900).to_f64() / 7.0, 5) * scene.pixels[i * 3]) }
+        let plane = Plane { width: 900, height: 700, values: move leaves }
+        for mode in [Upright.Off, .Auto, .Level, .Vertical, .Full, .Guided] { assert upright_matrix(plane, mode, []) == IDENTITY }
+    }
+}
+
+/// The guide along a line of the front.
+priv fn guide_along(p: Pose, x0: f64, y0: f64, x1: f64, y1: f64, aspect: f64) -> Guide {
+    let back = transposed(p.turn())
+    let (ax, ay) = place_in_photo(back, Homography.identity(), p.focal, x0, y0)
+    let (bx, by) = place_in_photo(back, Homography.identity(), p.focal, x1, y1)
+    Guide {
+        x0: (0.5 + 0.5 * ax).to_f32(), y0: (0.5 + 0.5 * ay * aspect).to_f32(),
+        x1: (0.5 + 0.5 * bx).to_f32(), y1: (0.5 + 0.5 * by * aspect).to_f32(),
+    }
+}
+
+test "guides become exactly straight" {
+    provide { std.tasks.PoolTasks } {
+        let pose = Pose { yaw: 0.4, pitch: -0.22, roll: 0.05, focal: 2.2 }
+        let plane = Plane { width: 1200, height: 800, values: Vec.filled(1200 * 800, 0.5) }
+        let left = guide_along(pose, -0.2, -0.2, -0.2, 0.2, 1.5)
+        let right = guide_along(pose, 0.25, -0.2, 0.25, 0.2, 1.5)
+        let top = guide_along(pose, -0.2, -0.15, 0.3, -0.15, 1.5)
+        let bottom = guide_along(pose, -0.2, 0.2, 0.3, 0.2, 1.5)
+        let two = leaning(pose, upright_matrix(plane, .Guided, [left, right]))
+        assert dbg(two.0) < 0.01
+        let four = leaning(pose, upright_matrix(plane, .Guided, [left, right, top, bottom]))
+        dbg(four)
+        assert four.0 < 0.01 && four.1 < 0.01
+        // Three lines, or one of each kind, are straight themselves.
+        for guides in [[left, right, top], [top, bottom, left]] {
+            let matrix = upright_matrix(plane, .Guided, guides)
+            for g in guides { assert guide_lean(matrix, g, 1.5) < 0.01 }
+        }
+        let pair: Vec<Guide> = [left, top]
+        let matrix = upright_matrix(plane, .Guided, pair)
+        for g in pair { assert guide_lean(matrix, g, 1.5) < 0.01 }
+    }
+}
+
+/// How far a guide is from horizontal or vertical after `matrix`, in degrees.
+priv fn guide_lean(matrix: [f32; 9], g: Guide, aspect: f64) -> f64 {
+    let map = Homography { m: [0.0; 9] }
+    for i in 0..9u64 { map.m[i] = matrix[i].to_f64() }
+    let (ax, ay) = map.apply(2.0 * g.x0.to_f64() - 1.0, (2.0 * g.y0.to_f64() - 1.0) / aspect)
+    let (bx, by) = map.apply(2.0 * g.x1.to_f64() - 1.0, (2.0 * g.y1.to_f64() - 1.0) / aspect)
+    let dx = distance_f64(ax, bx)
+    let dy = distance_f64(ay, by)
+    std.f64.atan(std.f64.minimum(dx, dy) / std.f64.maximum(dx, dy)) * 57.29578
+}
