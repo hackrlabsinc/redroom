@@ -1,0 +1,261 @@
+/// Noise reduction. It splits the photo into details of different sizes, and removes those that
+/// aren't stronger than the noise around them.
+namespace engine
+
+/// How strong white noise is in details of each size, from the finest. Each size is twice the one
+/// before. Coarse ones are a bit stronger than for pure white noise, since a raw file's missing
+/// colors are filled in from neighbors.
+priv const NOISE_BY_SIZE: [f32; 8] = [0.8, 0.29, 0.13, 0.066, 0.034, 0.018, 0.009, 0.005]
+
+/// Added before a square root, so that black doesn't make noise stronger.
+priv const DARK_OFFSET: f32 = 0.001
+
+/// A blur that keeps details of each size apart, from B-splines.
+priv fn spline(step: u64) -> Kernel { Kernel { weights: [0.375, 0.25, 0.0625], step } }
+
+/// How strong noise is in details that are `level` doublings of a pixel of the original.
+priv fn noise_at(level: f32) -> f32 {
+    let place = std.f32.clamp(level, 0.0, 6.999)
+    let first = place.to_u64()
+    mix(NOISE_BY_SIZE[first], NOISE_BY_SIZE[first + 1], place - first.to_f32())
+}
+
+/// Which details to remove.
+priv struct Shrinkage {
+    /// For each size of details, the mean square below which they are noise.
+    limits: Vec<f32>
+}
+
+/// How many pixels of the result around an area `reduce_noise` reads.
+pub fn noise_reach(scale: f32) -> u64 { if scale > 0.7 { 96 } else if scale > 0.3 { 48 } else { 24 } }
+
+/// Removes noise from `photo`, which is linear. `scale` is how many pixels of `photo` one of the
+/// original covers: a smaller photo has less noise.
+pub fn reduce_noise(mut photo: Photo, n: NoiseReduction, scale: f32) needs { std.tasks.Tasks } {
+    if photo.width == 0 || photo.height == 0 || (n.luminance <= 0.0 && n.color <= 0.0) { return }
+    let width = photo.width
+    let height = photo.height
+    let source = photo
+    let luminance = plane_by_rows(width, height) { y, mut out =>
+        let row = photo_row(source, y)
+        for x in 0..out.len() { out[x] = luminance_of(even_out(row[x * 3]), even_out(row[x * 3 + 1]), even_out(row[x * 3 + 2])) }
+    }
+    let red = color_plane(photo, luminance, 0)
+    let blue = color_plane(photo, luminance, 2)
+    // How many doublings one pixel here is above one of the original.
+    let start = std.f32.max(-std.f32.log2(std.f32.max(scale, 0.01)), 0.0)
+
+    let clean = if n.luminance > 0.0 {
+        let limits = luminance_limits(n, start)
+        remove_faint(luminance, luminance, limits, false).0
+    } else { blank_plane(0, 0) }
+
+    let small_red = shrink(red, 2)
+    let small_blue = shrink(blue, 2)
+    let color_noise = 0.1 * std.f32.pow(std.f32.clamp(n.color / 100.0, 0.0, 1.0), 1.2)
+    if n.color > 0.0 {
+        let limits = color_limits(n, color_noise, start + 1.0)
+        let (clean_red, clean_blue) = remove_faint(small_red, small_blue, limits, true)
+        small_red = move clean_red
+        small_blue = move clean_blue
+    }
+    let finest = color_noise * noise_at(start) * mix(6.0, 1.6, clamp_unit(n.color_detail / 100.0))
+    let finest_limit = finest * finest
+
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
+        let reds: Vec<f32> = Vec.filled(width, 0.0)
+        let blues: Vec<f32> = Vec.filled(width, 0.0)
+        for i in 0..rows.len() / (width * 3) {
+            let y = band * BAND_ROWS + i
+            let light = if clean.width > 0 { row_of(clean, y) } else { row_of(luminance, y) }
+            let raw_red = row_of(red, y)
+            let raw_blue = row_of(blue, y)
+            if n.color > 0.0 {
+                enlarge_row(small_red, 2, y, mut reds)
+                enlarge_row(small_blue, 2, y, mut blues)
+            }
+            for x in 0..width {
+                let r = raw_red[x]
+                let b = raw_blue[x]
+                if n.color > 0.0 {
+                    let fine_red = r - reds[x]
+                    let fine_blue = b - blues[x]
+                    let energy = fine_red * fine_red + fine_blue * fine_blue
+                    let kept = std.f32.max(energy - finest_limit, 0.0) / (energy + 0.0000001)
+                    r = reds[x] + fine_red * kept
+                    b = blues[x] + fine_blue * kept
+                }
+                let level = light[x]
+                let at = (i * width + x) * 3
+                rows[at] = undo_even_out(level + r)
+                rows[at + 1] = undo_even_out(level - (r * 0.2627 + b * 0.0593) / 0.678)
+                rows[at + 2] = undo_even_out(level + b)
+            }
+        }
+    }
+}
+
+/// Makes noise about as strong in shadows as in highlights: photon noise grows with the square
+/// root of the light.
+@inline(always)
+priv fn even_out(light: f32) -> f32 { std.f32.sqrt(std.f32.max(light + DARK_OFFSET, 0.0)) }
+
+@inline(always)
+priv fn undo_even_out(value: f32) -> f32 {
+    let positive = std.f32.max(value, 0.0)
+    positive * positive - DARK_OFFSET
+}
+
+/// How far a channel is above the luminance.
+priv fn color_plane(photo: Photo, luminance: Plane, channel: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        let light = row_of(luminance, y)
+        for x in 0..out.len() { out[x] = even_out(row[x * 3 + channel]) - light[x] }
+    }
+}
+
+priv fn luminance_limits(n: NoiseReduction, start: f32) -> Shrinkage {
+    let strength = 0.075 * std.f32.pow(std.f32.clamp(n.luminance / 100.0, 0.0, 1.0), 1.4)
+    let firmness = mix(2.6, 1.0, clamp_unit(n.luminance_detail / 100.0))
+    let contrast = clamp_unit(n.luminance_contrast / 100.0)
+    let limits: Vec<f32> = []
+    let level = start
+    while level < 5.0 {
+        // Contrast keeps the coarse part of the texture.
+        let kept = if level >= 1.0 { 1.0 - contrast * 0.75 } else { 1.0 }
+        let limit = strength * noise_at(level) * firmness * kept
+        limits.push(limit * limit)
+        level += 1.0
+    }
+    Shrinkage { limits: move limits }
+}
+
+priv fn color_limits(n: NoiseReduction, strength: f32, start: f32) -> Shrinkage {
+    let firmness = mix(3.2, 1.2, clamp_unit(n.color_detail / 100.0))
+    let smoothness = clamp_unit(n.color_smoothness / 100.0)
+    let limits: Vec<f32> = []
+    let level = start
+    while level < 6.0 {
+        // Blotches are coarse, and stronger than white noise would be.
+        let blotches = 1.0 + smoothness * level * 0.8
+        let limit = strength * noise_at(level) * firmness * blotches
+        limits.push(limit * limit)
+        level += 1.0
+    }
+    Shrinkage { limits: move limits }
+}
+
+/// `a` and `b` without details whose mean square over nine neighbors is below the limit for their
+/// size. With `is_pair`, both decide together. Otherwise only `a` counts, and the second result is
+/// empty.
+priv fn remove_faint(a: Plane, b: Plane, shrinkage: Shrinkage, is_pair: bool) -> (Plane, Plane) needs { std.tasks.Tasks } {
+    let clean_a = blank_plane(a.width, a.height)
+    let clean_b = if is_pair { blank_plane(a.width, a.height) } else { blank_plane(0, 0) }
+    if shrinkage.limits.is_empty() { return (copy_of(a), if is_pair { copy_of(b) } else { move clean_b }) }
+    let coarse_a = copy_of(a)
+    let coarse_b = if is_pair { copy_of(b) } else { blank_plane(0, 0) }
+    let next_a = blank_plane(a.width, a.height)
+    let next_b = if is_pair { blank_plane(a.width, a.height) } else { blank_plane(0, 0) }
+    let step: u64 = 1
+    for limit in shrinkage.limits {
+        blur_into(coarse_a, spline(step), mut next_a)
+        if is_pair { blur_into(coarse_b, spline(step), mut next_b) }
+        let gains = detail_gains(coarse_a, next_a, coarse_b, next_b, step, limit)
+        add_details(mut clean_a, coarse_a, next_a, gains)
+        if is_pair { add_details(mut clean_b, coarse_b, next_b, gains) }
+        std.mem.swap(mut coarse_a, mut next_a)
+        if is_pair { std.mem.swap(mut coarse_b, mut next_b) }
+        step *= 2
+    }
+    add_plane(mut clean_a, coarse_a)
+    if is_pair { add_plane(mut clean_b, coarse_b) }
+    (move clean_a, move clean_b)
+}
+
+priv fn copy_of(p: Plane) -> Plane { Plane { width: p.width, height: p.height, values: p.values.clone() } }
+
+/// How much to keep of each detail: the difference between a plane and its blurred version.
+priv fn detail_gains(fine_a: Plane, coarse_a: Plane, fine_b: Plane, coarse_b: Plane, step: u64, limit: f32) -> Plane needs { std.tasks.Tasks } {
+    let width = fine_a.width
+    let is_pair = fine_b.width > 0
+    let share = if is_pair { 1.0f32 / 18.0 } else { 1.0f32 / 9.0 }
+    let distance = step.to_i64()
+    let gains = blank_plane(width, fine_a.height)
+    std.tasks.par_for_chunks_mut<f32>(mut gains.values.view_of_mut(), width * BAND_ROWS) { band, mut rows =>
+        let energy: Vec<f32> = Vec.filled(width + step * 2, 0.0)
+        for i in 0..rows.len() / width {
+            let y = (band * BAND_ROWS + i).to_i64()
+            for x in 0..energy.len() { energy[x] = 0.0 }
+            for row in [y - distance, y, y + distance] {
+                add_squares(mut energy[step..step + width], row_near(fine_a, row), row_near(coarse_a, row))
+                if is_pair { add_squares(mut energy[step..step + width], row_near(fine_b, row), row_near(coarse_b, row)) }
+            }
+            for x in 0..step {
+                energy[x] = energy[step]
+                energy[step + width + x] = energy[step + width - 1]
+            }
+            write_gains(mut rows[i * width..(i + 1) * width], energy, step, share, limit)
+        }
+    }
+    gains
+}
+
+/// `to[i] += (fine[i] - coarse[i])^2`.
+priv fn add_squares(mut to: [f32], fine: [f32], coarse: [f32]) {
+    let count = to.len()
+    let i: u64 = 0
+    while i + 8 <= count {
+        let detail = std.simd.f32x8.load_slice(fine, i) - std.simd.f32x8.load_slice(coarse, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(detail, detail, std.simd.f32x8.load_slice(to, i)), mut to, i)
+        i += 8
+    }
+    while i < count {
+        let detail = fine[i] - coarse[i]
+        to[i] += detail * detail
+        i += 1
+    }
+}
+
+priv fn write_gains(mut out: [f32], energy: [f32], step: u64, share: f32, limit: f32) {
+    let count = out.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let tiny = std.simd.f32x8.splat(0.00000001)
+    let x: u64 = 0
+    while x + 8 <= count {
+        let sum = std.simd.f32x8.load_slice(energy, x) + std.simd.f32x8.load_slice(energy, x + step) + std.simd.f32x8.load_slice(energy, x + step * 2)
+        let mean = sum * std.simd.f32x8.splat(share)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(mean - std.simd.f32x8.splat(limit), zero) / (mean + tiny), mut out, x)
+        x += 8
+    }
+    while x < count {
+        let mean = (energy[x] + energy[x + step] + energy[x + step * 2]) * share
+        out[x] = std.f32.max(mean - limit, 0.0) / (mean + 0.00000001)
+        x += 1
+    }
+}
+
+/// `to += (fine - coarse) * gains`.
+priv fn add_details(mut to: Plane, fine: Plane, coarse: Plane, gains: Plane) needs { std.tasks.Tasks } {
+    let width = to.width
+    std.tasks.par_for_chunks_mut<f32>(mut to.values.view_of_mut(), width) { y, mut out =>
+        let sharp = row_of(fine, y)
+        let smooth = row_of(coarse, y)
+        let gain = row_of(gains, y)
+        let x: u64 = 0
+        while x + 8 <= width {
+            let detail = std.simd.f32x8.load_slice(sharp, x) - std.simd.f32x8.load_slice(smooth, x)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(detail, std.simd.f32x8.load_slice(gain, x), std.simd.f32x8.load_slice(out, x)), mut out, x)
+            x += 8
+        }
+        while x < width { out[x] += (sharp[x] - smooth[x]) * gain[x]; x += 1 }
+    }
+}
+
+priv fn add_plane(mut to: Plane, more: Plane) needs { std.tasks.Tasks } {
+    let width = to.width
+    std.tasks.par_for_chunks_mut<f32>(mut to.values.view_of_mut(), width) { y, mut out =>
+        let row = row_of(more, y)
+        for x in 0..width { out[x] += row[x] }
+    }
+}

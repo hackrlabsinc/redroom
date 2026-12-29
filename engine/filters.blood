@@ -116,13 +116,18 @@ priv fn blur_row(plane: Plane, kernel: Kernel, y: u64, mut scratch: [f32], mut o
 
 priv fn blur(plane: Plane, kernel: Kernel) -> Plane needs { std.tasks.Tasks } {
     let result = blank_plane(plane.width, plane.height)
+    blur_into(plane, kernel, mut result)
+    result
+}
+
+/// Writes the blurred `plane` to `result`, which has the same size.
+priv fn blur_into(plane: Plane, kernel: Kernel, mut result: Plane) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), std.num.max(plane.width * BAND_ROWS, 1)) { band, mut rows =>
         let scratch = scratch_for(kernel, plane.width)
         for i in 0..rows.len() / plane.width {
             blur_row(plane, kernel, band * BAND_ROWS + i, mut scratch, mut rows[i * plane.width..(i + 1) * plane.width])
         }
     }
-    result
 }
 
 /// The mean of the square of pixels up to `radius` away. It takes as long for any radius.
