@@ -145,7 +145,7 @@ priv fn describe_new(job: ImportJob, file: ImportFile, path: str) -> catalog.New
     let base = engine.Settings.initial(is_raw)
     let metadata = file.metadata.clone()
     let settings: Option<engine.Settings> = .None
-    if sidecar_of(path) is .Some(sidecar) && read_sidecar(sidecar, base) is .Some(xmp) {
+    if sidecar_of(path) is .Some(sidecar) && read_sidecar(sidecar, base, metadata) is .Some(xmp) {
         merge_metadata(xmp.metadata, mut metadata)
         if xmp.settings is .Some(kept) { settings = .Some(kept.clone()) }
     }
@@ -159,10 +159,10 @@ priv fn describe_new(job: ImportJob, file: ImportFile, path: str) -> catalog.New
     }
 }
 
-/// Reads an XMP file, or nothing if it is damaged: the photo itself is still fine.
-pub fn read_sidecar(path: str, base: engine.Settings) -> Option<codec.Xmp> needs { std.sys.Fs } {
+/// Reads the XMP file of the photo with this metadata, or nothing if it is damaged: the photo itself is still fine.
+pub fn read_sidecar(path: str, base: engine.Settings, photo: codec.Metadata) -> Option<codec.Xmp> needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
-    codec.parse_xmp(text, base)
+    codec.parse_xmp_for(text, base, photo)
 }
 
 /// Takes what an XMP file says over what the photo file says. What the camera measured stays.
