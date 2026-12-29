@@ -1,0 +1,179 @@
+/// The panels for single colors: the mixer, point color and color grading.
+namespace redroom
+
+/// Which sliders the mixer shows. The order is that of its menu.
+@derive(Copy, Eq, Show)
+pub enum MixerView { Hue, Saturation, Luminance, All, ByColor, Points }
+
+pub const MIXER_VIEWS: [MixerView; 6] = [.Hue, .Saturation, .Luminance, .All, .ByColor, .Points]
+
+priv fn MixerView.title(shown: MixerView) -> str {
+    match shown { .Hue => "Hue", .Saturation => "Saturation", .Luminance => "Luminance", .All => "All of them", .ByColor => "By color", .Points => "Point color" }
+}
+
+/// Which wheels the grading panel shows.
+@derive(Copy, Eq, Show)
+pub enum GradingView { Wheels, One(GradePart) }
+
+pub const GRADING_VIEWS: [GradingView; 5] = [.Wheels, .One(.Shadows), .One(.Midtones), .One(.Highlights), .One(.Global)]
+
+priv fn GradingView.title(shown: GradingView) -> str {
+    match shown { .Wheels => "All wheels", .One(tones) => tones.title() }
+}
+
+@derive(Copy)
+pub enum ColorMsg {
+    MixerView(MixerView)
+    /// The hue whose sliders show, by its place in `engine.MIXER_HUES`.
+    Hue(u64)
+    SelectPoint(u64)
+    DeletePoint(u64)
+    GradingView(GradingView)
+    Wheel { tones: GradePart, event: bloodyui.ColorWheelEvent }
+}
+
+pub fn App.update_colors(mut app: App, msg: ColorMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match msg {
+        .MixerView(shown) => { app.develop.menu = .None; app.develop.mixer_view = shown; app.develop.tools.pick = .None }
+        .Hue(hue) => app.develop.mixer_hue = hue
+        .SelectPoint(index) => app.develop.point = index
+        .DeletePoint(index) => {
+            app.edit("Delete point color", "", .Now, mut cmds) { mut s => if index < s.point_colors.len() { let _ = try s.point_colors.remove(index) } }?
+            if app.develop.point > 0 && app.develop.point >= index { app.develop.point -= 1 }
+        }
+        .GradingView(shown) => app.develop.grading_view = shown
+        .Wheel { tones, event } => {
+            let is_key = event is .Set { .. }
+            let .Some(change) = app.develop.wheels.update(event) else { return }
+            app.edit("${tones.title()} grading", "", if !change.is_final { .Live } else if is_key { .Soon } else { .Now }, mut cmds) { mut s =>
+                Slider.Grade { tones, part: .Hue }.write(mut s, change.hue, PhotoFacts {})
+                Slider.Grade { tones, part: .Saturation }.write(mut s, std.f32.round(change.saturation * 100.0), PhotoFacts {})
+            }?
+        }
+    }
+}
+
+priv const COLOR_ROW: bloodyui.Class = bloodyui.css("w-full h-8 gap-1 items-center")
+priv const COLOR_SWATCHES: bloodyui.Class = bloodyui.css("w-full h-8 items-center justify-between")
+priv const COLOR_CHIPS: bloodyui.Class = bloodyui.css("w-full h-8 gap-2 items-center")
+priv const WHEEL_ROW: bloodyui.Class = bloodyui.css("w-full justify-between")
+priv const WHEEL_COLUMN: bloodyui.Class = bloodyui.css("w-fit gap-1 items-center")
+priv const WHEEL_LABEL: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+priv const WHEEL_ALONE: bloodyui.Class = bloodyui.css("w-full items-center")
+
+fn mixer_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let s = app.develop.work.now
+    let shown = app.develop.mixer_view
+    panel_section(app, mut v, t, .Mixer) { mut v =>
+        let row = COLOR_ROW.frame(mut v, t)
+        if s.is_monochrome {
+            v.row("gray", row) { mut v =>
+                bloodyui.button(mut v, t, "reset", "Reset", SMALL_GHOST, .Develop(.ResetPanel(.Mixer)))
+                v.space()
+                target_button(app, mut v, t, .Mixer(.Gray), "Drag on the photo to change how bright a color is")
+            }
+            hue_sliders(app, mut v, t, .Gray)
+            return
+        }
+        v.row("view", row) { mut v =>
+            bloodyui.select(mut v, t, "select", "Mixer sliders", [one.title() for one in MIXER_VIEWS], place_of(MIXER_VIEWS, shown), app.develop.menu == .MixerView, .Develop(.OpenMenu(.MixerView)), { index => .Develop(.Colors(.MixerView(MIXER_VIEWS[index]))) })
+            if shown == .Points {
+                tool_button(mut v, t, "pick", "Pick a color from the photo", .Pipette, app.develop.tools.pick == .PointColor, .Pick(.PointColor))
+            } else {
+                let part: MixerPart = match shown { .Hue => .Hue, .Luminance => .Luminance, _ => .Saturation }
+                target_button(app, mut v, t, .Mixer(part), "Drag on the photo to change its ${std.text.lower(Slider.Point { index: 0, part: match part { .Hue => .Hue, .Luminance => .Luminance, _ => .Saturation } }.title())}")
+            }
+        }
+        match shown {
+            .Hue => hue_sliders(app, mut v, t, .Hue)
+            .Saturation => hue_sliders(app, mut v, t, .Saturation)
+            .Luminance => hue_sliders(app, mut v, t, .Luminance)
+            .All => for (title, part) in [("Hue", MixerPart.Hue), ("Saturation", MixerPart.Saturation), ("Luminance", MixerPart.Luminance)] {
+                heading(mut v, t, title, { mut _v => () })
+                sliders(app, mut v, t, "all $title", [Slider.Mixer { part, hue } for hue in 0..8])
+            }
+            .ByColor => {
+                let swatches = COLOR_SWATCHES.frame(mut v, t)
+                let hue = std.num.min(app.develop.mixer_hue, 7)
+                v.row("hues", swatches) { mut v =>
+                    for i in 0..8 { color_chip(mut v, t, i, engine.MIXER_HUES[i], hsl(HUE_DEGREES[i], 0.6, 0.5), i == hue, .Hue(i)) }
+                }
+                sliders(app, mut v, t, "color", [.Mixer { part: .Hue, hue }, .Mixer { part: .Saturation, hue }, .Mixer { part: .Luminance, hue }])
+            }
+            .Points => point_colors(app, mut v, t)
+        }
+    }
+}
+
+/// A round button that shows a color.
+priv fn color_chip(mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, label: str, color: ui.Color, is_on: bool, msg: ColorMsg) {
+    let ring = v.style(ui.Style { radius: 12.0, border_w: 1.5, border: .Some(if is_on { t.foreground } else { ui.Color.clear() }) })
+    let fill = v.style(ui.Style { radius: 8.0, bg: .Some(color) })
+    let side = ui.Sizing.Fixed { pt: 24.0 }
+    v.col_ix(index, ui.Box { style: ring, w: side, h: side, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Develop(.Colors(msg)))
+        v.describe_label(label)
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.rect("fill", ui.Box { style: fill, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } })
+        v.decorative()
+    }
+}
+
+priv fn point_colors(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let points = app.develop.work.now.point_colors
+    if points.is_empty() {
+        bloodyui.text(mut v, t, "hint", "Pick a color from the photo to change only that color", MASK_HINT)
+        return
+    }
+    let index = std.num.min(app.develop.point, points.len() - 1)
+    let chips = COLOR_CHIPS.frame(mut v, t)
+    v.row("points", chips) { mut v =>
+        for i in 0..points.len() {
+            let p = points[i]
+            color_chip(mut v, t, i, "Color ${i + 1}", hsl(p.hue, p.saturation, p.luminance), i == index, .SelectPoint(i))
+        }
+        v.space()
+        bloodyui.icon_button(mut v, t, "delete", "Delete color", .Trash, SMALL_GHOST, .Develop(.Colors(.DeletePoint(index))))
+    }
+    sliders(app, mut v, t, "point", [.Point { index, part: .Hue }, .Point { index, part: .Saturation }, .Point { index, part: .Luminance }, .Point { index, part: .Variance }, .Point { index, part: .Range }])
+}
+
+priv fn hue_sliders(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, part: MixerPart) {
+    sliders(app, mut v, t, "hues", [Slider.Mixer { part, hue } for hue in 0..8])
+}
+
+fn grading_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Grading) { mut v =>
+        let shown = app.develop.grading_view
+        let icons: [bloodyui.Icon; 5] = [.LayoutGrid, .Moon, .SunDim, .Sun, .Globe]
+        let segments: Vec<bloodyui.Segment> = [bloodyui.Segment { label: GRADING_VIEWS[i].title(), icon: .Some(icons[i]), is_icon_only: true } for i in 0..5]
+        bloodyui.segmented(mut v, t, "view", "Grading wheels", segments, place_of(GRADING_VIEWS, shown), bloodyui.SegmentedOptions { is_full: true }, { index => .Develop(.Colors(.GradingView(GRADING_VIEWS[index]))) })
+        let room = app.shell.right.size - 32.0
+        match shown {
+            .Wheels => {
+                let row = WHEEL_ROW.frame(mut v, t)
+                let size = std.f32.floor((room - 16.0) * 0.5)
+                for pair in 0..2 {
+                    v.row("wheels $pair", row) { mut v => for i in pair * 2..pair * 2 + 2 { grading_wheel(app, mut v, t, GRADES[i], size) } }
+                }
+            }
+            .One(tones) => {
+                let alone = WHEEL_ALONE.frame(mut v, t)
+                v.col("alone", alone) { mut v => grading_wheel(app, mut v, t, tones, std.num.min(room, 200.0)) }
+                sliders(app, mut v, t, "wheel", [.Grade { tones, part: .Hue }, .Grade { tones, part: .Saturation }, .Grade { tones, part: .Luminance }])
+            }
+        }
+        sliders(app, mut v, t, "all", [.Blending, .Balance])
+    }
+}
+
+priv fn grading_wheel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, tones: GradePart, size: f32) {
+    let column = WHEEL_COLUMN.frame(mut v, t)
+    let now = tones.wheel(app.develop.work.now.grading)
+    v.col("${tones}", column) { mut v =>
+        bloodyui.text(mut v, t, "label", tones.title(), WHEEL_LABEL)
+        v.decorative()
+        let options = bloodyui.ColorWheelOptions { label: tones.title(), size }
+        bloodyui.color_wheel(mut v, t, "wheel", now.hue, now.saturation / 100.0, options, app.develop.wheels, { event => .Develop(.Colors(.Wheel { tones, event })) })
+    }
+}

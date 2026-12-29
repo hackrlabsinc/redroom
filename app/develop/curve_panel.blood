@@ -1,0 +1,139 @@
+/// The tone curve: regions with sliders, and points for all channels or one of them.
+namespace redroom
+
+/// What the panel shows. The order is that of its tabs.
+@derive(Copy, Eq, Show)
+pub enum CurveTab { Regions, All, Red, Green, Blue }
+
+pub const CURVE_TABS: [CurveTab; 5] = [.Regions, .All, .Red, .Green, .Blue]
+
+fn CurveTab.title(tab: CurveTab) -> str {
+    match tab { .Regions => "Regions", .All => "Points", .Red => "Red", .Green => "Green", .Blue => "Blue" }
+}
+
+/// The points that the tab edits. The regions show those of all channels, but don't change them.
+priv fn CurveTab.points(tab: CurveTab, c: engine.Curve) -> [engine.CurvePoint] {
+    match tab { .Regions | .All => c.rgb, .Red => c.red, .Green => c.green, .Blue => c.blue }
+}
+
+fn CurveTab.put(tab: CurveTab, mut c: engine.Curve, move points: Vec<engine.CurvePoint>) {
+    match tab { .Regions | .All => c.rgb = move points, .Red => c.red = move points, .Green => c.green = move points, .Blue => c.blue = move points }
+}
+
+@derive(Copy)
+pub enum CurveMsg {
+    PickTab(CurveTab)
+    Event(bloodyui.CurveEvent)
+    /// Uses the points of one of `CURVE_PRESETS`.
+    Preset(u64)
+}
+
+priv fn preset_point(x: f32, y: f32) -> engine.CurvePoint { engine.CurvePoint { x, y } }
+
+/// Points for all channels, as `(name, points)`, from 0 to 255.
+priv fn curve_presets() -> Vec<(str, Vec<engine.CurvePoint>)> {
+    [
+        ("Linear", [])
+        ("Medium contrast", [preset_point(0.0, 0.0), preset_point(32.0, 22.0), preset_point(64.0, 56.0), preset_point(128.0, 128.0), preset_point(192.0, 196.0), preset_point(255.0, 255.0)])
+        ("Strong contrast", [preset_point(0.0, 0.0), preset_point(32.0, 16.0), preset_point(64.0, 50.0), preset_point(128.0, 128.0), preset_point(192.0, 202.0), preset_point(255.0, 255.0)])
+        ("Faded", [preset_point(0.0, 24.0), preset_point(64.0, 64.0), preset_point(192.0, 192.0), preset_point(255.0, 236.0)])
+    ]
+}
+
+/// Points for the editor, which go from 0 to 1. No points are a straight line, which has two ends.
+fn shown_points(points: [engine.CurvePoint]) -> Vec<bloodyui.CurvePoint> {
+    if points.len() < 2 { return [bloodyui.CurvePoint { x: 0.0, y: 0.0 }, bloodyui.CurvePoint { x: 1.0, y: 1.0 }] }
+    [bloodyui.CurvePoint { x: point.x / 255.0, y: point.y / 255.0 } for point in points]
+}
+
+/// Points for the settings, which are empty for a straight line.
+fn stored_points(points: [bloodyui.CurvePoint]) -> Vec<engine.CurvePoint> {
+    if points.to_vec() == shown_points([]) { return [] }
+    [engine.CurvePoint { x: point.x * 255.0, y: point.y * 255.0 } for point in points]
+}
+
+priv fn App.curve_options(app: App) -> bloodyui.CurveOptions {
+    let tab = app.develop.curve_tab
+    let c = app.develop.work.now.curve
+    let marker: Option<f32> = if app.develop.view.pointer is .Some(at) && app.previews.color_at(at.0, at.1) is .Some(color) {
+        .Some(match tab { .Regions | .All => brightness_of(color), .Red => color[0], .Green => color[1], .Blue => color[2] })
+    } else { .None }
+    bloodyui.CurveOptions {
+        label: "Curve", size: app.shell.right.size - 32.0, marker
+        line: match tab { .Regions | .All => .None, .Red => .Some(hsl(0.0, 0.75, 0.6)), .Green => .Some(hsl(130.0, 0.5, 0.5)), .Blue => .Some(hsl(220.0, 0.8, 0.65)) }
+        splits: if tab == .Regions { [c.shadow_split / 100.0, c.midtone_split / 100.0, c.highlight_split / 100.0] } else { [] }
+        has_points: tab != .Regions
+    }
+}
+
+fn brightness_of(color: [f32; 3]) -> f32 { 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2] }
+
+pub fn App.update_curve(mut app: App, msg: CurveMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let tab = app.develop.curve_tab
+    match msg {
+        .PickTab(next) => { app.develop.curve_tab = next; app.develop.curve = bloodyui.CurveState {} }
+        .Preset(index) => {
+            app.develop.menu = .None
+            let presets = curve_presets()
+            if index >= presets.len() { return }
+            let points = presets[index].1
+            app.edit("Tone curve", presets[index].0, .Now, mut cmds) { mut s => s.curve.rgb = points.clone() }?
+        }
+        .Event(event) => {
+            let options = app.curve_options()
+            let points = shown_points(tab.points(app.develop.work.now.curve))
+            let .Some(change) = app.develop.curve.update(event, points, options) else { return }
+            let timing: Timing = if !change.is_final { .Live } else if event is .Nudge { .. } { .Soon } else { .Now }
+            let subject = match tab { .Regions => "Curve regions", .All => "Tone curve", .Red => "Red curve", .Green => "Green curve", .Blue => "Blue curve" }
+            app.edit(subject, "", timing, mut cmds) { mut s =>
+                if tab == .Regions {
+                    if change.splits.len() < 3 { return }
+                    s.curve.shadow_split = change.splits[0] * 100.0
+                    s.curve.midtone_split = change.splits[1] * 100.0
+                    s.curve.highlight_split = change.splits[2] * 100.0
+                } else { tab.put(mut s.curve, stored_points(change.points)) }
+            }?
+        }
+    }
+}
+
+/// How many heights of the curve to draw.
+priv const CURVE_HEIGHTS: u64 = 129
+
+fn curve_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    panel_section(app, mut v, t, .Curve) { mut v =>
+        // Finding the heights takes a while, and most of the time the panel is closed.
+        if !app.develop.prefs.open.contains(.Curve) { return }
+        let tab = app.develop.curve_tab
+        let c = app.develop.work.now.curve
+        let row = PICKER_ROW.frame(mut v, t)
+        v.row("tabs", row) { mut v =>
+            let segments: Vec<bloodyui.Segment> = [
+                bloodyui.Segment { label: "Regions", icon: .Some(.SlidersHorizontal), is_icon_only: true }
+                bloodyui.Segment { label: "All" }, bloodyui.Segment { label: "R" }, bloodyui.Segment { label: "G" }, bloodyui.Segment { label: "B" }
+            ]
+            bloodyui.segmented(mut v, t, "tab", "Curve channel", segments, place_of(CURVE_TABS, tab), bloodyui.SegmentedOptions {}, { index => .Develop(.Curve(.PickTab(CURVE_TABS[index]))) })
+            v.space()
+            target_button(app, mut v, t, .Curve, "Drag on the photo to change its tones")
+        }
+        let points = tab.points(c)
+        bloodyui.curve_editor(mut v, t, "curve", shown_points(points), c.heights(points, tab is .Regions | .All, CURVE_HEIGHTS), app.curve_options(), app.develop.curve, { event => .Develop(.Curve(.Event(event))) })
+        if tab == .Regions { sliders(app, mut v, t, "regions", [.CurveHighlights, .CurveLights, .CurveDarks, .CurveShadows]) }
+        if tab == .All {
+            let presets = curve_presets()
+            let titles: Vec<str> = [preset.0.clone() for preset in presets]
+            let selected = titles.len()
+            for i in 0..presets.len() { if presets[i].1 == c.rgb { selected = i } }
+            titles.push("Custom")
+            menu_line(app, mut v, t, .CurvePreset, "Preset", titles, selected, { index => .Develop(.Curve(.Preset(index))) })
+        }
+        sliders(app, mut v, t, "refine", [.RefineSaturation])
+    }
+}
+
+priv const PICKER_ROW: bloodyui.Class = bloodyui.css("w-full h-7 gap-1 items-center")
+
+/// Turns on dragging on the photo to change what is there.
+fn target_button(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, kind: TargetKind, label: str) {
+    tool_button(mut v, t, "target", label, .Crosshair, app.develop.tools.pick == .Target(kind), .Pick(.Target(kind)))
+}

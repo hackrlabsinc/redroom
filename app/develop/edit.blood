@@ -22,6 +22,8 @@ pub fn App.load_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
         app.develop.trial = .None
         app.develop.tools.forget_photo()
         app.develop.sliding = .None
+        app.develop.curve = bloodyui.CurveState {}
+        app.develop.point = 0
     }
     let settings = app.catalog.settings(id)?
     app.develop.work.load(id, revision, move settings, is_raw)
@@ -117,6 +119,7 @@ priv fn App.apply_answer(mut app: App, move answer: Answer, mut cmds: ui.Cmds<Ms
             .PointColor => {
                 let color = engine.PointColor { hue: sample.hue, saturation: sample.saturation, luminance: sample.luminance }
                 app.edit("Add point color", "", .Now, mut cmds) { mut s => if s.point_colors.len() < 8 { s.point_colors.push(color) } }?
+                app.develop.point = app.develop.work.now.point_colors.len() - 1
             }
             .MaskRange { mask, part, adds } => app.add_mask_color(mask, part, adds, sample, mut cmds)?
         }

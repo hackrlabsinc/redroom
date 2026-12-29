@@ -1,0 +1,23 @@
+namespace redroom
+
+test "a straight curve has two ends in the editor and no points in the settings" {
+    let ends = shown_points([])
+    assert ends.len() == 2 && stored_points(ends).is_empty()
+    ends[1].y = 0.5
+    assert stored_points(ends).len() == 2
+    assert shown_points(stored_points(ends)) == ends
+}
+
+test "each tab of the curve changes only its own points" {
+    let bent: Vec<engine.CurvePoint> = [engine.CurvePoint { x: 0.0, y: 10.0 }, engine.CurvePoint { x: 255.0, y: 255.0 }]
+    let c = engine.Curve {}
+    CurveTab.Green.put(mut c, bent.clone())
+    assert c.green == bent && c.rgb.is_empty() && c.red.is_empty() && c.blue.is_empty()
+}
+
+test "the drawn curve starts and ends where the engine's does" {
+    let c = engine.Curve { lights: 100.0 }
+    let line = c.heights([], true, 129)
+    assert line.len() == 129 && line[0] == 0.0 && line[128] == 1.0 && line[80] > 80.0 / 128.0
+    assert c.heights([], false, 129)[64] == 0.5
+}
