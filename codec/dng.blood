@@ -1,0 +1,136 @@
+/// Writes DNG files with linear pixels, for photos that were merged from several.
+namespace codec
+
+/// A float of 16 bits. Numbers must be from 0 to 1.
+@inline
+priv fn half_bits(x: f32) -> u16 {
+    // Below this, halves have no exponent.
+    if !(x >= 0.00006103515625) { return if x > 0.0 { (x * 16777216.0 + 0.5).to_u16() } else { 0 } }
+    let bits = x.to_bits()
+    ((bits - 0x38000000 + 0x1000) >> 13).to_u16()
+}
+
+priv const DNG_TILE: u64 = 512
+priv const PREVIEW_SIDE: u64 = 1024
+
+/// One tile, whose bytes are split into high and low ones as the floating point predictor wants.
+priv fn dng_tile(photo: engine.Photo, left: u64, top: u64, scale: [f32; 3]) -> Vec<u8> {
+    let count = DNG_TILE * 3
+    let bytes: Vec<u8> = Vec.with_capacity(DNG_TILE * count * 2)
+    let line: Vec<u8> = Vec.filled(count * 2, 0)
+    for y in top..top + DNG_TILE {
+        // Tiles at the edges repeat the last pixels, which compresses well.
+        let row = std.num.min(y, photo.height - 1) * photo.width
+        for x in 0..DNG_TILE {
+            let at = (row + std.num.min(left + x, photo.width - 1)) * 3
+            for c in 0..3u64 {
+                let half = half_bits(photo.pixels[at + c] * scale[c])
+                line[x * 3 + c] = (half >> 8).to_u8()
+                line[count + x * 3 + c] = (half & 255).to_u8()
+            }
+        }
+        for i in 0..count * 2 { bytes.push(line[i].wrapping_sub(if i >= 3 { line[i - 3] } else { 0 })) }
+    }
+    std.compress.deflate.deflate_zlib(bytes)
+}
+
+/// The brightest number after `neutral`, or 1 if that is brighter.
+priv fn brightest(photo: engine.Photo, neutral: [f64; 3]) -> f32 needs { std.tasks.Tasks } {
+    let highest: Vec<f32> = Vec.filled(photo.height, 1.0)
+    std.tasks.par_for_chunks_mut<f32>(mut highest.view_of_mut(), 1) { y, mut most =>
+        let row = photo.pixels.view_of()[y * photo.width * 3..(y + 1) * photo.width * 3]
+        for x in 0..photo.width {
+            for c in 0..3u64 { if row[x * 3 + c] * neutral[c].to_f32() > most[0] { most[0] = row[x * 3 + c] * neutral[c].to_f32() } }
+        }
+    }
+    let most: f32 = 1.0
+    for v in highest { if v < 65536.0 { most = std.f32.max(most, v) } }
+    most
+}
+
+/// The colors of `engine.Photo` play the camera, whose neutral is the white that the photo was
+/// taken in. So other apps show the same temperature, and can change it.
+priv fn write_dng(source: engine.Source, metadata: Metadata) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let photo = source.photo
+    if photo.width == 0 || photo.height == 0 || photo.pixels.len() < photo.width * photo.height * 3 { return .None }
+    let to_xyz = primaries_to_xyz(space_primaries(.Rec2020), D65)
+    let matrix = to_xyz.inverse()?
+    let neutral: [f64; 3] = [1.0; 3]
+    if source.is_raw && source.as_shot.temperature > 1000.0 {
+        let (x, y) = chromaticity_of(source.as_shot.temperature.to_f64(), source.as_shot.tint.to_f64())
+        let white = matrix.apply(white_xyz([x, y]))
+        let largest = std.f64.max(white[0], std.f64.max(white[1], white[2]))
+        if white[0] > 0.0 && white[1] > 0.0 && white[2] > 0.0 { neutral = [white[0] / largest, white[1] / largest, white[2] / largest] }
+    }
+    let most = brightest(photo, neutral)
+    let scale: [f32; 3] = [neutral[0].to_f32() / most, neutral[1].to_f32() / most, neutral[2].to_f32() / most]
+
+    let across = (photo.width + DNG_TILE - 1) / DNG_TILE
+    let down = (photo.height + DNG_TILE - 1) / DNG_TILE
+    let tiles: Vec<Vec<u8>> = [[] for _ in 0..across * down]
+    std.tasks.par_for_chunks_mut<Vec<u8>>(mut tiles.view_of_mut(), 1) { i, mut tile =>
+        tile[0] = dng_tile(photo, i % across * DNG_TILE, i / across * DNG_TILE, scale)
+    }
+
+    let m = Metadata { width: photo.width, height: photo.height, orientation: 1, ..metadata.clone() }
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let offsets: Vec<u32> = []
+    let lengths: Vec<u32> = []
+    for tile in tiles {
+        if out.len() % 2 == 1 { out.push(0) }
+        offsets.push(out.len().to_u32())
+        lengths.push(tile.len().to_u32())
+        out.push_bytes(tile)
+    }
+    let fields = exif_fields(m, 240.0, .Rec2020, mut out)
+    let model = if m.model.is_empty() { "Redroom" } else { "${m.make} ${m.model}".trim() }
+    let layout: Vec<TiffField> = [
+        long_field(254, [0]), long_field(256, [photo.width.to_u32()]), long_field(257, [photo.height.to_u32()]), short_field(258, [16, 16, 16]), short_field(259, [8]),
+        // Linear light with every color at each pixel.
+        short_field(262, [34892]), short_field(277, [3]), short_field(284, [1]), short_field(317, [3]), short_field(339, [3, 3, 3]),
+        long_field(322, [DNG_TILE.to_u32()]), long_field(323, [DNG_TILE.to_u32()]), long_field(324, offsets), long_field(325, lengths),
+        bytes_field(50706, 1, [1, 4, 0, 0]), bytes_field(50707, 1, [1, 4, 0, 0]), text_field(50708, model), long_field(50717, [1, 1, 1]),
+        matrix_field(50721, matrix), neutral_field(neutral), signed_ratio_field(50730, [std.f64.log2(most.to_f64())]), short_field(50778, [21]),
+        matrix_field(50964, space_to_pcs(.Rec2020)),
+    ]
+    fields.append_move(move layout)
+    let iptc = write_iptc(m)
+    if !iptc.is_empty() { fields.push(bytes_field(33723, 7, iptc)) }
+    if dng_preview(photo, mut out) is .Some(at) { fields.push(long_field(330, [at])) }
+    let first = push_directory(mut out, move fields)
+    out.put_u32_le(4, first)
+    .Some(move out)
+}
+
+priv fn neutral_field(neutral: [f64; 3]) -> TiffField {
+    let bytes: Vec<u8> = []
+    for n in neutral {
+        bytes.push_u32_le(std.f64.round(n * 1_000_000.0).to_u32())
+        bytes.push_u32_le(1_000_000)
+    }
+    TiffField { tag: 50728, kind: 5, count: 3, bytes: move bytes }
+}
+
+/// Appends a small JPEG and its directory, which file managers and our own grid show.
+priv fn dng_preview(photo: engine.Photo, mut out: Vec<u8>) -> Option<u32> needs { std.tasks.Tasks } {
+    let step = std.num.max(std.num.max(photo.width, photo.height) / PREVIEW_SIDE, 1)
+    let width = photo.width / step
+    let height = photo.height / step
+    if width == 0 || height == 0 { return .None }
+    let small: Vec<f32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3u64 { small.push(photo.pixels[(y * step * photo.width + x * step) * 3 + c]) }
+        }
+    }
+    let picture = resized(photo_to_image(engine.Photo { width, height, pixels: move small }), PREVIEW_SIDE)?
+    let jpeg = match try image.jpeg_encode(picture, 88) { .Ok(jpeg) => move jpeg, .Err(_) => return .None }
+    if out.len() % 2 == 1 { out.push(0) }
+    let at = out.len().to_u32()
+    out.push_bytes(jpeg)
+    .Some(push_directory(mut out, [
+        long_field(254, [1]), long_field(256, [picture.w]), long_field(257, [picture.h]), short_field(258, [8, 8, 8]), short_field(259, [7]), short_field(262, [6]),
+        long_field(273, [at]), short_field(277, [3]), long_field(278, [picture.h]), long_field(279, [jpeg.len().to_u32()]), short_field(284, [1]),
+        short_field(530, [1, 1]),
+    ]))
+}

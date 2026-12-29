@@ -1,0 +1,43 @@
+namespace codec
+
+test "whites go both ways" {
+    for (temperature, tint) in [(2850.0f64, 0.0f64), (5500.0, 12.0), (6504.0, -30.0), (9000.0, 40.0)] {
+        let (x, y) = chromaticity_of(temperature, tint)
+        let (back, back_tint) = temperature_and_tint(x, y)
+        assert std.f64.abs(back / temperature - 1.0) < 0.002 && std.f64.abs(back_tint - tint) < 0.2
+    }
+    let (x, y) = chromaticity_of(6504.0, 0.0)
+    assert std.f64.abs(x - 0.3127) < 0.003 && std.f64.abs(y - 0.3290) < 0.008
+}
+
+test "halves" {
+    for x in [0.0f32, 0.00001, 0.0001, 0.18, 0.5, 0.99, 1.0] {
+        let bytes: Vec<u8> = []
+        bytes.push_u16_le(half_bits(x))
+        assert std.f32.abs(half_at(bytes, 0) - x) <= std.f32.max(x * 0.0005, 0.00000006)
+    }
+}
+
+test "a DNG opens as the same photo" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Native } {
+        let pixels: Vec<f32> = []
+        for y in 0..600u64 { for x in 0..700u64 { for c in 0..3u64 { pixels.push((x + y * c).to_f32() * 0.003) } } }
+        let source = engine.Source {
+            photo: engine.Photo { width: 700, height: 600, pixels: move pixels }, is_raw: true, as_shot: engine.White { temperature: 4100.0, tint: 11.0, ..engine.White {} },
+        }
+        let file = encode_dng(source, sample_metadata())?
+        let dir = std.r#test.TempDir.with_prefix("redroom-codec")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("a.dng")?
+        std.sys.Fs.write(path, file)?
+        let back = open(path, 0)?
+        assert back.photo.width == 700 && back.photo.height == 600 && back.is_raw
+        assert std.f32.abs(back.as_shot.temperature - 4100.0) < 20.0 && std.f32.abs(back.as_shot.tint - 11.0) < 1.0
+        for i in 0..source.photo.pixels.len() {
+            let expected = source.photo.pixels[i]
+            assert std.f32.abs(back.photo.pixels[i] - expected) < expected * 0.004 + 0.003
+        }
+        assert read_metadata(path)?.model == "D810"
+        assert thumbnail(path, 512)?.w == 512
+    }
+}
