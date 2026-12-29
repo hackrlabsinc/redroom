@@ -1,0 +1,265 @@
+/// Where photos go on paper.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrintStyle {
+    /// Rows and columns, with one photo in each cell or on each page.
+    Grid
+    /// One photo in several sizes.
+    PicturePackage
+    /// Different photos in several sizes.
+    CustomPackage
+}
+
+pub const PRINT_STYLES: [PrintStyle; 3] = [.Grid, .PicturePackage, .CustomPackage]
+
+pub fn PrintStyle.title(s: PrintStyle) -> str { match s { .Grid => "Single image/contact sheet", .PicturePackage => "Picture package", .CustomPackage => "Custom package" } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrintOutput { Printer, Pdf, Jpeg }
+
+pub const PRINT_OUTPUTS: [PrintOutput; 3] = [.Printer, .Pdf, .Jpeg]
+
+pub fn PrintOutput.title(o: PrintOutput) -> str { match o { .Printer => "Printer", .Pdf => "PDF file", .Jpeg => "JPEG files" } }
+
+/// A cell of a package. `photo` is for custom packages, and 0 while the cell is empty.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PackageCell { pub frame: Frame, pub page: u64 = 0, pub photo: u64 = 0 }
+
+/// Which part of a photo shows in a cell that it covers.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PhotoPan { pub photo: u64, pub x: f32, pub y: f32 }
+
+@derive(Eq, Show, std.Json)
+pub struct PrintSettings {
+    pub style: PrintStyle = .Grid
+    pub uses: PhotoUse = .Selected
+    pub paper: str = "A4"
+    pub is_landscape: bool = false
+
+    pub covers: bool = false
+    pub rotates: bool = false
+    /// One photo on each page, in all cells.
+    pub repeats: bool = false
+    pub has_stroke: bool = false
+    pub stroke: f32 = 1.0
+    pub stroke_ink: Ink = BLACK
+    pub pans: Vec<PhotoPan> = []
+
+    pub unit: LengthUnit = .Centimeters
+    pub left: f32 = 36.0
+    pub top: f32 = 36.0
+    pub right: f32 = 36.0
+    pub bottom: f32 = 36.0
+    pub rows: u64 = 1
+    pub columns: u64 = 1
+    pub gap_x: f32 = 12.0
+    pub gap_y: f32 = 12.0
+    /// Or 0 for as large as there is room.
+    pub cell_width: f32 = 0.0
+    pub cell_height: f32 = 0.0
+    pub keeps_square: bool = false
+    pub cells: Vec<PackageCell> = []
+    /// Moved cells stop at the edges of others.
+    pub snaps: bool = true
+
+    pub has_rulers: bool = true
+    pub has_margin_guides: bool = true
+    pub has_cell_guides: bool = true
+
+    pub has_background: bool = false
+    pub background: Ink = WHITE
+    pub has_identity: bool = false
+    pub identity: Watermark = Watermark { name: "Identity plate", text: "Your name", ink: BLACK, opacity: 100.0, shadow: Shadow {}, anchor: Anchor { column: 1, row: 2 } }
+    /// Under the photos instead of over them.
+    pub is_identity_behind: bool = false
+    pub is_identity_on_photos: bool = false
+    pub watermark: str = ""
+    pub has_page_numbers: bool = false
+    pub has_page_info: bool = false
+    pub has_crop_marks: bool = false
+    pub has_photo_info: bool = false
+    pub photo_info: str = "{title}"
+    pub info_size: f32 = 10.0
+
+    pub output: PrintOutput = .Printer
+    pub printer: str = ""
+    pub copies: u64 = 1
+    pub is_draft: bool = false
+    pub resolution: f32 = 300.0
+    pub sharpening: engine.OutputSharpening = .GlossyPaper
+    pub sharpening_amount: engine.Amount = .Standard
+    pub quality: u32 = 92
+    pub folder: str = ""
+}
+
+pub fn PrintSettings.size(s: PrintSettings) -> (f32, f32) { paper_size(s.paper, s.is_landscape) }
+
+/// The page without its margins.
+pub fn PrintSettings.content(s: PrintSettings) -> Frame {
+    let (width, height) = s.size()
+    Frame { width, height }.inset_by(s.left, s.top, s.right, s.bottom)
+}
+
+/// The largest cell that the grid has room for.
+pub fn PrintSettings.largest_cell(s: PrintSettings) -> (f32, f32) {
+    let area = s.content()
+    let (columns, rows) = (s.columns.to_f32(), s.rows.to_f32())
+    (std.num.max((area.width - s.gap_x * (columns - 1.0)) / columns, 1.0), std.num.max((area.height - s.gap_y * (rows - 1.0)) / rows, 1.0))
+}
+
+pub fn PrintSettings.cell_size(s: PrintSettings) -> (f32, f32) {
+    let (most_width, most_height) = s.largest_cell()
+    let width = if s.cell_width <= 0.0 { most_width } else { std.num.min(s.cell_width, most_width) }
+    let height = if s.cell_height <= 0.0 { most_height } else { std.num.min(s.cell_height, most_height) }
+    if !s.keeps_square { return (width, height) }
+    let side = std.num.min(width, height)
+    (side, side)
+}
+
+/// The cells of the grid, row by row, in the middle of the page's content.
+pub fn PrintSettings.grid_cells(s: PrintSettings) -> Vec<Frame> {
+    let area = s.content()
+    let (width, height) = s.cell_size()
+    let (columns, rows) = (s.columns.to_f32(), s.rows.to_f32())
+    let left = area.x + (area.width - width * columns - s.gap_x * (columns - 1.0)) * 0.5
+    let top = area.y + (area.height - height * rows - s.gap_y * (rows - 1.0)) * 0.5
+    let cells: Vec<Frame> = []
+    for row in 0..s.rows {
+        for column in 0..s.columns { cells.push(Frame { x: left + (width + s.gap_x) * column.to_f32(), y: top + (height + s.gap_y) * row.to_f32(), width, height }) }
+    }
+    cells
+}
+
+/// How many pages the cells of a package are on.
+pub fn PrintSettings.package_pages(s: PrintSettings) -> u64 {
+    let last: u64 = 0
+    for cell in s.cells { last = std.num.max(last, cell.page) }
+    last + 1
+}
+
+pub fn PrintSettings.page_count(s: PrintSettings, photos: u64) -> u64 {
+    match s.style {
+        .Grid => if s.repeats { std.num.max(photos, 1) } else { std.num.max((photos + s.rows * s.columns - 1) / (s.rows * s.columns), 1) }
+        .PicturePackage => std.num.max(photos, 1) * s.package_pages()
+        .CustomPackage => s.package_pages()
+    }
+}
+
+/// A cell on a page, and its photo or 0. `cell` is its index in `PrintSettings.cells`.
+@derive(Copy, Eq, Show)
+pub struct PrintSlot { pub frame: Frame, pub photo: u64, pub cell: u64 }
+
+/// The cells of the page at `index`, with the photos that go there.
+pub fn PrintSettings.slots(s: PrintSettings, index: u64, photos: [u64]) -> Vec<PrintSlot> {
+    let slots: Vec<PrintSlot> = []
+    if s.style == .Grid {
+        let cells = s.grid_cells()
+        for i in 0..cells.len() {
+            let at = if s.repeats { index } else { index * cells.len() + i }
+            slots.push(PrintSlot { frame: cells[i], photo: if at < photos.len() { photos[at] } else { 0 }, cell: i })
+        }
+        return slots
+    }
+    let pages = s.package_pages()
+    let photo = if index / pages < photos.len() { photos[index / pages] } else { 0 }
+    for i in 0..s.cells.len() {
+        let cell = s.cells[i]
+        if s.style == .CustomPackage && cell.page == index { slots.push(PrintSlot { frame: cell.frame, photo: cell.photo, cell: i }) }
+        if s.style == .PicturePackage && cell.page == index % pages { slots.push(PrintSlot { frame: cell.frame, photo, cell: i }) }
+    }
+    slots
+}
+
+/// A common size for a cell, in inches.
+pub struct PackageSize { pub name: str, pub width: f32, pub height: f32 }
+
+pub const PACKAGE_SIZES: [PackageSize; 6] = [
+    PackageSize { name: "2 × 2.5", width: 2.0, height: 2.5 }, PackageSize { name: "2.5 × 3.5", width: 2.5, height: 3.5 }, PackageSize { name: "4 × 6", width: 4.0, height: 6.0 }
+    PackageSize { name: "5 × 7", width: 5.0, height: 7.0 }, PackageSize { name: "8 × 10", width: 8.0, height: 10.0 }, PackageSize { name: "10 × 15 cm", width: 3.937, height: 5.906 }
+]
+
+/// The first free place for a cell on `page`, as far up and then left as it goes. None if there is
+/// no room for it, not even turned.
+priv fn PrintSettings.free_place(s: PrintSettings, page: u64, width: f32, height: f32) -> Option<Frame> {
+    let area = s.content()
+    let taken = [cell.frame for cell in s.cells if cell.page == page]
+    let lefts: Vec<f32> = [area.x]
+    let tops: Vec<f32> = [area.y]
+    for frame in taken { lefts.push(frame.right()); tops.push(frame.bottom()) }
+    let best: Option<Frame> = .None
+    for size in [(width, height), (height, width)] {
+        for y in tops {
+            for x in lefts {
+                let frame = Frame { x, y, width: size.0, height: size.1 }
+                // A hundredth of a point forgives rounding.
+                if frame.right() > area.right() + 0.01 || frame.bottom() > area.bottom() + 0.01 { continue }
+                if taken.any({ other => is_over(frame, other) }) { continue }
+                if best is .Some(b) && (b.y < y || b.y == y && b.x <= x) { continue }
+                best = .Some(frame)
+            }
+        }
+        if best is .Some(_) { return best }
+    }
+    best
+}
+
+priv fn is_over(a: Frame, b: Frame) -> bool {
+    let both = a.overlap(b)
+    both.width > 0.01 && both.height > 0.01
+}
+
+/// Adds a cell of this size in inches, on a new page if the others are full.
+pub fn PrintSettings.add_cell(mut s: PrintSettings, width: f32, height: f32) {
+    let area = s.content()
+    let (w, h) = (width * POINTS_PER_INCH, height * POINTS_PER_INCH)
+    let pages = if s.cells.is_empty() { 0 } else { s.package_pages() }
+    for page in 0..pages { if s.free_place(page, w, h) is .Some(frame) { s.cells.push(PackageCell { frame, page }); return } }
+    // A cell that is larger than the page is as large as the page.
+    let frame = s.free_place(pages, w, h) ?? area
+    s.cells.push(PackageCell { frame, page: pages })
+}
+
+/// Puts all cells next to each other again, the largest first.
+pub fn PrintSettings.arrange_cells(mut s: PrintSettings) {
+    let cells = std.mem.replace(mut s.cells, [])
+    cells.sort_by_key { cell => -(cell.frame.width * cell.frame.height).to_i64() }
+    for cell in cells {
+        let count = s.cells.len()
+        s.add_cell(cell.frame.width / POINTS_PER_INCH, cell.frame.height / POINTS_PER_INCH)
+        s.cells[count].photo = cell.photo
+    }
+}
+
+/// How close a moved cell has to be to an edge to stop there, in points.
+priv const SNAP_DISTANCE: f32 = 6.0
+
+/// `frame` inside the page, and at the edges of the content and other cells if it is close to them.
+pub fn PrintSettings.settle_cell(s: PrintSettings, index: u64, frame: Frame) -> Frame {
+    let (width, height) = s.size()
+    let x = std.num.clamp(frame.x, 0.0, std.num.max(width - frame.width, 0.0))
+    let y = std.num.clamp(frame.y, 0.0, std.num.max(height - frame.height, 0.0))
+    if !s.snaps { return Frame { x, y, ..frame } }
+    let area = s.content()
+    let across: Vec<f32> = [area.x, area.right()]
+    let down: Vec<f32> = [area.y, area.bottom()]
+    for i in 0..s.cells.len() {
+        if i == index || s.cells[i].page != s.cells[index].page { continue }
+        let other = s.cells[i].frame
+        across.push(other.x); across.push(other.right()); down.push(other.y); down.push(other.bottom())
+    }
+    Frame { x: snapped(x, frame.width, across), y: snapped(y, frame.height, down), ..frame }
+}
+
+/// Moves `start` so that it or the end is on the closest of `edges`, if one is close.
+priv fn snapped(start: f32, size: f32, edges: [f32]) -> f32 {
+    let best = SNAP_DISTANCE
+    let result = start
+    for edge in edges {
+        for to in [edge, edge - size] {
+            let distance = std.f32.abs(to - start)
+            if distance < best { best = distance; result = to }
+        }
+    }
+    result
+}

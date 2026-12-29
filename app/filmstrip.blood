@@ -9,10 +9,19 @@ fn App.strip_options(app: App) -> bloodyui.PhotoGridOptions {
 
 /// Applies an event of the strip, then has the shared selection follow it.
 fn App.follow_strip(mut app: App, event: bloodyui.PhotoGridEvent) {
+    if event is .DragDrop { x, y } { app.drop_from_strip(x, y) }
     let options = app.strip_options()
     let count = app.browse.photos.len()
     if !app.shell.strip.update(event, count, options) { return }
     app.browse.take_selection(app.shell.strip)
+}
+
+/// Puts the selected photos where the pointer is in the open module.
+priv fn App.drop_from_strip(mut app: App, x: f32, y: f32) {
+    match app.module {
+        .Print => app.drop_on_print(x, y)
+        _ => ()
+    }
 }
 
 /// Has the strip show the shared selection, and scrolls to the active photo when it changed.

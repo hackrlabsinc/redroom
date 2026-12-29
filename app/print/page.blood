@@ -1,0 +1,103 @@
+/// A page of a print, with everything on it.
+namespace redroom
+
+/// How far crop marks are from a photo, and how long they are, in points.
+priv const MARK_GAP: f32 = 3.0
+priv const MARK_LENGTH: f32 = 10.0
+priv const MARK_WIDTH: f32 = 0.35
+/// The size of page numbers and page info, in points.
+priv const FOOTER_SIZE: f32 = 8.0
+
+/// The page at `index` of a print of `photos`.
+pub fn App.print_page(app: App, s: PrintSettings, index: u64, photos: [u64]) -> Page needs { std.sys.Fs } {
+    let (width, height) = s.size()
+    let page = Page { width, height, background: if s.has_background { s.background } else { WHITE } }
+    let watermark = app.export.watermark(s.watermark)
+    if s.has_identity && s.is_identity_behind && !s.is_identity_on_photos { page.items.push(.Mark { mark: s.identity.clone(), frame: page.frame() }) }
+    for slot in s.slots(index, photos) {
+        let .Some(photo) = app.catalog.photo(slot.photo) else { continue }
+        let info = if s.has_photo_info { expand_caption(s.photo_info, photo, app.place_among(photos, slot.photo), photos.len()) } else { "" }
+        // The text goes under the photo, inside its cell.
+        let info_height = if s.has_photo_info { s.info_size * 1.6 } else { 0.0 }
+        let item = s.photo_in(slot, app.aspect_of(slot.photo), info_height)
+        let visible = item.visible()
+        page.items.push(.Photo(item))
+        if watermark is .Some(mark) { page.items.push(.Mark { mark: mark.clone(), frame: visible }) }
+        if s.has_identity && s.is_identity_on_photos { page.items.push(.Mark { mark: s.identity.clone(), frame: visible }) }
+        if !info.is_empty() {
+            let frame = Frame { x: slot.frame.x, y: visible.bottom() + s.info_size * 0.35, width: slot.frame.width, height: s.info_size * 1.25 }
+            page.items.push(.Text(PageText { frame, text: move info, size: s.info_size, align: .Center, ink: s.text_ink() }))
+        }
+        if s.has_crop_marks { add_crop_marks(mut page, visible, s.text_ink()) }
+    }
+    if s.has_identity && !s.is_identity_behind && !s.is_identity_on_photos { page.items.push(.Mark { mark: s.identity.clone(), frame: page.frame() }) }
+    let footer = Frame { x: s.left, y: height - std.num.max(s.bottom * 0.5, FOOTER_SIZE) - FOOTER_SIZE * 0.6, width: width - s.left - s.right, height: FOOTER_SIZE * 1.25 }
+    if s.has_page_numbers { page.items.push(.Text(PageText { frame: footer, text: "${index + 1}", size: FOOTER_SIZE, align: .Right, ink: s.text_ink() })) }
+    if s.has_page_info { page.items.push(.Text(PageText { frame: footer, text: s.page_info(), size: FOOTER_SIZE, ink: s.text_ink() })) }
+    page
+}
+
+/// Counts from 1.
+priv fn App.place_among(app: App, photos: [u64], id: u64) -> u64 {
+    for i in 0..photos.len() { if photos[i] == id { return i + 1 } }
+    1
+}
+
+/// How the photo of a slot is drawn. `below` stays free at the bottom of the cell.
+pub fn PrintSettings.photo_in(s: PrintSettings, slot: PrintSlot, aspect: f32, below: f32) -> PagePhoto {
+    let frame = slot.frame.inset_by(0.0, 0.0, 0.0, below)
+    let is_cell_wide = frame.width > frame.height
+    let turns: u32 = if s.rotates && aspect != 1.0 && (aspect > 1.0) != is_cell_wide { 1 } else { 0 }
+    let pan = PhotoPan { photo: slot.photo, x: 0.0, y: 0.0 }
+    for other in s.pans { if other.photo == slot.photo { pan = other } }
+    PagePhoto {
+        photo: slot.photo, aspect, frame, covers: s.covers, turns, pan_x: pan.x, pan_y: pan.y
+        stroke: if s.has_stroke { s.stroke } else { 0.0 }, stroke_ink: s.stroke_ink
+    }
+}
+
+/// Black on light pages, and white on dark ones.
+priv fn PrintSettings.text_ink(s: PrintSettings) -> Ink {
+    let ink = if s.has_background { s.background } else { WHITE }
+    if ink.r.to_u32() * 3 + ink.g.to_u32() * 6 + ink.b.to_u32() < 1280 { WHITE } else { BLACK }
+}
+
+/// How the page is printed, such as `A4, 300 ppi, glossy paper sharpening`.
+priv fn PrintSettings.page_info(s: PrintSettings) -> str {
+    if s.is_draft { return "${s.paper}, draft" }
+    let sharpening = if s.sharpening == .None { "no sharpening" } else { "sharpened for ${std.text.lower(sharpening_title(s.sharpening))}" }
+    "${s.paper}, ${short_number(s.resolution)} ppi, $sharpening"
+}
+
+/// Two short lines at each corner of `frame`, outside of it.
+priv fn add_crop_marks(mut page: Page, frame: Frame, ink: Ink) {
+    for x in [frame.x, frame.right()] {
+        for y in [frame.y, frame.bottom()] {
+            let left = if x == frame.x { x - MARK_GAP - MARK_LENGTH } else { x + MARK_GAP }
+            let top = if y == frame.y { y - MARK_GAP - MARK_LENGTH } else { y + MARK_GAP }
+            page.items.push(.Fill(PageFill { frame: Frame { x: left, y: y - MARK_WIDTH * 0.5, width: MARK_LENGTH, height: MARK_WIDTH }, ink }))
+            page.items.push(.Fill(PageFill { frame: Frame { x: x - MARK_WIDTH * 0.5, y: top, width: MARK_WIDTH, height: MARK_LENGTH }, ink }))
+        }
+    }
+}
+
+/// What `Print` sends to the background.
+pub fn App.print_output(app: App, s: PrintSettings, photos: [u64]) -> PageOutput needs { std.sys.Fs } {
+    let pages = [app.print_page(s, i, photos) for i in 0..s.page_count(photos.len())]
+    let (width, height) = s.size()
+    let name = std.path.join(expand_home(s.folder, app.export.home), "Print")
+    let target: PageTarget = match s.output {
+        .Printer => {
+            let options: Vec<str> = ["media=${paper_media(s.paper, width, height)}", "fit-to-page=false"]
+            PageTarget.Printer { name: s.printer.clone(), options: move options, copies: s.copies }
+        }
+        .Pdf => PageTarget.Pdf(move name)
+        .Jpeg => PageTarget.Jpegs(move name)
+    }
+    PageOutput {
+        title: match s.output { .Printer => "Printing", .Pdf => "Writing PDF", .Jpeg => "Writing JPEGs" }
+        pages: move pages, sources: app.sources_of(photos), target: move target, resolution: s.resolution
+        sharpening: if s.is_draft { .None } else { s.sharpening }, sharpening_amount: s.sharpening_amount
+        quality: s.quality, largest: if s.is_draft { 1024 } else { 0 }, opens: s.output != .Printer
+    }
+}

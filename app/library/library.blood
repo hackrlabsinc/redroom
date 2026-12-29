@@ -63,6 +63,9 @@ pub struct LibraryState {
     pub popup: bloodyui.MenuState = bloodyui.MenuState {}
     pub popup_kind: LibraryPopup = .Sort
     /// Where the trees are in the window, for keyboard focus. Drawing them writes it.
+    pub keyword_tree: bloodyui.TreeState = bloodyui.TreeState {}
+    pub keyword_tree_id: std.cell.Cell<ui.Id> = new_tree_id()
+    pub keyword_search: str = ""
     pub folder_tree_id: std.cell.Cell<ui.Id> = new_tree_id()
     pub collection_tree_id: std.cell.Cell<ui.Id> = new_tree_id()
     has_loaded: bool = false
@@ -103,6 +106,8 @@ pub enum LibraryMsg {
     RatePhoto { photo: u64, rating: u32 }
     FlagPhoto { photo: u64, flag: catalog.Flag }
     Loupe(LoupeMsg)
+    Quick(QuickMsg)
+    KeywordList(KeywordListMsg)
     Sources(SourceMsg)
     SlideCell(bloodyui.SliderRowEvent)
     Metadata(MetadataMsg)
@@ -162,6 +167,8 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .Grid(event) => app.update_grid(event, mut cmds)?
         .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
         .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
+        .Quick(msg) => app.update_quick(msg)?
+        .KeywordList(msg) => app.update_keyword_list(move msg, mut cmds)?
         .Loupe(msg) => app.update_loupe(msg)?
         .Sources(msg) => app.update_sources(move msg, mut cmds, jobs)?
         .SlideCell(event) => if app.library.sliders.update(move event, mut cmds) is .Some(change) {
@@ -281,7 +288,11 @@ pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) need
     app.follow_source()
     app.library.device_scale = bloodyui.pixels_per_point(window)
     match app.library.view {
-        .Grid => app.prepare_grid()
+        .Grid => {
+            app.prepare_grid()
+            // The histogram is that of the large picture, which then is there when the loupe opens.
+            if app.shows_section("histogram") && !app.shell.right.is_collapsed { app.prepare_loupe(jobs) }
+        }
         .Loupe | .Compare => app.prepare_loupe(jobs)
         .Survey => app.thumbs.want(app.browse.selection())
     }
@@ -308,13 +319,21 @@ pub fn library_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 pub fn library_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    library_section(app, mut v, t, "histogram", "Histogram", { mut v => library_histogram(app, mut v, t) })
+    library_section(app, mut v, t, "quick develop", "Quick develop", { mut v => quick_develop_panel(app, mut v, t) })
     library_section(app, mut v, t, "keywording", "Keywording", { mut v => keyword_panel(app, mut v, t) })
+    let is_open = app.shows_section("keyword list")
+    section_with(mut v, t, "keyword list", "Keyword list", is_open, .Library(.ToggleSection("keyword list")), SectionActions {}, { mut v =>
+        bloodyui.icon_button(mut v, t, "new", "New keyword", .Plus, bloodyui.ButtonOptions { variant: .Ghost, size: .Small }, .Library(.KeywordList(.New { parent: 0 })))
+    }) { mut v => keyword_list_panel(app, mut v, t) }
     library_section(app, mut v, t, "metadata", "Metadata", { mut v => metadata_panel(app, mut v, t) })
 }
 
+fn App.shows_section(app: App, name: str) -> bool { app.library.prefs.closed_sections.find_index({ other => other == name }) is .None }
+
 /// A section that stays open or closed after a restart.
 fn library_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, name: str, title: str, body: (mut ui.View<Msg>) -> ()) {
-    let is_open = app.library.prefs.closed_sections.find_index({ other => other == name }) is .None
+    let is_open = app.shows_section(name)
     section(mut v, t, name, title, is_open, .Library(.ToggleSection(name.clone())), body)
 }
 

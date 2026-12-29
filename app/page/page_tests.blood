@@ -48,3 +48,10 @@ test "a shadow is dark in the middle and gone outside its radius" {
     assert near(soft_edge(0.0, 0.0, 100.0, 10.0), 0.5)
     assert soft_edge(-10.0, 0.0, 100.0, 10.0) == 0.0
 }
+
+test "lines thinner than a pixel still show" {
+    let page = Page { width: 20.0, height: 20.0, items: [.Fill(PageFill { frame: Frame { x: 4.0, y: 6.1, width: 8.0, height: 0.2 }, ink: BLACK })] }
+    let canvas = provide { lettering.Native } { page.draw(1.0, [no_picture()]) }
+    assert pixel(canvas, 6, 6) == [0, 0, 0]
+    assert pixel(canvas, 6, 7) == [255, 255, 255]
+}

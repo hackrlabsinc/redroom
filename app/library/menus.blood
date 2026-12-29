@@ -2,7 +2,7 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum LibraryPopup { Sort, Photo, Folder, Collection }
+pub enum LibraryPopup { Sort, Photo, Folder, Collection, Keyword, Preset, White }
 
 /// The menu that is open, or was last. Draw it last in the window.
 pub fn library_menu(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
@@ -19,6 +19,9 @@ pub fn App.popup_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
         .Photo => photo_items(app)
         .Folder => folder_menu_items(app)
         .Collection => collection_menu_items(app)
+        .Keyword => keyword_menu_items(app)
+        .Preset => preset_menu_items(app)
+        .White => white_menu_items(app)
     }
 }
 
@@ -32,9 +35,9 @@ pub fn App.open_photo_menu(mut app: App, index: Option<u64>, x: f32, y: f32) {
     app.library.popup.open_at(x, y)
 }
 
-priv fn menu_break() -> bloodyui.MenuItem<Msg> { bloodyui.MenuItem { is_separator: true } }
+fn menu_break() -> bloodyui.MenuItem<Msg> { bloodyui.MenuItem { is_separator: true } }
 
-priv fn menu_choice(label: str, move msg: Msg, is_disabled: bool) -> bloodyui.MenuItem<Msg> {
+fn menu_choice(label: str, move msg: Msg, is_disabled: bool) -> bloodyui.MenuItem<Msg> {
     bloodyui.MenuItem { label: label.clone(), msg: .Some(move msg), is_disabled }
 }
 

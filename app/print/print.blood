@@ -1,24 +1,297 @@
 /// Photos laid out on paper.
 namespace redroom
 
-pub struct PrintState {}
+pub struct PrintState {
+    pub settings: PrintSettings = PrintSettings {}
+    pub page: u64 = 0
+    pub view: bloodyui.ImageViewerState = bloodyui.ImageViewerState {}
+    pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub menu: str = ""
+    pub folded: Set<str> = Set.new()
+    pub templates: Vec<Saved<PrintSettings>> = []
+    pub template_list: SavedList = SavedList {}
+    pub prints: Vec<Saved<PrintSettings>> = []
+    pub print_list: SavedList = SavedList {}
+    /// The picked cell of a package.
+    pub cell: Option<u64> = .None
+    grip: Option<PrintGrip> = .None
+    is_loaded: bool = false
+}
 
-pub enum PrintMsg { Nothing }
+/// What the pointer moves, and where both were.
+@derive(Copy)
+priv struct PrintGrip { x: f32, y: f32, slot: PrintSlot, pan: PhotoPan }
+
+@derive(Copy, Eq, Show)
+pub enum PrintNumber {
+    Stroke, Left, Top, Right, Bottom, Rows, Columns, GapX, GapY, CellWidth, CellHeight, InfoSize, Copies, Resolution, Quality
+}
+
+pub enum PrintMsg {
+    Change(PrintSettings)
+    Slide { number: PrintNumber, event: bloodyui.SliderRowEvent }
+    Identity(MarkEvent)
+    Menu(str)
+    Fold(str)
+    Template(SavedMsg)
+    SavedPrint(SavedMsg)
+    /// Goes this many pages on.
+    Turn(i64)
+    View(bloodyui.ViewerEvent)
+    AddCell(u64)
+    TurnCell
+    DeleteCell
+    ArrangeCells
+    ClearCells
+    /// Puts the active photo in the picked cell.
+    FillCell
+    Print
+}
+
+priv const PRINT_SETTINGS: str = "print.settings"
+priv const PRINT_TEMPLATES: str = "print.templates"
+priv const PRINT_SAVED: str = "print.saved"
 
 pub fn App.update_print(mut app: App, move msg: PrintMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
-    match move msg { .Nothing => () }
+    match move msg {
+        .Change(settings) => {
+            app.print.settings = move settings
+            app.print.menu = ""
+            app.save_print()?
+        }
+        .Slide { number, event } => if app.print.sliders.update(move event, mut cmds) is .Some(change) {
+            app.print.settings.set_number(number, change.value)
+            if change.is_final { app.save_print()? }
+        }
+        .Identity(event) => match move event {
+            .Change(mark) => { app.print.settings.identity = move mark; app.print.menu = ""; app.save_print()? }
+            .Slide { number, event } => if app.print.sliders.update(move event, mut cmds) is .Some(change) {
+                app.print.settings.identity.set_number(number, change.value)
+                if change.is_final { app.save_print()? }
+            }
+            .Menu(key) => app.print.menu = if app.print.menu == key { "" } else { move key }
+        }
+        .Menu(key) => app.print.menu = if app.print.menu == key { "" } else { move key }
+        .Fold(key) => toggle_in(mut app.print.folded, key)
+        .Template(msg) => match update_saved(mut app.print.template_list, mut app.print.templates, move msg, app.print.settings, []) {
+            .None => ()
+            .Load => {
+                let picked = app.print.template_list.picked.clone()
+                for saved in print_templates() { if saved.name == picked { app.use_print(saved.settings) } }
+                for saved in app.print.templates { if saved.name == picked { app.use_print(saved.settings) } }
+                app.save_print()?
+            }
+            .Store => app.catalog.set_preference(PRINT_TEMPLATES, std.json.encode(app.print.templates))?
+        }
+        .SavedPrint(msg) => {
+            let photos = app.printed_photos()
+            match update_saved(mut app.print.print_list, mut app.print.prints, move msg, app.print.settings, photos) {
+                .None => ()
+                .Load => {
+                    let picked = app.print.print_list.picked.clone()
+                    for saved in app.print.prints {
+                        if saved.name != picked { continue }
+                        app.use_print(saved.settings)
+                        app.print.settings.uses = .Selected
+                        app.browse.show_only(saved.photos)
+                    }
+                    app.save_print()?
+                }
+                .Store => app.catalog.set_preference(PRINT_SAVED, std.json.encode(app.print.prints))?
+            }
+        }
+        .Turn(by) => app.print.page = std.num.max(app.print.page.to_i64() + by, 0).to_u64()
+        .View(event) => {
+            app.print.view.update(event, app.print_view_options())
+            if event is .Pointer(pointer) { app.point_at_print(pointer)? }
+        }
+        .AddCell(index) => {
+            let size = PACKAGE_SIZES[index]
+            app.print.settings.add_cell(size.width, size.height)
+            let last = app.print.settings.cells.len() - 1
+            app.print.cell = .Some(last)
+            app.print.page = app.print.settings.cells[last].page
+            app.save_print()?
+        }
+        .TurnCell => if app.print.cell is .Some(index) && index < app.print.settings.cells.len() {
+            let frame = app.print.settings.cells[index].frame
+            let turned = Frame { x: frame.x + (frame.width - frame.height) * 0.5, y: frame.y + (frame.height - frame.width) * 0.5, width: frame.height, height: frame.width }
+            app.print.settings.cells[index].frame = app.print.settings.settle_cell(index, turned)
+            app.save_print()?
+        }
+        .DeleteCell => if app.print.cell is .Some(index) && index < app.print.settings.cells.len() {
+            let _ = try app.print.settings.cells.remove(index)
+            app.print.cell = .None
+            app.save_print()?
+        }
+        .ArrangeCells => { app.print.settings.arrange_cells(); app.print.cell = .None; app.save_print()? }
+        .ClearCells => { app.print.settings.cells = []; app.print.cell = .None; app.save_print()? }
+        .FillCell => if app.print.cell is .Some(index) && index < app.print.settings.cells.len() {
+            app.print.settings.cells[index].photo = app.browse.active
+            app.save_print()?
+        }
+        .Print => {
+            let photos = app.printed_photos()
+            if photos.is_empty() { return }
+            if app.print.settings.output == .Printer && app.print.settings.printer.is_empty() {
+                if app.pages.printers.is_empty() { app.tell(.Destructive, "No printer found", mut cmds); return }
+                app.print.settings.printer = app.pages.printers[0].clone()
+            }
+            app.save_print()?
+            let _ = jobs.tasks.try_send(.Pages(app.print_output(app.print.settings, photos)))
+        }
+    }
+}
+
+priv fn App.use_print(mut app: App, settings: PrintSettings) {
+    // A template doesn't change where the print goes.
+    let now = app.print.settings
+    app.print.settings = PrintSettings {
+        output: now.output, printer: now.printer.clone(), folder: now.folder.clone(), unit: now.unit, uses: now.uses, ..settings.clone()
+    }
+    app.print.page = 0
+    app.print.cell = .None
+}
+
+priv fn App.save_print(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.catalog.set_preference(PRINT_SETTINGS, std.json.encode(app.print.settings))?
+}
+
+/// The photos that the print is of. A custom package has them in its cells.
+pub fn App.printed_photos(app: App) -> Vec<u64> {
+    let s = app.print.settings
+    if s.style != .CustomPackage { return app.used_photos(s.uses) }
+    let photos: Vec<u64> = []
+    for cell in s.cells { if cell.photo != 0 && !photos.contains(cell.photo) { photos.push(cell.photo) } }
+    photos
+}
+
+fn PrintSettings.number(s: PrintSettings, number: PrintNumber) -> f32 {
+    let unit = s.unit.per_inch(s.resolution) / POINTS_PER_INCH
+    match number {
+        .Stroke => s.stroke
+        .Left => s.left * unit
+        .Top => s.top * unit
+        .Right => s.right * unit
+        .Bottom => s.bottom * unit
+        .Rows => s.rows.to_f32()
+        .Columns => s.columns.to_f32()
+        .GapX => s.gap_x * unit
+        .GapY => s.gap_y * unit
+        .CellWidth => s.cell_size().0 * unit
+        .CellHeight => s.cell_size().1 * unit
+        .InfoSize => s.info_size
+        .Copies => s.copies.to_f32()
+        .Resolution => s.resolution
+        .Quality => s.quality.to_f32()
+    }
+}
+
+fn PrintSettings.set_number(mut s: PrintSettings, number: PrintNumber, value: f32) {
+    let points = value * POINTS_PER_INCH / s.unit.per_inch(s.resolution)
+    match number {
+        .Stroke => s.stroke = value
+        .Left => s.left = points
+        .Top => s.top = points
+        .Right => s.right = points
+        .Bottom => s.bottom = points
+        .Rows => s.rows = value.to_u64()
+        .Columns => s.columns = value.to_u64()
+        .GapX => s.gap_x = points
+        .GapY => s.gap_y = points
+        .CellWidth => s.cell_width = points
+        .CellHeight => s.cell_height = points
+        .InfoSize => s.info_size = value
+        .Copies => s.copies = value.to_u64()
+        .Resolution => s.resolution = value
+        .Quality => s.quality = value.to_u32()
+    }
+}
+
+/// The templates that come with Redroom.
+pub fn print_templates() -> Vec<Saved<PrintSettings>> {
+    let wide = Watermark { size: 40.0, inset_y: 4.0, ..PrintSettings {}.identity.clone() }
+    [
+        Saved { name: "Maximum size", settings: PrintSettings { rotates: true, left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 } }
+        Saved { name: "Fine art mat", settings: PrintSettings { left: 90.0, top: 90.0, right: 90.0, bottom: 144.0, has_stroke: true, stroke: 0.5 } }
+        Saved { name: "Triptych", settings: PrintSettings { rows: 3, covers: true, left: 90.0, top: 60.0, right: 90.0, bottom: 90.0, has_identity: true, identity: move wide } }
+        Saved { name: "2 × 2 cells", settings: PrintSettings { rows: 2, columns: 2, gap_x: 18.0, gap_y: 18.0 } }
+        Saved { name: "4 × 5 contact sheet", settings: PrintSettings { rows: 5, columns: 4, uses: .All, has_photo_info: true, photo_info: "{name}", info_size: 7.0, has_page_numbers: true } }
+        Saved { name: "5 × 8 contact sheet", settings: PrintSettings { rows: 8, columns: 5, uses: .All, gap_x: 8.0, gap_y: 8.0, has_photo_info: true, photo_info: "{name}", info_size: 6.0, has_page_numbers: true } }
+        Saved { name: "One 5 × 7, four 2.5 × 3.5", settings: package_of([(5.0, 7.0), (2.5, 3.5), (2.5, 3.5), (2.5, 3.5), (2.5, 3.5)]) }
+        Saved { name: "Two 5 × 7", settings: package_of([(5.0, 7.0), (5.0, 7.0)]) }
+    ]
+}
+
+priv fn package_of(sizes: [(f32, f32)]) -> PrintSettings {
+    let s = PrintSettings { style: .PicturePackage, paper: "Letter", covers: true, rotates: true, left: 18.0, top: 18.0, right: 18.0, bottom: 18.0 }
+    for size in sizes { s.add_cell(size.0, size.1) }
+    s
+}
+
+fn App.print_view_options(app: App) -> bloodyui.ViewerOptions {
+    let (width, height) = app.print.settings.size()
+    let s = app.print.settings
+    bloodyui.ViewerOptions { label: "Page", picture: ui.Size { w: width, h: height }, device_scale: app.scale, pad: 36.0, has_tool: s.style != .Grid || s.covers, max_ratio: 8.0 }
+}
+
+/// Moves a cell of a package, or a photo inside its cell.
+priv fn App.point_at_print(mut app: App, pointer: bloodyui.ViewerPointer) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match pointer.kind {
+        .Down { .. } => {
+            app.print.cell = .None
+            app.print.grip = .None
+            for slot in app.print.settings.slots(app.print.page, app.printed_photos()) {
+                if !slot.frame.has(pointer.x, pointer.y) { continue }
+                let pan = PhotoPan { photo: slot.photo, x: 0.0, y: 0.0 }
+                for other in app.print.settings.pans { if other.photo == slot.photo { pan = other } }
+                app.print.grip = .Some(PrintGrip { x: pointer.x, y: pointer.y, slot, pan })
+                if app.print.settings.style != .Grid { app.print.cell = .Some(slot.cell) }
+            }
+        }
+        .Move => if app.print.grip is .Some(grip) {
+            let (dx, dy) = (pointer.x - grip.x, pointer.y - grip.y)
+            // Alt moves the photo inside a cell of a package.
+            if app.print.settings.style != .Grid && !pointer.mods.opt {
+                app.print.settings.cells[grip.slot.cell].frame = app.print.settings.settle_cell(grip.slot.cell, grip.slot.frame.moved(dx, dy))
+                return
+            }
+            let photo = app.print.settings.photo_in(grip.slot, app.aspect_of(grip.slot.photo), 0.0)
+            let (x, y) = PagePhoto { pan_x: grip.pan.x, pan_y: grip.pan.y, ..photo }.dragged(dx, dy)
+            let id = grip.slot.photo
+            app.print.settings.pans.retain { pan => pan.photo != id }
+            app.print.settings.pans.push(PhotoPan { photo: id, x, y })
+        }
+        .Up | .Cancel => if app.print.grip is .Some(_) { app.print.grip = .None; app.save_print()? }
+        _ => ()
+    }
+}
+
+/// Puts a photo of the filmstrip in the cell at a point of the window.
+pub fn App.drop_on_print(mut app: App, x: f32, y: f32) {
+    let rect = app.print.view.screen_rect()
+    let (width, _) = app.print.settings.size()
+    if app.print.settings.style != .CustomPackage || rect.w <= 0.0 { return }
+    let scale = width / rect.w
+    for slot in app.print.settings.slots(app.print.page, []) {
+        if slot.frame.has((x - rect.x) * scale, (y - rect.y) * scale) { app.print.settings.cells[slot.cell].photo = app.browse.active }
+    }
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
-pub fn App.prepare_print(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {}
-
-pub fn print_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn print_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn print_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-/// The bar below the center.
-pub fn print_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
+pub fn App.prepare_print(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    if !app.print.is_loaded {
+        app.print.settings = app.saved(PRINT_SETTINGS, PrintSettings {})
+        app.print.templates = app.saved(PRINT_TEMPLATES, [])
+        app.print.prints = app.saved(PRINT_SAVED, [])
+        app.export.watermarks = app.saved(WATERMARKS, [])
+        app.print.is_loaded = true
+    }
+    let photos = app.printed_photos()
+    let count = app.print.settings.page_count(photos.len())
+    app.print.page = std.num.min(app.print.page, count - 1)
+    let page = app.print_page(app.print.settings, app.print.page, photos)
+    app.show_page(jobs, PageKey { view: .Print }, move page, preview_scale(app.print.view.ratio(), app.print.settings.size()))
+}
