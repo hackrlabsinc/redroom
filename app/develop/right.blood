@@ -9,6 +9,7 @@ priv const GROUP: bloodyui.Class = bloodyui.css("w-full")
 
 pub fn develop_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.develop.work.photo == 0 { return }
+    histogram_panel(app, mut v, t)
     basic_panel(app, mut v, t)
     curve_panel(app, mut v, t)
     mixer_panel(app, mut v, t)

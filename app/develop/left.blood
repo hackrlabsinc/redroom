@@ -35,13 +35,12 @@ fn App.load_past(mut app: App) needs { std.sys.Fs } fails { catalog.Error } {
 
 /// The settings that the photo would have from `origin`, or `None` if it is gone.
 fn App.settings_from(app: App, origin: Origin) -> Option<engine.Settings> {
-    let d = app.develop
     match origin {
         .Preset(id) => {
-            for preset in app.catalog.presets { if preset.id == id { return .Some(preset.parts.apply(preset.settings, d.work.now)) } }
+            for preset in app.catalog.presets { if preset.id == id { return .Some(preset.parts.apply(preset.settings, app.develop.work.now)) } }
         }
-        .Snapshot(id) => for snapshot in d.past.snapshots { if snapshot.id == id { return .Some(snapshot.settings.clone()) } }
-        .Step(index) => if index < d.past.steps.len() { return .Some(d.past.steps[index].settings.clone()) }
+        .Snapshot(id) => for snapshot in app.develop.past.snapshots { if snapshot.id == id { return .Some(snapshot.settings.clone()) } }
+        .Step(index) => if index < app.develop.past.steps.len() { return .Some(app.develop.past.steps[index].settings.clone()) }
     }
     .None
 }

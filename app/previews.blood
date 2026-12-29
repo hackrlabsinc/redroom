@@ -24,6 +24,8 @@ pub struct Previews {
     pub before_detail: Preview = Preview {}
     pub trial: Preview = Preview {}
     pub histogram: engine.Histogram = engine.Histogram {}
+    /// The pixels of `fit`, to read colors from.
+    pixels: Vec<u8> = []
     /// The photo that is opening, for a spinner.
     pub is_working: bool = false
     pub error: str = ""
@@ -69,6 +71,7 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     if slot == .Fit {
         p.error = ""
         if is_last { p.is_working = false }
+        p.pixels = std.mem.replace(mut picture.pixels, [])
         p.histogram = std.mem.replace(mut picture.histogram, engine.Histogram {})
     }
     true
@@ -76,3 +79,13 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
 
 /// Has the next requests render again, after the file or something outside the settings changed.
 pub fn Previews.forget(mut p: Previews) { p.sent.clear() }
+
+/// The color of the fitted picture at `(x, y)`, with everything from 0 to 1.
+pub fn Previews.color_at(p: Previews, x: f32, y: f32) -> Option<[f32; 3]> {
+    if p.fit.width == 0 || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { return .None }
+    let column = std.num.min((x * p.fit.width.to_f32()).to_u64(), p.fit.width - 1)
+    let row = std.num.min((y * p.fit.height.to_f32()).to_u64(), p.fit.height - 1)
+    let at = (row * p.fit.width + column) * 4
+    if at + 2 >= p.pixels.len() { return .None }
+    .Some([p.pixels[at].to_f32() / 255.0, p.pixels[at + 1].to_f32() / 255.0, p.pixels[at + 2].to_f32() / 255.0])
+}

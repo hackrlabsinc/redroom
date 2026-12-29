@@ -1,0 +1,203 @@
+/// The histogram, whose parts can be dragged to change the tones that they show.
+namespace redroom
+
+pub struct HistogramState {
+    /// The part under the pointer or in a drag.
+    zone: Option<u64> = .None
+    /// Where a drag started, and the slider's value there.
+    grip: Option<(f32, f32)> = .None
+}
+
+@derive(Copy)
+pub enum HistogramMsg {
+    Hover(Option<u64>)
+    Press { x: f32, zone: u64 }
+    /// `x` is in widths of the histogram.
+    DragTo(f32)
+    Release
+    Reset(u64)
+}
+
+/// The sliders under the histogram from black to white, and where each part ends.
+priv const HISTOGRAM_SLIDERS: [Slider; 5] = [.Blacks, .Shadows, .Exposure, .Highlights, .Whites]
+priv const ZONE_ENDS: [f32; 5] = [0.1, 0.3, 0.7, 0.9, 1.0]
+
+/// The part of the histogram at `x`, from 0 to 1.
+fn histogram_zone(x: f32) -> u64 {
+    for i in 0..ZONE_ENDS.len() { if x < ZONE_ENDS[i] { return i } }
+    ZONE_ENDS.len() - 1
+}
+
+pub fn App.update_histogram(mut app: App, msg: HistogramMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let work = app.develop.work
+    match msg {
+        .Hover(zone) => app.develop.histogram.zone = zone
+        .Press { x, zone } => {
+            let start = HISTOGRAM_SLIDERS[zone].read(work.now, work.facts)
+            app.develop.histogram = HistogramState { zone: .Some(zone), grip: .Some((x, start)) }
+        }
+        .DragTo(x) => if app.develop.histogram.grip is .Some(grip) && app.develop.histogram.zone is .Some(zone) {
+            let slider = HISTOGRAM_SLIDERS[zone]
+            let spec = slider.spec(work.facts)
+            let value = std.num.clamp(grip.1 + (x - grip.0) * (spec.max - spec.min), spec.min, spec.max)
+            app.set_slider(slider, std.f32.round(value / spec.step) * spec.step, .Live, mut cmds)?
+        }
+        .Release => { app.develop.histogram.grip = .None; app.save_develop()? }
+        .Reset(zone) => { app.develop.histogram.grip = .None; app.set_slider(HISTOGRAM_SLIDERS[zone], 0.0, .Now, mut cmds)? }
+    }
+}
+
+priv const HISTOGRAM_HEIGHT: f32 = 96.0
+priv const HISTOGRAM_BOX: bloodyui.Class = bloodyui.css("w-full h-[96px] rounded-md bg-background overflow-hidden")
+priv const HISTOGRAM_CORNERS: bloodyui.Class = bloodyui.css("w-full h-fit p-1 justify-between")
+priv const HISTOGRAM_FACTS: bloodyui.Class = bloodyui.css("w-full h-5 items-center justify-between")
+priv const HISTOGRAM_FACT: bloodyui.Class = bloodyui.css("text-xs text-muted-foreground")
+
+fn histogram_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let title = Panel.Histogram.title()
+    section(mut v, t, title, title, app.develop.prefs.open.contains(.Histogram), .Develop(.TogglePanel(.Histogram))) { mut v =>
+        let frame = HISTOGRAM_BOX.frame(mut v, t)
+        let corners = HISTOGRAM_CORNERS.frame(mut v, t)
+        let h = app.previews.histogram
+        v.stack("histogram", frame) { mut v =>
+            // The section has 16 points of padding on each side.
+            let width = app.shell.right.size - 32.0
+            draw_histogram(app, mut v, width)
+            v.rect("drag", ui.Box { h: .Fill })
+            v.on_input_masked(ui.InputMask.pointer()) { move event => histogram_reply(event, app.develop.histogram) }
+            v.describe_label("Histogram")
+            v.row("corners", corners) { mut v =>
+                clipping_mark(mut v, t, "Show clipped shadows", clipped_color(h, 0), app.develop.view.warns_about_shadows, .ToggleShadowWarning)
+                clipping_mark(mut v, t, "Show clipped highlights", clipped_color(h, 255), app.develop.view.warns_about_highlights, .ToggleHighlightWarning)
+            }
+        }
+        histogram_facts(app, mut v, t)
+    }
+}
+
+priv fn histogram_reply(event: ui.InputEvent, s: HistogramState) -> ui.Reply<Msg> {
+    let x = if event.rect.w > 0.0 { event.x / event.rect.w } else { 0.0 }
+    let zone = histogram_zone(x)
+    match event.kind {
+        .Down { button: .Left, clicks } => .Send(.Develop(.Histogram(if clicks == 2 { .Reset(zone) } else { .Press { x, zone } })))
+        .Move => if s.grip is .Some(_) { .Send(.Develop(.Histogram(.DragTo(x)))) } else if s.zone == .Some(zone) { .Pass } else { .Send(.Develop(.Histogram(.Hover(.Some(zone))))) }
+        .Up { .. } | .Cancel => if s.grip is .Some(_) { .Send(.Develop(.Histogram(.Release))) } else { .Pass }
+        .Leave => if s.grip is .None && s.zone is .Some(_) { .Send(.Develop(.Histogram(.Hover(.None)))) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// Columns of the drawing. A canvas holds 256 lines, and a column takes up to three.
+priv const HISTOGRAM_COLUMNS: u64 = 128
+priv const COLUMNS_PER_CANVAS: u64 = 64
+
+/// The highest count that fits. Single tall spikes, such as black borders, would flatten the rest.
+fn histogram_top(h: engine.Histogram) -> f32 {
+    let sum: f32 = 0.0
+    let most: f32 = 1.0
+    for channel in [h.red.view_of(), h.green.view_of(), h.blue.view_of()] {
+        for i in 2..std.num.min(channel.len(), 254) {
+            let count = channel[i].to_f32()
+            sum += count
+            most = std.num.max(most, count)
+        }
+    }
+    std.num.max(std.num.min(most, sum / 756.0 * 5.0), 1.0)
+}
+
+priv fn draw_histogram(app: App, mut v: ui.View<Msg>, width: f32) {
+    let h = app.previews.histogram
+    if width <= 0.0 || h.red.len() < 256 || h.green.len() < 256 || h.blue.len() < 256 { return }
+    let top = histogram_top(h)
+    let step = width / HISTOGRAM_COLUMNS.to_f32()
+    let size = ui.Size { w: width, h: HISTOGRAM_HEIGHT }
+    if app.develop.histogram.zone is .Some(zone) {
+        let left = if zone == 0 { 0.0f32 } else { ZONE_ENDS[zone - 1] }
+        let right = ZONE_ENDS[zone]
+        v.canvas("zone", size) { mut c, _ =>
+            let middle = (left + right) * 0.5 * width
+            c.line(ui.canvas.Pt.new(middle, 0.0), ui.canvas.Pt.new(middle, HISTOGRAM_HEIGHT), ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.015), width: (right - left) * width })
+        }
+    }
+    for part in 0..HISTOGRAM_COLUMNS / COLUMNS_PER_CANVAS {
+        v.canvas("columns $part", size) { mut c, _ =>
+            for column in part * COLUMNS_PER_CANVAS..(part + 1) * COLUMNS_PER_CANVAS {
+                let level = column * 2
+                let red = histogram_height(h.red, level, top)
+                let green = histogram_height(h.green, level, top)
+                let blue = histogram_height(h.blue, level, top)
+                draw_histogram_column(mut c, (column.to_f32() + 0.5) * step, step + 0.25, [red, green, blue])
+            }
+        }
+    }
+}
+
+priv fn histogram_height(counts: [u32], level: u64, top: f32) -> f32 {
+    std.num.min((counts[level] + counts[level + 1]).to_f32() * 0.5 / top, 1.0) * HISTOGRAM_HEIGHT * 0.94
+}
+
+/// One column: gray as far as all channels reach, then the color of the two that go on, then that of
+/// the highest.
+priv fn draw_histogram_column(mut c: ui.canvas.Ctx, x: f32, width: f32, heights: [f32; 3]) {
+    let start: f32 = 0.0
+    for _ in 0..3 {
+        let end: f32 = HISTOGRAM_HEIGHT
+        for height in heights { if height > start && height < end { end = height } }
+        if end >= HISTOGRAM_HEIGHT { return }
+        let ink = channel_color(heights[0] > start, heights[1] > start, heights[2] > start, 0xc8, 0x28)
+        c.line(ui.canvas.Pt.new(x, HISTOGRAM_HEIGHT - start), ui.canvas.Pt.new(x, HISTOGRAM_HEIGHT - end), ui.canvas.StrokeStyle { ink, width })
+        start = end
+    }
+}
+
+/// A color whose channels are `bright` or `dark`.
+priv fn channel_color(red: bool, green: bool, blue: bool, bright: u32, dark: u32) -> ui.Color {
+    ui.Color.from_rgb((if red { bright } else { dark }) << 16 | (if green { bright } else { dark }) << 8 | (if blue { bright } else { dark }), 1.0)
+}
+
+/// The channels that have clipped pixels at `level`, as a color, or `None` if there are hardly any.
+fn clipped_color(h: engine.Histogram, level: u64) -> Option<ui.Color> {
+    if h.red.len() < 256 || h.green.len() < 256 || h.blue.len() < 256 { return .None }
+    let total: u64 = 0
+    for count in h.red { total += count.to_u64() }
+    let least = total / 5000 + 1
+    let (red, green, blue) = (h.red[level].to_u64() >= least, h.green[level].to_u64() >= least, h.blue[level].to_u64() >= least)
+    if !red && !green && !blue { return .None }
+    .Some(channel_color(red, green, blue, 0xff, 0x38))
+}
+
+/// A corner of the histogram, which lights up when something clips and marks it on the photo.
+priv fn clipping_mark(mut v: ui.View<Msg>, t: bloodyui.Theme, label: str, color: Option<ui.Color>, is_on: bool, move msg: ViewMsg) {
+    let ink = color ?? t.muted_foreground.scale_alpha(0.45)
+    let border = if is_on { t.foreground } else { ui.Color.clear() }
+    let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(border) })
+    v.stack(label, ui.Box { style, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } }) { mut v =>
+        v.canvas("mark", ui.Size { w: 18.0, h: 18.0 }) { mut c, _ =>
+            c.tri_solid(ui.canvas.Pt.new(9.0, 4.5), ui.canvas.Pt.new(14.0, 13.0), ui.canvas.Pt.new(4.0, 13.0), ink, 0)
+        }
+    }
+    v.on_click(.Develop(.View(move msg)))
+    v.describe_label(label)
+    v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// The color under the pointer, the slider under the pointer, or how the photo was taken.
+priv fn histogram_facts(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let shown: Vec<str> = []
+    if app.develop.histogram.zone is .Some(zone) {
+        let slider = HISTOGRAM_SLIDERS[zone]
+        shown.push(slider.title())
+        shown.push(slider.spec(app.develop.work.facts).format(slider.read(app.develop.work.now, app.develop.work.facts)))
+    } else if app.develop.view.pointer is .Some(at) && app.previews.color_at(at.0, at.1) is .Some(color) {
+        let names: [str; 3] = ["R", "G", "B"]
+        for i in 0..3 { shown.push("${names[i]} ${std.text.fmt_f32_fixed(color[i] * 100.0, 1)}%") }
+    } else if app.catalog.photo(app.develop.work.photo) is .Some(photo) {
+        let m = photo.metadata
+        if m.iso > 0 { shown.push("ISO ${m.iso}") }
+        if m.focal_length > 0.0 { shown.push("${std.f32.round(m.focal_length).to_u64()} mm") }
+        if m.aperture > 0.0 { shown.push(catalog.aperture_text(m.aperture)) }
+        if m.exposure_time > 0.0 { shown.push(catalog.shutter_text(m.exposure_time)) }
+    }
+    let row = HISTOGRAM_FACTS.frame(mut v, t)
+    v.row("facts", row) { mut v => for i in 0..shown.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => bloodyui.text(mut v, t, "fact", shown[i], HISTOGRAM_FACT) } } }
+}
