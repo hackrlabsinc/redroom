@@ -7,7 +7,7 @@ pub enum Tool { None, Crop, Heal, RedEye, Mask }
 
 /// The menu that is open. Only one can be.
 @derive(Copy, Eq, Show)
-pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom, Aspect, CropGuide, MaskPreset, CurvePreset, MixerView }
+pub enum DevelopMenu { None, White, Profile, Upright, VignetteStyle, Bokeh, Compare, ProofSpace, Zoom, Aspect, CropGuide, MaskPreset, CurvePreset, MixerView, MaskView }
 
 pub struct DevelopState {
     pub work: Working = Working {}
@@ -57,6 +57,10 @@ pub struct DevelopPrefs {
     pub is_auto_sync: bool = false
     /// The groups of presets that are open.
     pub preset_groups: Vec<str> = []
+    pub mask_view: MaskView = .Color
+    /// As `0xRRGGBB`, and from 0 to 100.
+    pub overlay_color: u32 = 0xeb1e28
+    pub overlay_opacity: f32 = 55.0
 }
 
 pub enum DevelopMsg {

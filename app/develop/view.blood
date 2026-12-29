@@ -187,7 +187,7 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     let (warns_about_shadows, warns_about_highlights) = app.develop.warnings()
     let whole = engine.RenderOptions {
         width: app.develop.view.fit_width, height: app.develop.view.fit_height, is_draft: work.is_live
-        ignores_crop: app.develop.tool == .Crop, shown: app.shown_now(), warns_about_shadows, warns_about_highlights, proof: app.develop.view.proof
+        ignores_crop: app.develop.tool == .Crop, shown: app.shown_now(), overlay: app.develop.prefs.overlay(), warns_about_shadows, warns_about_highlights, proof: app.develop.view.proof
     }
     let has_after = app.develop.view.compare != .Before
     let settings = work.now

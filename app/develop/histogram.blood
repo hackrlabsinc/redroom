@@ -93,6 +93,14 @@ fn clipped_color(h: engine.Histogram, level: u64) -> Option<ui.Color> {
     .Some(channel_color(red, green, blue, 0xff, 0x38))
 }
 
+/// A color of the screen in the space that the histogram counts in.
+fn histogram_color(seen: [f32; 3], proof: Option<engine.Proof>) -> [f32; 3] {
+    let wide = engine.transform_color(engine.FROM_SRGB, [engine.decode_srgb(seen[0]), engine.decode_srgb(seen[1]), engine.decode_srgb(seen[2])])
+    let color = if proof is .Some(p) { engine.transform_color(p.space.from_photo(), wide) } else { wide }
+    for i in 0..3 { color[i] = engine.encode_srgb(std.f32.clamp(color[i], 0.0, 1.0)) }
+    color
+}
+
 /// The color under the pointer, the slider under the pointer, or how the photo was taken.
 priv fn histogram_facts(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let shown: Vec<str> = []
@@ -100,7 +108,8 @@ priv fn histogram_facts(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         let slider = HISTOGRAM_SLIDERS[zone]
         shown.push(slider.title())
         shown.push(slider.spec(app.develop.work.facts).format(slider.read(app.develop.work.now, app.develop.work.facts)))
-    } else if app.develop.view.pointer is .Some(at) && app.previews.color_at(at.0, at.1) is .Some(color) {
+    } else if app.shown_now() == .Photo && app.develop.view.pointer is .Some(at) && app.previews.color_at(at.0, at.1) is .Some(seen) {
+        let color = histogram_color(seen, app.develop.view.proof)
         let names: [str; 3] = ["R", "G", "B"]
         for i in 0..3 { shown.push("${names[i]} ${std.text.fmt_f32_fixed(color[i] * 100.0, 1)}%") }
     } else if app.catalog.photo(app.develop.work.photo) is .Some(photo) {
