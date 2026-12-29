@@ -42,3 +42,20 @@ test "only what a render shows is wanted" {
         assert d.wanted_selections(s, o) == [.Sky, .Depth]
     }
 }
+
+test "the focus is where the subject is" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(gray_source(120, 80))
+        let s = Settings { lens_blur: LensBlur { is_on: true } }
+        assert s.lens_blur.has_new_focus()
+        let _ = d.wanted_selections(s, RenderOptions { width: 120, height: 80 })
+        d.supply(.Subject, left_half())
+        // From near on the left to far on the right.
+        d.supply(.Depth, Plane { width: 120, height: 80, values: Vec.from_fn(120 * 80) { i => (i % 120).to_f32() / 119.0 } })
+        let .Some((near, far)) = d.subject_focus(s) else { assert false; return }
+        assert near < 5.0
+        assert far > 40.0 && far < 55.0
+        d.supply(.Subject, Plane { width: 8, height: 8, values: Vec.filled(64, 0.0) })
+        assert d.subject_focus(s) is .None
+    }
+}

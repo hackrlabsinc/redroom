@@ -54,3 +54,61 @@ test "resizing keeps a plain photo plain" {
         }
     }
 }
+
+/// A bright ball in front of a dark wall.
+priv fn ball() -> engine.Developer {
+    let (width, height) = (480u64, 320u64)
+    let pixels: Vec<f32> = []
+    for y in 0..height {
+        for x in 0..width {
+            let dx = (x.to_f32() - 300.0) / 60.0
+            let dy = (y.to_f32() - 150.0) / 60.0
+            let inside = 1.0 - dx * dx - dy * dy
+            if inside > 0.0 {
+                let light = 0.2 + 0.6 * std.f32.sqrt(inside)
+                pixels.append_copy([light, light * 0.25, light * 0.1])
+            } else { pixels.append_copy([0.05, 0.06, 0.07]) }
+        }
+    }
+    engine.Developer.new(engine.Source { photo: engine.Photo { width, height, pixels: move pixels } })
+}
+
+test "an object fills its rectangle, however that was drawn" {
+    provide { std.tasks.PoolTasks, Native } {
+        if !has_models_for(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
+        let d = ball()
+        let finder = Finder.new()
+        for shape in [engine.MaskShape.Object { x0: 0.48, y0: 0.26, x1: 0.77, y1: 0.68 }, engine.MaskShape.Object { x0: 0.77, y0: 0.68, x1: 0.48, y1: 0.26 }] {
+            let s = engine.Settings { masks: [engine.Mask { name: "", parts: [engine.MaskPart { shape: shape.clone() }] }] }
+            let o = engine.RenderOptions { width: 480, height: 320, shown: .Mask(0) }
+            finder.supply(mut d, s, o)
+            assert d.wanted_selections(s, o).is_empty()
+            let shown = d.render(s, o)
+            for (x, y) in [(300u64, 150u64), (255u64, 150u64), (300u64, 195u64)] { assert shown.pixels[(y * 480 + x) * 4] > 200 }
+            for (x, y) in [(220u64, 150u64), (300u64, 230u64), (20u64, 20u64)] { assert shown.pixels[(y * 480 + x) * 4] < 40 }
+        }
+    }
+}
+
+test "the view of a small rectangle is a part around it" {
+    assert view_area([0.1, 0.1, 0.9, 0.9], 1600, 1200) == engine.Region { x: 0, y: 0, width: 1600, height: 1200 }
+    for i in 0..=20u64 {
+        let x = i.to_f32() / 20.0 * 0.9
+        let area = view_area([x, 0.5, x + 0.1, 0.55], 1600, 1200)
+        assert area.width == 400 && area.height == 300
+        assert area.x.to_f32() <= x * 1600.0 && (area.x + 400).to_f32() >= (x + 0.1) * 1600.0
+        assert area.x + 400 <= 1600 && area.y + 300 <= 1200
+    }
+}
+
+test "an empty or tiny photo is left alone" {
+    provide { std.tasks.PoolTasks, Native } {
+        for side in [0u64, 1u64, 20u64] {
+            let d = engine.Developer.new(engine.Source { photo: engine.Photo { width: side, height: side, pixels: Vec.filled(side * side * 3, 0.2) } })
+            let s = engine.Settings { lens_blur: engine.LensBlur { is_on: true, amount: 50.0 } }
+            let o = engine.RenderOptions { width: side, height: side }
+            supply(mut d, s, o)
+            assert d.wanted_selections(s, o) == [.Depth]
+        }
+    }
+}

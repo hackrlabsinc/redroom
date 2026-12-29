@@ -36,6 +36,9 @@ pub fn Developer.wanted_selections(mut d: Developer, s: Settings, o: RenderOptio
 /// All of the source after its spots, linear and without other settings.
 pub fn Developer.selection_photo(d: Developer) -> view Photo { d.selections.source }
 
+/// Changes when `selection_photo` does.
+pub fn Developer.selection_version(d: Developer) -> u64 { d.selections.version }
+
 /// Keeps what someone found in `selection_photo`. `plane` covers all of the photo and may have any
 /// size. A coarse one is fitted to the edges of the photo.
 pub fn Developer.supply(mut d: Developer, selection: Selection, plane: Plane) needs { std.tasks.Tasks } {
@@ -43,6 +46,23 @@ pub fn Developer.supply(mut d: Developer, selection: Selection, plane: Plane) ne
     // Masks that an earlier render made may show something else.
     d.planes = []
     d.locals.masks = []
+}
+
+/// The nearest and farthest depth of the subject, from 0 to 100 as in `LensBlur`. Nothing if the
+/// photo doesn't seem to have a subject.
+pub fn Developer.subject_focus(mut d: Developer, s: Settings) -> Option<(f32, f32)> needs { std.tasks.Tasks } {
+    d.prepare_selections(s)
+    d.selections.find_depth()
+    d.selections.find_subject()
+    let .Some(depth) = d.selections.depth else { return .None }
+    let .Some(subject) = d.selections.subject else { return .None }
+    let depths = [depth.values[i] for i in 0..std.num.min(depth.values.len(), subject.values.len()) if subject.values[i] > 0.5]
+    if depths.len() * 500 < subject.values.len() { return .None }
+    depths.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    // Edges and gaps have the depth of what is behind them.
+    let near = depths[depths.len() * 3 / 100]
+    let far = depths[depths.len() * 95 / 100]
+    .Some((std.f32.floor(near * 100.0), std.f32.ceil(far * 100.0)))
 }
 
 fn Settings.blurs_by_depth(s: Settings) -> bool { s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 }

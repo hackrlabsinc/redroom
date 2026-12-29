@@ -124,6 +124,10 @@ priv fn App.apply_answer(mut app: App, move answer: Answer, mut cmds: ui.Cmds<Ms
             }
             .MaskRange { mask, part, adds } => app.add_mask_color(mask, part, adds, sample, mut cmds)?
         }
+        // The focus may have changed while the photo was searched.
+        .Focus(found) => if app.develop.work.now.lens_blur.has_new_focus() && found is .Some((near, far)) {
+            app.edit("Focus on subject", "", .Now, mut cmds) { mut s => s.lens_blur.focus_near = near; s.lens_blur.focus_far = far }?
+        }
         .Spot { index, spot } => app.edit(spot_title(spot.kind), "", .Now, mut cmds) { mut s =>
             // The spot may have moved or gone since.
             if index < s.spots.len() && s.spots[index].points == spot.points { s.spots[index] = spot.clone() }

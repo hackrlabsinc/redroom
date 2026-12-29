@@ -9,8 +9,10 @@ namespace engine
 priv const LARGEST_BLUR: f32 = 0.025
 /// The radius that a layer is reduced to before it is blurred.
 priv const WORKING_RADIUS: f32 = 5.0
-/// The depth away from the focus where the blur is at its largest.
+/// How far from the focus the blur is at its largest. Less if the photo ends before that, so that
+/// the background of a deep subject also blurs, but not less than the second number.
 priv const FULL_BLUR_DEPTH: f32 = 0.55
+priv const LEAST_BLUR_DEPTH: f32 = 0.2
 /// Pixels across a block that shares one shape of the lens, where that changes.
 priv const BLOCK_SIDE: u64 = 8
 /// Pixels across a block otherwise. Its rows fit the fastest memory.
@@ -92,12 +94,14 @@ pub fn lens_blur_in(mut photo: Photo, b: LensBlur, depth: Plane, width: u64, hei
 priv fn blur_radii(photo: Photo, depth: Plane, b: LensBlur, largest: f32) -> Plane needs { std.tasks.Tasks } {
     let near = std.f32.min(b.focus_near, b.focus_far) / 100.0
     let far = std.f32.max(b.focus_near, b.focus_far) / 100.0
+    let behind = std.f32.clamp(1.0 - far, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
+    let before = std.f32.clamp(near, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
     let sharper = sharpened_depth(photo, depth)
     plane_by_rows(photo.width, photo.height) { y, mut out =>
         let depths = row_of(sharper, y)
         for x in 0..out.len() {
             let away = if depths[x] > far { depths[x] - far } else if depths[x] < near { depths[x] - near } else { 0.0 }
-            let size = clamp_unit(std.f32.abs(away) / FULL_BLUR_DEPTH)
+            let size = clamp_unit(if away < 0.0 { -away / before } else { away / behind })
             // Eases in, so that the end of the focus doesn't show.
             let eased = size * size * (3.0 - 2.0 * size) * 0.5 + size * 0.5
             out[x] = if away < 0.0 { -eased * largest } else { eased * largest }

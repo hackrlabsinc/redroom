@@ -11,6 +11,7 @@ priv const PREVIEW_SIDE: u64 = 2560
 priv struct Opened {
     photo: u64
     developer: engine.Developer
+    finder: vision.Finder
     is_full: bool
 }
 
@@ -52,7 +53,7 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
                 options.width = width
                 options.height = height
             }
-            vision.supply(mut open[last].developer, render.settings, options)
+            open[last].finder.supply(mut open[last].developer, render.settings, options)
             let picture = open[last].developer.render(render.settings, options)
             let (width, height) = full_size(size, open[last].developer.source.photo, render.longest)
             let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture, width, height })
@@ -60,7 +61,7 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
         .Ask { photo, path, settings, question } => {
             if !open_photo(mut open, photo, path, false, jobs) { return }
             let last = open.len() - 1
-            let answer = find_answer(mut open[last].developer, settings, question)
+            let answer = find_answer(mut open[last], settings, question)
             let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
         }
     }
@@ -78,13 +79,14 @@ priv fn full_size(size: (u64, u64), photo: engine.Photo, longest: u64) -> (u64, 
     (size.0 * longest / open_longest, size.1 * longest / open_longest)
 }
 
-priv fn find_answer(mut developer: engine.Developer, settings: engine.Settings, question: Question) -> Answer needs { std.tasks.Tasks } {
+priv fn find_answer(mut open: Opened, settings: engine.Settings, question: Question) -> Answer needs { vision.Native, std.tasks.Tasks } {
     match question {
-        .AutoTone => .Settings(developer.auto_tone(settings))
-        .AutoWhite => .White(developer.auto_white(settings))
-        .WhiteAt { x, y } => .White(developer.white_at(settings, x, y))
-        .ColorAt { x, y, purpose } => .Color { sample: developer.color_at(settings, x, y), purpose }
-        .SpotSource(index) => .Spot { index, spot: developer.find_source(settings, settings.spots[index]) }
+        .AutoTone => .Settings(open.developer.auto_tone(settings))
+        .AutoWhite => .White(open.developer.auto_white(settings))
+        .WhiteAt { x, y } => .White(open.developer.white_at(settings, x, y))
+        .ColorAt { x, y, purpose } => .Color { sample: open.developer.color_at(settings, x, y), purpose }
+        .SpotSource(index) => .Spot { index, spot: open.developer.find_source(settings, settings.spots[index]) }
+        .SubjectFocus => .Focus(open.finder.focus_on_subject(mut open.developer, settings))
     }
 }
 
@@ -106,6 +108,6 @@ priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: boo
     } }
     while open.len() >= OPEN_PHOTOS { let _ = try open.remove(0) }
     let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
-    open.push(Opened { photo, developer: engine.Developer.new(move source), is_full: needs_full })
+    open.push(Opened { photo, developer: engine.Developer.new(move source), finder: vision.Finder.new(), is_full: needs_full })
     true
 }

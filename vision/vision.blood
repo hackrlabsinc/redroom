@@ -1,16 +1,39 @@
 /// Finds what masks and the lens blur need, with the models in docs/models.md.
 namespace vision
 
+/// Finds things in one photo. Keep it next to the `Developer` of the photo, so that changing the
+/// rectangle around an object is fast.
+pub struct Finder { priv view: Option<View> }
+
+pub fn Finder.new() -> Finder { Finder { view: .None } }
+
 /// Finds what `s` needs in the photo of `d` and it doesn't know yet. Call it before a render with
 /// the same settings, away from the thread of the window: the first time takes a second or more.
 /// Without the models, the engine finds everything by itself.
-pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
+pub fn Finder.supply(mut f: Finder, mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
     let wanted = [selection for selection in d.wanted_selections(s, o) if has_models_for(selection)]
     if wanted.is_empty() || is_too_small(d.selection_photo()) { return }
-    let shown = as_shown(d.selection_photo())
+    // Only finding an object in a known view doesn't need it.
+    let shown: Option<engine.Photo> = .None
     for selection in wanted {
-        if find(shown, selection) is .Some(plane) { d.supply(selection, plane) }
+        if shown is .None && !f.has_view_for(d, selection) { shown = .Some(as_shown(d.selection_photo())) }
+        if f.find(d, shown, selection) is .Some(plane) { d.supply(selection, plane) }
     }
+}
+
+/// The nearest and farthest depth to keep in focus, for the subject to be sharp.
+pub fn Finder.focus_on_subject(mut f: Finder, mut d: engine.Developer, s: engine.Settings) -> Option<(f32, f32)> needs { Native, std.tasks.Tasks } {
+    let both = s.clone()
+    both.panels.masks = true
+    both.masks = [engine.Mask { name: "", parts: [engine.MaskPart { shape: .Subject }] }]
+    f.supply(mut d, both, engine.RenderOptions { width: 1, height: 1, shown: .Depth })
+    d.subject_focus(s)
+}
+
+/// `Finder.supply` for a photo that is rendered once.
+pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
+    let finder = Finder.new()
+    finder.supply(mut d, s, o)
 }
 
 priv fn is_too_small(photo: engine.Photo) -> bool { photo.width < 32 || photo.height < 32 }
@@ -19,14 +42,33 @@ priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } {
     match selection {
         .Sky => has_model("sky") && has_model("scene")
         .Subject => has_model("subject")
-        .Object { .. } | .Depth => false
+        .Object { .. } => has_model("object-view") && has_model("object")
+        .Depth => has_model("depth")
     }
 }
 
-priv fn find(shown: engine.Photo, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+priv fn Finder.find(mut f: Finder, d: engine.Developer, shown: Option<engine.Photo>, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
     match selection {
-        .Sky => find_sky(shown)
-        .Subject => find_subject(shown)
-        .Object { .. } | .Depth => .None
+        .Sky => find_sky(shown?)
+        .Subject => find_subject(shown?)
+        .Depth => find_depth(shown?)
+        .Object { x0, y0, x1, y1 } => {
+            let photo = d.selection_photo()
+            let sides = sorted_sides([x0, y0, x1, y1])
+            if !f.has_view_for(d, selection) { f.view = encode_view(shown?, view_area(sides, photo.width, photo.height), d.selection_version()) }
+            let .Some(view) = f.view else { return .None }
+            find_object(view, sides, photo.width, photo.height)
+        }
     }
 }
+
+/// Whether the encoded view is the right one to find an object in.
+priv fn Finder.has_view_for(f: Finder, d: engine.Developer, selection: engine.Selection) -> bool {
+    let .Object { x0, y0, x1, y1 } = selection else { return false }
+    let photo = d.selection_photo()
+    let area = view_area(sorted_sides([x0, y0, x1, y1]), photo.width, photo.height)
+    match f.view { .Some(view) => view.version == d.selection_version() && view.area == area, .None => false }
+}
+
+/// The left, top, right and bottom of a rectangle that may have been drawn in any direction.
+priv fn sorted_sides(s: [f32; 4]) -> [f32; 4] { [std.f32.min(s[0], s[2]), std.f32.min(s[1], s[3]), std.f32.max(s[0], s[2]), std.f32.max(s[1], s[3])] }

@@ -1,0 +1,27 @@
+/// How far away things are, with Depth Anything V2 small.
+namespace vision
+
+/// The shorter side of the photo for the model, and what its sides are multiples of.
+priv const DEPTH_SIDE: u64 = 518
+priv const DEPTH_STEP: u64 = 14
+/// Longer photos than this shape are squeezed, so that a panorama doesn't take forever.
+priv const LONGEST_DEPTH_SIDE: u64 = 1036
+
+priv fn find_depth(shown: engine.Photo) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+    let shorter = std.num.min(shown.width, shown.height)
+    let width = depth_side(shown.width, shorter)
+    let height = depth_side(shown.height, shorter)
+    let inputs = Inputs {}
+    add_input(mut inputs, usual_planes(resized(shown, width, height)), [1, 3, height, width])
+    let results = run_model("depth", inputs, [(0, width * height)])?
+    // The model gives how near things are, on a scale of its own for each photo.
+    let nearness = results[0]
+    let least = nearness.fold(std.f32.INFINITY) { a, b => std.f32.min(a, b) }
+    let most = nearness.fold(-std.f32.INFINITY) { a, b => std.f32.max(a, b) }
+    let range = std.f32.max(most - least, 0.000001)
+    .Some(engine.Plane { width, height, values: [1.0 - (value - least) / range for value in nearness] })
+}
+
+priv fn depth_side(side: u64, shorter: u64) -> u64 {
+    std.num.min((side * DEPTH_SIDE / shorter + DEPTH_STEP / 2) / DEPTH_STEP * DEPTH_STEP, LONGEST_DEPTH_SIDE)
+}

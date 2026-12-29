@@ -227,7 +227,7 @@ pub struct Effects {
     pub grain_roughness: f32 = 50.0
 }
 
-/// Blurs what is away from the focus. Depth is estimated from the photo.
+/// Blurs what is away from the focus. `Developer.subject_focus` finds a focus for a photo.
 @derive(Copy, Eq, Show, std.Json)
 pub struct LensBlur {
     pub is_on: bool = false
@@ -237,6 +237,12 @@ pub struct LensBlur {
     pub focus_far: f32 = 30.0
     pub bokeh: Bokeh = .Circle
     pub highlights: f32 = 50.0
+}
+
+/// Whether the blur is on and nobody chose its focus.
+pub fn LensBlur.has_new_focus(b: LensBlur) -> bool {
+    let new = LensBlur {}
+    b.is_on && b.focus_near == new.focus_near && b.focus_far == new.focus_far
 }
 
 @derive(Copy, Eq, Show, std.Json)

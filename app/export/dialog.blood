@@ -227,7 +227,7 @@ priv fn draw_format(mut v: ui.View<Msg>, t: bloodyui.Theme, e: ExportState) {
         change(ExportSettings { space: COLOR_SPACES[index], ..s.clone() })
     }
     if s.format.has_depth() {
-        choice_row(mut v, t, "depth", "Bit depth", ["8 bits", "16 bits"], if s.is_16_bit { 1 } else { 0 }, e.menu, .Export(.Menu("depth"))) { index =>
+        choice_row(mut v, t, "depth", "Bit depth", ["8 bits", "${s.format.deep_bits()} bits"], if s.is_16_bit { 1 } else { 0 }, e.menu, .Export(.Menu("depth"))) { index =>
             change(ExportSettings { is_16_bit: index == 1, ..s.clone() })
         }
     }

@@ -9,7 +9,7 @@ pub enum ExportPlace { Folder, SameFolder }
 pub enum Existing { Rename, Overwrite, Skip }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum ExportFormat { Jpeg, Png, Tiff, Webp, Avif, Dng, Original }
+pub enum ExportFormat { Jpeg, Png, Tiff, Webp, Avif, Heif, Jxl, Dng, Original }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Resize { None, WidthHeight, Dimensions, LongEdge, ShortEdge, Megapixels, Percent }
@@ -20,7 +20,7 @@ pub enum LengthUnit { Pixels, Inches, Centimeters }
 @derive(Copy, Eq, Show, std.Json)
 pub enum AfterExport { Nothing, ShowFolder, OpenFiles }
 
-pub const EXPORT_FORMATS: [ExportFormat; 7] = [.Jpeg, .Png, .Tiff, .Webp, .Avif, .Dng, .Original]
+pub const EXPORT_FORMATS: [ExportFormat; 9] = [.Jpeg, .Png, .Tiff, .Webp, .Avif, .Heif, .Jxl, .Dng, .Original]
 pub const RESIZES: [Resize; 7] = [.None, .WidthHeight, .Dimensions, .LongEdge, .ShortEdge, .Megapixels, .Percent]
 pub const LENGTH_UNITS: [LengthUnit; 3] = [.Pixels, .Inches, .Centimeters]
 pub const EXISTING_CHOICES: [Existing; 3] = [.Rename, .Overwrite, .Skip]
@@ -31,24 +31,27 @@ pub const SHARPENING_AMOUNTS: [engine.Amount; 3] = [.Low, .Standard, .High]
 pub const METADATA_CHOICES: [codec.MetadataChoice; 5] = [.All, .AllButCamera, .CopyrightAndContact, .Copyright, .None]
 
 pub fn ExportFormat.title(f: ExportFormat) -> str {
-    match f { .Jpeg => "JPEG", .Png => "PNG", .Tiff => "TIFF", .Webp => "WebP", .Avif => "AVIF", .Dng => "DNG", .Original => "Original" }
+    match f { .Jpeg => "JPEG", .Png => "PNG", .Tiff => "TIFF", .Webp => "WebP", .Avif => "AVIF", .Heif => "HEIF", .Jxl => "JPEG XL", .Dng => "DNG", .Original => "Original" }
 }
 
 /// Without a dot. Originals keep their own.
 pub fn ExportFormat.extension(f: ExportFormat) -> str {
-    match f { .Jpeg => "jpg", .Png => "png", .Tiff => "tif", .Webp => "webp", .Avif => "avif", .Dng => "dng", .Original => "" }
+    match f { .Jpeg => "jpg", .Png => "png", .Tiff => "tif", .Webp => "webp", .Avif => "avif", .Heif => "heic", .Jxl => "jxl", .Dng => "dng", .Original => "" }
 }
 
 /// Whether the photo is developed, rather than kept as it was captured.
 pub fn ExportFormat.is_developed(f: ExportFormat) -> bool { !(f is .Dng | .Original) }
 
-pub fn ExportFormat.has_quality(f: ExportFormat) -> bool { f is .Jpeg | .Webp | .Avif }
+pub fn ExportFormat.has_quality(f: ExportFormat) -> bool { f is .Jpeg | .Webp | .Avif | .Heif | .Jxl }
 
-/// Whether files can have 16 bits per channel.
-pub fn ExportFormat.has_depth(f: ExportFormat) -> bool { f is .Tiff | .Png }
+/// Whether files can have more than 8 bits per channel.
+pub fn ExportFormat.has_depth(f: ExportFormat) -> bool { f.deep_bits() > 8 }
+
+/// The most bits per channel that a file gets.
+pub fn ExportFormat.deep_bits(f: ExportFormat) -> u32 { match f { .Png | .Tiff | .Jxl => 16, .Avif | .Heif => 10, _ => 8 } }
 
 pub fn ExportFormat.codec_format(f: ExportFormat) -> codec.FileFormat {
-    match f { .Jpeg | .Original => .Jpeg, .Png => .Png, .Tiff => .Tiff, .Webp => .Webp, .Avif => .Avif, .Dng => .Dng }
+    match f { .Jpeg | .Original => .Jpeg, .Png => .Png, .Tiff => .Tiff, .Webp => .Webp, .Avif => .Avif, .Heif => .Heif, .Jxl => .Jxl, .Dng => .Dng }
 }
 
 pub fn Resize.title(r: Resize) -> str {
@@ -103,6 +106,7 @@ pub struct ExportSettings {
     pub quality: u32 = 85
     pub limits_size: bool = false
     pub max_kilobytes: u64 = 1000
+    /// Asks for `deep_bits` of the format instead of 8.
     pub is_16_bit: bool = false
     pub space: engine.ColorSpace = .Srgb
 

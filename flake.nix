@@ -73,7 +73,7 @@
         REDROOM_MODELS = models pkgs;
       };
 
-    # The trained models that find skies, subjects and objects. docs/models.md has their sources,
+    # The trained models that find skies, subjects and objects, and tell depth. docs/models.md has their sources,
     # licenses and sizes.
     models = pkgs: let
       model = name: repository: revision: file: hash: {
@@ -89,6 +89,9 @@
         (model "subject" "senty-au/BiRefNet_lite-ONNX-dynamic" "173d635935b93839608b9b9039da8d1d212471e9" "onnx/model.onnx" "sha256-Hg2kLw/eAQ4y6Ti604hFfs7+NYBv3p2SNCGZeGGuk5E=")
         (model "sky" "voyagerfromeast/skyseg" "d76f97cf68f049654f087d78d071dfd7505b2561" "skyseg_fp16.onnx" "sha256-dNh/Smk3imEKa+Zi+FnDjPvf3XX/dLv8VIQpZe1vyfc=")
         (model "scene" "srom5/pp-mobileseg-base-ade20k-onnx" "3d2263fef56e6e9ad46292c76df5bde354ff9261" "pp-mobileseg-base.onnx" "sha256-fOXm3VykSWurW5ldwUtsUhjUj3XAq7tckAk0c2FMAz8=")
+        (model "object-view" "Acly/MobileSAM" "0d3b403339b4674a82493d5e97964dd78089ddc8" "mobile_sam_image_encoder.onnx" "sha256-WA9ftkjqEGLAqrwmIXrtVpIZhfA/DLvYUruoHXYMx0k=")
+        (model "object" "Acly/MobileSAM" "0d3b403339b4674a82493d5e97964dd78089ddc8" "sam_mask_decoder_single.onnx" "sha256-k5Ffx8mTq51Zq4yczTvON/dQnIGrQVCnSr1NKrvYVw0=")
+        (model "depth" "onnx-community/depth-anything-v2-small" "4472b7362082ad9968fee890ca0f1e5aca36b93d" "onnx/model_fp16.onnx" "sha256-LfYiPyBrUWTiH2ZKzmHavrm7akm4taPgBRC0gH0PWwQ=")
       ];
 
     # Draws `sans-serif` as Inter and `monospace` as Geist Mono on Linux.

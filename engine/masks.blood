@@ -316,7 +316,7 @@ priv fn SelectionCache.find_sky(mut c: SelectionCache) needs { std.tasks.Tasks }
     if c.sky is .None && c.source.width > 0 { c.sky = .Some(select_sky(c.source)) }
 }
 
-priv fn SelectionCache.find_subject(mut c: SelectionCache) needs { std.tasks.Tasks } {
+fn SelectionCache.find_subject(mut c: SelectionCache) needs { std.tasks.Tasks } {
     if c.subject is .Some(_) || c.source.width == 0 { return }
     c.find_sky()
     let subject = if c.sky is .Some(sky) { select_subject(c.source, sky) } else { return }
