@@ -1,0 +1,100 @@
+/// The object in a rectangle, with MobileSAM. Encoding a view of the photo is slow, and finding an
+/// object in it is fast, so `Finder` keeps the last view while someone draws the rectangle.
+namespace vision
+
+priv const VIEW_SIDE: u64 = 1024
+/// The size of the encoded view, in numbers.
+priv const VIEW_LENGTH: u64 = 256 * 64 * 64
+/// The model draws the object this large, for the longer side of the view.
+priv const OBJECT_SIDE: u64 = 256
+/// The model's names for the corners of a rectangle.
+priv const FIRST_CORNER: f32 = 2.0
+priv const LAST_CORNER: f32 = 3.0
+
+/// A part of a photo that is encoded.
+priv struct View {
+    /// `Developer.selection_version` of the photo.
+    version: u64
+    area: engine.Region
+    values: Vec<f32>
+}
+
+/// The area of the photo to look at for a rectangle, in pixels: all of it, or half or a quarter of
+/// each side around a small object, for finer edges. It moves in steps, so that a rectangle that
+/// is being drawn stays in the same view.
+priv fn view_area(sides: [f32; 4], width: u64, height: u64) -> engine.Region {
+    let parts: u64 = 1
+    let longest = std.f32.max(sides[2] - sides[0], sides[3] - sides[1])
+    while parts < 4 && longest * parts.to_f32() < 0.25 { parts *= 2 }
+    let (w, h) = (width / parts, height / parts)
+    let x = area_start((sides[0] + sides[2]) * 0.5, parts, width)
+    let y = area_start((sides[1] + sides[3]) * 0.5, parts, height)
+    engine.Region { x, y, width: w, height: h }
+}
+
+/// Where the area around `middle` starts, in steps of a quarter of its side.
+priv fn area_start(middle: f32, parts: u64, side: u64) -> u64 {
+    let steps = parts * 4
+    let first = (std.f32.max(middle * steps.to_f32() - 2.0, 0.0) + 0.5).to_u64()
+    std.num.min(first, steps - 4) * side / steps
+}
+
+/// The longer side of the area becomes `side`.
+priv fn fitted_size(area: engine.Region, side: u64) -> (u64, u64) {
+    let longest = std.num.max(area.width, area.height)
+    (std.num.max((area.width * side + longest / 2) / longest, 1), std.num.max((area.height * side + longest / 2) / longest, 1))
+}
+
+priv fn encode_view(shown: engine.Photo, area: engine.Region, version: u64) -> Option<View> needs { Native, std.tasks.Tasks } {
+    let (width, height) = fitted_size(area, VIEW_SIDE)
+    let small = resized(part_of_photo(shown, area), width, height)
+    let inputs = Inputs {}
+    add_input(mut inputs, [value * 255.0 for value in small.pixels], [height, width, 3])
+    let results = run_model("object-view", inputs, [(0, VIEW_LENGTH)])?
+    .Some(View { version, area, values: std.mem.take(mut results[0]) })
+}
+
+priv fn part_of_photo(photo: engine.Photo, area: engine.Region) -> engine.Photo {
+    let pixels: Vec<f32> = Vec.with_capacity(area.width * area.height * 3)
+    for y in area.y..area.y + area.height {
+        let start = (y * photo.width + area.x) * 3
+        pixels.append_copy(photo.pixels[start..start + area.width * 3].to_vec())
+    }
+    engine.Photo { width: area.width, height: area.height, pixels: move pixels }
+}
+
+/// The object in a rectangle of a photo with this size, whose sides go from 0 to 1.
+priv fn find_object(view: View, sides: [f32; 4], width: u64, height: u64) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+    let area = view.area
+    let (view_width, view_height) = fitted_size(area, VIEW_SIDE)
+    let corners: Vec<f32> = []
+    for i in 0..2u64 {
+        let x = (sides[i * 2] * width.to_f32() - area.x.to_f32()) / area.width.to_f32()
+        let y = (sides[i * 2 + 1] * height.to_f32() - area.y.to_f32()) / area.height.to_f32()
+        corners.append_copy([std.f32.clamp(x, 0.0, 1.0) * view_width.to_f32(), std.f32.clamp(y, 0.0, 1.0) * view_height.to_f32()])
+    }
+    let inputs = Inputs {}
+    add_input(mut inputs, view.values, [1, 256, 64, 64])
+    add_input(mut inputs, corners, [1, 2, 2])
+    add_input(mut inputs, [FIRST_CORNER, LAST_CORNER], [1, 2])
+    // No earlier drawing of the object to improve.
+    let empty: Vec<f32> = Vec.filled(OBJECT_SIDE * OBJECT_SIDE, 0.0)
+    add_input(mut inputs, empty, [1, 1, OBJECT_SIDE, OBJECT_SIDE])
+    add_input(mut inputs, [0.0], [1])
+    add_input(mut inputs, [view_height.to_f32(), view_width.to_f32()], [2])
+    let results = run_model("object", inputs, [(2, OBJECT_SIDE * OBJECT_SIDE)])?
+    .Some(place_object(results[0], area, width, height))
+}
+
+/// A selection for the whole photo, at the detail of `scores`, which only cover `area`.
+priv fn place_object(scores: [f32], area: engine.Region, width: u64, height: u64) -> engine.Plane {
+    let (used_width, used_height) = fitted_size(area, OBJECT_SIDE)
+    let scale = OBJECT_SIDE.to_f32() / std.num.max(area.width, area.height).to_f32()
+    let (w, h) = (std.num.max((width.to_f32() * scale + 0.5).to_u64(), 1), std.num.max((height.to_f32() * scale + 0.5).to_u64(), 1))
+    let (left, top) = ((area.x.to_f32() * scale + 0.5).to_u64(), (area.y.to_f32() * scale + 0.5).to_u64())
+    let values: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..std.num.min(used_height, h - std.num.min(top, h)) {
+        for x in 0..std.num.min(used_width, w - std.num.min(left, w)) { values[(top + y) * w + left + x] = sigmoid(scores[y * OBJECT_SIDE + x]) }
+    }
+    engine.Plane { width: w, height: h, values: move values }
+}

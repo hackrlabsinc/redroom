@@ -6,7 +6,7 @@ Redroom is a photo library and raw developer. It is written in [Blood](https://b
 | --- | --- |
 | `engine` | Everything that develops a photo. No files and no window. |
 | `codec` | Photo files: opening, metadata, XMP, and encoding. Its C code calls LibRaw, libheif and Lensfun. |
-| `vision` | The [trained models](models.md) that find skies and subjects. Its C code calls ONNX Runtime. |
+| `vision` | The [trained models](models.md) that find skies, subjects, objects and depth. Its C code calls ONNX Runtime. |
 | `catalog` | The library, in one SQLite file: photos, folders, collections, keywords, presets, settings and history |
 | `lettering` | Text as pixels, for watermarks and pages. Its C code calls Fontconfig, HarfBuzz and FreeType. |
 | `app` | The window, and the background tasks that open and render photos |
