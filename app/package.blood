@@ -9,7 +9,7 @@ Package {
         Dep { name: "codec", allow_ffi: true }
         Dep { name: "lettering", allow_ffi: true }
         Dep { name: "catalog", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "e2c5f85b51d240d37ba2f471b246fbe1fb65197b", path: "lib" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "f2d19a9c2277f86f6c17f8b10d158f6b7c0d5794", path: "lib" }, caps: [.Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }

@@ -12,8 +12,8 @@ Lock {
       name: "bloodyui"
       url: "https://github.com/hackrlabsinc/bloody-ui.git"
       version: "1.0.0"
-      commit: "e2c5f85b51d240d37ba2f471b246fbe1fb65197b"
-      hash: "blake3:35accc772f9235614811e168023b04e231cda34ebd25eb1124248c0ca2a83c90"
+      commit: "f2d19a9c2277f86f6c17f8b10d158f6b7c0d5794"
+      hash: "blake3:c749efe9ee4bea16231d2f9148f3725751ba2fda0a82ad50708eb060b2992a9f"
       path: "lib"
       deps: ["motion", "ui"]
       caps: [.Clock]
