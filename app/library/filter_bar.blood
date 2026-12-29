@@ -2,7 +2,7 @@
 namespace redroom
 
 @derive(Copy, Eq, Show)
-pub enum FilterMenu { None, TextField, TextRule, RatingRule, Column(u64) }
+pub enum FilterMenu { None, TextField, TextRule, RatingRule, Column(u64), KeywordSet }
 
 priv const FILTER_BAR: bloodyui.Class = bloodyui.css("w-full bg-sidebar")
 priv const BAR_ROW: bloodyui.Class = bloodyui.css("w-full px-3 py-2 gap-2 items-center")

@@ -1,0 +1,80 @@
+/// Which keywords to offer for the selected photos.
+namespace redroom
+
+/// Nine keywords that Alt and a digit put on photos.
+@derive(Eq, Show, std.Json)
+pub struct KeywordSet { pub name: str, pub words: Vec<str> }
+
+pub const SET_SIZE: u64 = 9
+/// Photos this close in time are probably of the same thing.
+priv const NEARBY_SECONDS: i64 = 7_200
+
+/// The sets to start with. The recent keywords come before them.
+pub fn default_keyword_sets() -> Vec<KeywordSet> {
+    [
+        KeywordSet { name: "Outdoor", words: ["Landscape", "Macro", "Flowers & plants", "Spring", "Summer", "Wildlife", "Autumn", "Winter", "People"] }
+        KeywordSet { name: "Portrait", words: ["Headshot", "Individual", "Couple", "Child", "Family", "Group", "Candid", "Posed", "Self-portrait"] }
+        KeywordSet { name: "Wedding", words: ["Bride", "Groom", "Wedding party", "Preparation", "Ceremony", "Reception", "Family", "Candid", "Black & white"] }
+    ]
+}
+
+/// What someone typed, as keyword paths. Other apps write `Heron < Birds` for a keyword in
+/// another, which is `Birds|Heron` in the catalog.
+pub fn typed_keywords(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for part in text.split(",") {
+        let names = [name.trim() for name in part.split(if part.contains("<") { "<" } else { "|" }) if !name.trim().is_empty()]
+        if names.is_empty() { continue }
+        if part.contains("<") { names.reverse() }
+        let path = std.text.join(names, "|")
+        if !paths.contains(path) { paths.push(move path) }
+    }
+    paths
+}
+
+/// Puts `path` first among the recent keywords.
+pub fn remember_keyword(mut recent: Vec<str>, path: str) {
+    let kept: Vec<str> = [path.clone()]
+    for other in recent { if other != path && kept.len() < SET_SIZE { kept.push(other.clone()) } }
+    recent = move kept
+}
+
+/// Up to `most` keywords whose name, or a synonym, has `text` in it. Those that start with it come first.
+pub fn matching_keywords(c: catalog.Catalog, text: str, most: u64) -> Vec<u64> {
+    let wanted = std.text.lower(text.trim())
+    let first: Vec<u64> = []
+    let others: Vec<u64> = []
+    if wanted.is_empty() { return first }
+    for keyword in c.keywords {
+        let name = std.text.lower(keyword.name)
+        if name.starts_with(wanted) { first.push(keyword.id); continue }
+        let has_match = name.contains(wanted)
+        for synonym in keyword.synonyms { if std.text.lower(synonym).contains(wanted) { has_match = true } }
+        if has_match { others.push(keyword.id) }
+    }
+    for id in others { first.push(id) }
+    [first[i] for i in 0..std.num.min(first.len(), most)]
+}
+
+/// Up to nine keywords that photos taken around the same time have, then those used the most.
+pub fn suggested_keywords(c: catalog.Catalog, photos: [u64]) -> Vec<u64> {
+    let known = keyword_counts(c, photos)
+    let scores: Vec<(u64, u64)> = []
+    let nearby: Map<u64, u64> = Map.new()
+    if photos.len() > 0 && c.photo(photos[0]) is .Some(active) {
+        let time = active.date()
+        for photo in c.photos {
+            let apart = photo.date() - time
+            if apart > NEARBY_SECONDS || apart < -NEARBY_SECONDS { continue }
+            for keyword in photo.keywords { let _ = nearby.update_or_insert(keyword, { => 1 }, { mut count => count += 1 }) }
+        }
+    }
+    for keyword in c.keywords {
+        // A keyword that all of them have already is no help.
+        if (known.get(keyword.id) ?? 0) >= photos.len() && photos.len() > 0 { continue }
+        let score = (nearby.get(keyword.id) ?? 0) * 1_000_000 + keyword.count
+        if score > 0 { scores.push((keyword.id, score)) }
+    }
+    scores.sort_by { a, b => b.1.cmp(a.1) }
+    [scores[i].0 for i in 0..std.num.min(scores.len(), SET_SIZE)]
+}

@@ -1,0 +1,46 @@
+namespace redroom
+
+priv fn tagged_photo(id: u64, captured: i64, keywords: [u64]) -> catalog.Photo {
+    catalog.Photo { id, folder: 0, file_name: "$id.jpg", keywords: keywords.to_vec(), metadata: codec.Metadata { captured } }
+}
+
+fn keyword_sample() -> catalog.Catalog {
+    catalog.Catalog {
+        path: ""
+        photos: [tagged_photo(1, 1_000_000, [1]), tagged_photo(2, 1_000_060, [1, 2]), tagged_photo(3, 9_000_000, [3])]
+        keywords: [
+            catalog.Keyword { id: 1, parent: 0, name: "Sea", count: 2 }
+            catalog.Keyword { id: 2, parent: 0, name: "Boat", synonyms: ["Seacraft"], count: 1 }
+            catalog.Keyword { id: 3, parent: 0, name: "Night", count: 40 }
+        ]
+    }
+}
+
+test "typed keywords can be lists and hierarchies" {
+    assert typed_keywords(" sea, sun ,, sea") == ["sea", "sun"]
+    assert typed_keywords("Heron < Birds < Animals") == ["Animals|Birds|Heron"]
+    assert typed_keywords("Animals|Birds") == ["Animals|Birds"]
+    assert typed_keywords(" , ").is_empty()
+}
+
+test "recent keywords stay short and don't repeat" {
+    let recent: Vec<str> = []
+    for i in 0..12 { remember_keyword(mut recent, "k$i") }
+    remember_keyword(mut recent, "k8")
+    assert recent.len() == 9
+    assert recent[0] == "k8"
+    assert recent[1] == "k11"
+}
+
+test "completion finds names first, then synonyms" {
+    let c = keyword_sample()
+    assert matching_keywords(c, "sea", 5) == [1, 2]
+    assert matching_keywords(c, "sea", 1) == [1]
+    assert matching_keywords(c, " ", 5).is_empty()
+}
+
+test "photos from the same time suggest their keywords" {
+    let c = keyword_sample()
+    // Photo 1 has "Sea" already, and "Night" is popular but from another day.
+    assert suggested_keywords(c, [1]) == [2, 3]
+}
