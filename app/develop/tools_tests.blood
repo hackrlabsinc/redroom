@@ -1,0 +1,32 @@
+namespace redroom
+
+test "a color changes the two sliders of the mixer that it is between" {
+    let curve = engine.Curve {}
+    let orange = targets(.Mixer(.Saturation), [1.0, 0.5, 0.0], curve)
+    assert orange.len() == 1 && orange[0].0 == .Mixer { part: .Saturation, hue: 1 }
+    // Halfway from yellow to green.
+    let lime = targets(.Mixer(.Hue), [0.5, 1.0, 0.0], curve)
+    assert lime.len() == 2 && lime[0].0 == .Mixer { part: .Hue, hue: 2 } && lime[1].0 == .Mixer { part: .Hue, hue: 3 }
+    assert lime[0].1 == 1.0 && lime[1].1 == 1.0
+    let pink = targets(.Mixer(.Luminance), [1.0, 0.0, 0.05], curve)
+    assert pink.len() == 1 && pink[0].0 == .Mixer { part: .Luminance, hue: 0 }
+}
+
+test "a tone changes the part of the curve that it is in" {
+    let curve = engine.Curve {}
+    let sliders: [(f32, Slider); 4] = [(0.1, .CurveShadows), (0.4, .CurveDarks), (0.6, .CurveLights), (0.9, .CurveHighlights)]
+    for (light, slider) in sliders { assert targets(.Curve, [light, light, light], curve)[0].0 == slider }
+}
+
+test "a tile covers the part in view, and nothing renders twice while all of it is sharp" {
+    let whole = engine.RenderOptions { width: 1200, height: 800 }
+    let fit = Preview { photo: 1, width: 1200, height: 800, full_width: 6000, full_height: 4000 }
+    assert tile_options(fit, 1, ui.Rect { x: 0.0, y: 0.0, w: 6000.0, h: 4000.0 }, 0.2, whole) is .None
+    assert tile_options(fit, 2, ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }, 1.0, whole) is .None
+    let tile = tile_options(fit, 1, ui.Rect { x: 5300.0, y: 300.0, w: 700.0, h: 500.0 }, 1.0, whole) ?? whole
+    assert tile.width == 6000 && tile.height == 4000
+    assert tile.area == engine.Region { x: 5120, y: 256, width: 880, height: 768 }
+    // Beyond 1:1 there is nothing more to see in the photo.
+    let close = tile_options(fit, 1, ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }, 4.0, whole) ?? whole
+    assert close.width == 6000
+}

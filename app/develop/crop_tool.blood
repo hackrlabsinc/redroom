@@ -1,0 +1,241 @@
+/// The crop tool: its drags, buttons and the marks over the photo.
+namespace redroom
+
+@derive(Copy)
+pub enum CropMsg {
+    /// Width divided by height, 0 for the shape of the photo.
+    Aspect(f32)
+    ToggleLock
+    Swap
+    NextGuide
+    TurnGuide
+    PickGuide(CropGuide)
+    Turn { is_clockwise: bool }
+    Flip { is_horizontal: bool }
+    AutoStraighten
+    Reset
+}
+
+/// The photo that the crop is of, after quarter turns.
+fn App.crop_frame(app: App) -> CropFrame {
+    let g = app.previews.fit.geometry
+    if app.develop.work.now.crop.turns % 2 == 1 { CropFrame { width: g.source_height, height: g.source_width } } else { CropFrame { width: g.source_width, height: g.source_height } }
+}
+
+fn App.press_crop(mut app: App, pointer: bloodyui.ViewerPointer, x: f32, y: f32, clicks: u32, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if pointer.mods.cmd || pointer.mods.ctrl { app.develop.tools.drag = .Straighten { x0: x, y0: y, x1: x, y1: y }; return }
+    let frame = app.crop_frame()
+    let crop = app.develop.work.now.crop
+    let width = app.develop.view.viewer.screen_rect().w
+    let reach = if width > 0.0 { 10.0 * frame.width / width } else { 0.0 }
+    let handle = frame.handle_at(crop, x, y, reach)
+    if clicks == 2 && handle == .Inside { return app.open_tool(.None)? }
+    app.edit("Crop", "", .Live, mut cmds) { mut _s => () }?
+    app.develop.tools.drag = .CropBox { handle, from: crop, x, y }
+}
+
+fn App.drag_crop(mut app: App, handle: CropHandle, from: engine.Crop, start: (f32, f32), at: (f32, f32), mods: ui.Mods, timing: Timing, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let frame = app.crop_frame()
+    let crop = if handle == .Outside {
+        frame.turn_to(from, from.angle + frame.angle_between(from, start, at))
+    } else {
+        // Shift keeps the shape for one drag.
+        let held = if mods.shift && from.aspect == 0.0 { engine.Crop { aspect: frame.aspect_of(from), ..from } } else { from }
+        engine.Crop { aspect: from.aspect, ..frame.drag(held, handle, at.0 - start.0, at.1 - start.1, mods.opt) }
+    }
+    app.edit("Crop", "", timing, mut cmds) { mut s => s.crop = crop }?
+}
+
+fn App.update_crop(mut app: App, msg: CropMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let frame = app.crop_frame()
+    let crop = app.develop.work.now.crop
+    match msg {
+        .Aspect(aspect) => {
+            app.develop.menu = .None
+            // A portrait crop stays one.
+            let own = frame.width / frame.height
+            let wanted = if aspect == 0.0 { own } else if frame.aspect_of(crop) < 1.0 { 1.0 / aspect } else { aspect }
+            app.edit("Crop", "", .Now, mut cmds) { mut s => s.crop = frame.shape(crop, wanted) }?
+        }
+        .ToggleLock => app.edit("Crop", "", .Now, mut cmds) { mut s => s.crop.aspect = if crop.aspect > 0.0 { 0.0 } else { frame.aspect_of(crop) } }?
+        .Swap => {
+            let swapped = frame.shape(crop, 1.0 / frame.aspect_of(crop))
+            app.edit("Crop", "", .Now, mut cmds) { mut s => s.crop = engine.Crop { aspect: if crop.aspect > 0.0 { 1.0 / crop.aspect } else { 0.0 }, ..swapped } }?
+        }
+        .NextGuide => app.develop.tools.guide = CROP_GUIDES[(place_of(CROP_GUIDES, app.develop.tools.guide) + 1) % CROP_GUIDES.len()]
+        .TurnGuide => app.develop.tools.guide_turn = (app.develop.tools.guide_turn + 1) % 4
+        .PickGuide(guide) => { app.develop.menu = .None; app.develop.tools.guide = guide }
+        .Turn { is_clockwise } => app.edit(if is_clockwise { "Rotate right" } else { "Rotate left" }, "", .Now, mut cmds) { mut s => s.crop = turn_crop(crop, is_clockwise) }?
+        .Flip { is_horizontal } => app.edit(if is_horizontal { "Flip horizontally" } else { "Flip vertically" }, "", .Now, mut cmds) { mut s => s.crop = flip_crop(crop, is_horizontal) }?
+        // The engine finds level lines for the whole photo. That is a transform and not a crop.
+        .AutoStraighten => app.edit("Upright", upright_title(.Level), .Now, mut cmds) { mut s => s.transform.upright = .Level }?
+        .Reset => app.edit("Reset crop", "", .Now, mut cmds) { mut s => s.crop = engine.Crop { turns: crop.turns, flips_horizontally: crop.flips_horizontally, flips_vertically: crop.flips_vertically, ..engine.Crop {} } }?
+    }
+}
+
+/// Everything outside the crop is this dark.
+priv const OUTSIDE: ui.Color = ui.Color.from_rgb(0x000000, 0.6)
+
+fn crop_marks(app: App, mut v: ui.View<Msg>, space: bloodyui.ViewerSpace) {
+    let crop = app.develop.work.now.crop
+    let r = space.rect
+    let (left, right) = (r.x + crop.left * r.w, r.x + crop.right * r.w)
+    let (top, bottom) = (r.y + crop.top * r.h, r.y + crop.bottom * r.h)
+    let tools = app.develop.tools
+    v.canvas("crop", space.size) { mut c, _ =>
+        shade_outside(mut c, r.x, r.y, r.x + r.w, top)
+        shade_outside(mut c, r.x, bottom, r.x + r.w, r.y + r.h)
+        shade_outside(mut c, r.x, top, left, bottom)
+        shade_outside(mut c, right, top, r.x + r.w, bottom)
+        crop_guide(mut c, ui.Rect { x: left, y: top, w: right - left, h: bottom - top }, tools.guide, tools.guide_turn, tools.drag)
+        let corners = [ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(right, top), ui.canvas.Pt.new(right, bottom), ui.canvas.Pt.new(left, bottom)]
+        for i in 0..4 { mark_line(mut c, corners[i], corners[(i + 1) % 4]) }
+        crop_handles(mut c, left, top, right, bottom)
+        if tools.drag is .Straighten { x0, y0, x1, y1 } {
+            mark_line(mut c, ui.canvas.Pt.new(r.x + x0 * r.w, r.y + y0 * r.h), ui.canvas.Pt.new(r.x + x1 * r.w, r.y + y1 * r.h))
+        }
+    }
+}
+
+priv fn shade_outside(mut c: ui.canvas.Ctx, left: f32, top: f32, right: f32, bottom: f32) {
+    if right <= left || bottom <= top { return }
+    let (a, b) = (ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(right, top))
+    let (d, e) = (ui.canvas.Pt.new(right, bottom), ui.canvas.Pt.new(left, bottom))
+    c.tri_solid(a, b, d, OUTSIDE, 0)
+    c.tri_solid(a, d, e, OUTSIDE, 0)
+}
+
+/// Thick corners and short bars in the middle of the sides.
+priv fn crop_handles(mut c: ui.canvas.Ctx, left: f32, top: f32, right: f32, bottom: f32) {
+    let thick = ui.canvas.StrokeStyle { ink: MARK, width: 3.5 }
+    let size: f32 = 18.0
+    let (mx, my) = ((left + right) * 0.5, (top + bottom) * 0.5)
+    for (x, inward) in [(left, 1.0f32), (right, -1.0)] {
+        for (y, down) in [(top, 1.0f32), (bottom, -1.0)] {
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + size * inward, y), thick)
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + size * down), thick)
+        }
+        c.line(ui.canvas.Pt.new(x, my - size * 0.5), ui.canvas.Pt.new(x, my + size * 0.5), thick)
+    }
+    for y in [top, bottom] { c.line(ui.canvas.Pt.new(mx - size * 0.5, y), ui.canvas.Pt.new(mx + size * 0.5, y), thick) }
+}
+
+/// The lines inside the crop. While someone turns the photo, a grid shows what is level.
+priv fn crop_guide(mut c: ui.canvas.Ctx, r: ui.Rect, guide: CropGuide, turn: u32, drag: Drag) {
+    let line = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.5), width: 1.0 }
+    let shown: CropGuide = if drag is .CropBox { handle: .Outside, .. } { .Grid } else { guide }
+    c.set_clip(r)
+    match shown {
+        .None => ()
+        .Thirds => cross_lines(mut c, r, [1.0 / 3.0, 2.0 / 3.0], line)
+        .Golden => cross_lines(mut c, r, [0.381966, 0.618034], line)
+        .Grid => cross_lines(mut c, r, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], line)
+        .Diagonals => {
+            // Lines of 45 degrees from each corner.
+            let side = std.num.min(r.w, r.h)
+            for (x, inward) in [(r.x, 1.0f32), (r.x + r.w, -1.0)] {
+                c.line(ui.canvas.Pt.new(x, r.y), ui.canvas.Pt.new(x + side * inward, r.y + side), line)
+                c.line(ui.canvas.Pt.new(x, r.y + r.h), ui.canvas.Pt.new(x + side * inward, r.y + r.h - side), line)
+            }
+        }
+        .Triangles => {
+            let flips = turn % 2 == 1
+            // Each of the short lines meets the diagonal at a right angle.
+            let share = r.h * r.h / (r.w * r.w + r.h * r.h)
+            c.line(within(r, 0.0, 1.0, flips, false), within(r, 1.0, 0.0, flips, false), line)
+            c.line(within(r, 0.0, 0.0, flips, false), within(r, share, 1.0 - share, flips, false), line)
+            c.line(within(r, 1.0, 1.0, flips, false), within(r, 1.0 - share, share, flips, false), line)
+        }
+        .Spiral => spiral(mut c, r, turn, line)
+    }
+    c.clear_clip()
+}
+
+priv fn cross_lines(mut c: ui.canvas.Ctx, r: ui.Rect, shares: [f32], line: ui.canvas.StrokeStyle) {
+    for share in shares {
+        c.line(ui.canvas.Pt.new(r.x + share * r.w, r.y), ui.canvas.Pt.new(r.x + share * r.w, r.y + r.h), line)
+        c.line(ui.canvas.Pt.new(r.x, r.y + share * r.h), ui.canvas.Pt.new(r.x + r.w, r.y + share * r.h), line)
+    }
+}
+
+/// A point of `r` from 0 to 1 across it, mirrored if asked.
+priv fn within(r: ui.Rect, x: f32, y: f32, flips_x: bool, flips_y: bool) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(r.x + (if flips_x { 1.0 - x } else { x }) * r.w, r.y + (if flips_y { 1.0 - y } else { y }) * r.h)
+}
+
+/// The golden spiral, stretched to the crop: each quarter ends in what is left of the golden cut.
+priv fn spiral(mut c: ui.canvas.Ctx, r: ui.Rect, turn: u32, line: ui.canvas.StrokeStyle) {
+    let (flips_x, flips_y) = (turn % 2 == 1, turn / 2 == 1)
+    let cut: f32 = 0.618034
+    let (x, y, w, h) = (0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    // How far the control points of a quarter ellipse are from its corner.
+    let bend: f32 = 0.447715
+    for i in 0..8 {
+        match i % 4 {
+            0 => {
+                let side = w * cut
+                c.cubic_bezier(within(r, x, y + h, flips_x, flips_y), within(r, x, y + h * bend, flips_x, flips_y), within(r, x + side * bend, y, flips_x, flips_y), within(r, x + side, y, flips_x, flips_y), line)
+                x += side
+                w -= side
+            }
+            1 => {
+                let side = h * cut
+                c.cubic_bezier(within(r, x, y, flips_x, flips_y), within(r, x + w * (1.0 - bend), y, flips_x, flips_y), within(r, x + w, y + side * bend, flips_x, flips_y), within(r, x + w, y + side, flips_x, flips_y), line)
+                y += side
+                h -= side
+            }
+            2 => {
+                let side = w * cut
+                c.cubic_bezier(within(r, x + w, y, flips_x, flips_y), within(r, x + w, y + h * (1.0 - bend), flips_x, flips_y), within(r, x + w - side * bend, y + h, flips_x, flips_y), within(r, x + w - side, y + h, flips_x, flips_y), line)
+                w -= side
+            }
+            _ => {
+                let side = h * cut
+                c.cubic_bezier(within(r, x + w, y + h, flips_x, flips_y), within(r, x + w * bend, y + h, flips_x, flips_y), within(r, x, y + h - side * bend, flips_x, flips_y), within(r, x, y + h - side, flips_x, flips_y), line)
+                h -= side
+            }
+        }
+    }
+}
+
+/// The options of the crop tool, below the tools.
+fn crop_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let crop = app.develop.work.now.crop
+    let tools = app.develop.tools
+    let frame = app.crop_frame()
+    let shapes = crop_shapes()
+    let shape = frame.aspect_of(crop)
+    let selected: u64 = shapes.len() - 1
+    for i in 0..CROP_ASPECTS.len() {
+        let wanted = if CROP_ASPECTS[i].1 == 0.0 { frame.width / frame.height } else { CROP_ASPECTS[i].1 }
+        if crop.aspect > 0.0 && (std.f32.abs(shape - wanted) < 0.004 || std.f32.abs(1.0 / shape - wanted) < 0.004) { selected = i; break }
+    }
+    menu_line(app, mut v, t, .Aspect, "Aspect", shapes, selected, { index =>
+        if index < CROP_ASPECTS.len() { .Develop(.Tools(.Crop(.Aspect(CROP_ASPECTS[index].1)))) } else { .Develop(.Tools(.Crop(.ToggleLock))) }
+    })
+    menu_line(app, mut v, t, .CropGuide, "Overlay", [guide.title() for guide in CROP_GUIDES], place_of(CROP_GUIDES, tools.guide), { index => .Develop(.Tools(.Crop(.PickGuide(CROP_GUIDES[index])))) })
+    sliders(app, mut v, t, "angle", [.CropAngle])
+    let row = TOOL_ROW.frame(mut v, t)
+    v.row("turns", row) { mut v =>
+        tool_button(mut v, t, "lock", if crop.aspect > 0.0 { "Unlock shape" } else { "Lock shape" }, if crop.aspect > 0.0 { .Lock } else { .LockOpen }, crop.aspect > 0.0, .Crop(.ToggleLock))
+        tool_button(mut v, t, "swap", "Swap sides", .RectangleVertical, false, .Crop(.Swap))
+        tool_button(mut v, t, "left", "Rotate left", .RotateCcw, false, .Crop(.Turn { is_clockwise: false }))
+        tool_button(mut v, t, "right", "Rotate right", .RotateCw, false, .Crop(.Turn { is_clockwise: true }))
+        tool_button(mut v, t, "horizontal", "Flip horizontally", .ArrowLeftRight, crop.flips_horizontally, .Crop(.Flip { is_horizontal: true }))
+        tool_button(mut v, t, "vertical", "Flip vertically", .ArrowUpDown, crop.flips_vertically, .Crop(.Flip { is_horizontal: false }))
+    }
+    let footer = TOOL_ROW.frame(mut v, t)
+    v.row("footer", footer) { mut v =>
+        bloodyui.button(mut v, t, "straighten", "Straighten", SMALL_GHOST, .Develop(.Tools(.Crop(.AutoStraighten))))
+        bloodyui.button(mut v, t, "reset", "Reset", SMALL_GHOST, .Develop(.Tools(.Crop(.Reset))))
+        v.space()
+        bloodyui.button(mut v, t, "done", "Done", bloodyui.ButtonOptions { size: .Small, variant: .Secondary }, .Develop(.Tools(.Finish)))
+    }
+}
+
+/// The names in the menu, with that of a free shape last.
+priv fn crop_shapes() -> Vec<str> {
+    let shapes: Vec<str> = [shape.0.clone() for shape in CROP_ASPECTS]
+    shapes.push("Free")
+    shapes
+}

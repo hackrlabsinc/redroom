@@ -10,6 +10,7 @@ priv const GROUP: bloodyui.Class = bloodyui.css("w-full")
 pub fn develop_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.develop.work.photo == 0 { return }
     histogram_panel(app, mut v, t)
+    tool_strip(app, mut v, t)
     basic_panel(app, mut v, t)
     curve_panel(app, mut v, t)
     mixer_panel(app, mut v, t)
@@ -63,7 +64,8 @@ fn slider_line(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, slider: Slider)
         origin: if spec.min < 0.0 { 0.0 } else { spec.min }, shows_plus: spec.min < 0.0, track: slider.track()
         middle: spec.middle, groups_digits: spec.max >= 1000.0, has_auto: slider.has_auto()
     }
-    bloodyui.slider_row(mut v, t, "$slider", slider.title(), slider.read(work.now, work.facts), options, app.develop.sliders, { move event => .Develop(.Slide { slider, event: move event }) })
+    let value = if slider is .NewSpot(part) { app.develop.tools.new_spot.get(part) } else { slider.read(work.now, work.facts) }
+    bloodyui.slider_row(mut v, t, "$slider", slider.title(), value, options, app.develop.sliders, { move event => .Develop(.Slide { slider, event: move event }) })
 }
 
 /// Whether the engine can find the value of just this slider.
@@ -105,6 +107,7 @@ priv fn basic_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         let whites: Vec<engine.WhiteMode> = if app.develop.work.facts.is_raw { RAW_WHITES.to_vec() } else { OTHER_WHITES.to_vec() }
         menu_line(app, mut v, t, .White, "White balance", [white_title(mode) for mode in whites], place_of(whites, s.white.mode), { index => .Develop(.PickWhite(whites[index])) })
         sliders(app, mut v, t, "white", [.Temperature, .Tint])
+        bloodyui.button(mut v, t, "eyedropper", if app.develop.tools.pick == .White { "Click something gray" } else { "Pick white from photo" }, SMALL_GHOST, .Develop(.Tools(.Pick(.White))))
         heading(mut v, t, "Tone") { mut v =>
             bloodyui.button(mut v, t, "auto", "Auto", SMALL_GHOST, .Develop(.AutoTone))
         }
