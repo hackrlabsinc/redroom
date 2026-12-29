@@ -10,6 +10,25 @@ pub enum Label { None, Red, Yellow, Green, Blue, Purple }
 pub const FLAGS: [Flag; 3] = [.None, .Pick, .Reject]
 pub const LABELS: [Label; 6] = [.None, .Red, .Yellow, .Green, .Blue, .Purple]
 
+fn Flag.index(flag: Flag) -> u64 {
+    match flag {
+        .None => 0
+        .Pick => 1
+        .Reject => 2
+    }
+}
+
+fn Label.index(label: Label) -> u64 {
+    match label {
+        .None => 0
+        .Red => 1
+        .Yellow => 2
+        .Green => 3
+        .Blue => 4
+        .Purple => 5
+    }
+}
+
 pub fn Flag.title(flag: Flag) -> str {
     match flag {
         .None => "Unflagged"
@@ -41,8 +60,9 @@ pub struct Photo {
     pub id: u64
     pub folder: u64
     pub file_name: str
-    /// The file's name when it was imported.
+    /// The file's name and capture time when it was imported, which find it again on a card.
     pub original_name: str = ""
+    pub original_captured: i64 = 0
     pub size_bytes: u64 = 0
     pub modified_ns: i64 = 0
     /// In seconds since 1970, UTC.

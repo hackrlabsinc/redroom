@@ -5,9 +5,6 @@ pub struct ImportState { pub is_open: bool = false }
 
 pub enum ImportMsg { Open, Close }
 
-/// What the background task needs, without the catalog.
-pub struct ImportJob {}
-
 pub fn App.update_import(mut app: App, move msg: ImportMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { catalog.Error } {
@@ -23,5 +20,5 @@ pub fn App.prepare_import(mut app: App, mut window: ui.Window, jobs: Jobs) needs
 /// Draws over the whole window while it is open.
 pub fn import_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
-/// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
-pub fn run_import(job: ImportJob, jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {}
+
+pub fn App.receive_import(mut app: App, move event: ImportEvent) needs { std.sys.Clock, std.sys.Fs } {}

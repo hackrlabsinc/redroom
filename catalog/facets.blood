@@ -1,0 +1,78 @@
+/// The values of the metadata filter's columns.
+namespace catalog
+
+/// Paths of keywords by id, if `facet` needs them.
+fn Catalog.keyword_paths(c: Catalog, facet: Facet) -> Map<u64, str> {
+    let paths = Map.new<u64, str>()
+    if facet == .Keyword { for keyword in c.keywords { paths.insert(keyword.id, c.keyword_path(keyword.id)) } }
+    paths
+}
+
+/// What a photo has for `facet`, as text. An empty text means that it's unknown.
+fn Photo.facet_values(p: Photo, facet: Facet, paths: Map<u64, str>) -> Vec<str> {
+    if facet == .Keyword {
+        if p.keywords.is_empty() { return [""] }
+        return [paths.lookup(keyword) ?? "" for keyword in p.keywords]
+    }
+    [p.facet_value(facet)]
+}
+
+priv fn Photo.facet_value(p: Photo, facet: Facet) -> str {
+    let m = p.metadata
+    match facet {
+        .Date => if m.captured == 0 { "" } else { date_text(m.captured, "YYYY-MM-DD") }
+        .Month => if m.captured == 0 { "" } else { date_text(m.captured, "YYYY-MM") }
+        .Year => if m.captured == 0 { "" } else { date_text(m.captured, "YYYY") }
+        .Camera => camera_name(m)
+        .SerialNumber => m.serial_number.clone()
+        .Lens => m.lens.clone()
+        .Iso => if m.iso == 0 { "" } else { "${m.iso}" }
+        .Aperture => aperture_text(m.aperture)
+        .ShutterSpeed => shutter_text(m.exposure_time)
+        .FocalLength => focal_length_text(m.focal_length)
+        .Flash => if m.flash_fired { "Fired" } else { "Didn't fire" }
+        .FileType => file_type(p.file_name)
+        .Aspect => p.aspect()
+        .Keyword => ""
+        .Label => p.label.title()
+        .Rating => "${m.rating}"
+        .Flag => p.flag.title()
+        .Edited => if p.is_edited { "Edited" } else { "Unedited" }
+        .Creator => m.creator.clone()
+        .Copyright => m.copyright.clone()
+        .Job => m.job.clone()
+        .Country => m.country.clone()
+        .State => m.state.clone()
+        .City => m.city.clone()
+        .Location => m.sublocation.clone()
+    }
+}
+
+/// The values that the photos `ids` have, and how many have each. Values are in the order of a list
+/// for people, with the empty one, which means unknown, last. Keywords are paths such as
+/// `Animals|Birds`.
+pub fn Catalog.facets(c: Catalog, ids: [u64], by: Facet) -> Vec<(str, u64)> {
+    let paths = c.keyword_paths(by)
+    let counts = Map.new<str, u64>()
+    // One photo for each value, whose numbers sort shutter speeds.
+    let examples = Map.new<str, u64>()
+    for id in ids {
+        let .Some(at) = c.places.lookup(id) else { continue }
+        for value in c.photos[at].facet_values(by, paths) {
+            let slot = counts.ensure_str(value, 0)
+            if counts.values_view()[slot] == 0 { examples.insert(value.clone(), at) }
+            counts.with_value_mut(slot) { mut count => count += 1 }
+        }
+    }
+    let rows = [(value.clone(), counts.get_str(value) ?? 0) for value in counts.keys_view()]
+    rows.sort_by { a, b =>
+        if a.0.is_empty() || b.0.is_empty() {
+            a.0.is_empty().cmp(b.0.is_empty())
+        } else if by == .ShutterSpeed {
+            let first = c.photos[examples.get_str(a.0) ?? 0].metadata.exposure_time
+            let second = c.photos[examples.get_str(b.0) ?? 0].metadata.exposure_time
+            if first < second { Ordering.Less } else if first > second { Ordering.Greater } else { Ordering.Equal }
+        } else { compare_names(a.0, b.0) }
+    }
+    rows
+}

@@ -1,0 +1,195 @@
+/// Decides which photos the rules of a smart collection match.
+namespace catalog
+
+/// A rule with its value ready to compare.
+priv struct ReadyRule {
+    field: RuleField
+    op: RuleOp
+    /// Numbers, or days counted from 1970-01-01.
+    low: f64 = 0.0
+    high: f64 = 0.0
+    query: TextQuery
+    /// For `Folder` and `Collection`: who is in it.
+    mask: Vec<bool> = []
+}
+
+struct ReadyRules { match_all: bool, rules: Vec<ReadyRule>, today: Today }
+
+/// Whether a photo of the catalog matches. Rules whose value is empty or can't be read are skipped,
+/// so a collection keeps working while someone fills in a new rule. Without any rule left, nothing
+/// matches.
+pub fn RuleSet.matches(rules: RuleSet, c: Catalog, photo: u64) -> bool needs { std.sys.Clock } {
+    let .Some(at) = c.places.lookup(photo) else { return false }
+    c.compile_rules(rules, today(), []).matches(c, at)
+}
+
+/// Prepares rules once for all photos. For `inside`, see `Catalog.collection_mask`.
+fn Catalog.compile_rules(c: Catalog, set: RuleSet, today: Today, inside: [u64]) -> ReadyRules {
+    let rules: Vec<ReadyRule> = []
+    for rule in set.rules { if c.compile_rule(rule, today, inside) is .Some(ready) { rules.push(move ready) } }
+    ReadyRules { match_all: set.match_all, rules, today }
+}
+
+priv fn Catalog.compile_rule(c: Catalog, rule: Rule, today: Today, inside: [u64]) -> Option<ReadyRule> {
+    let kind: TextTest = match rule.op {
+        .Contains => .Any
+        .DoesNotContain => .None
+        .StartsWith => .Starts
+        .EndsWith => .Ends
+        .Is => .Is
+        .IsNot => .IsNot
+        _ => .All
+    }
+    let ready = ReadyRule { field: rule.field, op: rule.op, query: TextQuery.new(kind, rule.value) }
+    match rule.field.value_kind(rule.op) {
+        .None => {}
+        .Text | .Choice => { if ready.query.is_empty() { return .None } }
+        .Number => {
+            ready.low = parse_amount(rule.value) ?? return .None
+            if rule.op == .Between { ready.high = parse_amount(rule.value2) ?? return .None }
+        }
+        .Days => { ready.low = parse_amount(rule.value) ?? return .None }
+        .Date => {
+            ready.low = (parse_day(rule.value) ?? return .None).to_f64()
+            if rule.op == .BetweenDates { ready.high = (parse_day(rule.value2) ?? return .None).to_f64() }
+        }
+        .Folder => { ready.mask = c.folder_mask(std.num.parse_u64(rule.value.trim()) ?? return .None, true) }
+        .Collection => { ready.mask = c.collection_mask(std.num.parse_u64(rule.value.trim()) ?? return .None, today, inside) }
+    }
+    if ready.high < ready.low && (rule.op == .Between || rule.op == .BetweenDates) {
+        let low = ready.high
+        ready.high = ready.low
+        ready.low = low
+    }
+    .Some(ready)
+}
+
+/// A number, or a fraction such as `1/250`.
+priv fn parse_amount(text: str) -> Option<f64> {
+    let parts = text.trim().split("/")
+    let top = std.num.parse_f64(parts[0].trim()) ?? return .None
+    if parts.len() == 1 { return .Some(top) }
+    let bottom = std.num.parse_f64(parts[1].trim()) ?? return .None
+    if parts.len() > 2 || bottom == 0.0 { .None } else { .Some(top / bottom) }
+}
+
+fn ReadyRules.matches(r: ReadyRules, c: Catalog, at: u64) -> bool {
+    if r.rules.is_empty() { return false }
+    for rule in r.rules {
+        if rule.matches(c, at, r.today) != r.match_all { return !r.match_all }
+    }
+    r.match_all
+}
+
+fn ReadyRule.matches(r: ReadyRule, c: Catalog, at: u64, today: Today) -> bool {
+    let photo = c.photos[at]
+    match r.field.kind() {
+        .Text => match r.field {
+            .Country => r.fits_text(one_line(photo.metadata.country))
+            .State => r.fits_text(one_line(photo.metadata.state))
+            .City => r.fits_text(one_line(photo.metadata.city))
+            _ => r.fits_text(text_of(c.texts[at], r.field.text_field()))
+        }
+        .Number => r.fits_number(photo.rule_number(r.field))
+        .Date => r.fits_date(photo, today)
+        .Choice => r.query.matches(std.text.lower(photo.rule_choice(r.field)))
+        .Reference => r.mask[at] == (r.op == .Is)
+        .YesNo => photo.rule_fact(r.field) == (r.op == .IsTrue)
+    }
+}
+
+fn RuleField.text_field(field: RuleField) -> TextField {
+    match field {
+        .FileName => .FileName
+        .CopyName => .CopyName
+        .Title => .Title
+        .Caption => .Caption
+        .Keywords => .Keywords
+        .Creator => .Creator
+        .Copyright => .Copyright
+        .Camera => .Camera
+        .Lens => .Lens
+        .Location => .Location
+        _ => .Any
+    }
+}
+
+priv fn ReadyRule.fits_text(r: ReadyRule, text: str) -> bool {
+    match r.op {
+        .IsEmpty => text.is_empty()
+        .IsNotEmpty => !text.is_empty()
+        _ => r.query.matches(text)
+    }
+}
+
+/// A `number` of 0 is unknown, except for ratings.
+priv fn ReadyRule.fits_number(r: ReadyRule, number: f64) -> bool {
+    if number == 0.0 && r.field != .Rating { return r.op == .IsNot }
+    // Cameras round what they write, so `1/60` finds 0.0166 and `2.8` finds 2.80078125.
+    let slack = number * 0.01
+    match r.op {
+        .AtLeast => number + slack >= r.low
+        .AtMost => number - slack <= r.low
+        .Is => std.f64.abs(number - r.low) <= slack
+        .IsNot => std.f64.abs(number - r.low) > slack
+        .Between => number + slack >= r.low && number - slack <= r.high
+        _ => false
+    }
+}
+
+priv fn ReadyRule.fits_date(r: ReadyRule, photo: Photo, today: Today) -> bool {
+    let seconds = match r.field {
+        .Added => photo.added + today.offset
+        .Edited => if photo.revision == 0 { return r.op == .NotInLastDays } else { (photo.revision / 1000).to_i64() + today.offset }
+        _ => photo.date()
+    }
+    let day = seconds.div_floor(DAY).to_f64()
+    let first_recent = today.day.to_f64() - r.low
+    match r.op {
+        .IsOn => day == r.low
+        .Before => day < r.low
+        .After => day > r.low
+        .BetweenDates => day >= r.low && day <= r.high
+        .InLastDays => day > first_recent
+        .NotInLastDays => day <= first_recent
+        _ => false
+    }
+}
+
+priv fn Photo.rule_number(p: Photo, field: RuleField) -> f64 {
+    let m = p.metadata
+    match field {
+        .Rating => m.rating.to_f64()
+        .Iso => m.iso.to_f64()
+        .Aperture => m.aperture.to_f64()
+        .FocalLength => m.focal_length.to_f64()
+        .ShutterSpeed => m.exposure_time
+        .LongSide => std.num.max(m.width, m.height).to_f64()
+        .Megapixels => (m.width * m.height).to_f64() / 1_000_000.0
+        _ => 0.0
+    }
+}
+
+priv fn Photo.rule_choice(p: Photo, field: RuleField) -> str {
+    match field {
+        .Flag => p.flag.title()
+        .Label => p.label.title()
+        .FileType => file_type(p.file_name)
+        _ => p.aspect()
+    }
+}
+
+priv fn Photo.rule_fact(p: Photo, field: RuleField) -> bool {
+    match field {
+        .FiredFlash => p.metadata.flash_fired
+        .IsEdited => p.is_edited
+        .IsCropped => p.is_cropped
+        .HasLocation => p.metadata.has_location
+        .HasKeywords => !p.keywords.is_empty()
+        .IsCopy => p.master != 0
+        .IsStacked => p.stack != 0
+        .IsRaw => p.is_raw
+        .IsMissing => p.is_missing
+        _ => false
+    }
+}

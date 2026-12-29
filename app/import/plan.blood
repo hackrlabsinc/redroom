@@ -1,0 +1,186 @@
+/// What an import does with each file, worked out before anything on disk changes.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImportMode { Add, Copy, Move, CopyAsDng }
+
+pub const IMPORT_MODES: [ImportMode; 4] = [.CopyAsDng, .Copy, .Move, .Add]
+
+pub fn ImportMode.title(mode: ImportMode) -> str {
+    match mode { .Add => "Add", .Copy => "Copy", .Move => "Move", .CopyAsDng => "Copy as DNG" }
+}
+
+/// Whether the photos end up in the destination folder.
+pub fn ImportMode.has_destination(mode: ImportMode) -> bool { mode != .Add }
+
+/// How the destination is divided into folders.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FolderLayout { OneFolder, OriginalFolders, YearDay, YearMonth, YearMonthDay, Year, Month, Day }
+
+pub const FOLDER_LAYOUTS: [FolderLayout; 8] = [.YearDay, .YearMonth, .YearMonthDay, .Year, .Month, .Day, .OriginalFolders, .OneFolder]
+
+/// The `strftime` pattern of a layout by date.
+priv fn FolderLayout.pattern(layout: FolderLayout) -> str {
+    match layout {
+        .OneFolder | .OriginalFolders => ""
+        .YearDay => "%Y/%Y-%m-%d"
+        .YearMonth => "%Y/%Y-%m"
+        .YearMonthDay => "%Y/%m/%d"
+        .Year => "%Y"
+        .Month => "%Y-%m"
+        .Day => "%Y-%m-%d"
+    }
+}
+
+/// Shows a layout by date with `time`, such as `2026/2026-12-29`.
+pub fn FolderLayout.title(layout: FolderLayout, time: i64) -> str {
+    match layout {
+        .OneFolder => "One folder"
+        .OriginalFolders => "Original folders"
+        _ => date_label(time, layout.pattern())
+    }
+}
+
+/// `time`, in seconds since 1970, in a `strftime` pattern.
+pub fn date_label(time: i64, pattern: str) -> str {
+    // Nanoseconds in 64 bits end in the year 2262.
+    let seconds = std.num.clamp(time, -9_000_000_000, 9_000_000_000)
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: seconds * 1_000_000_000 }), pattern)
+}
+
+/// Everything that the import dialog decides, and that a preset keeps.
+@derive(Eq, Show, std.Json)
+pub struct ImportOptions {
+    pub mode: ImportMode = .Copy
+    pub includes_subfolders: bool = true
+    pub skips_duplicates: bool = true
+    /// Imports the JPEG next to a raw file as a photo of its own.
+    pub separates_pairs: bool = false
+    pub destination: str = ""
+    /// A folder in the destination for all photos, or empty.
+    pub subfolder: str = ""
+    pub layout: FolderLayout = .YearDay
+    /// Where each file is copied a second time, or empty.
+    pub backup: str = ""
+    /// A template for `catalog.expand_name`, or empty to keep the names.
+    pub name_template: str = ""
+    pub custom_text: str = ""
+    pub first_number: u64 = 1
+    /// The develop preset, or 0.
+    pub preset: u64 = 0
+    /// The name of a metadata preset, or empty.
+    pub metadata_preset: str = ""
+    /// Separated by commas.
+    pub keywords: str = ""
+    /// The collection that the photos also go into, or 0.
+    pub collection: u64 = 0
+}
+
+/// A file that the source has.
+pub struct ImportFile {
+    pub path: str
+    /// The JPEG with the same name, or empty.
+    pub pair: str = ""
+    pub size_bytes: u64 = 0
+    pub modified_ns: i64 = 0
+    pub metadata: codec.Metadata = codec.Metadata {}
+    pub is_checked: bool = true
+    /// The catalog seems to have it already.
+    pub is_duplicate: bool = false
+}
+
+/// When the photo was taken, or else when its file changed.
+pub fn ImportFile.date(f: ImportFile) -> i64 {
+    if f.metadata.captured != 0 { f.metadata.captured } else { f.modified_ns.div_floor(1_000_000_000) }
+}
+
+/// An id for the small picture of a file that isn't in the catalog. Ids of the catalog are small.
+pub fn ImportFile.thumb_id(f: ImportFile) -> u64 { file_thumb_id(f.path, f.size_bytes, f.modified_ns) }
+
+pub fn file_thumb_id(path: str, size_bytes: u64, modified_ns: i64) -> u64 {
+    // FNV-1a.
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in std.bytes.of_str(path) { hash = (hash ^ byte.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    hash = (hash ^ size_bytes).wrapping_mul(0x100_0000_01b3)
+    hash = (hash ^ modified_ns.to_u64()).wrapping_mul(0x100_0000_01b3)
+    hash | 0x8000_0000_0000_0000
+}
+
+pub fn file_name_of(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+pub fn folder_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// The name without its extension.
+pub fn stem_of(name: str) -> str {
+    let extension = codec.extension(name)
+    if extension.is_empty() { name.clone() } else { name[0..name.len() - extension.len() - 1].clone() }
+}
+
+/// The extension of `name` as it is written, with its dot.
+pub fn suffix_of(name: str) -> str { name[stem_of(name).len()..name.len()].clone() }
+
+/// The folder in the destination for a photo, without the destination itself.
+pub fn target_folder(o: ImportOptions, source: str, path: str, time: i64) -> str {
+    let below = match o.layout {
+        .OneFolder => ""
+        .OriginalFolders => if std.path.is_under_in(std.path.host_flavor(), folder_of(path), source) { std.path.relative(source, folder_of(path)) } else { "" }
+        _ => date_label(time, o.layout.pattern())
+    }
+    let folder = if below == "." { "" } else { move below }
+    if o.subfolder.trim().is_empty() { return folder }
+    if folder.is_empty() { o.subfolder.trim() } else { std.path.join(o.subfolder.trim(), folder) }
+}
+
+/// The new name of a file. `sequence` counts the photos of this import.
+pub fn target_name(o: ImportOptions, file: ImportFile, sequence: u64) -> str {
+    let old = file_name_of(file.path)
+    let suffix = if o.mode == .CopyAsDng && codec.is_raw(old) { ".dng" } else { suffix_of(old) }
+    if o.name_template.trim().is_empty() || o.mode == .Add { return "${stem_of(old)}$suffix" }
+    let photo = catalog.Photo {
+        id: 0, folder: 0, file_name: old.clone(), original_name: old.clone()
+        modified_ns: file.modified_ns, is_raw: codec.is_raw(old), metadata: file.metadata.clone()
+    }
+    let expanded = catalog.expand_name(o.name_template, photo, sequence, o.custom_text)
+    // Whether the template brings the extension or not, the file keeps its own.
+    let kind = codec.extension(expanded)
+    let stem = if !kind.is_empty() && kind == codec.extension(old) { stem_of(expanded) } else { move expanded }
+    let safe = safe_name(stem)
+    if safe.is_empty() { "${stem_of(old)}$suffix" } else { "$safe$suffix" }
+}
+
+/// `name` without what Windows, macOS or Linux don't allow in a file name.
+pub fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(name) {
+        let is_allowed = byte >= 32 && !(byte == '/' || byte == '\\' || byte == ':' || byte == '*' || byte == '?' || byte == '"' || byte == '<' || byte == '>' || byte == '|')
+        out.push_byte(if is_allowed { byte } else { '-' })
+    }
+    let text = out.to_str() ?? ""
+    let trimmed = text.trim()
+    if trimmed == "." || trimmed == ".." { "" } else { trimmed }
+}
+
+/// `name` with a number before its extension, for the case that the name is taken: `IMG_1-2.jpg`.
+pub fn numbered_name(name: str, number: u64) -> str { "${stem_of(name)}-$number${suffix_of(name)}" }
+
+/// Names separated by commas or line ends, without blanks and repeats.
+pub fn split_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in text.replace("\n", ",").split(",") {
+        let name = part.trim()
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+/// How many photos an import would put in each folder, in the order of the folders.
+pub fn planned_folders(o: ImportOptions, source: str, files: [ImportFile]) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    for file in files {
+        if !file.is_checked { continue }
+        let folder = target_folder(o, source, file.path, file.date())
+        let _ = counts.update_or_insert(folder, { => 1 }, { mut count => count += 1 })
+    }
+    let folders = counts.entries()
+    folders.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    folders
+}

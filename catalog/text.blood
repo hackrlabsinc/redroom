@@ -1,0 +1,175 @@
+/// Text search, and the order of names.
+///
+/// Each photo has one lowercase text with everything that a search looks through. It has a line for
+/// each of `TEXT_FIELDS` after `Any`, in that order, and a last one for the rest. Tabs separate the
+/// items of a line, such as keywords.
+namespace catalog
+
+/// Names in lowercase by id, to write the texts of many photos.
+priv struct Names { folders: Map<u64, str>, keywords: Map<u64, str> }
+
+priv fn Catalog.names(c: Catalog) -> Names {
+    let folders = Map.new<u64, str>()
+    let keywords = Map.new<u64, str>()
+    for folder in c.folders { folders.insert(folder.id, one_line(folder.path)) }
+    for keyword in c.keywords { keywords.insert(keyword.id, c.keyword_text(keyword.id)) }
+    Names { folders, keywords }
+}
+
+/// A keyword, the ones above it, and all their synonyms.
+priv fn Catalog.keyword_text(c: Catalog, id: u64) -> str {
+    let words: Vec<str> = []
+    let at = id
+    while c.keyword(at) is .Some(keyword) {
+        words.push(one_line(keyword.name))
+        for synonym in keyword.synonyms { words.push(one_line(synonym)) }
+        at = keyword.parent
+    }
+    std.text.join(words, "\t")
+}
+
+/// `text` in lowercase, without line breaks and tabs.
+priv fn one_line(text: str) -> str {
+    let lower = std.text.lower(text)
+    if lower.contains("\n") || lower.contains("\t") { lower.replace("\n", " ").replace("\t", " ") } else { lower }
+}
+
+priv fn search_text(p: Photo, names: Names) -> str {
+    let m = p.metadata
+    let text: str = "\n"
+    push_line(mut text, [p.file_name])
+    push_line(mut text, [p.copy_name])
+    push_line(mut text, [m.title])
+    push_line(mut text, [m.caption, m.headline])
+    for keyword in p.keywords {
+        if names.keywords.get_view(keyword) is .Some(words) {
+            text.push(words)
+            text.push("\t")
+        }
+    }
+    text.push("\n")
+    push_line(mut text, [m.creator])
+    push_line(mut text, [m.copyright])
+    push_line(mut text, [camera_name(m)])
+    push_line(mut text, [m.lens])
+    push_line(mut text, [m.sublocation, m.city, m.state, m.country])
+    if names.folders.get_view(p.folder) is .Some(path) { text.push(path) }
+    text.push("\n")
+    push_line(mut text, [m.credit, m.source, m.instructions, m.job, m.usage_terms])
+    text
+}
+
+priv fn push_line(mut text: str, items: [view str]) {
+    for item in items {
+        if item.is_empty() { continue }
+        text.push(one_line(item))
+        text.push("\t")
+    }
+    text.push("\n")
+}
+
+fn Catalog.index_texts(mut c: Catalog) {
+    let names = c.names()
+    c.texts = [search_text(photo, names) for photo in c.photos]
+}
+
+fn Catalog.index_texts_of(mut c: Catalog, ids: [u64]) {
+    let names = c.names()
+    for id in ids {
+        if c.places.lookup(id) is .Some(at) { c.texts[at] = search_text(c.photos[at], names) }
+    }
+}
+
+priv fn TextField.line(field: TextField) -> Option<u64> {
+    match field {
+        .Any => .None
+        .FileName => .Some(0)
+        .CopyName => .Some(1)
+        .Title => .Some(2)
+        .Caption => .Some(3)
+        .Keywords => .Some(4)
+        .Creator => .Some(5)
+        .Copyright => .Some(6)
+        .Camera => .Some(7)
+        .Lens => .Some(8)
+        .Location => .Some(9)
+        .Folder => .Some(10)
+    }
+}
+
+/// The line of a photo's text that `field` names, or all of it.
+priv fn text_of(text: str, field: TextField) -> view str {
+    let .Some(line) = field.line() else { return text }
+    let start: u64 = 1
+    for _ in 0..line { start = std.text.find_byte_in(text, start, text.len(), '\n') + 1 }
+    text[start..std.text.find_byte_in(text, start, text.len(), '\n')]
+}
+
+@derive(Copy, Eq)
+enum TextTest { All, Any, None, Starts, Ends, Is, IsNot }
+
+/// What to look for in a text, in lowercase.
+struct TextQuery { kind: TextTest, whole: str, words: Vec<str> }
+
+fn TextQuery.new(kind: TextTest, text: str) -> TextQuery {
+    let whole = one_line(text).trim()
+    TextQuery { kind, words: [word.clone() for word in whole.split(" ") if !word.is_empty()], whole }
+}
+
+fn TextQuery.is_empty(q: TextQuery) -> bool { q.whole.is_empty() }
+
+/// Whether `text`, whose items are between tabs and line breaks, passes. An empty query passes everything.
+fn TextQuery.matches(q: TextQuery, text: str) -> bool {
+    if q.is_empty() { return true }
+    match q.kind {
+        .All => q.words.all { word => text.contains(word) }
+        .Any => q.words.any { word => text.contains(word) }
+        .None => !q.words.any { word => text.contains(word) }
+        .Starts | .Ends | .Is => q.finds_item(text)
+        .IsNot => !q.finds_item(text)
+    }
+}
+
+/// Whether an item of `text` starts with, ends with or is the query.
+priv fn TextQuery.finds_item(q: TextQuery, text: str) -> bool {
+    let start: u64 = 0
+    for at in 0..=text.len() {
+        if at < text.len() && text.byte(at) != '\n' && text.byte(at) != '\t' { continue }
+        let item = text[start..at]
+        let fits = match q.kind {
+            .Starts => item.starts_with(q.whole)
+            .Ends => item.ends_with(q.whole)
+            _ => item == q.whole
+        }
+        if fits { return true }
+        start = at + 1
+    }
+    false
+}
+
+/// Turns a name into text that sorts the way people expect: without regard to case, and with
+/// numbers by their value, so that `IMG_9` comes before `IMG_10`.
+priv fn natural_key(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4)
+    let bytes: [u8] = name
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !is_digit(bytes[at]) {
+            out.push_byte(std.text.ascii_lower(bytes[at]))
+            at += 1
+            continue
+        }
+        while at + 1 < bytes.len() && bytes[at] == '0' && is_digit(bytes[at + 1]) { at += 1 }
+        let end = at
+        while end < bytes.len() && is_digit(bytes[end]) { end += 1 }
+        // More digits make a bigger number, so their count goes first.
+        out.push_byte('0' + std.num.min(end - at, 9).to_u8())
+        out.push_bytes(bytes[at..end])
+        at = end
+    }
+    std.bytes.Bytes.into_vec(move out).into_str_lossy()
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn compare_names(a: str, b: str) -> Ordering { std.text.cmp(natural_key(a), natural_key(b)) }

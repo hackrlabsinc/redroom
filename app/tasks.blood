@@ -12,6 +12,7 @@ pub enum TaskEvent {
     Progress { share: f32, note: str }
     Finished { note: str }
     Failed { why: str }
+    Import(ImportEvent)
 }
 
 pub fn run_tasks(jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {

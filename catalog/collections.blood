@@ -1,0 +1,111 @@
+/// Collections, in sets.
+namespace catalog
+
+fn Catalog.add_built_in_collections(mut c: Catalog) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.save([
+        .Collection(added(Collection { id: QUICK_COLLECTION, parent: 0, name: "Quick collection", kind: .Manual })),
+        .Collection(added(Collection { id: PREVIOUS_IMPORT, parent: 0, name: "Previous import", kind: .Manual })),
+    ])?
+}
+
+/// Fails unless a collection can be in `parent`: 0 for the top, or a set that isn't in `id`.
+priv fn Catalog.check_parent(c: Catalog, id: u64, parent: u64) fails { Error } {
+    if parent == 0 { return }
+    let set = c.collection(parent) ?? fail .NotFound { id: parent }
+    if set.kind != .Set { fail .Refused { why: "Only sets can have collections in them." } }
+    let at = parent
+    while c.collection(at) is .Some(above) {
+        if above.id == id { fail .Refused { why: "A set can't go inside itself." } }
+        at = above.parent
+    }
+}
+
+pub fn Catalog.add_collection(mut c: Catalog, name: str, parent: u64, kind: CollectionKind, rules: RuleSet) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.check_parent(0, parent)?
+    let id = c.new_id()
+    let title = if kind == .Set { "Create collection set" } else { "Create collection" }
+    c.commit(title, [.Collection(added(Collection { id, parent, name: name.clone(), kind, rules: rules.clone() }))])?
+    id
+}
+
+priv fn Catalog.change_collection(mut c: Catalog, name: str, id: u64, edit: |mut Collection| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let before = (c.collection(id) ?? fail .NotFound { id }).to_owned()
+    let after = before.clone()
+    edit(mut after)
+    if after != before { c.commit(name, [.Collection(changed(move before, move after))])? }
+}
+
+priv fn refuse_built_in(id: u64) fails { Error } {
+    if id < FIRST_ID { fail .Refused { why: "This collection is built in." } }
+}
+
+pub fn Catalog.rename_collection(mut c: Catalog, id: u64, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    refuse_built_in(id)?
+    c.change_collection("Rename collection", id) { mut collection => collection.name = name.clone() }?
+}
+
+/// Moves a collection into the set `parent`, or to the top for 0.
+pub fn Catalog.move_collection(mut c: Catalog, id: u64, parent: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    refuse_built_in(id)?
+    c.check_parent(id, parent)?
+    c.change_collection("Move collection", id) { mut collection => collection.parent = parent }?
+}
+
+/// Deletes a collection, and for a set all that is in it. Photos stay.
+pub fn Catalog.delete_collection(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    refuse_built_in(id)?
+    if c.collection(id) is .None { fail .NotFound { id } }
+    let tree = c.collection_tree(id)
+    c.commit("Delete collection", [.Collection(removed(it.clone())) for it in c.collections if tree.contains(it.id)])?
+}
+
+/// A collection and all in it.
+priv fn Catalog.collection_tree(c: Catalog, id: u64) -> Set<u64> {
+    let tree = Set.new<u64>()
+    let _ = tree.insert(id)
+    loop {
+        let size = tree.len()
+        for it in c.collections { if tree.contains(it.parent) { let _ = tree.insert(it.id) } }
+        if tree.len() == size { return tree }
+    }
+}
+
+pub fn Catalog.set_rules(mut c: Catalog, id: u64, rules: RuleSet) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.change_collection("Change rules", id) { mut collection => collection.rules = rules.clone() }?
+}
+
+priv fn Catalog.check_manual(c: Catalog, id: u64) fails { Error } {
+    let collection = c.collection(id) ?? fail .NotFound { id }
+    if collection.kind != .Manual { fail .Refused { why: "Only collections without rules can have photos added or moved." } }
+}
+
+/// Adds photos at the end. Those already in it keep their place.
+pub fn Catalog.add_to_collection(mut c: Catalog, id: u64, photos: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.check_manual(id)?
+    let known = [photo for photo in photos if c.places.contains(photo)]
+    c.change_collection("Add to collection", id) { mut collection =>
+        let members = Set.new<u64>()
+        for photo in collection.photos { let _ = members.insert(photo) }
+        for photo in known { if members.insert(photo) { collection.photos.push(photo) } }
+    }?
+}
+
+pub fn Catalog.remove_from_collection(mut c: Catalog, id: u64, photos: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.check_manual(id)?
+    let going = Set.new<u64>()
+    for photo in photos { let _ = going.insert(photo) }
+    c.change_collection("Remove from collection", id) { mut collection => collection.photos.retain { photo => !going.contains(photo) } }?
+}
+
+/// Puts the photos of a collection in the order of `photos`. Those that it doesn't list go last.
+pub fn Catalog.reorder_collection(mut c: Catalog, id: u64, photos: [u64]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.check_manual(id)?
+    c.change_collection("Change order", id) { mut collection =>
+        let members = Set.new<u64>()
+        for photo in collection.photos { let _ = members.insert(photo) }
+        let ordered = Set.new<u64>()
+        for photo in photos { if members.contains(photo) { let _ = ordered.insert(photo) } }
+        for photo in collection.photos { let _ = ordered.insert(photo) }
+        collection.photos = ordered.items_view().to_vec()
+    }?
+}

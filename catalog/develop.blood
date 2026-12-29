@@ -1,0 +1,176 @@
+/// The develop settings of photos, their history, and snapshots.
+namespace catalog
+
+/// Steps with one name that follow each other within this time are one step, in nanoseconds. That
+/// is for dragging a slider.
+priv const MERGE_WITHIN: u64 = 3_000_000_000
+
+/// The name of the step that a photo's history starts with.
+priv const FIRST_STEP: str = "Import"
+
+priv fn decode_settings(json: str) -> engine.Settings { std.json.decode<engine.Settings>(json) ?? engine.Settings {} }
+
+fn SavedSettings.new(settings: engine.Settings, is_raw: bool) -> SavedSettings {
+    let is_edited = settings != engine.Settings.initial(is_raw)
+    let crop = settings.crop
+    SavedSettings {
+        json: if is_edited { std.json.encode(settings) } else { "" }
+        is_edited
+        is_cropped: crop.left != 0.0 || crop.top != 0.0 || crop.right != 1.0 || crop.bottom != 1.0 || crop.angle != 0.0
+    }
+}
+
+pub fn Catalog.settings(c: Catalog, id: u64) -> engine.Settings needs { std.sys.Fs } fails { Error } {
+    let photo = c.photo(id) ?? fail .NotFound { id }
+    let rows = c.query("SELECT settings FROM settings WHERE photo = ?", [integer(id)])?.rows
+    if rows.is_empty() { engine.Settings.initial(photo.is_raw) } else { json_at(rows[0], 0, engine.Settings.initial(photo.is_raw)) }
+}
+
+fn Catalog.saved_settings(c: Catalog, photo: Photo) -> SavedSettings needs { std.sys.Fs } fails { Error } {
+    let rows = c.query("SELECT settings FROM settings WHERE photo = ?", [integer(photo.id)])?.rows
+    SavedSettings { json: if rows.is_empty() { "" } else { text_at(rows[0], 0) }, is_edited: photo.is_edited, is_cropped: photo.is_cropped }
+}
+
+/// Saves the settings of a photo and adds a step to its history, such as "Exposure". While one name
+/// follows itself within a few seconds, it stays one step and one thing to undo.
+pub fn Catalog.set_settings(mut c: Catalog, id: u64, settings: engine.Settings, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.set_settings_of([(id, settings.clone())], step_name)?
+}
+
+/// `set_settings` for many photos at once, to undo together.
+pub fn Catalog.set_settings_of(mut c: Catalog, edits: [(u64, engine.Settings)], step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    for edit in edits { c.push_edit(mut changes, edit.0, edit.1, step_name)? }
+    if changes.is_empty() { return }
+    if c.continues_step(changes, step_name) {
+        c.merge_edit(move changes)?
+    } else {
+        c.commit(step_name, move changes)?
+    }
+}
+
+/// Takes `parts` of `from` over to many photos, for pasting, syncing and presets.
+pub fn Catalog.apply_settings(mut c: Catalog, ids: [u64], from: engine.Settings, parts: SettingsParts, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let edits: Vec<(u64, engine.Settings)> = []
+    for id in ids { edits.push((id, parts.apply(from, c.settings(id)?))) }
+    c.set_settings_of(edits, step_name)?
+}
+
+/// Adds the changes for new `settings` of one photo, or none if they are the ones it has.
+priv fn Catalog.push_edit(mut c: Catalog, mut changes: Vec<Change>, id: u64, settings: engine.Settings, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let photo = c.photo(id) ?? fail .NotFound { id }
+    let is_raw = photo.is_raw
+    let added_at = photo.added
+    let before = c.saved_settings(photo)?
+    let after = SavedSettings.new(settings, is_raw)
+    if before.json == after.json { return }
+    let has_history = !c.query("SELECT id FROM history WHERE photo = ? LIMIT 1", [integer(id)])?.is_empty()
+    if !has_history {
+        let first = if before.json.is_empty() { std.json.encode(engine.Settings.initial(is_raw)) } else { before.json.clone() }
+        changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: FIRST_STEP, made: added_at, settings: first })))
+    }
+    changes.push(.Settings { photo: id, before, after })
+    changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: step_name.clone(), made: now(), settings: std.json.encode(settings) })))
+}
+
+/// Whether `changes` go on with what the last operation did.
+priv fn Catalog.continues_step(c: Catalog, changes: [Change], step_name: str) -> bool needs { std.sys.Clock } {
+    if c.done.is_empty() { return false }
+    let last = c.done[c.done.len() - 1]
+    last.name == step_name
+        && std.sys.Clock.now() - last.made < MERGE_WITHIN
+        && last.changes.all { change => change is .Settings { .. } | .Step(_) }
+        && photos_of(last.changes) == photos_of(changes)
+}
+
+/// Saves `changes` as a part of the last operation. The step that this made gets the new settings.
+priv fn Catalog.merge_edit(mut c: Catalog, move changes: Vec<Change>) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let last = c.done[c.done.len() - 1].changes.clone()
+    let saved: Vec<Change> = []
+    for change in changes {
+        match change {
+            .Settings { photo, after, .. } => {
+                for old in mut last {
+                    if old is .Settings { photo: old_photo, before, .. } && old_photo == photo {
+                        old = .Settings { photo, before: before.clone(), after: after.clone() }
+                        break
+                    }
+                }
+                saved.push(change.clone())
+            }
+            .Step(swap) => {
+                let new = swap.after[0].clone()
+                let .Some(at) = last_step_of(last, new.photo) else { continue }
+                let .Step(old_swap) = last[at] else { continue }
+                let old = old_swap.after[0].clone()
+                let step = StepRow { id: old.id, ..new }
+                saved.push(.Step(changed(move old, step.clone())))
+                last[at] = .Step(added(move step))
+            }
+            _ => {}
+        }
+    }
+    c.save(saved)?
+    c.undone.clear()
+    let at = c.done.len() - 1
+    c.done[at].changes = move last
+    c.done[at].made = std.sys.Clock.now()
+}
+
+/// Where the newest step of `photo` is in `changes`.
+priv fn last_step_of(changes: [Change], photo: u64) -> Option<u64> {
+    for back in 1..=changes.len() {
+        let at = changes.len() - back
+        if changes[at] is .Step(_) && changes[at].photo() == photo { return .Some(at) }
+    }
+    .None
+}
+
+priv fn read_steps(rows: [bsqlite.OutRow]) -> Vec<StepRow> {
+    [StepRow { id: id_at(row, 0), photo: id_at(row, 1), name: text_at(row, 2), made: number(row, 3), settings: text_at(row, 4) } for row in rows]
+}
+
+fn Catalog.steps(c: Catalog, photo: u64) -> Vec<StepRow> needs { std.sys.Fs } fails { Error } {
+    read_steps(c.query("SELECT id, photo, name, made, settings FROM history WHERE photo = ? ORDER BY id", [integer(photo)])?.rows)
+}
+
+/// The steps of a photo, oldest first. Empty until its settings change. To go back to a step, set
+/// its settings.
+pub fn Catalog.history(c: Catalog, photo: u64) -> Vec<HistoryStep> needs { std.sys.Fs } fails { Error } {
+    [HistoryStep { name: step.name.clone(), settings: decode_settings(step.settings), made: step.made } for step in c.steps(photo)?]
+}
+
+/// Keeps the settings, and forgets the steps to them.
+pub fn Catalog.clear_history(mut c: Catalog, photo: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.commit("Clear history", [.Step(removed(move step)) for step in move c.steps(photo)?])?
+}
+
+/// The snapshots of a photo, oldest first.
+pub fn Catalog.snapshots(c: Catalog, photo: u64) -> Vec<Snapshot> needs { std.sys.Fs } fails { Error } {
+    let steps = read_steps(c.query("SELECT id, photo, name, made, settings FROM snapshots WHERE photo = ? ORDER BY id", [integer(photo)])?.rows)
+    [Snapshot { id: step.id, photo, name: step.name.clone(), settings: decode_settings(step.settings), made: step.made } for step in steps]
+}
+
+/// Remembers the settings that the photo has now.
+pub fn Catalog.add_snapshot(mut c: Catalog, photo: u64, name: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let settings = std.json.encode(c.settings(photo)?)
+    let id = c.new_id()
+    c.commit("Add snapshot", [.Snapshot(added(StepRow { id, photo, name: name.clone(), made: now(), settings }))])?
+    id
+}
+
+priv fn Catalog.snapshot_row(c: Catalog, id: u64) -> StepRow needs { std.sys.Fs } fails { Error } {
+    let steps = read_steps(c.query("SELECT id, photo, name, made, settings FROM snapshots WHERE id = ?", [integer(id)])?.rows)
+    if steps.is_empty() { fail .NotFound { id } }
+    steps[0].clone()
+}
+
+pub fn Catalog.rename_snapshot(mut c: Catalog, id: u64, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let before = c.snapshot_row(id)?
+    c.commit("Rename snapshot", [.Snapshot(changed(before.clone(), StepRow { name: name.clone(), ..before }))])?
+}
+
+pub fn Catalog.delete_snapshot(mut c: Catalog, id: u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let row = c.snapshot_row(id)?
+    c.commit("Delete snapshot", [.Snapshot(removed(move row))])?
+}

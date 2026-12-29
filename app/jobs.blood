@@ -75,6 +75,7 @@ pub enum Done {
     /// `pixels` is empty if the file can't be shown.
     Thumb { photo: u64, revision: u64, width: u64, height: u64, pixels: Vec<u8> }
     Task(TaskEvent)
+    Side(SideDone)
 }
 
 /// The channels to and from the background tasks.
@@ -82,32 +83,38 @@ pub struct Jobs {
     pub develop: std.sync.Channel<DevelopJob>
     pub thumbs: std.sync.Channel<ThumbJob>
     pub tasks: std.sync.Channel<TaskJob>
+    pub side: std.sync.Channel<SideJob>
     pub done: std.sync.Channel<Done>
     /// Set while the running task should stop early.
     pub is_cancelled: std.sync.Atomic<bool>
+    /// The scan that the import dialog waits for. Others stop early.
+    pub scan_serial: std.sync.Atomic<u64>
 }
 
 pub fn Jobs.new() -> Jobs {
     Jobs {
-        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), done: std.sync.Channel.new(0)
-        is_cancelled: std.sync.Atomic.new(false)
+        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), side: std.sync.Channel.new(0), done: std.sync.Channel.new(0)
+        is_cancelled: std.sync.Atomic.new(false), scan_serial: std.sync.Atomic.new(0)
     }
 }
 
 /// Ends the tasks once each has finished what it is doing.
 pub fn Jobs.close(jobs: Jobs) {
     jobs.is_cancelled.store(true, .Release)
+    jobs.scan_serial.store(0, .Release)
     std.sync.Channel.close(jobs.develop)
     std.sync.Channel.close(jobs.thumbs)
     std.sync.Channel.close(jobs.tasks)
+    std.sync.Channel.close(jobs.side)
     std.sync.Channel.close(jobs.done)
 }
 
 pub fn Jobs.release(move jobs: Jobs) {
-    let Jobs { develop, thumbs, tasks, done, .. } = move jobs
+    let Jobs { develop, thumbs, tasks, side, done, .. } = move jobs
     std.sync.Channel.release(move develop)
     std.sync.Channel.release(move thumbs)
     std.sync.Channel.release(move tasks)
+    std.sync.Channel.release(move side)
     std.sync.Channel.release(move done)
 }
 

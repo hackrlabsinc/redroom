@@ -1,0 +1,73 @@
+/// Every change of the catalog that a person can undo. Each operation is a list of changes that know
+/// the state before and after them, so one place saves, shows and undoes them all.
+namespace catalog
+
+/// How many operations can be undone.
+priv const UNDO_LIMIT: u64 = 200
+
+/// What the grid's keys change.
+@derive(Copy, Eq)
+struct Marks {
+    rating: u32
+    flag: Flag
+    label: Label
+    stack: u64
+    stack_order: u32
+}
+
+/// The file of a photo.
+@derive(Eq)
+struct Place {
+    folder: u64
+    file_name: str
+    size_bytes: u64
+    modified_ns: i64
+    is_missing: bool
+}
+
+/// Settings as JSON, or empty for those that a new photo gets.
+@derive(Eq)
+struct SavedSettings {
+    json: str = ""
+    is_edited: bool = false
+    is_cropped: bool = false
+}
+
+@derive(Eq)
+struct StepRow { id: u64, photo: u64, name: str, made: i64, settings: str }
+
+/// The state before and after a change: one thing, or none if it isn't there.
+struct Swap<T: Discard> { before: Vec<T> = [], after: Vec<T> = [] }
+
+enum Change {
+    Photo(Swap<Photo>)
+    Marks { photo: u64, before: Marks, after: Marks }
+    Place { photo: u64, before: Place, after: Place }
+    Tags { photo: u64, before: Vec<u64>, after: Vec<u64> }
+    CopyName { photo: u64, before: str, after: str }
+    Metadata { photo: u64, before: Box<codec.Metadata>, after: Box<codec.Metadata> }
+    Settings { photo: u64, before: SavedSettings, after: SavedSettings }
+    Step(Swap<StepRow>)
+    Snapshot(Swap<StepRow>)
+    Folder(Swap<Folder>)
+    Collection(Swap<Collection>)
+    Keyword(Swap<Keyword>)
+    Preset(Swap<Preset>)
+}
+
+/// `made` is in nanoseconds of `std.sys.Clock.now`.
+struct Operation { name: str, changes: Vec<Change>, made: u64 }
+
+fn Swap.reversed<T>(move swap: Swap<T>) -> Swap<T> {
+    let Swap { before, after } = move swap
+    Swap { before: after, after: before }
+}
+
+/// What the change is about: the newer state if there is one.
+fn Swap.thing<T>(swap: Swap<T>) -> Option<view T> {
+    if swap.after.is_empty() { swap.before.get_view(0) } else { swap.after.get_view(0) }
+}
+
+priv fn added<T>(move thing: T) -> Swap<T> { Swap { after: [move thing] } }
+priv fn removed<T>(move thing: T) -> Swap<T> { Swap { before: [move thing] } }
+priv fn changed<T>(move before: T, move after: T) -> Swap<T> { Swap { before: [move before], after: [move after] } }

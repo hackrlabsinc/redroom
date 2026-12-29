@@ -1,0 +1,128 @@
+/// Commits operations, and undoes and redoes them.
+namespace catalog
+
+/// Saves `changes`, shows them, and lets the person undo them as `name`.
+fn Catalog.commit(mut c: Catalog, name: str, move changes: Vec<Change>) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if changes.is_empty() { return }
+    c.save(changes)?
+    c.undone.clear()
+    c.done.push(Operation { name: name.clone(), changes, made: std.sys.Clock.now() })
+    if c.done.len() > UNDO_LIMIT { c.done.drop_front(1) }
+}
+
+/// Saves `changes` and shows them, for what undoing can't bring back, such as moved files.
+fn Catalog.save(mut c: Catalog, changes: [Change]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if c.db == 0 { fail .Refused { why: "The catalog is closed." } }
+    for change in changes {
+        if change is .Settings { .. } { c.revision = std.num.max(c.revision + 1, (std.time.wall_ns() / 1_000_000).to_u64()) }
+    }
+    let db = std.hot.box_take<bsqlite.Database>(c.db)
+    let result = try save_changes(mut db, changes, c.next_id, c.revision)
+    let is_broken = db.is_poisoned()
+    std.hot.box_put<bsqlite.Database>(c.db, move db)
+    if result is .Err(e) {
+        if is_broken { c.reload()? }
+        fail storage_error(c.path, e)
+    }
+    c.show(changes)
+}
+
+/// Opens the file again after a failure that leaves it unclear whether the last change was saved.
+priv fn Catalog.reload(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    c.close()
+    c = Catalog { path: c.path.clone() }
+    c.connect()?
+    c.load()?
+}
+
+/// The name of what `undo` would undo, for a menu.
+pub fn Catalog.undo_name(c: Catalog) -> Option<str> {
+    if c.done.is_empty() { .None } else { .Some(c.done[c.done.len() - 1].name.clone()) }
+}
+
+pub fn Catalog.redo_name(c: Catalog) -> Option<str> {
+    if c.undone.is_empty() { .None } else { .Some(c.undone[c.undone.len() - 1].name.clone()) }
+}
+
+/// Undoes the last operation. None if there's nothing to undo. Files on disk stay as they are:
+/// undoing an import removes its photos from the catalog only.
+pub fn Catalog.undo(mut c: Catalog) -> Option<UndoDone> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let operation = c.done.pop() ?? return .None
+    let back = c.without_used_folders([change.reversed() for change in operation.changes])
+    back.reverse()
+    try { c.save(back)? } catch { e => {
+        c.done.push(move operation)
+        fail e
+    } }
+    let done = UndoDone { name: operation.name.clone(), photos: photos_of(back) }
+    c.undone.push(move operation)
+    .Some(done)
+}
+
+/// Does what was undone last again.
+pub fn Catalog.redo(mut c: Catalog) -> Option<UndoDone> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let operation = c.undone.pop() ?? return .None
+    try { c.save(operation.changes)? } catch { e => {
+        c.undone.push(move operation)
+        fail e
+    } }
+    let done = UndoDone { name: operation.name.clone(), photos: photos_of(operation.changes) }
+    c.done.push(move operation)
+    .Some(done)
+}
+
+fn Change.reversed(change: Change) -> Change {
+    match change.clone() {
+        .Photo(swap) => .Photo(Swap.reversed(move swap))
+        .Marks { photo, before, after } => .Marks { photo, before: after, after: before }
+        .Place { photo, before, after } => .Place { photo, before: after, after: before }
+        .Tags { photo, before, after } => .Tags { photo, before: after, after: before }
+        .CopyName { photo, before, after } => .CopyName { photo, before: after, after: before }
+        .Metadata { photo, before, after } => .Metadata { photo, before: after, after: before }
+        .Settings { photo, before, after } => .Settings { photo, before: after, after: before }
+        .Step(swap) => .Step(Swap.reversed(move swap))
+        .Snapshot(swap) => .Snapshot(Swap.reversed(move swap))
+        .Folder(swap) => .Folder(Swap.reversed(move swap))
+        .Collection(swap) => .Collection(Swap.reversed(move swap))
+        .Keyword(swap) => .Keyword(Swap.reversed(move swap))
+        .Preset(swap) => .Preset(Swap.reversed(move swap))
+    }
+}
+
+/// The photo that a change is about, or 0.
+fn Change.photo(change: Change) -> u64 {
+    match change {
+        .Photo(swap) => if swap.thing() is .Some(it) { it.id } else { 0 }
+        .Marks { photo, .. } | .Place { photo, .. } | .Tags { photo, .. } | .CopyName { photo, .. } => photo
+        .Metadata { photo, .. } | .Settings { photo, .. } => photo
+        .Step(swap) | .Snapshot(swap) => if swap.thing() is .Some(it) { it.photo } else { 0 }
+        .Folder(_) | .Collection(_) | .Keyword(_) | .Preset(_) => 0
+    }
+}
+
+/// Each photo once, in the order of the changes.
+priv fn photos_of(changes: [Change]) -> Vec<u64> {
+    let seen = Set.new<u64>()
+    for change in changes {
+        let photo = change.photo()
+        if photo != 0 { let _ = seen.insert(photo) }
+    }
+    seen.items_view().to_vec()
+}
+
+/// `changes` without those that delete a folder that photos were moved into since.
+priv fn Catalog.without_used_folders(c: Catalog, move changes: Vec<Change>) -> Vec<Change> {
+    let going = Set.new<u64>()
+    for change in changes {
+        if change is .Photo(swap) { for photo in swap.before { let _ = going.insert(photo.id) } }
+    }
+    let kept: Vec<Change> = []
+    for change in move changes {
+        let folder: u64 = match change {
+            .Folder(swap) => if swap.after.is_empty() { swap.before[0].id } else { 0 }
+            _ => 0
+        }
+        if folder == 0 || !c.photos.any({ photo => photo.folder == folder && !going.contains(photo.id) }) { kept.push(move change) }
+    }
+    kept
+}

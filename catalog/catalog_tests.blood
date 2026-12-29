@@ -1,0 +1,326 @@
+/// Every operation, undone, redone, and read again from the file.
+namespace catalog
+
+/// Everything that the catalog has, as text to compare. Revisions stay out, since undoing makes new
+/// ones.
+fn picture(c: Catalog) -> str needs { std.sys.Fs } fails { Error } {
+    let lines: Vec<str> = []
+    for at in 0..c.photos.len() {
+        let photo = Photo { revision: 0, ..c.photos[at].clone() }
+        lines.push("photo ${photo.id}: $photo ${std.json.encode(c.settings(photo.id)?)} ${c.texts[at]}")
+        for step in c.steps(photo.id)? { lines.push("step ${step.id} of ${photo.id}: ${step.name} ${step.settings}") }
+        for snapshot in c.snapshots(photo.id)? { lines.push("snapshot ${snapshot.id}: $snapshot") }
+        assert c.places.lookup(photo.id) == .Some(at)
+    }
+    for folder in c.folders { lines.push("$folder") }
+    for collection in c.collections { lines.push("$collection") }
+    for keyword in c.keywords { lines.push("$keyword") }
+    for preset in c.presets { if !preset.is_built_in { lines.push("$preset") } }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+fn shot(path: str, captured: i64) -> NewFile {
+    NewFile { path: path.clone(), size_bytes: 1000 + captured.to_u64() % 1000, modified_ns: 5, metadata: codec.Metadata { width: 6000, height: 4000, captured } }
+}
+
+/// A catalog in `folder` with four photos in two folders.
+fn sample(folder: str) -> Catalog needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let c = Catalog.open(std.path.join(folder, "library.redroom"))?
+    let first = shot("/photos/trip/a.arw", 1_700_000_000)
+    first.metadata.keywords = ["Animals|Birds|Heron", "Coast"]
+    first.metadata.rating = 4
+    first.metadata.label = "red"
+    first.metadata.title = "A \"quoted\" title\nwith æøå 📷"
+    let _ = c.add_photos([first, shot("/photos/trip/b.jpg", 1_700_000_002), shot("/photos/trip/day 2/c.arw", 1_700_086_400), shot("/photos/home/d.jpg", 1_710_000_000)])?
+    c
+}
+
+fn photo_of(c: Catalog, id: u64) -> Photo { [photo.clone() for photo in c.photos if photo.id == id][0].clone() }
+fn folder_of(c: Catalog, path: str) -> Folder { [folder.clone() for folder in c.folders if folder.path == clean_folder(path)][0].clone() }
+fn previous_import(c: Catalog) -> Vec<u64> { [it.photos.clone() for it in c.collections if it.id == PREVIOUS_IMPORT][0].clone() }
+
+/// Does `act` and checks that it can be undone and redone as `name`, and that the file has it.
+fn check_operation(mut c: Catalog, name: str, act: |mut Catalog| -> () fails E) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error, E } {
+    let before = picture(c)?
+    act(mut c)?
+    let after = picture(c)?
+    std.r#test.assert_eq("name", c.undo_name() ?? "", name)
+    if after == before { std.r#test.fail_msg("$name changed nothing") }
+
+    let undone = c.undo()?
+    assert undone.is_some()
+    std.r#test.assert_eq("undo $name", picture(c)?, before)
+    std.r#test.assert_eq("name to redo", c.redo_name() ?? "", name)
+    let _ = c.redo()?
+    std.r#test.assert_eq("redo $name", picture(c)?, after)
+    assert c.redo_name() is .None
+
+    c.reopen()?
+    std.r#test.assert_eq("reopen after $name", picture(c)?, after)
+}
+
+fn Catalog.reopen(mut c: Catalog) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = c.path.clone()
+    c.close()
+    c = Catalog.open(path)?
+}
+
+test "each operation can be undone, redone and read again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-operations")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let ids = [photo.id for photo in c.photos]
+        let bright = engine.Settings { tone: engine.Tone { exposure: 0.7 }, crop: engine.Crop { left: 0.1 }, ..engine.Settings {} }
+
+        check_operation(mut c, "Import photos") { mut c => let _ = c.add_photos([shot("/other/e.arw", 1_720_000_000)])? }?
+        check_operation(mut c, "Set rating") { mut c => c.set_rating(ids[1..3], 5)? }?
+        check_operation(mut c, "Set flag") { mut c => c.set_flag(ids, .Pick)? }?
+        check_operation(mut c, "Set label") { mut c => c.set_label(ids, .Blue)? }?
+        check_operation(mut c, "Change title") { mut c => c.set_metadata(ids, MetadataChange { field: .Title, value: "It's a title" })? }?
+        check_operation(mut c, "Change capture time") { mut c => c.shift_time(ids, -3600)? }?
+        check_operation(mut c, "Change location") { mut c => c.set_location([ids[0]], .Some(Location { latitude: 55.6, longitude: 12.5 }))? }?
+        check_operation(mut c, "Exposure") { mut c => c.set_settings(ids[0], bright, "Exposure")? }?
+        check_operation(mut c, "Paste settings") { mut c => c.apply_settings(ids, bright, SettingsParts.all(), "Paste settings")? }?
+        check_operation(mut c, "Add snapshot") { mut c => let _ = c.add_snapshot(ids[0], "First")? }?
+        check_operation(mut c, "Rename snapshot") { mut c => c.rename_snapshot(c.snapshots(ids[0])?[0].id, "Second")? }?
+        check_operation(mut c, "Create virtual copy") { mut c => let _ = c.make_virtual_copy(ids[0])? }?
+        let copy = c.photos[c.photos.len() - 1].id
+        check_operation(mut c, "Rename copy") { mut c => c.rename_copy(copy, "For print")? }?
+
+        check_operation(mut c, "Add keyword") { mut c => let _ = c.add_keyword("Places|Harbor")? }?
+        let heron = photo_of(c, ids[0]).keywords[0]
+        check_operation(mut c, "Add keyword to photos") { mut c => c.tag(ids, heron)? }?
+        check_operation(mut c, "Remove keyword from photos") { mut c => c.untag(ids[1..2], heron)? }?
+        check_operation(mut c, "Rename keyword") { mut c => c.rename_keyword(heron, "Grey heron")? }?
+        check_operation(mut c, "Change synonyms") { mut c => c.set_synonyms(heron, ["Ardea cinerea", " "])? }?
+        check_operation(mut c, "Change keyword") { mut c => c.set_keyword_exported(heron, false)? }?
+        check_operation(mut c, "Move keyword") { mut c => c.move_keyword(heron, 0)? }?
+        check_operation(mut c, "Delete keyword") { mut c => c.delete_keyword(heron)? }?
+
+        check_operation(mut c, "Create collection set") { mut c => let _ = c.add_collection("Trips", 0, .Set, RuleSet {})? }?
+        let set = c.collections[2].id
+        check_operation(mut c, "Create collection") { mut c => let _ = c.add_collection("Best", 0, .Manual, RuleSet {})? }?
+        let best = c.collections[3].id
+        check_operation(mut c, "Add to collection") { mut c => c.add_to_collection(best, ids)? }?
+        check_operation(mut c, "Change order") { mut c => c.reorder_collection(best, [ids[2], ids[0]])? }?
+        assert c.collections[3].photos == [ids[2], ids[0], ids[1], ids[3]]
+        check_operation(mut c, "Remove from collection") { mut c => c.remove_from_collection(best, [ids[0]])? }?
+        check_operation(mut c, "Rename collection") { mut c => c.rename_collection(best, "Very best")? }?
+        check_operation(mut c, "Move collection") { mut c => c.move_collection(best, set)? }?
+        check_operation(mut c, "Change rules") { mut c => c.set_rules(best, RuleSet { rules: [RuleField.default_rule(.Rating)] })? }?
+
+        check_operation(mut c, "Stack photos") { mut c => let _ = c.stack([ids[1], ids[0], ids[2]])? }?
+        check_operation(mut c, "Move to top of stack") { mut c => c.set_stack_top(ids[2])? }?
+        check_operation(mut c, "Remove from stack") { mut c => c.remove_from_stack([ids[2]])? }?
+        check_operation(mut c, "Unstack photos") { mut c => c.unstack([ids[0]])? }?
+        check_operation(mut c, "Stack by capture time") { mut c => c.auto_stack(ids, 5)? }?
+
+        check_operation(mut c, "Create preset") { mut c => let _ = c.add_preset("Mine", "Bright", bright, SettingsParts {})? }?
+        let preset = c.presets[c.presets.len() - 1].id
+        check_operation(mut c, "Update preset") { mut c => c.update_preset(preset, engine.Settings {}, SettingsParts.all())? }?
+        check_operation(mut c, "Rename preset") { mut c => c.rename_preset(preset, "Others", "Plain")? }?
+        check_operation(mut c, "Delete preset") { mut c => c.delete_preset(preset)? }?
+
+        check_operation(mut c, "Read metadata from file") { mut c =>
+            c.replace_metadata(ids[1], codec.Metadata { title: "From the file", rating: 1, label: "Green", keywords: ["New one"] })?
+        }?
+        check_operation(mut c, "Remove photos") { mut c => c.remove_photos([ids[0], ids[1]])? }?
+        check_operation(mut c, "Clear history") { mut c => c.clear_history(ids[2])? }?
+        check_operation(mut c, "Add folder") { mut c => let _ = c.add_folder("/photos")? }?
+        check_operation(mut c, "Remove folder") { mut c => c.remove_folder(c.folder_at("/photos/trip"))? }?
+        check_operation(mut c, "Delete collection") { mut c => c.delete_collection(set)? }?
+        c.close()
+    }
+}
+
+test "undoing everything leads back to the start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-undo")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("library.redroom")?)?
+        let empty = picture(c)?
+        c.close()
+        c = sample(dir.path())?
+        let ids = [photo.id for photo in c.photos]
+        let keyword = c.add_keyword("Animals|Dogs")?
+        c.tag(ids, keyword)?
+        let _ = c.stack(ids)?
+        c.set_settings(ids[0], engine.Settings { is_monochrome: true }, "Black and white")?
+        c.remove_photos(ids[0..2])?
+        c.remove_folder(c.folder_at("/photos/home"))?
+        c.delete_keyword(keyword)?
+        let full = picture(c)?
+        let names: Vec<str> = []
+        while c.undo()? is .Some(done) { names.push(done.name.clone()) }
+        std.r#test.assert_eq("start", picture(c)?, empty)
+        assert names.len() == 8
+        while c.redo()? is .Some(_) {}
+        std.r#test.assert_eq("end", picture(c)?, full)
+        c.reopen()?
+        std.r#test.assert_eq("reopened", picture(c)?, full)
+        assert c.undo()? is .None
+        c.close()
+    }
+}
+
+test "an import fills in photos, folders, keywords and the previous import" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-import")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        assert c.photos.len() == 4 && c.folders.len() == 3 && c.keywords.len() == 4
+        let photo = c.photos[0].clone()
+        assert photo.is_raw && photo.label == .Red && photo.metadata.rating == 4 && photo.metadata.keywords.is_empty()
+        assert c.keyword_path(photo.keywords[0]) == "Animals|Birds|Heron"
+        assert c.photo_path(photo.id) == "/photos/trip/a.arw"
+        assert previous_import(c).len() == 4
+
+        let trip = folder_of(c, "/photos/trip/")
+        assert trip.count == 2 && trip.total == 3 && trip.parent == 0
+        let day = folder_of(c, "/photos/trip/day 2")
+        assert day.parent == trip.id && day.name == "day 2"
+
+        // Known files are skipped, and an added folder above takes the others in.
+        assert c.add_photos([shot("/photos/trip/a.arw", 1)])?.is_empty()
+        let above = c.add_folder("/photos")?
+        assert folder_of(c, "/photos").total == 4
+        assert folder_of(c, "/photos/home").parent == above
+
+        assert c.find_duplicate("A.ARW", 9, 1_700_000_000) == photo.id
+        assert c.find_duplicate("a.arw", 1000, 1_700_000_001) == 0
+        let first = c.add_photos([shot("/photos/new/1.jpg", 0)])?
+        let second = c.continue_import([shot("/photos/new/2.jpg", 0)])?
+        assert c.find_duplicate("1.jpg", 1000, 0) == first[0]
+        assert previous_import(c) == [first[0], second[0]]
+        let _ = c.undo()?
+        assert c.photos.len() == 4
+
+        let exported = c.export_metadata(photo.id)
+        assert exported.label == "Red" && exported.keywords == ["Animals|Birds|Heron", "Coast"]
+        c.close()
+    }
+}
+
+test "steps with one name merge, and the first step has the settings before" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-history")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let id = c.photos[0].id
+        let initial = engine.Settings.initial(true)
+        assert c.settings(id)? == initial && c.history(id)?.is_empty() && !c.photos[0].is_edited
+        for step in 1..=5u64 { c.set_settings(id, engine.Settings { tone: engine.Tone { exposure: step.to_f32() }, ..initial.clone() }, "Exposure")? }
+        let revision = c.photos[0].revision
+        c.set_settings(id, engine.Settings { tone: engine.Tone { exposure: 5.0, contrast: 9.0 }, ..initial.clone() }, "Contrast")?
+        assert c.photos[0].revision > revision
+
+        let steps = c.history(id)?
+        assert [step.name.clone() for step in steps] == ["Import", "Exposure", "Contrast"]
+        assert steps[0].settings == initial && steps[1].settings.tone.exposure == 5.0
+        let _ = c.undo()?
+        assert c.settings(id)?.tone.contrast == 0.0
+        let _ = c.undo()?
+        assert c.settings(id)? == initial && !c.photos[0].is_edited && c.history(id)?.is_empty()
+        let _ = c.redo()?
+        assert c.settings(id)?.tone.exposure == 5.0 && c.photos[0].is_edited && !c.photos[0].is_cropped
+        // The same settings again add nothing.
+        c.set_settings(id, c.settings(id)?, "Nothing")?
+        assert c.undo_name() == .Some("Exposure")
+        c.close()
+    }
+}
+
+test "files that move keep their photos" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-files")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let id = c.photos[0].id
+        let copy = c.make_virtual_copy(id)?
+        c.move_photo(id, "/photos/sorted/best", "new.arw")?
+        assert c.photo_path(id) == "/photos/sorted/best/new.arw" && c.photo_path(copy) == c.photo_path(id)
+        assert c.find_duplicate("a.arw", 0, 1_700_000_000) == id
+        c.set_missing([copy], true)?
+        assert c.find(.Missing, Filter {}, Sort {}, false).len() == 2
+        c.update_file(id, 77, 88)?
+        c.relocate_folder(c.folder_at("/photos/sorted/best"), "/archive/best")?
+        c.reopen()?
+        assert c.photo_path(copy) == "/archive/best/new.arw"
+        let photo = photo_of(c, id)
+        assert photo.size_bytes == 77 && photo.modified_ns == 88 && !photo.is_missing
+
+        // Undoing an added folder keeps it if a file moved in.
+        let folder = c.add_folder("/late")?
+        c.move_photo(id, "/late", "new.arw")?
+        let _ = c.undo()?
+        assert c.photo_path(id) == "/late/new.arw" && c.folder(folder).is_some()
+        c.close()
+    }
+}
+
+test "ids aren't used again, and removed photos leave nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-ids")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let last = c.photos[3].id
+        c.set_settings(last, engine.Settings { is_monochrome: true }, "Black and white")?
+        let _ = c.add_snapshot(last, "Gray")?
+        c.remove_photos([last])?
+        assert c.query("SELECT * FROM history", [])?.len() == 2
+        c.reopen()?
+        for table in ["settings", "history", "snapshots"] { assert c.query("SELECT * FROM $table", [])?.is_empty() }
+        let new = c.add_photos([shot("/photos/home/d.jpg", 5)])?
+        assert new[0] > last && c.settings(new[0])? == engine.Settings {}
+        c.close()
+    }
+}
+
+test "changes that can't be are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-refused")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let set = c.add_collection("Set", 0, .Set, RuleSet {})?
+        let inner = c.add_collection("Inner", set, .Set, RuleSet {})?
+        let animals = c.keywords[0].id
+        let heron = c.photos[0].keywords[0]
+        let start = picture(c)?
+        assert (try c.move_collection(set, inner)).is_err()
+        assert (try c.move_collection(set, set)).is_err()
+        assert (try c.delete_collection(QUICK_COLLECTION)).is_err()
+        assert (try c.rename_collection(PREVIOUS_IMPORT, "Mine")).is_err()
+        assert (try c.add_to_collection(set, [1])).is_err()
+        assert (try c.add_collection("Lost", 999, .Manual, RuleSet {})).is_err()
+        assert (try c.move_keyword(animals, heron)).is_err()
+        assert (try c.add_keyword(" | ")).is_err()
+        assert (try c.stack([c.photos[0].id])).is_err()
+        assert (try c.delete_preset(c.presets[0].id)).is_err()
+        assert (try c.settings(999)).is_err()
+        assert (try c.relocate_folder(c.folder_at("/photos/trip"), "/photos/trip/day 2/x")).is_err()
+        std.r#test.assert_eq("nothing changed", picture(c)?, start)
+        c.close()
+        assert (try c.set_rating([heron], 1)).is_ok()
+        assert (try c.set_rating([c.photos[0].id], 1)).is_err()
+    }
+}
+
+test "favorites and preferences stay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-preferences")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("library.redroom")?)?
+        let preset = c.presets[3].id
+        c.set_favorite(preset, true)?
+        c.set_preference("grid size", "large")?
+        c.set_preference("grid size", "small")?
+        c.reopen()?
+        assert [it.id for it in c.presets if it.is_favorite] == [preset]
+        assert c.preference("grid size") == .Some("small") && c.preference("other") is .None
+        c.set_favorite(preset, false)?
+        assert !c.presets[3].is_favorite
+        c.close()
+    }
+}

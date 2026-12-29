@@ -1,0 +1,24 @@
+/// Short work that doesn't wait for an import or an export, on tasks of its own: looking through
+/// folders and fetching parts of the map.
+namespace redroom
+
+pub enum SideJob {
+    Scan(ScanJob)
+}
+
+pub enum SideDone {
+    /// Some of the files of a scan. The last batch is empty.
+    Scanned { serial: u64, files: Vec<ImportFile>, is_last: bool }
+    ScanFailed { serial: u64, why: str }
+}
+
+pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.side.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move job {
+            .Scan(scan) => run_scan(scan, jobs)
+        }
+    }
+}
+
+pub fn App.receive_side(mut app: App, move done: SideDone) needs { std.sys.Clock, std.sys.Fs } {}

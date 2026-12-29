@@ -1,0 +1,141 @@
+/// Templates for file names, such as `{date:YYYY-MM-DD} {name}`.
+namespace catalog
+
+/// A token for an editor. `token` goes into the template.
+pub struct NameToken { pub token: str, pub title: str }
+
+pub const NAME_TOKENS: [NameToken; 24] = [
+    NameToken { token: "{name}", title: "File name" },
+    NameToken { token: "{original}", title: "Original file name" },
+    NameToken { token: "{ext}", title: "Extension" },
+    NameToken { token: "{number}", title: "Number in the file name" },
+    NameToken { token: "{seq}", title: "Sequence (1)" },
+    NameToken { token: "{seq:001}", title: "Sequence (001)" },
+    NameToken { token: "{seq:0001}", title: "Sequence (0001)" },
+    NameToken { token: "{date:YYYY-MM-DD}", title: "Date (2026-12-31)" },
+    NameToken { token: "{date:YYYYMMDD}", title: "Date (20261231)" },
+    NameToken { token: "{date:YYYY}", title: "Year" },
+    NameToken { token: "{date:MM}", title: "Month" },
+    NameToken { token: "{date:MMMM}", title: "Month name" },
+    NameToken { token: "{date:DD}", title: "Day" },
+    NameToken { token: "{time}", title: "Time (235959)" },
+    NameToken { token: "{camera}", title: "Camera" },
+    NameToken { token: "{lens}", title: "Lens" },
+    NameToken { token: "{iso}", title: "ISO" },
+    NameToken { token: "{aperture}", title: "Aperture" },
+    NameToken { token: "{shutter}", title: "Shutter speed" },
+    NameToken { token: "{focal}", title: "Focal length" },
+    NameToken { token: "{rating}", title: "Rating" },
+    NameToken { token: "{title}", title: "Title" },
+    NameToken { token: "{creator}", title: "Creator" },
+    NameToken { token: "{custom}", title: "Custom text" },
+]
+
+/// A file name from `template`. Letters outside braces stay, and tokens that don't exist stay too,
+/// so that a typo shows. The photo's extension goes at the end unless the template has `{ext}`.
+/// `custom` is for `{custom}`.
+pub fn expand_name(template: str, photo: Photo, sequence: u64, custom: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let open = std.text.find_byte_in(template, at, template.len(), '{')
+        out.push(template[at..open])
+        if open == template.len() { break }
+        let close = std.text.find_byte_in(template, open, template.len(), '}')
+        if close == template.len() {
+            out.push(template[open..close])
+            break
+        }
+        out.push(token_text(template[open + 1..close], photo, sequence, custom) ?? template[open..close + 1].clone())
+        at = close + 1
+    }
+    let extension = codec.extension(photo.file_name)
+    if template.contains("{ext}") || extension.is_empty() { return clean_file_name(out, "") }
+    // The extension keeps its case.
+    clean_file_name(out, photo.file_name[photo.file_name.len() - extension.len()..photo.file_name.len()])
+}
+
+priv fn token_text(token: str, photo: Photo, sequence: u64, custom: str) -> Option<str> {
+    let colon = std.text.find_byte_in(token, 0, token.len(), ':')
+    let format: str = if colon < token.len() { token[colon + 1..token.len()].clone() } else { "" }
+    let m = photo.metadata
+    match token[0..colon] {
+        "name" => .Some(name_stem(photo.file_name))
+        "original" => .Some(name_stem(if photo.original_name.is_empty() { photo.file_name } else { photo.original_name }))
+        "ext" => .Some(codec.extension(photo.file_name))
+        "number" => .Some(last_number(name_stem(photo.file_name)))
+        "date" => .Some(date_text(photo.date(), if format.is_empty() { "YYYY-MM-DD" } else { format }))
+        "time" => .Some(date_text(photo.date(), if format.is_empty() { "HHmmss" } else { format }))
+        "seq" => .Some(padded(sequence, format.len()))
+        "camera" => .Some(camera_name(m))
+        "lens" => .Some(m.lens.clone())
+        "iso" => .Some(if m.iso == 0 { "" } else { "${m.iso}" })
+        "aperture" => .Some(aperture_text(m.aperture).replace("/", ""))
+        "shutter" => .Some(shutter_text(m.exposure_time).replace("/", "-").replace(" ", ""))
+        "focal" => .Some(focal_length_text(m.focal_length).replace(" ", ""))
+        "rating" => .Some("${m.rating}")
+        "title" => .Some(m.title.clone())
+        "creator" => .Some(m.creator.clone())
+        "custom" => .Some(custom.clone())
+        _ => .None
+    }
+}
+
+priv fn name_stem(file_name: str) -> str {
+    let dot = std.text.rfind(file_name, ".") ?? 0
+    if dot == 0 { file_name.clone() } else { file_name[0..dot].clone() }
+}
+
+/// The last digits of a name, such as `0042` of `DSC_0042-2` without its suffix. Empty without any.
+priv fn last_number(name: str) -> str {
+    let end = name.len()
+    while end > 0 && !is_digit(name.byte(end - 1)) { end -= 1 }
+    let start = end
+    while start > 0 && is_digit(name.byte(start - 1)) { start -= 1 }
+    name[start..end].clone()
+}
+
+priv fn padded(number: u64, width: u64) -> str {
+    let text = "$number"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+/// The longest name that common file systems take, in bytes.
+priv const LONGEST_NAME: u64 = 255
+
+priv const ILLEGAL: str = "/\\:*?\"<>|"
+
+/// Names that Windows keeps for devices.
+priv const DEVICE_NAMES: [str; 22] = [
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
+
+/// `stem` and `extension` as a name that every common file system takes. Characters that one of them
+/// refuses become `-`.
+fn clean_file_name(stem: str, extension: str) -> str {
+    let clean: str = ""
+    let start: u64 = 0
+    for at in 0..stem.len() {
+        let byte = stem.byte(at)
+        let is_illegal = byte < 32 || byte == 127 || std.text.find_byte_in(ILLEGAL, 0, ILLEGAL.len(), byte) < ILLEGAL.len()
+        if !is_illegal { continue }
+        clean.push(stem[start..at])
+        clean.push("-")
+        start = at + 1
+    }
+    clean.push(stem[start..stem.len()])
+    clean = clean.trim()
+    // Windows drops dots at the end, and a dot at the start hides a file elsewhere.
+    while clean.starts_with(".") { clean = clean[1..clean.len()].clone() }
+    while clean.ends_with(".") || clean.ends_with(" ") { clean = clean[0..clean.len() - 1].clone() }
+    if clean.is_empty() { clean = "Untitled" }
+    let device = std.text.lower(name_stem(clean))
+    for name in DEVICE_NAMES { if name == device { clean = "_$clean" } }
+    let suffix: str = if extension.is_empty() { "" } else { ".$extension" }
+    let room = LONGEST_NAME - std.num.min(suffix.len(), 32)
+    if clean.len() > room { clean = clean[0..clean.floor_char_boundary(room)].clone() }
+    "$clean$suffix"
+}
