@@ -296,7 +296,7 @@ priv fn Developer.find_locals(
         let mask = s.masks[i]
         let is_shown = if shown is .Some(index) { index == i } else { false }
         if !is_shown && (!applies || mask.is_hidden) { continue }
-        d.find_plane(mask, g, o, area)
+        d.find_plane(s, mask, g, o, area)
     }
     d.planes.retain({ known => known.is_used })
     if !applies { return }
@@ -327,26 +327,13 @@ fn Developer.plane_index(d: Developer, mask: Mask) -> Option<u64> {
     .None
 }
 
-/// The longest side of the photo that the sky, subjects and objects are looked for in.
-priv const SELECTION_SIDE: u64 = 1024
-
-priv fn Developer.find_plane(mut d: Developer, mask: Mask, g: Geometry, o: RenderOptions, area: Region) needs { std.tasks.Tasks } {
+priv fn Developer.find_plane(mut d: Developer, s: Settings, mask: Mask, g: Geometry, o: RenderOptions, area: Region) needs { std.tasks.Tasks } {
     if d.plane_index(mask) is .Some(index) {
         d.planes[index].is_used = true
         return
     }
     let look = d.look_for(mask)
-    if mask.needs_source() {
-        let small = d.small_level(SELECTION_SIDE)
-        let selections = std.mem.replace(mut d.selections, SelectionCache.new())
-        let level = d.level(small)
-        let repaired = Photo { width: level.width, height: level.height, pixels: level.pixels.clone() }
-        // The level may still have what the spots remove.
-        let has_repairs = !d.repairs.patches.is_empty() && d.repairs.level == small
-        if d.base.key is .Some(key) && !has_repairs { retouch(mut repaired, key.spots, key.eyes) }
-        selections.prepare(repaired)
-        d.selections = move selections
-    }
+    if mask.needs_source() { d.prepare_selections(s) }
     let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, mut d.selections)
     d.planes.push(KnownPlane { parts: mask.parts.clone(), is_inverted: mask.is_inverted, base: d.base.revision, look, plane: move plane, is_used: true })
 }
@@ -499,9 +486,9 @@ priv fn Developer.finish_colors(
             d.locals.planes.sharpness = move values
         } else { sharpen(mut d.work, amounts, .None, scale) }
     }
-    if s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 {
+    if s.blurs_by_depth() {
         if is_encoded { decode_photo(mut d.work) }
-        let depth = d.depth_of(g, o, area)
+        let depth = d.depth_of(s, g, o, area)
         lens_blur_in(mut d.work, s.lens_blur, depth, o.width, o.height, area)
         if is_encoded { encode_photo(mut d.work) }
     }
@@ -549,14 +536,12 @@ priv fn bend_photo(mut photo: Photo, decodes: bool) needs { std.tasks.Tasks } {
     }
 }
 
-/// How far away each pixel of `area` is, estimated once for the whole source.
-fn Developer.depth_of(mut d: Developer, g: Geometry, o: RenderOptions, area: Region) -> Plane needs { std.tasks.Tasks } {
-    if d.depth is .None {
-        let index = d.small_level(800)
-        d.depth = .Some(estimate_depth(d.level(index)))
-    }
+/// How far away each pixel of `area` is, found once for the whole source.
+fn Developer.depth_of(mut d: Developer, s: Settings, g: Geometry, o: RenderOptions, area: Region) -> Plane needs { std.tasks.Tasks } {
+    d.prepare_selections(s)
+    d.selections.find_depth()
     let nothing = blank_plane(1, 1)
-    let depth = if d.depth is .Some(known) { known } else { nothing }
+    let depth = if d.selections.depth is .Some(known) { known } else { nothing }
     plane_by_rows(area.width, area.height) { row, mut out =>
         let y = ((row + area.y).to_f32() + 0.5) / o.height.to_f32()
         for x in 0..out.len() {

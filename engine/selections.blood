@@ -1,0 +1,83 @@
+/// Lets another package find the sky, the subject, objects and depth, such as with trained models.
+/// What nobody supplies, the engine finds by itself in `select.blood` and `depth.blood`.
+namespace engine
+
+/// Something to find in a photo.
+@derive(Copy, Eq, Show)
+pub enum Selection {
+    Sky
+    Subject
+    /// The object in a rectangle, with sides from 0 to 1 across the photo.
+    Object { x0: f32, y0: f32, x1: f32, y1: f32 }
+    /// How far away each pixel is, from 0, near, to 1, far.
+    Depth
+}
+
+/// The longest side of the photo that selections are looked for in is at least this.
+priv const SELECTION_SIDE: u64 = 1024
+
+/// What a render with these settings needs and doesn't know yet. `selection_photo` then has the
+/// photo to find it in, for `supply`.
+pub fn Developer.wanted_selections(mut d: Developer, s: Settings, o: RenderOptions) -> Vec<Selection> needs { std.tasks.Tasks } {
+    let wanted: Vec<Selection> = []
+    let shown: Option<u64> = match o.shown { .Mask(index) | .MaskOverlay(index) => .Some(index), _ => .None }
+    for i in 0..s.masks.len() {
+        if shown != .Some(i) && (!s.panels.masks || s.masks[i].is_hidden) { continue }
+        for part in s.masks[i].parts {
+            if part.shape.selection() is .Some(selection) && !wanted.contains(selection) { wanted.push(selection) }
+        }
+    }
+    if s.blurs_by_depth() || o.shown is .Depth { wanted.push(.Depth) }
+    if wanted.is_empty() { return wanted }
+    d.prepare_selections(s)
+    [selection for selection in wanted if !d.selections.knows(selection)]
+}
+
+/// All of the source after its spots, linear and without other settings.
+pub fn Developer.selection_photo(d: Developer) -> view Photo { d.selections.source }
+
+/// Keeps what someone found in `selection_photo`. `plane` covers all of the photo and may have any
+/// size. A coarse one is fitted to the edges of the photo.
+pub fn Developer.supply(mut d: Developer, selection: Selection, plane: Plane) needs { std.tasks.Tasks } {
+    d.selections.keep(selection, plane)
+    // Masks that an earlier render made may show something else.
+    d.planes = []
+    d.locals.masks = []
+}
+
+fn Settings.blurs_by_depth(s: Settings) -> bool { s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 }
+
+fn MaskShape.selection(shape: MaskShape) -> Option<Selection> {
+    match shape {
+        .Sky => .Some(.Sky)
+        .Subject | .Background => .Some(.Subject)
+        .Object { x0, y0, x1, y1 } => .Some(.Object { x0, y0, x1, y1 })
+        .Brush { .. } | .Linear { .. } | .Radial { .. } | .ColorRange { .. } | .LuminanceRange { .. } => .None
+    }
+}
+
+/// The spots that `Developer.selections` was prepared with.
+priv struct SelectionKey { spots: Vec<Spot>, eyes: Vec<RedEye> }
+
+/// Gives `selections` the photo after the spots of `s`.
+fn Developer.prepare_selections(mut d: Developer, s: Settings) needs { std.tasks.Tasks } {
+    let spots: [Spot] = if s.panels.spots { s.spots.view_of() } else { [] }
+    let eyes: [RedEye] = if s.panels.spots { s.red_eyes.view_of() } else { [] }
+    if d.selection_key is .Some(key) { if key.spots == spots.to_vec() && key.eyes == eyes.to_vec() { return } }
+    let index = d.small_level(SELECTION_SIDE)
+    // The level may still have the repairs of a render.
+    if d.repairs.level == index { d.undo_repairs() }
+    let level = d.level(index)
+    let photo = Photo { width: level.width, height: level.height, pixels: level.pixels.clone() }
+    retouch(mut photo, spots, eyes)
+    d.selections.prepare(photo)
+    d.selection_key = .Some(SelectionKey { spots: spots.to_vec(), eyes: eyes.to_vec() })
+}
+
+/// `coarse` at the size of `photo`, with its edges at those of the photo.
+priv fn follow_edges(coarse: Plane, photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    let full = enlarge_to(coarse, photo.width, photo.height)
+    let coarse_side = std.num.max(std.num.max(coarse.width, coarse.height), 1)
+    let step = (std.num.max(photo.width, photo.height) + coarse_side / 2) / coarse_side
+    if step <= 1 { full } else { fit_to_photo(full, photo, step) }
+}

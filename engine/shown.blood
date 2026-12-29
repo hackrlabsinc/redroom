@@ -18,7 +18,7 @@ fn Developer.plane_to_show(mut d: Developer, s: Settings, o: RenderOptions, fram
             .Some(Plane { width: plane.width, height: plane.height, values: plane.values.clone() })
         }
         .SharpeningMask => .Some(sharpening_mask(d.work, s.sharpening, frame.scale))
-        .Depth => .Some(d.depth_of(frame.geometry, o, frame.area))
+        .Depth => .Some(d.depth_of(s, frame.geometry, o, frame.area))
         .Spots => .Some(spot_edges(d.work, frame.is_encoded))
     }
 }

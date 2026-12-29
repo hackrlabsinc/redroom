@@ -17,6 +17,7 @@ pub struct SelectionCache {
     priv version: u64
     priv sky: Option<Plane>
     priv subject: Option<Plane>
+    priv depth: Option<Plane>
     priv objects: Vec<ObjectSelection>
     priv drawings: Vec<BrushDrawing>
     /// Counts uses, to know what is oldest.
@@ -32,6 +33,7 @@ pub fn SelectionCache.new() -> SelectionCache {
         version: 0
         sky: .None
         subject: .None
+        depth: .None
         objects: []
         drawings: []
         uses: 0
@@ -321,11 +323,40 @@ priv fn SelectionCache.find_subject(mut c: SelectionCache) needs { std.tasks.Tas
     c.subject = .Some(move subject)
 }
 
+/// How far away the pixels of the source are.
+fn SelectionCache.find_depth(mut c: SelectionCache) needs { std.tasks.Tasks } {
+    if c.depth is .None { c.depth = .Some(estimate_depth(c.source)) }
+}
+
+fn SelectionCache.knows(c: SelectionCache, selection: Selection) -> bool {
+    match selection {
+        .Sky => c.sky is .Some(_)
+        .Subject => c.subject is .Some(_)
+        .Depth => c.depth is .Some(_)
+        .Object { x0, y0, x1, y1 } => c.objects.any { object => object.sides == [x0, y0, x1, y1] }
+    }
+}
+
+/// Keeps a selection that was made elsewhere, for the photo of `prepare`.
+fn SelectionCache.keep(mut c: SelectionCache, selection: Selection, plane: Plane) needs { std.tasks.Tasks } {
+    match selection {
+        .Sky => c.sky = .Some(follow_edges(plane, c.source))
+        .Subject => c.subject = .Some(follow_edges(plane, c.source))
+        .Depth => c.depth = .Some(enlarge_to(plane, c.source.width, c.source.height))
+        .Object { x0, y0, x1, y1 } => { let _ = c.keep_object([x0, y0, x1, y1], follow_edges(plane, c.source)) }
+    }
+}
+
 /// Selects the object in a rectangle, and returns its index.
 priv fn SelectionCache.find_object(mut c: SelectionCache, sides: [f32; 4]) -> u64 needs { std.tasks.Tasks } {
     c.uses += 1
     for i in 0..c.objects.len() { if c.objects[i].sides == sides { c.objects[i].used = c.uses; return i } }
     let plane = if c.source.width > 0 { select_object(c.source, sides) } else { blank_plane(1, 1) }
+    c.keep_object(sides, move plane)
+}
+
+/// Remembers an object, in place of the one that was used least recently, and returns its index.
+priv fn SelectionCache.keep_object(mut c: SelectionCache, sides: [f32; 4], move plane: Plane) -> u64 {
     let entry = ObjectSelection { sides, plane: move plane, used: c.uses }
     if c.objects.len() < REMEMBERED { c.objects.push(move entry); return c.objects.len() - 1 }
     let oldest: u64 = 0
