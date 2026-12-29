@@ -61,7 +61,16 @@ test "a catalog with 50 000 photos is fast" {
 
         start = std.perf.now_ns()
         c.set_rating([ids[0]], 5)?
-        std.sys.Stdio.eprintln("rate 1 photo: ${milliseconds(start)}")
+        std.sys.Stdio.eprintln("rate the first photo: ${milliseconds(start)}")
+
+        let times: Vec<u64> = []
+        for n in 0..300u64 {
+            start = std.perf.now_ns()
+            c.set_rating([ids[n]], (n % 5 + 1).to_u32())?
+            times.push((std.perf.now_ns() - start) / 1000)
+        }
+        times.sort()
+        std.sys.Stdio.eprintln("rate 1 photo: median ${times[150]} µs, 99th percentile ${times[297]} µs, worst ${times[299]} µs")
 
         start = std.perf.now_ns()
         c.set_rating(ids[1000..1500], 3)?
@@ -105,5 +114,6 @@ test "a catalog with 50 000 photos is fast" {
         c.close()
         assert opened < 1_500_000_000
         assert rated < 50_000_000
+        assert times[150] < 5000
     }
 }
