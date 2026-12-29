@@ -203,11 +203,16 @@ priv fn copy_original(photo: ExportPhoto, s: ExportSettings, path: str) needs { 
 }
 
 priv fn write_sidecar(photo: ExportPhoto, s: ExportSettings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let is_raw = codec.is_raw(photo.path)
-    let text = codec.write_xmp(codec.Xmp { metadata: s.exported_metadata(photo.metadata), settings: .Some(photo.settings.clone()) }, is_raw)
-    if text.is_empty() { return }
     let extension = codec.extension(path)
-    std.sys.Fs.write_atomic("${path[0..path.len() - extension.len()]}xmp", std.bytes.of_str(text))?
+    std.sys.Fs.write_atomic("${path[0..path.len() - extension.len()]}xmp", std.bytes.of_str(sidecar_text(photo, s)))?
+}
+
+/// The settings and metadata of an exported file that keeps them next to it.
+fn sidecar_text(photo: ExportPhoto, s: ExportSettings) -> str {
+    let metadata = s.exported_metadata(photo.metadata)
+    // The pixels of a new DNG are upright already.
+    if s.format == .Dng { metadata.orientation = 1 }
+    codec.write_xmp(codec.Xmp { metadata: move metadata, settings: .Some(photo.settings.clone()) }, codec.is_raw(photo.path))
 }
 
 /// Records of the new files that go into the catalog.

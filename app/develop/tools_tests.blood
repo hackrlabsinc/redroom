@@ -30,3 +30,23 @@ test "a tile covers the part in view, and nothing renders twice while all of it 
     let close = tile_options(fit, 1, ui.Rect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }, 4.0, whole) ?? whole
     assert close.width == 6000
 }
+
+test "no two commands of the module share a shortcut" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-keys")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: dir.join("previews")? } }
+        app.module = .Develop
+        app.develop.work.photo = 1
+        let (seen, twice): (Vec<Keys>, Vec<str>) = ([], [])
+        for menu in app.menus() {
+            for action in menu.actions {
+                let .Some(keys) = action.keys else { continue }
+                if seen.contains(keys) { twice.push(action.label.clone()) }
+                seen.push(keys)
+            }
+        }
+        assert twice == []
+        app.catalog.close()
+    }
+}

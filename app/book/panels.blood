@@ -1,0 +1,308 @@
+/// The panels, the pages and the toolbar of the Book module.
+namespace redroom
+
+/// The space on each side of what is in a section.
+priv const PANEL_INSET: f32 = 16.0
+priv const BOOK_BUTTONS: bloodyui.Class = bloodyui.css("w-full gap-1")
+
+priv fn book_change(move settings: BookSettings) -> Msg { .Book(.Change(move settings)) }
+
+priv fn book_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, key: str, title: str, body: (mut ui.View<Msg>) -> ()) {
+    section(mut v, t, key, title, !s.folded.contains(key), .Book(.Fold(key.clone())), body)
+}
+
+priv fn book_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, key: str, label: str, options: [str], selected: u64, pick: (u64) -> Msg) {
+    choice_row(mut v, t, key, label, options, selected, s.menu, .Book(.Menu(key.clone())), pick)
+}
+
+/// For options with long names.
+priv fn wide_book_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, key: str, label: str, options: [str], selected: u64, pick: (u64) -> Msg) {
+    wide_choice_row(mut v, t, key, label, options, selected, s.menu, .Book(.Menu(key.clone())), pick)
+}
+
+priv fn book_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, key: str, label: str, number: BookNumber, options: bloodyui.SliderRowOptions) {
+    bloodyui.slider_row(mut v, t, key, label, s.number(number), options, s.sliders, { move event => .Book(.Slide { number, event: move event }) })
+}
+
+pub fn book_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    book_section(mut v, t, app.book, "books", "Saved books") { mut v =>
+        saved_list(mut v, t, "list", "book", [], [saved.name.clone() for saved in app.book.books], app.book.book_list, { move msg => .Book(.SavedBook(move msg)) })
+    }
+}
+
+pub fn book_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    book_section(mut v, t, app.book, "settings", "Book settings") { mut v => draw_book_settings(app.book, mut v, t) }
+    book_section(mut v, t, app.book, "auto", "Auto layout") { mut v => draw_book_auto(app.book, mut v, t) }
+    book_section(mut v, t, app.book, "page", "Page") { mut v => draw_book_page(app.book, mut v, t) }
+    book_section(mut v, t, app.book, "guides", "Guides") { mut v =>
+        let b = app.book.settings
+        check_row(mut v, t, "safe", "Text safe area", b.has_safe_guides, book_change(BookSettings { has_safe_guides: !b.has_safe_guides, ..b.clone() }))
+        check_row(mut v, t, "photos", "Photo cells", b.has_photo_guides, book_change(BookSettings { has_photo_guides: !b.has_photo_guides, ..b.clone() }))
+        check_row(mut v, t, "texts", "Text cells", b.has_text_guides, book_change(BookSettings { has_text_guides: !b.has_text_guides, ..b.clone() }))
+    }
+    book_section(mut v, t, app.book, "cell", "Cell") { mut v => draw_book_cell(app.book, mut v, t) }
+    book_section(mut v, t, app.book, "text", "Text") { mut v => draw_book_text(app.book, app.shell.right.size - 2.0 * PANEL_INSET, mut v, t) }
+    book_section(mut v, t, app.book, "type", "Type") { mut v => draw_book_type(app.book, app.pages.families, mut v, t) }
+    book_section(mut v, t, app.book, "background", "Background") { mut v => draw_book_background(app.book, app.browse.active, mut v, t) }
+}
+
+priv fn draw_book_settings(s: BookState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let b = s.settings
+    wide_book_choice(mut v, t, s, "size", "Size", [size.title() for size in BOOK_SIZES], index_in(BOOK_SIZES, b.size)) { index => book_change(BookSettings { size: BOOK_SIZES[index], ..b.clone() }) }
+    wide_book_choice(mut v, t, s, "cover", "Cover", [cover.title() for cover in BOOK_COVERS], index_in(BOOK_COVERS, b.cover)) { index => book_change(BookSettings { cover: BOOK_COVERS[index], ..b.clone() }) }
+    if b.cover != .None { text_row(mut v, t, "spine", "Spine text", b.spine, "") { move typed => book_change(BookSettings { spine: move typed, ..b.clone() }) } }
+    segment_row(mut v, t, "format", "Save as", ["PDF file", "JPEG files"], if b.is_jpeg { 1 } else { 0 }) { index => book_change(BookSettings { is_jpeg: index == 1, ..b.clone() }) }
+    text_row(mut v, t, "folder", "Folder", b.folder, "~/Pictures/Books") { move typed => book_change(BookSettings { folder: move typed, ..b.clone() }) }
+    book_number(mut v, t, s, "quality", "JPEG quality", .Quality, number_options(1.0, 100.0, 1.0, 0))
+    book_number(mut v, t, s, "resolution", "Pixels per inch", .Resolution, number_options(72.0, 600.0, 1.0, 0))
+    book_choice(mut v, t, s, "sharpening", "Sharpen for", [sharpening_title(choice) for choice in OUTPUT_SHARPENINGS], index_in(OUTPUT_SHARPENINGS, b.sharpening)) { index => book_change(BookSettings { sharpening: OUTPUT_SHARPENINGS[index], ..b.clone() }) }
+    if b.sharpening != .None {
+        segment_row(mut v, t, "amount", "Sharpening amount", [amount_title(choice) for choice in SHARPENING_AMOUNTS], index_in(SHARPENING_AMOUNTS, b.sharpening_amount)) { index => book_change(BookSettings { sharpening_amount: SHARPENING_AMOUNTS[index], ..b.clone() }) }
+    }
+}
+
+priv fn draw_book_auto(s: BookState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let b = s.settings
+    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+    let line = BOOK_BUTTONS.frame(mut v, t)
+    wide_book_choice(mut v, t, s, "preset", "Preset", [preset.name.clone() for preset in book_presets()], b.auto) { index => book_change(BookSettings { auto: index, ..b.clone() }) }
+    v.row("buttons", line) { mut v =>
+        bloodyui.button(mut v, t, "auto", "Auto layout", small, .Book(.AutoLayout))
+        bloodyui.button(mut v, t, "clear", "Clear layout", small, .Book(.Clear))
+    }
+}
+
+priv fn draw_book_page(s: BookState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let b = s.settings
+    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+    let line = BOOK_BUTTONS.frame(mut v, t)
+    let is_cover = s.page < FIRST_PAGE
+    form_note(mut v, t, "which", book_page_title(s.page))
+    layout_picker(mut v, t, b.size.size(), b.pages[s.page].layout)
+    v.row("add", line) { mut v =>
+        bloodyui.button(mut v, t, "add", "Add page", small, .Book(.AddPage(FULL_PAGE)))
+        bloodyui.button(mut v, t, "blank", "Add blank", small, .Book(.AddPage(EMPTY_PAGE)))
+    }
+    if !is_cover {
+        v.row("change", line) { mut v =>
+            bloodyui.icon_button(mut v, t, "back", "Move page back", .ChevronLeft, bloodyui.ButtonOptions { is_disabled: s.page == FIRST_PAGE, ..small }, .Book(.MovePage(-1)))
+            bloodyui.icon_button(mut v, t, "on", "Move page forward", .ChevronRight, bloodyui.ButtonOptions { is_disabled: s.page + 1 == b.pages.len(), ..small }, .Book(.MovePage(1)))
+            bloodyui.button(mut v, t, "remove", "Remove page", bloodyui.ButtonOptions { is_disabled: b.pages.len() == FIRST_PAGE + 1, ..small }, .Book(.RemovePage))
+        }
+    }
+    check_row(mut v, t, "numbers", "Page numbers", b.has_numbers, book_change(BookSettings { has_numbers: !b.has_numbers, ..b.clone() }))
+    if b.has_numbers {
+        book_choice(mut v, t, s, "number-place", "Position", [place.title() for place in NUMBER_PLACES], index_in(NUMBER_PLACES, b.number_place)) { index => book_change(BookSettings { number_place: NUMBER_PLACES[index], ..b.clone() }) }
+    }
+}
+
+priv const LAYOUTS_ACROSS: u64 = 6
+priv const LAYOUT_SIDE: f32 = 30.0
+priv const LAYOUT_BUTTON: bloodyui.Class = bloodyui.css("w-fit p-[3px] rounded-md hover:bg-accent")
+
+/// Small drawings of all templates.
+priv fn layout_picker(mut v: ui.View<Msg>, t: bloodyui.Theme, page: (f32, f32), picked: str) {
+    let layouts = book_layouts()
+    let scale = LAYOUT_SIDE / std.num.max(page.0, page.1)
+    let size = ui.Size { w: page.0 * scale, h: page.1 * scale }
+    // Both halves of a spread are one template.
+    let current: str = if picked == SPREAD_RIGHT { SPREAD_LEFT } else { picked }
+    v.col("layouts", ui.Box { gap: 2.0 }) { mut v =>
+        for row in 0..(layouts.len() + LAYOUTS_ACROSS - 1) / LAYOUTS_ACROSS {
+            v.row_ix(row, ui.Box { gap: 2.0 }) { mut v =>
+                for i in row * LAYOUTS_ACROSS..std.num.min((row + 1) * LAYOUTS_ACROSS, layouts.len()) {
+                    let layout = layouts[i]
+                    let is_picked = layout.id == current
+                    let base = LAYOUT_BUTTON.style(t)
+                    let frame = LAYOUT_BUTTON.frame_with(mut v, ui.Style { bg: if is_picked { .Some(t.accent) } else { base.bg }, ..base })
+                    v.row_ix(i, frame) { mut v =>
+                        v.on_click(.Book(.SetLayout(layout.id.clone())))
+                        v.describe_label(layout_title(layout))
+                        v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        v.canvas("picture", size) { mut c, _ => draw_layout(mut c, layout, size, t) }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn layout_title(layout: BookLayout) -> str {
+    let count = layout.cells.len()
+    if layout.id == SPREAD_LEFT { return "One photo across two pages" }
+    if layout.id == EMPTY_PAGE { return "Blank page" }
+    if layout.id == "text-title" { return "Title in the middle" }
+    if layout.id == "text-low" { return "Text at the bottom" }
+    if count == 0 { return "Text page" }
+    let photos = if count == 1 { "1 photo" } else { "$count photos" }
+    if layout.texts.is_empty() { photos } else { "$photos and text" }
+}
+
+priv fn draw_layout(mut c: ui.canvas.Ctx, layout: BookLayout, size: ui.Size, t: bloodyui.Theme) {
+    let thin = ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.6), width: 1.0 }
+    outline_part(mut c, Frame { width: 1.0, height: 1.0 }, size, thin)
+    for cell in layout.cells { cross_part(mut c, cell.overlap(Frame { width: 1.0, height: 1.0 }), size, ui.canvas.StrokeStyle { ink: t.foreground.with_alpha(0.75), width: 1.0 }) }
+    // The fold between the two pages.
+    if layout.id == SPREAD_LEFT { c.line(ui.canvas.Pt { x: size.w * 0.5, y: 0.0 }, ui.canvas.Pt { x: size.w * 0.5, y: size.h }, ui.canvas.StrokeStyle { ink: t.foreground, width: 1.0 }) }
+    for text in layout.texts {
+        let y = text.y * size.h + 2.0
+        while y < text.bottom() * size.h {
+            c.line(ui.canvas.Pt { x: text.x * size.w, y }, ui.canvas.Pt { x: text.right() * size.w, y }, thin)
+            y += 3.0
+        }
+    }
+}
+
+priv fn part_corners(f: Frame, size: ui.Size) -> [ui.canvas.Pt; 4] {
+    // Half a point inside, so that lines at the edge aren't cut off.
+    let (left, right) = (std.num.max(f.x * size.w, 0.5), std.num.min(f.right() * size.w, size.w - 0.5))
+    let (top, bottom) = (std.num.max(f.y * size.h, 0.5), std.num.min(f.bottom() * size.h, size.h - 0.5))
+    [ui.canvas.Pt { x: left, y: top }, ui.canvas.Pt { x: right, y: top }, ui.canvas.Pt { x: right, y: bottom }, ui.canvas.Pt { x: left, y: bottom }]
+}
+
+priv fn outline_part(mut c: ui.canvas.Ctx, f: Frame, size: ui.Size, stroke: ui.canvas.StrokeStyle) {
+    let corners = part_corners(f, size)
+    for i in 0..4u64 { c.line(corners[i], corners[(i + 1) % 4], stroke) }
+}
+
+/// A box with a diagonal, which stands for a photo.
+priv fn cross_part(mut c: ui.canvas.Ctx, f: Frame, size: ui.Size, stroke: ui.canvas.StrokeStyle) {
+    let corners = part_corners(f, size)
+    outline_part(mut c, f, size, stroke)
+    c.line(corners[0], corners[2], ui.canvas.StrokeStyle { ink: stroke.ink.with_alpha(0.35), ..stroke })
+}
+
+priv fn draw_book_cell(s: BookState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+    book_number(mut v, t, s, "padding", "Padding in pt", .Padding, number_options(0.0, 72.0, 1.0, 0))
+    let .Some(index) = s.cell else { return }
+    let cell = s.settings.cell(s.page, index)
+    let line = BOOK_BUTTONS.frame(mut v, t)
+    v.row("photo", line) { mut v =>
+        bloodyui.button(mut v, t, "fill", "Place photo", small, .Book(.FillCell))
+        bloodyui.button(mut v, t, "clear", "Remove photo", bloodyui.ButtonOptions { is_disabled: cell.photo == 0, ..small }, .Book(.ClearCell))
+    }
+    if cell.photo == 0 { return }
+    check_row(mut v, t, "covers", "Zoom to fill", cell.covers, book_cell_change(s, index, BookCell { covers: !cell.covers, ..cell.clone() }))
+    book_number(mut v, t, s, "zoom", "Zoom", .Zoom, number_options(100.0, 400.0, 1.0, 0))
+}
+
+priv fn book_cell_change(s: BookState, index: u64, cell: BookCell) -> Msg {
+    let settings = s.settings.clone()
+    settings.set_cell(s.page, index, cell)
+    book_change(move settings)
+}
+
+priv fn draw_book_text(s: BookState, width: f32, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let b = s.settings
+    check_row(mut v, t, "captions", "Photo text", b.has_captions, book_change(BookSettings { has_captions: !b.has_captions, ..b.clone() }))
+    if b.has_captions {
+        caption_rows(mut v, t, "caption", "Text", b.caption) { move typed => book_change(BookSettings { caption: move typed, ..b.clone() }) }
+        segment_row(mut v, t, "place", "Position of photo text", ["Above", "Over", "Below"], index_in(CAPTION_PLACES, b.caption_place)) { index => book_change(BookSettings { caption_place: CAPTION_PLACES[index], ..b.clone() }) }
+    }
+    if s.cell is .Some(index) {
+        let cell = b.cell(s.page, index)
+        if cell.photo != 0 {
+            check_row(mut v, t, "own", "Own text for this photo", cell.caption is .Some(_), book_cell_change(s, index, BookCell { caption: if cell.caption is .Some(_) { .None } else { .Some("") }, ..cell.clone() }))
+            if cell.caption is .Some(_) { book_text_area(mut v, t, "own-text", "Text of this photo", s.photo_text, width, false) }
+        }
+    }
+    book_text_area(mut v, t, "page-text", "Page text", s.page_text, width, true)
+}
+
+/// A field for several lines. `is_page` tells the text of the page from that of a photo.
+priv fn book_text_area(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, state: bloodyui.TextAreaState, width: f32, is_page: bool) {
+    let field = v.scope_id().child(key)
+    bloodyui.text_area(mut v, t, key, bloodyui.Field { label: label.clone() }, state, width, bloodyui.TextAreaRows { min: 3, max: 8 }, { move event => .Book(.Text { is_page, field, event: move event }) })
+}
+
+priv fn type_change(s: BookState, style: BookType) -> Msg {
+    if s.edits_captions { book_change(BookSettings { caption_type: style.clone(), ..s.settings.clone() }) } else { book_change(BookSettings { page_type: style.clone(), ..s.settings.clone() }) }
+}
+
+priv fn draw_book_type(s: BookState, families: [str], mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let style = s.edited_type()
+    segment_row(mut v, t, "which", "Text to style", ["Page text", "Photo text"], if s.edits_captions { 1 } else { 0 }) { index => .Book(.EditCaptions(index == 1)) }
+    font_rows(mut v, t, "font", style.face, families) { move face => type_change(s, BookType { face: move face, ..style.clone() }) }
+    align_row(mut v, t, "align", style.align, s.menu, .Book(.Menu("align"))) { align => type_change(s, BookType { align, ..style.clone() }) }
+    ink_row(mut v, t, "ink", "Color", style.ink) { ink => type_change(s, BookType { ink, ..style.clone() }) }
+    book_number(mut v, t, s, "type-size", "Size in pt", .TypeSize, number_options(5.0, 96.0, 1.0, 0))
+    book_number(mut v, t, s, "leading", "Line spacing", .Leading, number_options(0.8, 2.5, 0.05, 2))
+}
+
+/// Changes the background of the picked page if it has its own, or else that of the book.
+priv fn background_change(s: BookState, background: BookBackground) -> Msg {
+    let settings = s.settings.clone()
+    if settings.pages[s.page].background is .Some(_) { settings.pages[s.page].background = .Some(background) } else { settings.background = background }
+    book_change(move settings)
+}
+
+priv fn draw_book_background(s: BookState, active: u64, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let background = s.background()
+    let has_own = s.settings.pages[s.page].background is .Some(_)
+    let other = s.settings.clone()
+    other.pages[s.page].background = if has_own { .None } else { .Some(background) }
+    check_row(mut v, t, "global", "Apply to the whole book", !has_own, book_change(move other))
+    ink_row(mut v, t, "ink", "Color", background.ink) { ink => background_change(s, BookBackground { ink, ..background }) }
+    let small = bloodyui.ButtonOptions { size: .Small, variant: .Outline }
+    let line = BOOK_BUTTONS.frame(mut v, t)
+    v.row("photo", line) { mut v =>
+        bloodyui.button(mut v, t, "use", "Use active photo", bloodyui.ButtonOptions { is_disabled: active == 0, ..small }, background_change(s, BookBackground { photo: active, ..background }))
+        if background.photo != 0 { bloodyui.button(mut v, t, "remove", "Remove photo", small, background_change(s, BookBackground { photo: 0, ..background })) }
+    }
+    if background.photo != 0 { book_number(mut v, t, s, "opacity", "Opacity", .BackgroundOpacity, number_options(0.0, 100.0, 1.0, 0)) }
+}
+
+pub fn book_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let sheet = app.book.settings.sheet(app.book.view, app.book.page)
+    let images: Vec<bloodyui.ViewerImage> = []
+    for place in sheet.places {
+        let preview = app.pages.get(PageKey { view: .Book, index: place.page })
+        if preview.image.is_none() { continue }
+        images.push(bloodyui.ViewerImage { image: preview.image, area: ui.Rect { x: place.frame.x, y: place.frame.y, w: place.frame.width, h: place.frame.height } })
+    }
+    if app.book.cell is .Some(_) { v.key(.Delete, ui.Mods {}, .Book(.ClearCell)) }
+    v.key(.PageDown, ui.Mods {}, .Book(.Turn(1)))
+    v.key(.PageUp, ui.Mods {}, .Book(.Turn(-1)))
+    bloodyui.image_viewer(mut v, t, "book", images, app.book_view_options(), app.book.viewer, { mut v, move space => draw_book_guides(app.book, sheet.places, mut v, t, space) }) { event => .Book(.View(event)) }
+}
+
+priv fn draw_book_guides(s: BookState, places: [BookPlace], mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
+    let b = s.settings
+    if space.scale <= 0.0 { return }
+    let thin = ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.55), width: 1.0 }
+    let picked = ui.canvas.StrokeStyle { ink: SELECTION, width: 2.0 }
+    v.canvas("guides", space.size) { mut c, _ =>
+        for place in places {
+            outline_frame(mut c, space, place.frame, ui.canvas.StrokeStyle { ink: t.border, width: 1.0 })
+            if place.page == SPINE { continue }
+            let layout = book_layout(b.pages[place.page].layout)
+            if b.has_safe_guides { outline_frame(mut c, space, place.frame.inset(SAFE_INSET), thin) }
+            for i in 0..layout.cells.len() {
+                let frame = b.cell_frame(layout, i).overlap(Frame { width: place.frame.width, height: place.frame.height }).moved(place.frame.x, place.frame.y)
+                if b.has_photo_guides && b.cell(place.page, i).photo == 0 { outline_frame(mut c, space, frame, thin) }
+                if place.page == s.page && s.cell is .Some(cell) && cell == i { outline_frame(mut c, space, frame, picked) }
+            }
+            if b.has_text_guides && !layout.texts.is_empty() && b.pages[place.page].text.is_empty() { outline_frame(mut c, space, b.text_frame(layout).moved(place.frame.x, place.frame.y), thin) }
+            if place.page == s.page && s.cell is .None { outline_frame(mut c, space, place.frame, picked) }
+        }
+    }
+    v.decorative()
+}
+
+/// The bar below the center.
+pub fn book_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let b = app.book.settings
+    let views = [bloodyui.Segment { label: view.title() } for view in BOOK_VIEWS]
+    bloodyui.segmented(mut v, t, "views", "View", views, index_in(BOOK_VIEWS, app.book.view), bloodyui.SegmentedOptions {}) { index => .Book(.SetView(BOOK_VIEWS[index])) }
+    photo_use_buttons(mut v, t, "uses", b.uses) { uses => book_change(BookSettings { uses, ..b.clone() }) }
+    v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+    let turns_spreads = app.book.view == .Spread
+    let (at, count) = if turns_spreads { (spread_index(b.spreads(), app.book.page), b.spreads().len()) } else { (index_in(b.reading_order(), app.book.page), b.reading_order().len()) }
+    // The covers don't count as pages.
+    let title = book_page_title(app.book.page)
+    let text = if turns_spreads { "" } else if app.book.page < FIRST_PAGE { title } else { "$title of ${b.pages.len() - FIRST_PAGE}" }
+    page_turner(mut v, t, "pages", at, count, .Book(.Turn(-1)), .Book(.Turn(1)), if turns_spreads { "Spread" } else { "Page" }, text)
+    bloodyui.button(mut v, t, "save", if b.is_jpeg { "Save JPEGs" } else { "Save PDF" }, bloodyui.ButtonOptions { size: .Small, is_disabled: b.photos().is_empty() }, .Book(.Save))
+}

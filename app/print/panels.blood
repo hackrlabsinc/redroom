@@ -167,11 +167,8 @@ pub fn print_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.print.cell is .Some(_) { v.key(.Delete, ui.Mods {}, .Print(.DeleteCell)) }
     v.key(.PageDown, ui.Mods {}, .Print(.Turn(1)))
     v.key(.PageUp, ui.Mods {}, .Print(.Turn(-1)))
-    v.key(.Char { ch: 112 }, ui.Mods { cmd: true }, .Print(.Print))
     bloodyui.image_viewer(mut v, t, "page", images, app.print_view_options(), app.print.view, { mut v, move space => draw_print_guides(app, mut v, t, space) }) { event => .Print(.View(event)) }
 }
-
-priv const GUIDE: ui.Color = ui.Color.from_rgb(0x3b82f6, 0.8)
 
 priv fn draw_print_guides(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, space: bloodyui.ViewerSpace) {
     let s = app.print.settings
@@ -186,7 +183,7 @@ priv fn draw_print_guides(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, spac
         if s.has_margin_guides { outline_frame(mut c, space, s.content(), ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.3), ..thin }) }
         for slot in slots {
             let is_picked = s.style != .Grid && picked is .Some(index) && index == slot.cell
-            if is_picked { outline_frame(mut c, space, slot.frame, ui.canvas.StrokeStyle { ink: GUIDE, width: 2.0 }) }
+            if is_picked { outline_frame(mut c, space, slot.frame, ui.canvas.StrokeStyle { ink: SELECTION, width: 2.0 }) }
             else if s.has_cell_guides { outline_frame(mut c, space, slot.frame, thin) }
         }
         if s.has_rulers { draw_ruler_ticks(mut c, space, s, thin) }
@@ -220,6 +217,5 @@ pub fn print_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if s.style != .CustomPackage { photo_use_buttons(mut v, t, "uses", s.uses) { uses => print_change(PrintSettings { uses, ..s.clone() }) } }
     v.spacer("space", .Fill, .Fixed { pt: 1.0 })
     page_turner(mut v, t, "pages", app.print.page, count, .Print(.Turn(-1)), .Print(.Turn(1)))
-    let label = match s.output { .Printer => "Print", .Pdf => "Save PDF", .Jpeg => "Save JPEGs" }
-    bloodyui.button(mut v, t, "print", label, bloodyui.ButtonOptions { size: .Small, is_disabled: photos.is_empty() }, .Print(.Print))
+    bloodyui.button(mut v, t, "print", s.output.command(), bloodyui.ButtonOptions { size: .Small, is_disabled: photos.is_empty() }, .Print(.Print))
 }

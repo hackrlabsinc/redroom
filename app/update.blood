@@ -80,7 +80,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
             if app.module == .Map && msg is .Strip(event) { app.drag_from_strip(event)? }
             // A drag changes the size many times.
             let is_moving = msg is .Left(.Drag(_)) | .Right(.Drag(_)) | .Film(.Drag(_)) | .Strip(_)
-            app.update_shell(move msg, mut cmds)
+            app.update_shell(move msg, mut cmds)?
             if !is_moving { app.save_shell()? }
         }
         .MenuBar(event) => app.menu_bar.update(event, app.bar_menus(), mut cmds)

@@ -1,0 +1,47 @@
+/// The commands of the module, for the menus, the command menu and the keyboard.
+namespace redroom
+
+priv const ALT: ui.Mods = ui.Mods { opt: true }
+
+priv fn mask_action(label: str, shape: NewShape, keys: Option<Keys>) -> Action {
+    Action { label: label.clone(), msg: .Develop(.Tools(.Mask(.Create(shape)))), keys }
+}
+
+pub fn develop_actions(app: App) -> Vec<Action> {
+    if app.develop.work.photo == 0 { return [] }
+    let is_warning = app.develop.view.warns_about_shadows && app.develop.view.warns_about_highlights
+    let has_previous = app.develop.previous != 0 && app.develop.previous != app.develop.work.photo
+    [
+        Action { label: "Crop", msg: .Develop(.PickTool(.Crop)), keys: letter('r', PLAIN), is_checked: app.develop.tool == .Crop }
+        Action { label: "Healing", msg: .Develop(.PickTool(.Heal)), keys: letter('q', PLAIN), is_checked: app.develop.tool == .Heal }
+        Action { label: "Red eye", msg: .Develop(.PickTool(.RedEye)), is_checked: app.develop.tool == .RedEye }
+        Action { label: "Masking", msg: .Develop(.PickTool(.Mask)), keys: letter('W', SHIFT), is_checked: app.develop.tool == .Mask }
+        mask_action("New brush mask", .Brush, letter('k', PLAIN))
+        mask_action("New linear gradient", .Linear, letter('m', PLAIN))
+        mask_action("New radial gradient", .Radial, letter('M', SHIFT))
+        mask_action("New color range", .ColorRange, letter('J', SHIFT))
+        mask_action("New luminance range", .LuminanceRange, letter('Q', SHIFT))
+        Action { label: "Auto tone", msg: .Develop(.AutoTone), keys: letter('u', CTRL), starts_group: true }
+        Action { label: "Auto white balance", msg: .Develop(.PickWhite(.Auto)), keys: letter('U', SHIFT) }
+        Action { label: "Pick white from photo", msg: .Develop(.Tools(.Pick(.White))), keys: letter('w', PLAIN), is_checked: app.develop.tools.pick == .White }
+        Action { label: "Black and white", msg: .Develop(.SetMonochrome(!app.develop.work.now.is_monochrome)), keys: letter('v', PLAIN), is_checked: app.develop.work.now.is_monochrome }
+        Action { label: "Use settings of previous photo", msg: .Develop(.UsePrevious), keys: letter('v', ui.Mods { cmd: true, opt: true }), is_disabled: !has_previous, starts_group: true }
+        Action { label: "Sync settings…", msg: .Develop(.OpenDialog(.Sync)), keys: letter('s', CTRL_SHIFT), is_disabled: app.browse.selected.len() < 2 }
+        Action { label: "Auto sync", msg: .Develop(.ToggleAutoSync), is_checked: app.develop.prefs.is_auto_sync }
+        Action { label: "Create snapshot…", msg: .Develop(.OpenDialog(.CreateSnapshot)), keys: letter('n', CTRL) }
+        Action { label: "Create preset…", msg: .Develop(.OpenDialog(.CreatePreset)), keys: letter('n', CTRL_SHIFT) }
+        Action { label: "Import presets…", msg: .Library(.Picker(.Open(.PresetFiles))) }
+        Action { label: "Before", msg: .Develop(.View(.ToggleCompare(.Before))), keys: letter('\\', PLAIN), is_checked: app.develop.view.compare == .Before, starts_group: true }
+        Action { label: "Before and after, side by side", msg: .Develop(.View(.ToggleCompare(.SideBySide))), keys: letter('y', PLAIN), is_checked: app.develop.view.compare == .SideBySide }
+        Action { label: "Before and after, split", msg: .Develop(.View(.ToggleCompare(.SplitSide))), keys: letter('Y', SHIFT), is_checked: app.develop.view.compare == .SplitSide }
+        Action { label: "Before and after, top and bottom", msg: .Develop(.View(.ToggleCompare(.TopBottom))), keys: letter('y', ALT), is_checked: app.develop.view.compare == .TopBottom }
+        Action { label: "Reference photo", msg: .Develop(.View(.ToggleCompare(.Reference))), keys: letter('R', SHIFT), is_checked: app.develop.view.compare == .Reference }
+        Action { label: "Zoom to pixels", msg: .Develop(.View(.ToggleZoom)), keys: letter('z', PLAIN), starts_group: true }
+        Action { label: "Zoom in", msg: .Develop(.View(.ZoomBy(1.5))), keys: letter('=', CTRL) }
+        Action { label: "Zoom out", msg: .Develop(.View(.ZoomBy(1.0 / 1.5))), keys: letter('-', CTRL) }
+        Action { label: "Clipping warnings", msg: .Develop(.View(.ToggleWarnings)), keys: letter('j', PLAIN), is_checked: is_warning }
+        Action { label: "Soft proofing", msg: .Develop(.View(.ToggleProof)), keys: letter('s', PLAIN), is_checked: app.develop.view.proof is .Some(_) }
+        Action { label: "Grid", msg: .Develop(.View(.ToggleGrid)), keys: letter('o', ui.Mods { cmd: true, opt: true }), is_checked: app.develop.view.has_grid }
+        Action { label: "Open one panel at a time", msg: .Develop(.ToggleSolo), is_checked: app.develop.prefs.is_solo, starts_group: true }
+    ]
+}

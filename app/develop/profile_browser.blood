@@ -1,0 +1,68 @@
+/// Every profile as a small picture of the open photo.
+namespace redroom
+
+/// The profiles of `PROFILES` in groups, each with the place of its first and the one after its last.
+priv const PROFILE_GROUPS: [(str, u64, u64); 5] = [("General", 0, 7), ("Artistic", 7, 11), ("Modern", 11, 15), ("Vintage", 15, 19), ("Black and white", 19, 23)]
+
+priv const PROFILE_COLUMNS: u64 = 3
+priv const PROFILE_GAP: f32 = 8.0
+/// The longer side of a picture in pixels.
+priv const PROFILE_SIDE: u64 = 192
+
+priv const PROFILE_ROW: bloodyui.Class = bloodyui.css("w-full gap-2")
+priv const PROFILE_TILE: bloodyui.Class = bloodyui.css("gap-1 items-center")
+priv const PROFILE_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-center text-muted-foreground")
+priv const PROFILE_NAME_ON: bloodyui.Class = PROFILE_NAME.with("text-foreground")
+
+/// Asks for the pictures while the browser is open. Drags come first.
+fn App.request_profiles(mut app: App, jobs: Jobs, path: str, longest: u64) {
+    if !app.develop.shows_profiles || !app.develop.prefs.open.contains(.Basic) || app.develop.work.is_live || app.previews.is_working { return }
+    let settings = app.develop.work.now.clone()
+    let options = engine.RenderOptions { width: PROFILE_SIDE, height: PROFILE_SIDE, is_draft: true }
+    for i in 0..PROFILES.len() {
+        settings.profile = PROFILES[i]
+        app.previews.request(jobs, .Profile(i), app.develop.work.photo, path, settings, options, longest)
+    }
+}
+
+fn profile_browser(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let row = PROFILE_ROW.frame(mut v, t)
+    let width = std.f32.floor((app.shell.right.size - 32.0 - PROFILE_GAP * (PROFILE_COLUMNS - 1).to_f32()) / PROFILE_COLUMNS.to_f32())
+    if width <= 0.0 { return }
+    for (title, first, end) in PROFILE_GROUPS {
+        heading(mut v, t, title, { mut _v => () })
+        let lines = (end - first + PROFILE_COLUMNS - 1) / PROFILE_COLUMNS
+        for line in 0..lines {
+            v.row("$title $line", row) { mut v =>
+                for i in first + line * PROFILE_COLUMNS..std.num.min(first + (line + 1) * PROFILE_COLUMNS, end) { profile_tile(app, mut v, t, i, width) }
+            }
+        }
+    }
+}
+
+priv fn profile_tile(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, index: u64, width: f32) {
+    let profile = PROFILES[index]
+    let is_on = app.develop.work.now.profile == profile
+    let origin: Origin = .Profile(profile)
+    let is_tried = app.develop.trial == .Some(origin)
+    let height = std.f32.floor(width * 0.7)
+    let tile = PROFILE_TILE.frame(mut v, t)
+    let border = if is_on { t.foreground } else if is_tried { t.muted_foreground } else { ui.Color.clear() }
+    let picture = v.style(ui.Style { bg: .Some(t.background), radius: 4.0, border: .Some(border), border_w: 1.5, clip_children: true })
+    v.col_ix(index, ui.Box { w: .Fixed { pt: width }, ..tile }) { mut v =>
+        v.on_click(.Develop(.PickProfile(profile)))
+        v.describe_label(profile_title(profile))
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("picture", ui.Box { style: picture, w: .Fixed { pt: width }, h: .Fixed { pt: height }, align: .Center, justify: .Center }) { mut v =>
+            let shown = app.previews.get(.Profile(index))
+            if shown.photo == app.develop.work.photo && shown.width > 0 {
+                let scale = std.num.min(width / shown.width.to_f32(), height / shown.height.to_f32())
+                v.image("image", ui.Size { w: shown.width.to_f32() * scale, h: shown.height.to_f32() * scale }, shown.image)
+                v.decorative()
+            }
+        }
+        bloodyui.text(mut v, t, "name", profile_title(profile), if is_on { PROFILE_NAME_ON } else { PROFILE_NAME })
+        v.decorative()
+    }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event => try_reply(event, origin, is_tried) }
+}

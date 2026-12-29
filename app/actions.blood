@@ -48,7 +48,10 @@ pub fn App.menus(app: App) -> Vec<ActionMenu> {
     let actions = library_view_actions(app)
     if app.module == .Library { for action in library_actions(app) { actions.push(action.clone()) } }
     menus.push(ActionMenu { title: "Library", actions: move actions })
+    if app.module == .Develop { menus.push(ActionMenu { title: "Develop", actions: develop_actions(app) }) }
     if app.module == .Map { menus.push(ActionMenu { title: "Map", actions: map_actions(app) }) }
+    if app.module == .Book { menus.push(ActionMenu { title: "Book", actions: book_actions(app) }) }
+    if app.module == .Print { menus.push(ActionMenu { title: "Print", actions: print_actions(app) }) }
     if app.module == .Slideshow { menus.push(ActionMenu { title: "Slideshow", actions: slideshow_actions(app) }) }
     menus
 }
@@ -85,7 +88,8 @@ priv fn photo_actions(app: App, has_photo: bool) -> Vec<Action> {
         Action { label: "Rotate right", msg: .Rotate { is_clockwise: true }, keys: letter(']', CTRL), is_disabled: !has_photo }
         Action { label: "Flag", msg: .SetFlag(.Pick), keys: letter('p', PLAIN), is_disabled: !has_photo, starts_group: true }
         Action { label: "Unflag", msg: .SetFlag(.None), keys: letter('u', PLAIN), is_disabled: !has_photo }
-        Action { label: "Reject", msg: .SetFlag(.Reject), keys: letter('x', PLAIN), is_disabled: !has_photo }
+        // X swaps the sides of an open crop.
+        Action { label: "Reject", msg: .SetFlag(.Reject), keys: if app.module == .Develop && app.develop.tool == .Crop { .None } else { letter('x', PLAIN) }, is_disabled: !has_photo }
     ]
     let has_several = app.browse.selected.len() > 1
     let merges: [(str, MergeKind); 3] = [("Merge to HDR…", .Hdr), ("Merge to panorama…", .Panorama), ("Merge to HDR panorama…", .HdrPanorama)]
@@ -94,8 +98,6 @@ priv fn photo_actions(app: App, has_photo: bool) -> Vec<Action> {
         actions.push(Action { label: label.clone(), msg: .Merge(.Open(kind)), keys, is_disabled: !has_several, starts_group: kind == .Hdr })
     }
     actions.push(Action { label: "Enhance…", msg: .Enhance(.Open), keys: letter('i', ui.Mods { cmd: true, opt: true }), is_disabled: !has_photo })
-    // X swaps the sides of a crop in Develop.
-    if app.module == .Develop { let _ = try actions.pop() }
     for stars in 0..=5 {
         let label: str = match stars { 0 => "No stars", 1 => "1 star", _ => "$stars stars" }
         actions.push(Action { label, msg: .Rate(stars.to_u32()), keys: letter(48 + stars.to_u32(), PLAIN), is_disabled: !has_photo, starts_group: stars == 0 })

@@ -24,13 +24,25 @@ pub fn form_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, bo
 pub fn choice_row(
     mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, options: [str], selected: u64, menu: str, move toggle: Msg, pick: (u64) -> Msg,
 ) {
-    let is_open = menu == key
-    form_row(mut v, t, key, label) { mut v =>
-        v.col("choice", ui.Box { gap: 4.0 }) { mut v =>
-            let at = std.num.min(selected, options.len() - 1)
-            bloodyui.select(mut v, t, "select", label, options, at, false, toggle.clone(), pick)
-            if is_open { choice_list(mut v, t, options, at, pick) }
-        }
+    form_row(mut v, t, key, label) { mut v => choice_box(mut v, t, label, options, selected, menu == key, toggle.clone(), pick) }
+}
+
+/// Like `choice_row`, with the options below the label, for those with long names.
+pub fn wide_choice_row(
+    mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, options: [str], selected: u64, menu: str, move toggle: Msg, pick: (u64) -> Msg,
+) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        bloodyui.text(mut v, t, "label", label, FORM_LABEL)
+        v.decorative()
+        choice_box(mut v, t, label, options, selected, menu == key, toggle.clone(), pick)
+    }
+}
+
+priv fn choice_box(mut v: ui.View<Msg>, t: bloodyui.Theme, label: str, options: [str], selected: u64, is_open: bool, move toggle: Msg, pick: (u64) -> Msg) {
+    v.col("choice", ui.Box { gap: 4.0 }) { mut v =>
+        let at = std.num.min(selected, options.len() - 1)
+        bloodyui.select(mut v, t, "select", label, options, at, false, move toggle, pick)
+        if is_open { choice_list(mut v, t, options, at, pick) }
     }
 }
 

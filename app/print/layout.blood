@@ -22,6 +22,9 @@ pub const PRINT_OUTPUTS: [PrintOutput; 3] = [.Printer, .Pdf, .Jpeg]
 
 pub fn PrintOutput.title(o: PrintOutput) -> str { match o { .Printer => "Printer", .Pdf => "PDF file", .Jpeg => "JPEG files" } }
 
+/// What the button says that makes it.
+pub fn PrintOutput.command(o: PrintOutput) -> str { match o { .Printer => "Print", .Pdf => "Save PDF", .Jpeg => "Save JPEGs" } }
+
 /// A cell of a package. `photo` is for custom packages, and 0 while the cell is empty.
 @derive(Copy, Eq, Show, std.Json)
 pub struct PackageCell { pub frame: Frame, pub page: u64 = 0, pub photo: u64 = 0 }

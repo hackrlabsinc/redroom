@@ -1,0 +1,21 @@
+/// The commands of the Book module.
+namespace redroom
+
+pub fn book_actions(app: App) -> Vec<Action> {
+    let b = app.book.settings
+    let page = app.book.page
+    let actions: Vec<Action> = [
+        Action { label: "Auto layout", msg: .Book(.AutoLayout) }
+        Action { label: "Clear layout", msg: .Book(.Clear) }
+        Action { label: "Add page", msg: .Book(.AddPage(FULL_PAGE)), keys: letter('n', CTRL_SHIFT), starts_group: true }
+        Action { label: "Add blank page", msg: .Book(.AddPage(EMPTY_PAGE)) }
+        Action { label: "Remove page", msg: .Book(.RemovePage), is_disabled: page < FIRST_PAGE || b.pages.len() == FIRST_PAGE + 1 }
+        Action { label: "Place photo", msg: .Book(.FillCell), is_disabled: app.book.cell.is_none() || app.browse.active == 0 }
+    ]
+    for view in BOOK_VIEWS {
+        let key: u32 = match view { .Pages => 'e', .Spread => 'r', .Single => 't' }
+        actions.push(Action { label: view.title(), msg: .Book(.SetView(view)), keys: letter(key, CTRL), is_checked: app.book.view == view, starts_group: view == .Pages })
+    }
+    actions.push(Action { label: if b.is_jpeg { "Save JPEGs" } else { "Save PDF" }, msg: .Book(.Save), is_disabled: b.photos().is_empty(), starts_group: true })
+    actions
+}

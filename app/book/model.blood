@@ -1,0 +1,276 @@
+/// A book: its pages, the order they lie in, and how each one is drawn.
+namespace redroom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BookSize { SmallSquare, Portrait, Landscape, LargeLandscape, LargeSquare, A4Portrait, A4Landscape }
+
+pub const BOOK_SIZES: [BookSize; 7] = [.SmallSquare, .Portrait, .Landscape, .LargeLandscape, .LargeSquare, .A4Portrait, .A4Landscape]
+
+pub fn BookSize.title(s: BookSize) -> str {
+    match s {
+        .SmallSquare => "Square 7 × 7 in", .Portrait => "Portrait 8 × 10 in", .Landscape => "Landscape 10 × 8 in", .LargeLandscape => "Landscape 13 × 11 in"
+        .LargeSquare => "Square 12 × 12 in", .A4Portrait => "Portrait A4", .A4Landscape => "Landscape A4"
+    }
+}
+
+/// In points.
+pub fn BookSize.size(s: BookSize) -> (f32, f32) {
+    match s {
+        .SmallSquare => (504.0, 504.0), .Portrait => (576.0, 720.0), .Landscape => (720.0, 576.0), .LargeLandscape => (936.0, 792.0)
+        .LargeSquare => (864.0, 864.0), .A4Portrait => (595.28, 841.89), .A4Landscape => (841.89, 595.28)
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BookCover { None, Softcover, ImageWrap, DustJacket }
+
+pub const BOOK_COVERS: [BookCover; 4] = [.None, .Softcover, .ImageWrap, .DustJacket]
+
+pub fn BookCover.title(c: BookCover) -> str { match c { .None => "No cover", .Softcover => "Softcover", .ImageWrap => "Hardcover image wrap", .DustJacket => "Hardcover dust jacket" } }
+
+/// How far the paper of a cover goes around its edges, in points.
+pub fn BookCover.flap(c: BookCover) -> f32 { match c { .None | .Softcover => 0.0, .ImageWrap => 45.0, .DustJacket => 234.0 } }
+
+@derive(Eq, Show, std.Json)
+pub struct BookCell {
+    /// Or 0.
+    pub photo: u64 = 0
+    pub covers: bool = true
+    /// Percent of the size that covers or fits the cell.
+    pub zoom: f32 = 100.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    /// Replaces the caption that the whole book uses.
+    pub caption: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BookPage {
+    pub layout: str
+    /// May have more than the layout shows, so that a smaller one doesn't lose photos.
+    pub cells: Vec<BookCell> = []
+    pub text: str = ""
+    /// Replaces the background of the book.
+    pub background: Option<BookBackground> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BookBackground {
+    pub ink: Ink = WHITE
+    /// A photo under everything, or 0.
+    pub photo: u64 = 0
+    /// Percent.
+    pub opacity: f32 = 30.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BookType {
+    pub face: lettering.Face = lettering.Face {}
+    pub size: f32 = 11.0
+    pub ink: Ink = BLACK
+    pub align: lettering.Align = .Left
+    pub leading: f32 = 1.35
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CaptionPlace { Above, Over, Below }
+
+pub const CAPTION_PLACES: [CaptionPlace; 3] = [.Above, .Over, .Below]
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NumberPlace { TopCorner, BottomCorner, BottomCenter }
+
+pub const NUMBER_PLACES: [NumberPlace; 3] = [.TopCorner, .BottomCorner, .BottomCenter]
+
+pub fn NumberPlace.title(p: NumberPlace) -> str { match p { .TopCorner => "Top corner", .BottomCorner => "Bottom corner", .BottomCenter => "Bottom center" } }
+
+/// The first two of `pages` are the back and the front cover, even while the book has none.
+pub const BACK_COVER: u64 = 0
+pub const FRONT_COVER: u64 = 1
+pub const FIRST_PAGE: u64 = 2
+
+@derive(Eq, Show, std.Json)
+pub struct BookSettings {
+    pub size: BookSize = .Landscape
+    pub cover: BookCover = .ImageWrap
+    pub spine: str = ""
+    pub pages: Vec<BookPage> = [BookPage { layout: FULL_PAGE }, BookPage { layout: FULL_PAGE }, BookPage { layout: FULL_PAGE }]
+    /// Around each photo, in points.
+    pub padding: f32 = 0.0
+    pub has_captions: bool = false
+    pub caption: str = "{title}"
+    pub caption_place: CaptionPlace = .Below
+    pub caption_type: BookType = BookType { size: 9.0 }
+    pub page_type: BookType = BookType { size: 14.0 }
+    pub has_numbers: bool = false
+    pub number_place: NumberPlace = .BottomCorner
+    pub background: BookBackground = BookBackground {}
+    pub uses: PhotoUse = .All
+    pub auto: u64 = 0
+    pub has_photo_guides: bool = true
+    pub has_text_guides: bool = true
+    pub has_safe_guides: bool = false
+    pub is_jpeg: bool = false
+    pub quality: u32 = 92
+    pub resolution: f32 = 300.0
+    pub sharpening: engine.OutputSharpening = .GlossyPaper
+    pub sharpening_amount: engine.Amount = .Standard
+    pub folder: str = ""
+}
+
+/// How wide the spine is, in points: thicker with more pages, but never too thin to print on.
+pub fn BookSettings.spine_width(b: BookSettings) -> f32 { std.num.max((b.pages.len() - FIRST_PAGE).to_f32() * 0.19, 18.0) }
+
+/// Pages that lie next to each other. A side without a page is `None`.
+@derive(Copy, Eq, Show)
+pub struct BookSpread { pub left: Option<u64>, pub right: Option<u64> }
+
+pub fn BookSettings.spreads(b: BookSettings) -> Vec<BookSpread> {
+    let spreads: Vec<BookSpread> = []
+    if b.cover != .None { spreads.push(BookSpread { left: .Some(BACK_COVER), right: .Some(FRONT_COVER) }) }
+    // The first page is on the right, as in every book.
+    if b.pages.len() > FIRST_PAGE { spreads.push(BookSpread { left: .None, right: .Some(FIRST_PAGE) }) }
+    let at = FIRST_PAGE + 1
+    while at < b.pages.len() {
+        spreads.push(BookSpread { left: .Some(at), right: if at + 1 < b.pages.len() { .Some(at + 1) } else { .None } })
+        at += 2
+    }
+    spreads
+}
+
+pub fn is_left_page(page: u64) -> bool { page == BACK_COVER || page >= FIRST_PAGE && page % 2 == 1 }
+
+/// The page on the other side of the spread, if there is one.
+pub fn BookSettings.facing(b: BookSettings, page: u64) -> Option<u64> {
+    if page == BACK_COVER { return .Some(FRONT_COVER) }
+    if page == FRONT_COVER { return .Some(BACK_COVER) }
+    let other = if is_left_page(page) { page + 1 } else { page - 1 }
+    if other >= FIRST_PAGE && other < b.pages.len() { .Some(other) } else { .None }
+}
+
+/// `Front cover`, or `Page 3`.
+pub fn book_page_title(page: u64) -> str { match page { 0 => "Back cover", 1 => "Front cover", _ => "Page ${page - 1}" } }
+
+/// Gives a page another template. Its photos stay in their order.
+pub fn BookSettings.set_layout(mut b: BookSettings, page: u64, id: str) {
+    let old = b.pages[page].layout.clone()
+    let facing = b.facing(page)
+    // Half of a photo makes no sense alone.
+    if old == SPREAD_LEFT || old == SPREAD_RIGHT { if facing is .Some(other) { b.pages[other].layout = FULL_PAGE } }
+    if id != SPREAD_LEFT { b.pages[page].layout = id.clone(); return }
+    let .Some(other) = facing else { return }
+    let (left, right) = if is_left_page(page) { (page, other) } else { (other, page) }
+    let cell = if b.pages[page].cells.is_empty() { BookCell {} } else { b.pages[page].cells[0].clone() }
+    b.pages[left].layout = SPREAD_LEFT
+    b.pages[right].layout = SPREAD_RIGHT
+    b.set_cell(left, 0, cell)
+}
+
+pub fn BookSettings.cell(b: BookSettings, page: u64, cell: u64) -> BookCell {
+    if page < b.pages.len() && cell < b.pages[page].cells.len() { b.pages[page].cells[cell].clone() } else { BookCell {} }
+}
+
+/// Changes a cell, and the other half of a photo across two pages.
+pub fn BookSettings.set_cell(mut b: BookSettings, page: u64, cell: u64, value: BookCell) {
+    while b.pages[page].cells.len() <= cell { b.pages[page].cells.push(BookCell {}) }
+    b.pages[page].cells[cell] = value.clone()
+    let layout = b.pages[page].layout.clone()
+    if layout != SPREAD_LEFT && layout != SPREAD_RIGHT { return }
+    let .Some(other) = b.facing(page) else { return }
+    if b.pages[other].cells.is_empty() { b.pages[other].cells.push(value.clone()) } else { b.pages[other].cells[0] = value.clone() }
+}
+
+/// Swaps what is in two cells.
+pub fn BookSettings.swap_cells(mut b: BookSettings, from: (u64, u64), to: (u64, u64)) {
+    let (first, second) = (b.cell(from.0, from.1), b.cell(to.0, to.1))
+    b.set_cell(from.0, from.1, second)
+    b.set_cell(to.0, to.1, first)
+}
+
+/// Pages that move to the other side can't keep half of a photo.
+priv fn BookSettings.mend_spreads(mut b: BookSettings) {
+    for page in 0..b.pages.len() {
+        let layout = b.pages[page].layout.clone()
+        if layout != SPREAD_LEFT && layout != SPREAD_RIGHT { continue }
+        let wanted: str = if is_left_page(page) { SPREAD_LEFT } else { SPREAD_RIGHT }
+        let partner: str = if is_left_page(page) { SPREAD_RIGHT } else { SPREAD_LEFT }
+        let is_whole = layout == wanted && b.facing(page) is .Some(other) && b.pages[other].layout == partner
+        if !is_whole { b.pages[page].layout = FULL_PAGE }
+    }
+}
+
+/// Puts a page after the one at `page`, and returns its index.
+pub fn BookSettings.add_page(mut b: BookSettings, page: u64, layout: str) -> u64 {
+    let at = std.num.clamp(page + 1, FIRST_PAGE, b.pages.len())
+    let _ = try b.pages.insert(at, BookPage { layout: layout.clone() })
+    b.mend_spreads()
+    at
+}
+
+/// Removes a page inside the book. A book keeps at least one.
+pub fn BookSettings.remove_page(mut b: BookSettings, page: u64) {
+    if page < FIRST_PAGE || page >= b.pages.len() || b.pages.len() == FIRST_PAGE + 1 { return }
+    let _ = try b.pages.remove(page)
+    b.mend_spreads()
+}
+
+/// Swaps a page inside the book with the one before or after it, and returns where it is then.
+pub fn BookSettings.move_page(mut b: BookSettings, page: u64, by: i64) -> u64 {
+    let to = page.to_i64() + by
+    if page < FIRST_PAGE || to < FIRST_PAGE.to_i64() || to >= b.pages.len().to_i64() { return page }
+    let other = b.pages[to.to_u64()].clone()
+    b.pages[to.to_u64()] = b.pages[page].clone()
+    b.pages[page] = move other
+    b.mend_spreads()
+    to.to_u64()
+}
+
+/// How `Auto layout` fills a book: the templates that take turns.
+pub struct BookPreset { pub name: str, pub layouts: Vec<str> }
+
+pub fn book_presets() -> Vec<BookPreset> {
+    [
+        BookPreset { name: "One photo per page", layouts: [FULL_PAGE] }
+        BookPreset { name: "One photo with a margin", layouts: ["1-small-margin"] }
+        // The first page is on the right.
+        BookPreset { name: "Left blank, right one photo", layouts: ["1-small-margin", EMPTY_PAGE] }
+        BookPreset { name: "One photo with text", layouts: ["1-text-below"] }
+        BookPreset { name: "Two photos per page", layouts: ["2-rows"] }
+        BookPreset { name: "Four photos per page", layouts: ["4-grid"] }
+        BookPreset { name: "Mixed", layouts: [FULL_PAGE, "3-one-two", "2-rows", "1-small-margin", "4-grid", "3-large-left"] }
+    ]
+}
+
+/// Replaces the pages inside the book with as many as `photos` need.
+pub fn BookSettings.fill(mut b: BookSettings, layouts: [str], photos: [u64]) {
+    let pages: Vec<BookPage> = []
+    let at: u64 = 0
+    while at < photos.len() {
+        let layout = book_layout(layouts[pages.len() % layouts.len()])
+        let cells: Vec<BookCell> = []
+        for _ in 0..layout.cells.len() { if at < photos.len() { cells.push(BookCell { photo: photos[at] }); at += 1 } }
+        pages.push(BookPage { layout: layout.id.clone(), cells: move cells })
+    }
+    b.clear()
+    if pages.is_empty() { return }
+    b.pages = [b.pages[BACK_COVER].clone(), b.pages[FRONT_COVER].clone()]
+    for page in move pages { b.pages.push(move page) }
+    if b.cell(FRONT_COVER, 0).photo == 0 { b.set_cell(FRONT_COVER, 0, BookCell { photo: photos[0] }) }
+}
+
+/// Leaves the covers and one empty page.
+pub fn BookSettings.clear(mut b: BookSettings) {
+    b.pages = [b.pages[BACK_COVER].clone(), b.pages[FRONT_COVER].clone(), BookPage { layout: FULL_PAGE }]
+}
+
+/// All photos in the book, each once, in the order of the pages.
+pub fn BookSettings.photos(b: BookSettings) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let photos: Vec<u64> = []
+    for page in b.pages {
+        for cell in page.cells { if cell.photo != 0 && seen.insert(cell.photo) { photos.push(cell.photo) } }
+        if page.background is .Some(own) && own.photo != 0 && seen.insert(own.photo) { photos.push(own.photo) }
+    }
+    if b.background.photo != 0 && seen.insert(b.background.photo) { photos.push(b.background.photo) }
+    photos
+}
