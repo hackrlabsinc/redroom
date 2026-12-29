@@ -55,3 +55,37 @@ test "the sidecar of a DNG turns its upright pixels only as far as the settings 
     assert sidecar_text(photo, ExportSettings { format: .Dng }).contains("tiff:Orientation=\"1\"")
     assert sidecar_text(photo, ExportSettings { format: .Original }).contains("tiff:Orientation=\"6\"")
 }
+
+test "every developed format opens again with its size, colors and metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, lettering.Native, vision.Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-formats")?
+        defer std.r#test.TempDir.close(move dir)?
+        let picture = codec.Picture { width: 96, height: 64, pixels: [] }
+        for _ in 0..96 * 64u64 { for part in [200u8, 90, 40, 255] { picture.pixels.push(part) } }
+        let from = dir.join("a.png")?
+        std.sys.Fs.write(from, codec.encode(picture, codec.EncodeOptions { format: .Png })?)?
+        let all: Vec<ExportSettings> = []
+        for format in EXPORT_FORMATS {
+            if !format.is_developed() { continue }
+            for is_16_bit in [false, true] {
+                if is_16_bit && !format.has_depth() { continue }
+                all.push(ExportSettings { format, is_16_bit, quality: 95, space: .DisplayP3, folder: dir.join("${format.extension()}-$is_16_bit")? })
+            }
+        }
+        let job = sample_export([from], all)
+        job.photos[0].metadata.title = "Sea"
+        let jobs = Jobs.new()
+        defer Jobs.release(move jobs)
+        let tally = write_exports(job, plan_export(job), jobs)
+        assert tally.failures.is_empty() && tally.written.len() == all.len() && all.len() == 12
+        for target in tally.written {
+            let developer = engine.Developer.new(codec.open(target.path, 0)?)
+            let engine.Rendered { width, height, pixels, .. } = developer.render(engine.Settings {}, engine.RenderOptions { width: 96, height: 64 })
+            assert developer.size(engine.Settings {}) == (96, 64) && width == 96 && height == 64
+            let at = (32 * 96 + 48) * 4u64
+            let wanted: [i64; 3] = [200, 90, 40]
+            for k in 0..3u64 { assert pixels[at + k].to_i64() >= wanted[k] - 5 && pixels[at + k].to_i64() <= wanted[k] + 5 }
+            assert codec.read_metadata(target.path)?.title == "Sea"
+        }
+    }
+}
