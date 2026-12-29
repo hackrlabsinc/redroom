@@ -233,6 +233,26 @@ test "the histogram counts every pixel" {
     }
 }
 
+test "a mask shows in every style" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: flat(0.3, 0.12, 0.08) })
+        let s = Settings { masks: [Mask { name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.4, x1: 0.5, y1: 0.6 } }] }] }
+        let o = RenderOptions { width: 48, height: 32 }
+        let plain = d.render(s, o).pixels.slice(0, 3)
+        let gray = ((plain[0].to_f32() * 0.2126 + plain[1].to_f32() * 0.7152 + plain[2].to_f32() * 0.0722) + 0.5).to_u8()
+        // At the top the mask covers all of the photo, and at the bottom nothing.
+        let cases: [(OverlayStyle, [u8; 3], [u8; 3]); 4] = [
+            (.Color, [0, 255, 0], [plain[0], plain[1], plain[2]]), (.ColorOnGray, [0, 255, 0], [gray, gray, gray])
+            (.PhotoOnBlack, [plain[0], plain[1], plain[2]], [0, 0, 0]), (.PhotoOnWhite, [plain[0], plain[1], plain[2]], [255, 255, 255])
+        ]
+        for (style, top, bottom) in cases {
+            let r = d.render(s, RenderOptions { shown: .MaskOverlay(0), overlay: Overlay { style, color: 0x00ff00, opacity: 100.0 }, ..o })
+            let low = 31 * 48 * 4u64
+            for k in 0..3u64 { assert r.pixels[k] == top[k] && r.pixels[low + k] == bottom[k] }
+        }
+    }
+}
+
 /// How many pixels the warnings mark as too bright and too dark.
 priv fn marked_pixels(r: Rendered) -> (u32, u32) {
     let (bright, dark): (u32, u32) = (0, 0)

@@ -17,7 +17,7 @@ pub enum Shown {
     Photo
     /// The mask with this index as gray levels.
     Mask(u64)
-    /// The photo with that mask in red over it.
+    /// The photo with that mask over it, as `RenderOptions.overlay` says.
     MaskOverlay(u64)
     /// Where sharpening applies, in white.
     SharpeningMask
@@ -25,6 +25,27 @@ pub enum Shown {
     Depth
     /// Small spots as edges, to find dust.
     Spots
+}
+
+/// How a mask shows together with the photo.
+@derive(Copy, Eq, Show, std.Json)
+pub enum OverlayStyle {
+    /// A color where the mask covers the photo.
+    Color
+    /// The same over the photo without its colors.
+    ColorOnGray
+    /// Only what the mask covers, on black or on white.
+    PhotoOnBlack
+    PhotoOnWhite
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Overlay {
+    pub style: OverlayStyle = .Color
+    /// As `0xRRGGBB`.
+    pub color: u32 = 0xeb1e28
+    /// How much of the photo the color hides, from 0 to 100.
+    pub opacity: f32 = 55.0
 }
 
 /// Shows how the result would look in a smaller color space or on paper.
@@ -49,6 +70,8 @@ pub struct RenderOptions {
     /// the photo is dark instead of white.
     pub ignores_crop: bool = false
     pub shown: Shown = .Photo
+    /// For `Shown.MaskOverlay`.
+    pub overlay: Overlay = Overlay {}
     pub warns_about_shadows: bool = false
     pub warns_about_highlights: bool = false
     pub proof: Option<Proof> = .None
@@ -139,7 +162,7 @@ pub fn Developer.render(mut d: Developer, s: Settings, o: RenderOptions) -> Rend
     if plane is .Some(gray) { pixels = gray_pixels(gray, frame.area, area) }
     let has_warnings = plane is .None && (o.warns_about_shadows || o.warns_about_highlights || o.proof is .Some(_))
     if has_warnings { paint_warnings(mut pixels.view_of_mut(), area.width) }
-    if mask is .Some(index) { lay_mask_over(mut pixels.view_of_mut(), d.planes[index].plane, frame.area, area) }
+    if mask is .Some(index) { lay_mask_over(mut pixels.view_of_mut(), d.planes[index].plane, frame.area, area, o.overlay) }
     Rendered { width: area.width, height: area.height, pixels: move pixels, histogram: move histogram, geometry: frame.geometry }
 }
 
