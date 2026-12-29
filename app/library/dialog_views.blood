@@ -1,0 +1,234 @@
+/// How the dialogs of the library look.
+namespace redroom
+
+priv const LIBRARY_FORM_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 items-end")
+priv const LIBRARY_FORM_FOOTER: bloodyui.Class = bloodyui.css("w-full gap-2 items-center justify-end")
+priv const LIBRARY_FORM_NOTE: bloodyui.Class = bloodyui.css("w-full text-[13px] text-muted-foreground")
+priv const LIBRARY_FORM_TEXT: bloodyui.Class = bloodyui.css("w-full text-sm")
+priv const LIBRARY_FORM_PART: bloodyui.Class = bloodyui.css("w-full")
+priv const LIBRARY_FORM_RULES: bloodyui.Class = bloodyui.css("w-full gap-2")
+priv const LIBRARY_FORM_RULE: bloodyui.Class = bloodyui.css("w-full h-9 gap-1 items-center")
+priv const LIBRARY_FORM_COLUMNS: bloodyui.Class = bloodyui.css("w-full gap-4 items-start")
+priv const LIBRARY_FORM_COLUMN: bloodyui.Class = bloodyui.css("w-full gap-1.5")
+priv const LIBRARY_FORM_LINE: bloodyui.Class = bloodyui.css("w-full h-8 gap-2 items-center")
+priv const LIBRARY_FORM_LABEL: bloodyui.Class = bloodyui.css("w-[118px] text-xs text-muted-foreground")
+
+priv fn typed(field: FormField, move text: str) -> Msg { .Library(.Dialog(.Type { field, text })) }
+
+pub fn library_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let selected = app.browse.selected.len()
+    let photos: str = if selected == 1 { "1 photo" } else { "$selected photos" }
+    match app.library.dialog {
+        .None => ()
+        .Delete => framed(mut v, t, "Delete $photos", 440.0) { mut v => draw_delete(app, mut v, t) }
+        .TrashFailed { count } => framed(mut v, t, "Can't move to trash", 420.0) { mut v =>
+            bloodyui.text(mut v, t, "text", if count == 1 { "1 file is still in its folder and in the catalog." } else { "$count files are still in their folders and in the catalog." }, LIBRARY_FORM_TEXT)
+            let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+            v.row("footer", footer) { mut v => bloodyui.button(mut v, t, "close", "Close", bloodyui.ButtonOptions {}, .Library(.Dialog(.Close))) }
+        }
+        .Rename => framed(mut v, t, "Rename $photos", 520.0) { mut v => draw_rename(app, mut v, t) }
+        .CaptureTime => framed(mut v, t, "Change capture time", 460.0) { mut v => draw_capture_time(app, mut v, t) }
+        .Smart { id } => framed(mut v, t, if id == 0 { "New smart collection" } else { "Edit smart collection" }, 640.0) { mut v => draw_smart(app, mut v, t, id) }
+        .MetadataPreset => framed(mut v, t, "New metadata preset", 720.0) { mut v => draw_metadata_preset(app, mut v, t) }
+    }
+}
+
+priv fn framed(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, width: f32, body: (mut ui.View<Msg>) -> ()) {
+    bloodyui.dialog_with(mut v, t, "library-dialog", title, bloodyui.DialogOptions { width }, .Library(.Dialog(.Close)), body)
+}
+
+/// Cancel and the action, which Enter does too. What is missing shows next to them.
+priv fn draw_footer(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, action: str) {
+    let why = app.library_dialog_obstacle()
+    let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+    if why.is_empty() { v.key(.Enter, ui.Mods {}, .Library(.Dialog(.Confirm))) }
+    v.row("footer", footer) { mut v =>
+        bloodyui.text(mut v, t, "why", why, LIBRARY_FORM_NOTE)
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Library(.Dialog(.Close)))
+        bloodyui.button(mut v, t, "confirm", action, bloodyui.ButtonOptions { is_disabled: !why.is_empty() }, .Library(.Dialog(.Confirm)))
+    }
+}
+
+priv fn draw_delete(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let has_file = false
+    for id in app.browse.selection() { if app.catalog.photo(id) is .Some(photo) && photo.master == 0 { has_file = true } }
+    if has_file { bloodyui.text(mut v, t, "text", "Removing from the catalog leaves the files on disk. Edits and collections of these photos are lost either way.", LIBRARY_FORM_TEXT) }
+    v.key(.Enter, ui.Mods {}, .Library(.Dialog(.RemoveFromCatalog)))
+    let footer = LIBRARY_FORM_FOOTER.frame(mut v, t)
+    v.row("footer", footer) { mut v =>
+        if has_file { bloodyui.button(mut v, t, "trash", "Move to trash", bloodyui.ButtonOptions { variant: .Destructive }, .Library(.Dialog(.MoveToTrash))) }
+        v.space()
+        bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Library(.Dialog(.Close)))
+        bloodyui.button(mut v, t, "remove", "Remove", bloodyui.ButtonOptions {}, .Library(.Dialog(.RemoveFromCatalog)))
+    }
+}
+
+priv fn draw_rename(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let form = app.library.form
+    let row = LIBRARY_FORM_ROW.frame(mut v, t)
+    let part = LIBRARY_FORM_PART.frame(mut v, t)
+    v.row("template", row) { mut v =>
+        v.col("part", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "Template", value: form.template.clone() }, { move text => typed(.Template, move text) }) }
+        bloodyui.menu_button(mut v, t, "tokens", "Insert", bloodyui.ButtonOptions { variant: .Outline }) { rect => .Library(.Dialog(.OpenTokens(rect))) }
+    }
+    if form.template.contains("{custom}") || form.template.contains("{seq") {
+        v.row("more", row) { mut v =>
+            if form.template.contains("{custom}") { v.col("custom", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "Custom text", value: form.custom.clone() }, { move text => typed(.Custom, move text) }) } }
+            if form.template.contains("{seq") { v.col("first", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "First number", value: form.first_number.clone() }, { move text => typed(.FirstNumber, move text) }) } }
+        }
+    }
+    if app.catalog.photo(app.browse.active) is .Some(photo) {
+        let name = catalog.expand_name(form.template.trim(), photo, whole_number(form.first_number) ?? 1, form.custom)
+        bloodyui.text(mut v, t, "sample", "${photo.file_name} → $name", LIBRARY_FORM_NOTE)
+    }
+    draw_footer(app, mut v, t, "Rename")
+}
+
+priv fn draw_capture_time(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let form = app.library.form
+    let row = LIBRARY_FORM_ROW.frame(mut v, t)
+    let part = LIBRARY_FORM_PART.frame(mut v, t)
+    let modes: Vec<bloodyui.Segment> = [bloodyui.Segment { label: "Later" }, bloodyui.Segment { label: "Earlier" }, bloodyui.Segment { label: "Exact time" }]
+    let mode: u64 = if form.is_exact { 2 } else if form.is_earlier { 1 } else { 0 }
+    bloodyui.segmented(mut v, t, "mode", "Change", modes, mode, bloodyui.SegmentedOptions { is_full: true }) { index =>
+        .Library(.Dialog(if index == 2 { .SetExact(true) } else { .SetEarlier(index == 1) }))
+    }
+    if form.is_exact {
+        bloodyui.input(mut v, t, "time", bloodyui.Field { label: "Time of the active photo", value: form.time.clone() }, { move text => typed(.Time, move text) })
+    } else {
+        v.row("amount", row) { mut v =>
+            v.col("hours", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "Hours", value: form.hours.clone() }, { move text => typed(.Hours, move text) }) }
+            v.col("minutes", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "Minutes", value: form.minutes.clone() }, { move text => typed(.Minutes, move text) }) }
+            v.col("seconds", part) { mut v => bloodyui.input(mut v, t, "field", bloodyui.Field { label: "Seconds", value: form.seconds.clone() }, { move text => typed(.Seconds, move text) }) }
+        }
+    }
+    if app.browse.selected.len() > 1 { bloodyui.text(mut v, t, "all", "All ${app.browse.selected.len()} photos move by the same amount.", LIBRARY_FORM_NOTE) }
+    draw_footer(app, mut v, t, "Change")
+}
+
+priv fn draw_smart(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, id: u64) {
+    let form = app.library.form
+    bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: form.name.clone() }, { move text => typed(.Name, move text) })
+    let matches: Vec<bloodyui.Segment> = [bloodyui.Segment { label: "Match all rules" }, bloodyui.Segment { label: "Match any rule" }]
+    bloodyui.segmented(mut v, t, "match", "Match", matches, if form.rules.match_all { 0 } else { 1 }, bloodyui.SegmentedOptions {}) { index => .Library(.Dialog(.MatchAll(index == 0))) }
+    let list = LIBRARY_FORM_RULES.frame(mut v, t)
+    v.col("rules", list) { mut v =>
+        for i in 0..form.rules.rules.len() { draw_rule(app, mut v, t, i, form.rules.rules[i]) }
+        bloodyui.button(mut v, t, "add", "Add rule", bloodyui.ButtonOptions { variant: .Ghost, size: .Small, icon: .Some(.Plus), is_disabled: form.rules.rules.len() >= 12 }, .Library(.Dialog(.AddRule)))
+    }
+    draw_footer(app, mut v, t, if id == 0 { "Create" } else { "Save" })
+}
+
+priv fn draw_rule(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, row: u64, rule: catalog.Rule) {
+    let line = LIBRARY_FORM_RULE.frame(mut v, t)
+    let part = LIBRARY_FORM_PART.frame(mut v, t)
+    let button = bloodyui.ButtonOptions { variant: .Outline, size: .Small }
+    let kind = rule.field.value_kind(rule.op)
+    v.row_ix(row, line) { mut v =>
+        bloodyui.menu_button(mut v, t, "field", rule.field.title(), button) { rect => .Library(.Dialog(.OpenRuleMenu { kind: .RuleField { row }, button: rect })) }
+        bloodyui.menu_button(mut v, t, "op", rule.op.title(), button) { rect => .Library(.Dialog(.OpenRuleMenu { kind: .RuleOp { row }, button: rect })) }
+        match kind {
+            .None => ()
+            .Choice | .Collection | .Folder => {
+                let name = rule_value_title(app, kind, rule.value)
+                bloodyui.menu_button(mut v, t, "choice", name, button) { rect => .Library(.Dialog(.OpenRuleMenu { kind: .RuleValue { row }, button: rect })) }
+            }
+            _ => {
+                let hint: str = match kind { .Date => "2026-12-31", _ => "" }
+                v.col("value", part) { mut v => bloodyui.input(mut v, t, "input", bloodyui.Field { placeholder: hint.clone(), value: rule.value.clone(), suffix: if kind == .Days { "days" } else { "" } }, { move text => typed(.Value { row }, move text) }) }
+                if rule.op is .Between | .BetweenDates {
+                    v.col("value2", part) { mut v => bloodyui.input(mut v, t, "input", bloodyui.Field { placeholder: hint, value: rule.value2.clone() }, { move text => typed(.Value2 { row }, move text) }) }
+                }
+            }
+        }
+        if kind is .None | .Choice | .Collection | .Folder { v.space() }
+        bloodyui.icon_button(mut v, t, "remove", "Remove rule", .X, bloodyui.ButtonOptions { variant: .Ghost, size: .Small }, .Library(.Dialog(.RemoveRule(row))))
+    }
+}
+
+priv fn rule_value_title(app: App, kind: catalog.ValueKind, value: str) -> str {
+    let id = std.num.parse_u64(value) ?? 0
+    match kind {
+        .Collection => if app.catalog.collection(id) is .Some(one) { one.name.clone() } else { "Choose" }
+        .Folder => if app.catalog.folder(id) is .Some(folder) { folder.name.clone() } else { "Choose" }
+        _ => if value.is_empty() { "Choose" } else { value.clone() }
+    }
+}
+
+priv fn draw_metadata_preset(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let form = app.library.form
+    bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: form.name.clone() }, { move text => typed(.Name, move text) })
+    let columns = LIBRARY_FORM_COLUMNS.frame(mut v, t)
+    let column = LIBRARY_FORM_COLUMN.frame(mut v, t)
+    let line = LIBRARY_FORM_LINE.frame(mut v, t)
+    let half = (form.texts.len() + 1) / 2
+    v.row("fields", columns) { mut v =>
+        for side in 0..2 {
+            v.col_ix(side, column) { mut v =>
+                for index in side * half..std.num.min(side * half + half, form.texts.len()) {
+                    let field = catalog.METADATA_FIELDS[index]
+                    v.row_ix(index, line) { mut v =>
+                        bloodyui.text(mut v, t, "label", field.title(), LIBRARY_FORM_LABEL)
+                        v.decorative()
+                        let style = metadata_field_style(mut v, t, form.texts[index].is_empty())
+                        v.field("input", "", form.texts[index], ui.FieldSpec { h: .Fixed { pt: 26.0 }, style }, { move text => typed(.Metadata { index }, move text) })
+                        v.describe_label(field.title())
+                    }
+                }
+            }
+        }
+    }
+    draw_footer(app, mut v, t, "Create")
+}
+
+/// The parts of the fields' menu, which would be taller than most windows in one.
+priv const RULE_GROUPS: [(str, u64, u64); 6] = [("Rating and flag", 0, 3), ("Text", 3, 16), ("Date", 16, 19), ("Camera", 19, 26), ("File and collection", 26, 31), ("State", 31, 39)]
+
+fn rule_field_items(app: App, row: u64) -> Vec<bloodyui.MenuItem<Msg>> {
+    let current = if row < app.library.form.rules.rules.len() { app.library.form.rules.rules[row].field } else { catalog.RuleField.Rating }
+    let items: Vec<bloodyui.MenuItem<Msg>> = []
+    for (title, start, end) in RULE_GROUPS {
+        let inside: Vec<bloodyui.MenuItem<Msg>> = []
+        for i in start..end {
+            let field = catalog.RULE_FIELDS[i]
+            inside.push(bloodyui.MenuItem { label: field.title(), msg: .Some(.Library(.Dialog(.PickField { row, field }))), is_checked: field == current })
+        }
+        items.push(bloodyui.MenuItem { label: title.clone(), items: move inside })
+    }
+    items
+}
+
+fn rule_op_items(app: App, row: u64) -> Vec<bloodyui.MenuItem<Msg>> {
+    if row >= app.library.form.rules.rules.len() { return [] }
+    let rule = app.library.form.rules.rules[row]
+    [bloodyui.MenuItem { label: op.title(), msg: .Some(.Library(.Dialog(.PickOp { row, op }))), is_checked: op == rule.op } for op in rule.field.ops()]
+}
+
+fn rule_value_items(app: App, row: u64) -> Vec<bloodyui.MenuItem<Msg>> {
+    if row >= app.library.form.rules.rules.len() { return [] }
+    let rule = app.library.form.rules.rules[row]
+    let choices: Vec<(str, str)> = match rule.field.value_kind(rule.op) {
+        .Collection => [("${one.id}", one.name.clone()) for one in app.catalog.collections if one.kind != .Set && !(app.library.dialog is .Smart { id } && id == one.id)]
+        .Folder => [("${folder.id}", folder.name.clone()) for folder in app.catalog.folders]
+        _ => [(choice.clone(), choice.clone()) for choice in rule.field.choices()]
+    }
+    [bloodyui.MenuItem { label: choice.1.clone(), msg: .Some(.Library(.Dialog(.PickValue { row, value: choice.0.clone() }))), is_checked: choice.0 == rule.value } for choice in choices]
+}
+
+fn name_token_items() -> Vec<bloodyui.MenuItem<Msg>> {
+    [bloodyui.MenuItem { label: token.title.clone(), msg: .Some(.Library(.Dialog(.AddToken(token.token.clone())))) } for token in catalog.NAME_TOKENS]
+}
+
+fn metadata_preset_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
+    let presets = app.library.prefs.metadata_presets
+    let items: Vec<bloodyui.MenuItem<Msg>> = [
+        menu_choice(presets[i].name, .Library(.Dialog(.ApplyPreset(i))), app.browse.active == 0) for i in 0..presets.len()
+    ]
+    if !items.is_empty() { items.push(menu_break()) }
+    items.push(menu_choice("New preset…", .Library(.Dialog(.Open(.MetadataPreset))), false))
+    if !presets.is_empty() {
+        let old: Vec<bloodyui.MenuItem<Msg>> = [menu_choice(presets[i].name, .Library(.Dialog(.DeletePreset(i))), false) for i in 0..presets.len()]
+        items.push(bloodyui.MenuItem { label: "Delete preset", items: move old })
+    }
+    items
+}

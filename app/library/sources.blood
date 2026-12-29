@@ -285,6 +285,7 @@ pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     section_with(mut v, t, "collections", "Collections", is_open, .Library(.ToggleSection("collections")), SectionActions {}, { mut v =>
         let small = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
         bloodyui.icon_button(mut v, t, "set", "New collection set", .FolderPlus, small, .Library(.Sources(.NewCollection(.Set))))
+        bloodyui.icon_button(mut v, t, "smart", "New smart collection", .Settings2, small, .Library(.Dialog(.Open(.Smart { id: 0 }))))
         bloodyui.icon_button(mut v, t, "new", "New collection", .Plus, small, .Library(.Sources(.NewCollection(.Manual))))
     }) { mut v =>
         app.library.collection_tree_id.set(v.scope_id().child("tree"))

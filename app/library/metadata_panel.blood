@@ -63,6 +63,11 @@ pub fn metadata_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.tabs(mut v, t, "sets", titles, active, { index => .Library(.Metadata(.PickSet(index))) })
     let photos = app.browse.selection()
     if photos.is_empty() { return }
+    let preset = FACT_ROW.frame(mut v, t)
+    v.row("preset", preset) { mut v =>
+        bloodyui.text(mut v, t, "name", "Preset", FACT_NAME)
+        bloodyui.menu_button(mut v, t, "pick", "Choose", bloodyui.ButtonOptions { variant: .Ghost, size: .Small }) { rect => .Library(.Dialog(.OpenPresets(rect))) }
+    }
     let group = FIELD_GROUP.frame(mut v, t)
     v.col("facts", group) { mut v =>
         for fact in set.facts() {
@@ -84,15 +89,19 @@ priv fn draw_fact(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Sha
     }
 }
 
+fn metadata_field_style(mut v: ui.View<Msg>, t: bloodyui.Theme, is_empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(if is_empty { t.muted_foreground } else { t.foreground }), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
+        ..FIELD_TEXT.style(t)
+    })
+}
+
 priv fn draw_metadata_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: catalog.MetadataField) {
     let saved = shared_of(app.catalog, photos, { photo => field.read(photo.metadata).to_owned() })
     let value = saved.text()
     if app.library.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }
     let row = FACT_ROW.frame(mut v, t)
-    let style = v.style(ui.Style {
-        color: .Some(if value.is_empty() { t.muted_foreground } else { t.foreground }), caret_ink: .Some(t.foreground), pressed_border: .Some(t.ring), pad: ui.Insets.xy(8.0, 4.0)
-        ..FIELD_TEXT.style(t)
-    })
+    let style = metadata_field_style(mut v, t, value.is_empty())
     v.row(field.title(), row) { mut v =>
         bloodyui.text(mut v, t, "name", field.title(), FACT_NAME)
         v.decorative()

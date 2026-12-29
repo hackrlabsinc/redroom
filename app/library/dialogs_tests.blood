@@ -1,0 +1,39 @@
+namespace redroom
+
+test "capture times need a real date" {
+    assert parse_capture_time("1970-01-02 00:00:01") == .Some(86_401)
+    assert parse_capture_time("1970-01-01 01:30") == .Some(5_400)
+    assert parse_capture_time("1970-01-02") == .Some(86_400)
+    assert parse_capture_time("2025-02-30 10:00:00") is .None
+    assert parse_capture_time("2025-13-01") is .None
+    assert parse_capture_time("soon") is .None
+}
+
+test "a form moves all photos by what the active one needs" {
+    let form = LibraryForm { hours: "2", minutes: "30" }
+    assert form.shift(0) == .Some(9_000)
+    form.is_earlier = true
+    assert form.shift(0) == .Some(-9_000)
+    form.minutes = "x"
+    assert form.shift(0) is .None
+    form.is_exact = true
+    form.time = "1970-01-01 01:00:00"
+    assert form.shift(600) == .Some(3_000)
+    assert form.shift(0) is .None
+}
+
+test "duplicates have the same name and time, and copies don't count" {
+    let shot = codec.Metadata { captured: 50 }
+    let photos: Vec<catalog.Photo> = [
+        catalog.Photo { id: 1, folder: 1, file_name: "a.jpg", metadata: shot.clone() }
+        catalog.Photo { id: 2, folder: 1, file_name: "A.JPG", metadata: shot.clone() }
+        catalog.Photo { id: 3, folder: 1, file_name: "a.jpg", metadata: codec.Metadata { captured: 51 } }
+        catalog.Photo { id: 4, folder: 1, file_name: "a.jpg", metadata: shot.clone(), master: 1 }
+    ]
+    assert duplicate_photos(photos) == [2]
+}
+
+test "older preferences still load" {
+    let old = try { std.json.decode<LibraryPrefs>("{\"cell\":220.0}")? } catch { std.json.Bad { .. } => LibraryPrefs {} }
+    assert old.cell == 220.0 && old.links_zoom
+}

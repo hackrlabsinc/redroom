@@ -61,7 +61,7 @@ priv fn draw_empty(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             bloodyui.button(mut v, t, "clear", "Clear filter", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Library(.ClearFilter))
         } else {
             bloodyui.text(mut v, t, "text", "No photos", EMPTY_TEXT)
-            bloodyui.button(mut v, t, "import", "Import photos", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Import(.Open))
+            if app.catalog.photos.is_empty() || app.browse.source == .All { bloodyui.button(mut v, t, "import", "Import photos", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Import(.Open)) }
         }
     }
 }

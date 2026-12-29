@@ -1,0 +1,305 @@
+/// The dialogs of the library: deleting, renaming, capture times, smart collections and presets
+/// for metadata.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum LibraryDialog {
+    None
+    Delete
+    /// Some files are still there after a try to put them in the trash.
+    TrashFailed { count: u64 }
+    Rename
+    CaptureTime
+    /// The rules of a smart collection, or of a new one if `id` is 0.
+    Smart { id: u64 }
+    MetadataPreset
+}
+
+/// What the open dialog holds so far.
+pub struct LibraryForm {
+    pub name: str = ""
+    pub template: str = "{date:YYYY-MM-DD} {name}"
+    pub custom: str = ""
+    pub first_number: str = "1"
+    /// Whether the active photo gets an exact time, instead of moving all by some hours.
+    pub is_exact: bool = false
+    pub is_earlier: bool = false
+    pub hours: str = "1"
+    pub minutes: str = "0"
+    pub seconds: str = "0"
+    pub time: str = ""
+    pub rules: catalog.RuleSet = catalog.RuleSet {}
+    /// One text for each of `METADATA_FIELDS`.
+    pub texts: Vec<str> = []
+}
+
+/// A preset sets the fields that it has, and leaves the others alone.
+@derive(Eq, Show, std.Json)
+pub struct MetadataPreset { pub name: str, pub changes: Vec<catalog.MetadataChange> }
+
+@derive(Copy, Eq, Show)
+pub enum FormField { Name, Template, Custom, FirstNumber, Hours, Minutes, Seconds, Time, Value { row: u64 }, Value2 { row: u64 }, Metadata { index: u64 } }
+
+pub enum DialogMsg {
+    Open(LibraryDialog)
+    Close
+    Type { field: FormField, text: str }
+    AddToken(str)
+    OpenTokens(ui.Rect)
+    SetExact(bool)
+    SetEarlier(bool)
+    MatchAll(bool)
+    AddRule
+    RemoveRule(u64)
+    OpenRuleMenu { kind: LibraryPopup, button: ui.Rect }
+    PickField { row: u64, field: catalog.RuleField }
+    PickOp { row: u64, op: catalog.RuleOp }
+    PickValue { row: u64, value: str }
+    RemoveFromCatalog
+    MoveToTrash
+    Confirm
+    ApplyPreset(u64)
+    DeletePreset(u64)
+    OpenPresets(ui.Rect)
+    FindDuplicates
+}
+
+/// How much a form moves capture times by, in seconds.
+pub fn LibraryForm.shift(form: LibraryForm, active_time: i64) -> Option<i64> {
+    if form.is_exact {
+        let time = parse_capture_time(form.time)?
+        return if active_time == 0 { .None } else { .Some(time - active_time) }
+    }
+    let hours = whole_number(form.hours)?
+    let minutes = whole_number(form.minutes)?
+    let seconds = whole_number(form.seconds)?
+    let total = (hours * 3600 + minutes * 60 + seconds).to_i64()
+    .Some(if form.is_earlier { -total } else { total })
+}
+
+/// A number that someone typed, where nothing means 0.
+priv fn whole_number(text: str) -> Option<u64> {
+    if text.trim().is_empty() { return .Some(0) }
+    let number = std.num.parse_u64(text.trim()) ?? std.u64.MAX
+    if number > 1_000_000 { .None } else { .Some(number) }
+}
+
+/// Seconds since 1970 of `YYYY-MM-DD HH:MM:SS`. The seconds, or all of the time, can be missing.
+pub fn parse_capture_time(text: str) -> Option<i64> {
+    let halves: Vec<str> = [part.clone() for part in text.trim().split(" ") if !part.is_empty()]
+    if halves.is_empty() || halves.len() > 2 { return .None }
+    let date: Vec<u64> = [std.num.parse_u64(part) ?? 99_999 for part in halves[0].split("-")]
+    let clock: Vec<u64> = if halves.len() == 2 { [std.num.parse_u64(part) ?? 99_999 for part in halves[1].split(":")] } else { [0, 0] }
+    if clock.len() == 2 { clock.push(0) }
+    if date.len() != 3 || clock.len() != 3 { return .None }
+    if date[0] < 1800 || date[0] > 9999 || date[1] < 1 || date[1] > 12 || date[2] < 1 || date[2] > 31 { return .None }
+    if clock[0] > 23 || clock[1] > 59 || clock[2] > 59 { return .None }
+    let day = std.time.Date { year: date[0].to_i32(), month: std.time.Month(date[1].to_u8()), day: std.time.Day(date[2].to_u8()) }
+    let days = std.time.days_from_civil(day)
+    // February 30 would turn into a day in March.
+    if std.time.civil_from_days(days) != day { return .None }
+    .Some(days * 86_400 + (clock[0] * 3600 + clock[1] * 60 + clock[2]).to_i64())
+}
+
+/// The photos that have the same name and time, or size, as one before them.
+pub fn duplicate_photos(photos: [catalog.Photo]) -> Vec<u64> {
+    let known: Set<str> = Set.new()
+    let found: Vec<u64> = []
+    for photo in photos {
+        if photo.master != 0 { continue }
+        let time = photo.metadata.captured
+        let key = "${std.text.lower(photo.file_name)} ${if time != 0 { "at $time" } else { "with ${photo.size_bytes} bytes" }}"
+        if !known.insert(key) { found.push(photo.id) }
+    }
+    found
+}
+
+priv fn App.active_time(app: App) -> i64 { if app.catalog.photo(app.browse.active) is .Some(photo) { photo.metadata.captured } else { 0 } }
+
+pub fn App.update_dialog(mut app: App, move msg: DialogMsg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    match move msg {
+        .Open(dialog) => app.open_library_dialog(dialog)
+        .Close => app.library.dialog = .None
+        .Type { field, text } => app.library.form.type_text(field, move text)
+        .AddToken(token) => app.library.form.template.push(token)
+        .OpenTokens(button) => { app.library.popup_kind = .NameToken; app.library.popup.open_under(button) }
+        .SetExact(is_exact) => app.library.form.is_exact = is_exact
+        .SetEarlier(is_earlier) => app.library.form.is_earlier = is_earlier
+        .MatchAll(match_all) => app.library.form.rules.match_all = match_all
+        .AddRule => app.library.form.rules.rules.push(catalog.RuleField.Rating.default_rule())
+        .RemoveRule(row) => if row < app.library.form.rules.rules.len() { let _ = try app.library.form.rules.rules.remove(row) }
+        .OpenRuleMenu { kind, button } => { app.library.popup_kind = kind; app.library.popup.open_under(button) }
+        .PickField { row, field } => if row < app.library.form.rules.rules.len() { app.library.form.rules.rules[row] = field.default_rule() }
+        .PickOp { row, op } => if row < app.library.form.rules.rules.len() {
+            let field = app.library.form.rules.rules[row].field
+            // A value of another kind means nothing to the new operator.
+            if field.value_kind(op) != field.value_kind(app.library.form.rules.rules[row].op) {
+                app.library.form.rules.rules[row].value = if field.value_kind(op) == .Days { "30" } else { "" }
+            }
+            app.library.form.rules.rules[row].op = op
+        }
+        .PickValue { row, value } => if row < app.library.form.rules.rules.len() { app.library.form.rules.rules[row].value = move value }
+        .RemoveFromCatalog => {
+            let photos = app.browse.selection()
+            app.library.dialog = .None
+            app.catalog.remove_photos(photos)?
+            app.refresh()
+        }
+        .MoveToTrash => {
+            let files: Vec<(u64, str)> = []
+            let copies: Vec<u64> = []
+            for id in app.browse.selection() {
+                let .Some(photo) = app.catalog.photo(id) else { continue }
+                if photo.master != 0 { copies.push(id); continue }
+                files.push((id, app.catalog.photo_path(id)))
+            }
+            app.library.dialog = .None
+            if !copies.is_empty() { app.catalog.remove_photos(copies)? }
+            if !files.is_empty() { let _ = jobs.side.try_send(.Trash(move files)) }
+            app.refresh()
+        }
+        .Confirm => app.confirm_library_dialog(mut cmds)?
+        .ApplyPreset(index) => if index < app.library.prefs.metadata_presets.len() {
+            let changes = app.library.prefs.metadata_presets[index].changes.clone()
+            app.catalog.set_metadata_fields(app.browse.selection(), changes)?
+            app.refresh()
+        }
+        .DeletePreset(index) => if index < app.library.prefs.metadata_presets.len() {
+            let _ = try app.library.prefs.metadata_presets.remove(index)
+            app.save_library()?
+        }
+        .OpenPresets(button) => { app.library.popup_kind = .MetadataPreset; app.library.popup.open_under(button) }
+        .FindDuplicates => app.find_duplicates(mut cmds)?
+    }
+}
+
+priv fn LibraryForm.type_text(mut form: LibraryForm, field: FormField, move text: str) {
+    match field {
+        .Name => form.name = move text
+        .Template => form.template = move text
+        .Custom => form.custom = move text
+        .FirstNumber => form.first_number = move text
+        .Hours => form.hours = move text
+        .Minutes => form.minutes = move text
+        .Seconds => form.seconds = move text
+        .Time => form.time = move text
+        .Value { row } => if row < form.rules.rules.len() { form.rules.rules[row].value = move text }
+        .Value2 { row } => if row < form.rules.rules.len() { form.rules.rules[row].value2 = move text }
+        .Metadata { index } => if index < form.texts.len() { form.texts[index] = move text }
+    }
+}
+
+fn App.open_library_dialog(mut app: App, dialog: LibraryDialog) {
+    let needs_photo = dialog is .Delete | .Rename | .CaptureTime
+    if needs_photo && app.browse.active == 0 { return }
+    let kept = app.library.form.template.clone()
+    app.library.form = LibraryForm { template: move kept }
+    match dialog {
+        .CaptureTime => if app.catalog.photo(app.browse.active) is .Some(photo) { app.library.form.time = Fact.Captured.read(app.catalog, photo) }
+        .Smart { id } => if app.catalog.collection(id) is .Some(one) {
+            app.library.form.name = one.name.clone()
+            app.library.form.rules = one.rules.clone()
+        } else {
+            app.library.form.name = free_collection_name(app.catalog.collections, 0, "Smart collection")
+            app.library.form.rules.rules.push(catalog.RuleField.Rating.default_rule())
+        }
+        .MetadataPreset => {
+            let texts: Vec<str> = []
+            for field in catalog.METADATA_FIELDS {
+                // What people keep in presets is mostly about themselves.
+                let is_own = field.title().starts_with("Creator") || field is .Copyright | .UsageTerms | .Credit | .Source
+                texts.push(if is_own && app.catalog.photo(app.browse.active) is .Some(photo) { field.read(photo.metadata).to_owned() } else { "" })
+            }
+            app.library.form.texts = move texts
+        }
+        _ => ()
+    }
+    app.library.dialog = dialog
+}
+
+/// Why the dialog can't be confirmed yet, or empty.
+fn App.library_dialog_obstacle(app: App) -> str {
+    let form = app.library.form
+    match app.library.dialog {
+        .Rename => if form.template.trim().is_empty() { "Enter a template" } else if whole_number(form.first_number) is .None { "The first number isn't a number" } else { "" }
+        .CaptureTime => match form.shift(app.active_time()) {
+            .Some(0) => "The time stays the same"
+            .Some(_) => ""
+            .None => if form.is_exact && app.active_time() == 0 { "This photo has no capture time" } else if form.is_exact { "Enter a time such as 2026-12-31 18:30:00" } else { "Enter whole numbers" }
+        }
+        .Smart { .. } => if form.name.trim().is_empty() { "Enter a name" } else { "" }
+        .MetadataPreset => if form.name.trim().is_empty() { "Enter a name" } else if form.texts.find_index({ text => !text.is_empty() }) is .None { "Fill in a field" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn App.confirm_library_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if !app.library_dialog_obstacle().is_empty() { return }
+    let dialog = app.library.dialog
+    app.library.dialog = .None
+    match dialog {
+        .Rename => app.rename_photos(mut cmds)?
+        .CaptureTime => {
+            let seconds = app.library.form.shift(app.active_time()) ?? 0
+            app.catalog.shift_time(app.browse.selection(), seconds)?
+            app.refresh()
+        }
+        .Smart { id } => {
+            let (name, rules) = (app.library.form.name.trim(), app.library.form.rules.clone())
+            if id == 0 {
+                let parent = if app.open_collection() is .Some(one) && one.kind == .Set { one.id } else { 0 }
+                let made = app.catalog.add_collection(free_collection_name(app.catalog.collections, parent, name), parent, .Smart, rules)?
+                app.show_source(.Collection(made))
+            } else {
+                app.catalog.set_rules(id, rules)?
+                if app.catalog.collection(id) is .Some(one) && one.name != name { app.catalog.rename_collection(id, name)? }
+                app.refresh()
+            }
+        }
+        .MetadataPreset => {
+            let name = app.library.form.name.trim()
+            let changes: Vec<catalog.MetadataChange> = []
+            for i in 0..app.library.form.texts.len() {
+                let text = app.library.form.texts[i].clone()
+                if !text.is_empty() { changes.push(catalog.MetadataChange { field: catalog.METADATA_FIELDS[i], value: move text }) }
+            }
+            // A preset with the same name gets replaced.
+            app.library.prefs.metadata_presets.retain { preset => preset.name != name }
+            app.library.prefs.metadata_presets.push(MetadataPreset { name, changes: move changes })
+            app.save_library()?
+        }
+        _ => ()
+    }
+}
+
+priv fn App.planned_names(app: App) -> Vec<FileMove> needs { std.sys.Fs } {
+    let form = app.library.form
+    plan_renames(app.catalog, app.browse.selection(), form.template.trim(), form.custom, whole_number(form.first_number) ?? 1, { path => std.sys.Fs.exists(path) ?? true })
+}
+
+priv fn App.rename_photos(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let moves = app.planned_names()
+    if moves.is_empty() { return }
+    try { move_files(moves)? } catch { std.sys.IoError { kind, .. } => {
+        app.tell(.Destructive, "The photos can't be renamed: ${kind.message()}", mut cmds)
+        return
+    } }
+    for one in moves { app.catalog.move_photo(one.photo, folder_of(one.to), file_name_of(one.to))? }
+    app.refresh()
+}
+
+priv const DUPLICATES: str = "Duplicates"
+
+/// Puts everything that is there twice in a collection, to look at before deleting any of it.
+priv fn App.find_duplicates(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let found = duplicate_photos(app.catalog.photos)
+    if found.is_empty() { app.tell(.Neutral, "There are no duplicates", mut cmds); return }
+    let known: Option<(u64, Vec<u64>)> = .None
+    for one in app.catalog.collections { if one.kind == .Manual && one.name == DUPLICATES { known = .Some((one.id, one.photos.clone())) } }
+    let id = if known is .Some(old) {
+        if !old.1.is_empty() { app.catalog.remove_from_collection(old.0, old.1)? }
+        old.0
+    } else { app.catalog.add_collection(DUPLICATES, 0, .Manual, catalog.RuleSet {})? }
+    app.catalog.add_to_collection(id, found)?
+    app.show_source(.Collection(id))
+}

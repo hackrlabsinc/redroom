@@ -29,10 +29,16 @@ pub fn run_side(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.sys.Process, s
     }
 }
 
-priv fn run_trash(files: [(u64, str)], jobs: Jobs) needs { std.sys.Process } {
+priv fn run_trash(files: [(u64, str)], jobs: Jobs) needs { std.sys.Fs, std.sys.Process } {
     let photos: Vec<u64> = []
     for file in files {
-        try { trash_file(file.1)?; photos.push(file.0) } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => continue }
+        // The settings next to a raw file go with it.
+        let sidecar = sidecar_of(file.1)
+        try {
+            trash_file(file.1)?
+            photos.push(file.0)
+            if sidecar is .Some(path) { trash_file(path)? }
+        } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => continue }
     }
     let failed = files.len() - photos.len()
     let _ = jobs.done.try_send(.Side(.Trashed { photos: move photos, failed }))
@@ -61,7 +67,8 @@ pub fn App.receive_side(mut app: App, move done: SideDone) needs { std.sys.Clock
             app.import.is_scanning = false
             app.import.scan_error = move why
         }
-        .Trashed { photos, .. } => {
+        .Trashed { photos, failed } => {
+            if failed > 0 { app.library.dialog = .TrashFailed { count: failed } }
             // A photo that the catalog can't let go of shows up as missing.
             try { app.catalog.remove_photos(photos)? } catch { _ => () }
             app.refresh()
