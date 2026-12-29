@@ -1,0 +1,239 @@
+/// The metadata in XMP: captions and keywords under the names of IPTC, and what the camera said.
+namespace codec
+
+fn XmpNode.read_text(n: XmpNode, name: str, mut value: str) { if n.text(name) is .Some(text) && !text.is_empty() { value = text.clone() } }
+
+/// Reads what `n` has into `m`. What the camera measured only fills gaps unless `replaces_camera`:
+/// the photo file itself knows it better.
+fn XmpNode.read_metadata(n: XmpNode, mut m: Metadata, replaces_camera: bool) {
+    n.read_text("dc:title", mut m.title)
+    n.read_text("dc:description", mut m.caption)
+    n.read_text("dc:rights", mut m.copyright)
+    n.read_text("photoshop:Headline", mut m.headline)
+    n.read_text("photoshop:AuthorsPosition", mut m.creator_title)
+    n.read_text("photoshop:Credit", mut m.credit)
+    n.read_text("photoshop:Source", mut m.source)
+    n.read_text("photoshop:Instructions", mut m.instructions)
+    n.read_text("photoshop:TransmissionReference", mut m.job)
+    n.read_text("photoshop:City", mut m.city)
+    n.read_text("photoshop:State", mut m.state)
+    n.read_text("photoshop:Country", mut m.country)
+    n.read_text("Iptc4xmpCore:Location", mut m.sublocation)
+    n.read_text("Iptc4xmpCore:CountryCode", mut m.country_code)
+    n.read_text("xmpRights:UsageTerms", mut m.usage_terms)
+    n.read_text("xmp:Label", mut m.label)
+    let creators = n.texts("dc:creator")
+    if !creators.is_empty() { m.creator = std.text.join(creators, "; ") } else { n.read_text("dc:creator", mut m.creator) }
+    let contact = XmpNode { children: n.items("Iptc4xmpCore:CreatorContactInfo") }
+    contact.read_text("Iptc4xmpCore:CiEmailWork", mut m.creator_email)
+    contact.read_text("Iptc4xmpCore:CiTelWork", mut m.creator_phone)
+    contact.read_text("Iptc4xmpCore:CiUrlWork", mut m.creator_website)
+    contact.read_text("Iptc4xmpCore:CiAdrExtadr", mut m.creator_address)
+    contact.read_text("Iptc4xmpCore:CiAdrCity", mut m.creator_city)
+    contact.read_text("Iptc4xmpCore:CiAdrRegion", mut m.creator_state)
+    contact.read_text("Iptc4xmpCore:CiAdrPcode", mut m.creator_postal_code)
+    contact.read_text("Iptc4xmpCore:CiAdrCtry", mut m.creator_country)
+    // Rejected photos have -1.
+    if n.number("xmp:Rating") is .Some(rating) { m.rating = std.f64.clamp(rating, 0.0, 5.0).to_u32() }
+    let keywords = n.read_keywords()
+    if !keywords.is_empty() { m.keywords = move keywords }
+
+    let camera = Metadata {}
+    n.read_camera(mut camera)
+    if m.captured == 0 || (replaces_camera && camera.captured != 0) {
+        m.captured = camera.captured
+        m.captured_fraction = camera.captured_fraction
+        m.utc_offset = camera.utc_offset
+    }
+    if camera.has_location && (!m.has_location || replaces_camera) {
+        m.has_location = true
+        m.latitude = camera.latitude
+        m.longitude = camera.longitude
+        m.altitude = camera.altitude
+    }
+    if m.make.is_empty() && m.model.is_empty() {
+        m.make = move camera.make
+        m.model = move camera.model
+    }
+    if m.serial_number.is_empty() { m.serial_number = move camera.serial_number }
+    if m.lens.is_empty() { m.lens = move camera.lens }
+    if m.software.is_empty() { m.software = move camera.software }
+    if m.exposure_program.is_empty() { m.exposure_program = move camera.exposure_program }
+    if m.metering.is_empty() { m.metering = move camera.metering }
+    if m.exposure_time == 0.0 { m.exposure_time = camera.exposure_time }
+    if m.aperture == 0.0 { m.aperture = camera.aperture }
+    if m.iso == 0 { m.iso = camera.iso }
+    if m.focal_length == 0.0 {
+        m.focal_length = camera.focal_length
+        m.flash_fired = m.flash_fired || camera.flash_fired
+        if m.exposure_bias == 0.0 { m.exposure_bias = camera.exposure_bias }
+    }
+    if m.focal_length_35 == 0.0 { m.focal_length_35 = camera.focal_length_35 }
+    if m.subject_distance == 0.0 { m.subject_distance = camera.subject_distance }
+}
+
+/// Paths from the `lr` list, then the plain keywords that no path has.
+fn XmpNode.read_keywords(n: XmpNode) -> Vec<str> {
+    let keywords: Vec<str> = []
+    let named: Vec<str> = []
+    for path in n.texts("lr:hierarchicalSubject") {
+        if path.is_empty() || keywords.contains(path) { continue }
+        for name in path.split("|") { named.push(name.clone()) }
+        keywords.push(path.clone())
+    }
+    for word in n.texts("dc:subject") { if !word.is_empty() && !named.contains(word) && !keywords.contains(word) { keywords.push(word.clone()) } }
+    move keywords
+}
+
+/// The number, or 0 if it is missing or below 0.
+fn XmpNode.positive(n: XmpNode, name: str) -> f64 { std.f64.max(n.number(name) ?? 0.0, 0.0) }
+
+fn XmpNode.read_camera(n: XmpNode, mut m: Metadata) {
+    n.read_text("tiff:Make", mut m.make)
+    n.read_text("tiff:Model", mut m.model)
+    friendly_camera(mut m)
+    n.read_text("aux:SerialNumber", mut m.serial_number)
+    n.read_text("exifEX:BodySerialNumber", mut m.serial_number)
+    n.read_text("aux:Lens", mut m.lens)
+    n.read_text("exifEX:LensModel", mut m.lens)
+    n.read_text("xmp:CreatorTool", mut m.software)
+    m.exposure_time = n.positive("exif:ExposureTime")
+    m.aperture = n.positive("exif:FNumber").to_f32()
+    m.iso = std.f64.min(std.f64.max(n.positive("exif:ISOSpeedRatings"), n.positive("exifEX:PhotographicSensitivity")), 1e9).to_u32()
+    m.focal_length = n.positive("exif:FocalLength").to_f32()
+    m.focal_length_35 = n.positive("exif:FocalLengthIn35mmFilm").to_f32()
+    m.exposure_bias = (n.number("exif:ExposureBiasValue") ?? 0.0).to_f32()
+    m.subject_distance = n.positive("exif:SubjectDistance").to_f32()
+    if m.subject_distance >= 100_000.0 { m.subject_distance = 0.0 }
+    let program = std.f64.min(n.positive("exif:ExposureProgram"), 100.0).to_u64()
+    if program < PROGRAMS.len() { m.exposure_program = PROGRAMS[program].clone() }
+    let metering = std.f64.min(n.positive("exif:MeteringMode"), 100.0).to_u64()
+    if metering < METERINGS.len() { m.metering = METERINGS[metering].clone() }
+    m.flash_fired = XmpNode { children: n.items("exif:Flash") }.flag("exif:Fired") ?? false
+    for name in ["exif:DateTimeOriginal", "photoshop:DateCreated", "xmp:CreateDate"] {
+        let text = n.text(name) ?? continue
+        m.captured = parse_time(text)
+        if m.captured == 0 { continue }
+        m.utc_offset = parse_offset(text)
+        if index_in_text(text, ".") is .Some(point) { m.captured_fraction = milliseconds(text[point + 1..text.len()]) }
+        break
+    }
+    if parse_xmp_angle(n.text("exif:GPSLatitude") ?? "") is .Some(latitude) && parse_xmp_angle(n.text("exif:GPSLongitude") ?? "") is .Some(longitude) {
+        if std.f64.abs(latitude) > 90.0 || std.f64.abs(longitude) > 180.0 || (latitude == 0.0 && longitude == 0.0) { return }
+        m.has_location = true
+        m.latitude = latitude
+        m.longitude = longitude
+        m.altitude = n.positive("exif:GPSAltitude")
+        if n.text("exif:GPSAltitudeRef") == .Some("1") { m.altitude = -m.altitude }
+    }
+}
+
+/// Degrees from `59,54.5N` or `59,54,30N`.
+priv fn parse_xmp_angle(text: str) -> Option<f64> {
+    if text.len() < 2 { return .None }
+    let last = text.byte(text.len() - 1)
+    if last != 'N' && last != 'S' && last != 'E' && last != 'W' { return .None }
+    let total = 0.0
+    let unit = 1.0
+    let angle = text[0..text.len() - 1].clone()
+    for part in angle.split(",") {
+        let n = xmp_number(part)?
+        total += n * unit
+        unit /= 60.0
+    }
+    .Some(if last == 'S' || last == 'W' { -total } else { total })
+}
+
+priv fn format_xmp_angle(degrees: f64, positive: str, negative: str) -> str {
+    let size = std.f64.abs(degrees)
+    let whole = std.f64.floor(size)
+    "${fixed(whole, 0)},${fixed((size - whole) * 60.0, 8)}${if degrees < 0.0 { negative } else { positive }}"
+}
+
+priv fn ratio_text(x: f64) -> str {
+    let (above, below) = ratio_of(std.f64.abs(x))
+    "${if x < 0.0 { "-" } else { "" }}$above/$below"
+}
+
+fn XmpNode.write_text(mut n: XmpNode, name: str, value: str) { if !value.is_empty() { n.add(name, value) } }
+fn XmpNode.write_list(mut n: XmpNode, name: str, kind: XmpKind, value: str) { if !value.is_empty() { n.children.push(list_node(name, kind, [value.clone()])) } }
+
+/// Adds everything in `m` except its size and orientation.
+fn XmpNode.write_metadata(mut n: XmpNode, m: Metadata) {
+    n.write_list("dc:title", .Alt, m.title)
+    n.write_list("dc:description", .Alt, m.caption)
+    n.write_list("dc:rights", .Alt, m.copyright)
+    n.write_list("dc:creator", .Seq, m.creator)
+    n.write_list("xmpRights:UsageTerms", .Alt, m.usage_terms)
+    n.write_text("photoshop:Headline", m.headline)
+    n.write_text("photoshop:AuthorsPosition", m.creator_title)
+    n.write_text("photoshop:Credit", m.credit)
+    n.write_text("photoshop:Source", m.source)
+    n.write_text("photoshop:Instructions", m.instructions)
+    n.write_text("photoshop:TransmissionReference", m.job)
+    n.write_text("photoshop:City", m.city)
+    n.write_text("photoshop:State", m.state)
+    n.write_text("photoshop:Country", m.country)
+    n.write_text("Iptc4xmpCore:Location", m.sublocation)
+    n.write_text("Iptc4xmpCore:CountryCode", m.country_code)
+    n.write_text("xmp:Label", m.label)
+    if m.rating > 0 { n.add("xmp:Rating", "${m.rating}") }
+    let contact = XmpNode { name: "Iptc4xmpCore:CreatorContactInfo", kind: .Fields }
+    contact.write_text("Iptc4xmpCore:CiEmailWork", m.creator_email)
+    contact.write_text("Iptc4xmpCore:CiTelWork", m.creator_phone)
+    contact.write_text("Iptc4xmpCore:CiUrlWork", m.creator_website)
+    contact.write_text("Iptc4xmpCore:CiAdrExtadr", m.creator_address)
+    contact.write_text("Iptc4xmpCore:CiAdrCity", m.creator_city)
+    contact.write_text("Iptc4xmpCore:CiAdrRegion", m.creator_state)
+    contact.write_text("Iptc4xmpCore:CiAdrPcode", m.creator_postal_code)
+    contact.write_text("Iptc4xmpCore:CiAdrCtry", m.creator_country)
+    if !contact.children.is_empty() { n.children.push(move contact) }
+    if !m.keywords.is_empty() {
+        let names: Vec<str> = []
+        for path in m.keywords { for name in path.split("|") { if !names.contains(name) { names.push(name.clone()) } } }
+        n.children.push(list_node("dc:subject", .Bag, names))
+        n.children.push(list_node("lr:hierarchicalSubject", .Bag, m.keywords))
+    }
+    n.write_camera(m)
+}
+
+fn XmpNode.write_camera(mut n: XmpNode, m: Metadata) {
+    n.write_text("tiff:Make", m.make)
+    n.write_text("tiff:Model", m.model)
+    n.write_text("aux:SerialNumber", m.serial_number)
+    n.write_text("aux:Lens", m.lens)
+    n.write_text("xmp:CreatorTool", m.software)
+    if m.exposure_time > 0.0 { n.add("exif:ExposureTime", ratio_text(m.exposure_time)) }
+    if m.aperture > 0.0 { n.add("exif:FNumber", ratio_text(rounded(m.aperture))) }
+    if m.iso > 0 { n.children.push(list_node("exif:ISOSpeedRatings", .Seq, ["${m.iso}"])) }
+    if m.focal_length > 0.0 { n.add("exif:FocalLength", ratio_text(rounded(m.focal_length))) }
+    if m.focal_length_35 > 0.0 { n.add("exif:FocalLengthIn35mmFilm", fixed(m.focal_length_35.to_f64(), 0)) }
+    if m.exposure_bias != 0.0 { n.add("exif:ExposureBiasValue", ratio_text(rounded(m.exposure_bias))) }
+    if m.subject_distance > 0.0 { n.add("exif:SubjectDistance", ratio_text(rounded(m.subject_distance))) }
+    if index_of(PROGRAMS, m.exposure_program) is .Some(i) { n.add("exif:ExposureProgram", "$i") }
+    if index_of(METERINGS, m.metering) is .Some(i) { n.add("exif:MeteringMode", "$i") }
+    if m.flash_fired { n.children.push(XmpNode { name: "exif:Flash", kind: .Fields, children: [text_node("exif:Fired", "True")] }) }
+    if m.captured != 0 {
+        let time = format_time(m.captured, "-", "T")
+        if m.captured_fraction > 0 {
+            let digits = "${m.captured_fraction + 1000}"
+            time.push(".${digits[1..4]}")
+        }
+        if m.utc_offset is .Some(minutes) { time.push(format_offset(minutes)) }
+        n.add("exif:DateTimeOriginal", time)
+        n.add("photoshop:DateCreated", time)
+        n.add("xmp:CreateDate", time)
+    }
+    if m.has_location {
+        n.add("exif:GPSLatitude", format_xmp_angle(m.latitude, "N", "S"))
+        n.add("exif:GPSLongitude", format_xmp_angle(m.longitude, "E", "W"))
+        n.add("exif:GPSAltitudeRef", if m.altitude < 0.0 { "1" } else { "0" })
+        n.add("exif:GPSAltitude", ratio_text(std.f64.round(m.altitude * 100.0) / 100.0))
+    }
+}
+
+/// Reads the XMP that a photo file has inside.
+priv fn read_embedded_xmp(d: [u8], mut m: Metadata) {
+    if d.is_empty() { return }
+    if parse_xmp_tree(text_of(d)) is .Some(root) { root.read_metadata(mut m, false) }
+}

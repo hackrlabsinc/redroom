@@ -1,0 +1,108 @@
+/// XMP counts positions across the picture as the file stores it, and ours across the upright one.
+namespace codec
+
+/// The photo that settings belong to.
+@derive(Copy)
+struct PhotoFrame {
+    /// Width divided by height, upright. Most cameras have this one.
+    aspect: f32 = 1.5
+    /// How the file stores the photo, as in Exif.
+    orientation: u32 = 1
+}
+
+/// Where a point of the upright picture is in the stored one. Both go from 0 to 1.
+priv fn stored_point(orientation: u32, x: f32, y: f32) -> (f32, f32) {
+    match orientation {
+        2 => (1.0 - x, y),
+        3 => (1.0 - x, 1.0 - y),
+        4 => (x, 1.0 - y),
+        5 => (y, x),
+        6 => (y, 1.0 - x),
+        7 => (1.0 - y, 1.0 - x),
+        8 => (1.0 - y, x),
+        _ => (x, y),
+    }
+}
+
+/// The orientation that goes the other way.
+priv fn reversed(orientation: u32) -> u32 { match orientation { 6 => 8, 8 => 6, other => other } }
+
+priv fn is_mirrored(orientation: u32) -> bool { orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7 }
+
+fn PhotoFrame.to_stored(f: PhotoFrame, x: f32, y: f32) -> (f32, f32) { stored_point(f.orientation, x, y) }
+fn PhotoFrame.to_upright(f: PhotoFrame, x: f32, y: f32) -> (f32, f32) { stored_point(reversed(f.orientation), x, y) }
+
+/// Width divided by height as the file stores the photo.
+fn PhotoFrame.stored_aspect(f: PhotoFrame) -> f32 { if swaps_sides(f.orientation) { 1.0 / f.aspect } else { f.aspect } }
+
+/// The orientation of a photo that `file` stores and `crop` then turns and flips.
+priv fn total_orientation(file: u32, crop: engine.Crop) -> u32 {
+    let turns: [u32; 4] = [1, 6, 3, 8]
+    let flips: u32 = if crop.flips_horizontally && crop.flips_vertically { 3 } else if crop.flips_horizontally { 2 } else if crop.flips_vertically { 4 } else { 1 }
+    let places: [(f32, f32); 2] = [(0.125, 0.25), (0.75, 0.375)]
+    let ends: [(f32, f32); 2] = places
+    for i in 0..2u64 {
+        let (flipped_x, flipped_y) = stored_point(flips, places[i].0, places[i].1)
+        let (turned_x, turned_y) = stored_point(turns[(crop.turns % 4).to_u64()], flipped_x, flipped_y)
+        ends[i] = stored_point(file, turned_x, turned_y)
+    }
+    for total in 1..9u32 {
+        if stored_point(total, places[0].0, places[0].1) == ends[0] && stored_point(total, places[1].0, places[1].1) == ends[1] { return total }
+    }
+    1
+}
+
+/// Sets the turns and flips of `crop` so that a photo that `file` stores ends up in `total`.
+priv fn turn_to(mut crop: engine.Crop, file: u32, total: u32) {
+    if total_orientation(file, crop) == total { return }
+    for flips in [false, true] {
+        for turns in 0..4u32 {
+            crop.turns = turns
+            crop.flips_horizontally = flips
+            crop.flips_vertically = false
+            if total_orientation(file, crop) == total { return }
+        }
+    }
+}
+
+/// The crop in XMP: the corners of the turned rectangle, and how far it is turned.
+@derive(Copy)
+struct StoredCrop { left: f32, top: f32, right: f32, bottom: f32, angle: f32 }
+
+/// `(x, y)` turned clockwise, as seen with `y` going down.
+priv fn turned_point(x: f32, y: f32, degrees: f32) -> (f32, f32) {
+    let (sin, cos) = std.f32.sin_cos(degrees * std.f32.PI / 180.0)
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+priv fn stored_crop(crop: engine.Crop, frame: PhotoFrame) -> StoredCrop {
+    let total = total_orientation(frame.orientation, crop)
+    let (x, y) = stored_point(total, (crop.left + crop.right) * 0.5, (crop.top + crop.bottom) * 0.5)
+    // In heights of the stored picture.
+    let aspect = frame.stored_aspect()
+    let across = (crop.right - crop.left) * 0.5
+    let down = (crop.bottom - crop.top) * 0.5
+    if swaps_sides(total) { std.mem.swap(mut across, mut down) }
+    let angle = if is_mirrored(total) { crop.angle } else { -crop.angle }
+    let (dx, dy) = turned_point(across * aspect, down, angle)
+    StoredCrop { left: x - dx / aspect, top: y - dy, right: x + dx / aspect, bottom: y + dy, angle }
+}
+
+/// As many digits as files have, so that a crop that ends at a side ends exactly there.
+priv fn six_digits(x: f32) -> f32 { (std.f64.round(x.to_f64() * 1_000_000.0) / 1_000_000.0).to_f32() }
+
+/// Puts `stored` into `crop`, whose turns are already right.
+priv fn place_crop(mut crop: engine.Crop, stored: StoredCrop, frame: PhotoFrame) {
+    let total = total_orientation(frame.orientation, crop)
+    let aspect = frame.stored_aspect()
+    let (across, down) = turned_point((stored.right - stored.left) * 0.5 * aspect, (stored.bottom - stored.top) * 0.5, -stored.angle)
+    across /= aspect
+    if swaps_sides(total) { std.mem.swap(mut across, mut down) }
+    let (x, y) = stored_point(reversed(total), (stored.left + stored.right) * 0.5, (stored.top + stored.bottom) * 0.5)
+    crop.left = six_digits(x - std.f32.abs(across))
+    crop.right = six_digits(x + std.f32.abs(across))
+    crop.top = six_digits(y - std.f32.abs(down))
+    crop.bottom = six_digits(y + std.f32.abs(down))
+    crop.angle = std.f32.clamp(if is_mirrored(total) { stored.angle } else { -stored.angle }, -45.0, 45.0)
+    crop.aspect = 0.0
+}

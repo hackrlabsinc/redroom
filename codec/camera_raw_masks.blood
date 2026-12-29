@@ -1,0 +1,382 @@
+/// Masks and spots as Camera Raw writes them. Positions are fractions of the stored picture.
+namespace codec
+
+priv const MASK_LISTS: [str; 4] = ["crs:MaskGroupBasedCorrections", "crs:GradientBasedCorrections", "crs:CircularGradientBasedCorrections", "crs:PaintBasedCorrections"]
+
+/// The sliders of a mask, which XMP keeps from -1 to 1.
+fn CameraRaw.local_sliders(mut c: CameraRaw, mut a: engine.LocalAdjustments) {
+    c.scaled("LocalExposure2012", mut a.exposure, 4.0, 6)
+    c.scaled("LocalTemperature", mut a.temperature, 100.0, 6)
+    c.scaled("LocalTint", mut a.tint, 100.0, 6)
+    c.scaled("LocalContrast2012", mut a.contrast, 100.0, 6)
+    c.scaled("LocalHighlights2012", mut a.highlights, 100.0, 6)
+    c.scaled("LocalShadows2012", mut a.shadows, 100.0, 6)
+    c.scaled("LocalWhites2012", mut a.whites, 100.0, 6)
+    c.scaled("LocalBlacks2012", mut a.blacks, 100.0, 6)
+    c.scaled("LocalTexture", mut a.texture, 100.0, 6)
+    c.scaled("LocalClarity2012", mut a.clarity, 100.0, 6)
+    c.scaled("LocalDehaze", mut a.dehaze, 100.0, 6)
+    c.scaled("LocalHue", mut a.hue, 100.0, 6)
+    c.scaled("LocalSaturation", mut a.saturation, 100.0, 6)
+    c.scaled("LocalSharpness", mut a.sharpness, 100.0, 6)
+    c.scaled("LocalLuminanceNoise", mut a.noise, 100.0, 6)
+    c.scaled("LocalMoire", mut a.moire, 100.0, 6)
+    c.scaled("LocalDefringe", mut a.defringe, 100.0, 6)
+    c.scaled("LocalGrain", mut a.grain, 100.0, 6)
+    c.scaled("LocalToningHue", mut a.color_hue, 1.0, 6)
+    c.scaled("LocalToningSaturation", mut a.color_strength, 100.0, 6)
+}
+
+/// An identifier that stays the same as long as the mask does. Other apps want one for each part.
+priv fn sync_id(text: str) -> str {
+    let out = ""
+    for part in 0..4u64 {
+        let word = std.hash.crc32(std.bytes.of_str("$part $text"))
+        for i in 0..8u32 {
+            let digit = (word >> (28 - i * 4) & 15).to_u8()
+            out.push_byte(if digit < 10 { '0' + digit } else { 'A' + digit - 10 })
+        }
+    }
+    move out
+}
+
+priv fn add_point(mut to: XmpNode, x_name: str, y_name: str, point: (f32, f32)) {
+    to.add("crs:$x_name", fixed(point.0.to_f64(), 6))
+    to.add("crs:$y_name", fixed(point.1.to_f64(), 6))
+}
+
+/// From percent to a part of one, and back.
+priv fn share_text(x: f32) -> str { fixed(std.f64.clamp(x.to_f64() / 100.0, 0.0, 1.0), 6) }
+priv fn percent(x: f64) -> f32 { std.f64.clamp(x * 100.0, 0.0, 100.0).to_f32() }
+
+priv fn dab_list(points: [engine.Dab], frame: PhotoFrame) -> XmpNode {
+    let texts: Vec<str> = []
+    for p in points {
+        let (x, y) = frame.to_stored(p.x, p.y)
+        texts.push("d ${fixed(x.to_f64(), 6)} ${fixed(y.to_f64(), 6)}")
+    }
+    list_node("crs:Dabs", .Seq, texts)
+}
+
+/// Adds what every part has.
+fn XmpNode.add_part(mut n: XmpNode, what: str, part: engine.MaskPart) {
+    // Taking a part away is the same as keeping what is outside of it.
+    let is_inverted = part.is_inverted != (part.op == .Subtract)
+    n.add("crs:What", what)
+    n.add("crs:MaskActive", "true")
+    n.add("crs:MaskBlendMode", if part.op == .Add { "0" } else { "1" })
+    n.add("crs:MaskInverted", if is_inverted { "true" } else { "false" })
+}
+
+/// The nearest that Camera Raw has to a part of a mask, or nothing.
+priv fn mask_part_node(part: engine.MaskPart, frame: PhotoFrame) -> Option<XmpNode> {
+    let n = XmpNode { name: "rdf:li", kind: .Fields }
+    match part.shape {
+        .Linear { x0, y0, x1, y1 } => {
+            n.add_part("Mask/Gradient", part)
+            n.add("crs:MaskValue", "1")
+            add_point(mut n, "ZeroX", "ZeroY", frame.to_stored(x1, y1))
+            add_point(mut n, "FullX", "FullY", frame.to_stored(x0, y0))
+        },
+        .Radial { x, y, radius_x, radius_y, angle, feather } => {
+            n.add_part("Mask/CircularGradient", part)
+            n.add("crs:MaskValue", "1")
+            let (left, top, right, bottom, turn) = stored_ellipse(x, y, radius_x, radius_y, angle, frame)
+            n.add("crs:Top", fixed(top.to_f64(), 6))
+            n.add("crs:Left", fixed(left.to_f64(), 6))
+            n.add("crs:Bottom", fixed(bottom.to_f64(), 6))
+            n.add("crs:Right", fixed(right.to_f64(), 6))
+            n.add("crs:Angle", fixed(turn.to_f64(), 6))
+            n.add("crs:Midpoint", "50")
+            n.add("crs:Roundness", "0")
+            n.add("crs:Feather", fixed(feather.to_f64(), 0))
+            // Means that the inside is what changes.
+            n.add("crs:Flipped", "true")
+            n.add("crs:Version", "2")
+        },
+        .Brush { strokes } => {
+            if strokes.is_empty() { return .None }
+            n.add_part("Mask/Aggregate", part)
+            let items: Vec<XmpNode> = []
+            for stroke in strokes {
+                let item = XmpNode { name: "rdf:li", kind: .Fields }
+                item.add("crs:What", "Mask/Paint")
+                item.add("crs:MaskActive", "true")
+                item.add("crs:MaskBlendMode", "0")
+                item.add("crs:MaskInverted", "false")
+                item.add("crs:MaskValue", if stroke.erases { "0" } else { fixed(stroke.density.to_f64() / 100.0, 6) })
+                item.add("crs:Radius", fixed(stroke.size.to_f64() / 2.0, 6))
+                item.add("crs:Flow", fixed(stroke.flow.to_f64() / 100.0, 6))
+                item.add("crs:CenterWeight", fixed(1.0 - stroke.feather.to_f64() / 100.0, 6))
+                item.children.push(dab_list(stroke.points, frame))
+                items.push(move item)
+            }
+            n.children.push(XmpNode { name: "crs:Masks", kind: .Seq, children: move items })
+        },
+        .LuminanceRange { low, high, low_fade, high_fade } => {
+            n.add_part("Mask/RangeMask", part)
+            n.add("crs:MaskValue", "1")
+            let range = XmpNode { name: "crs:CorrectionRangeMask", kind: .Fields }
+            range.add("crs:Version", "3")
+            range.add("crs:Type", "2")
+            range.add("crs:Invert", "false")
+            range.add("crs:SampleType", "0")
+            range.add("crs:LumRange", "${share_text(low - low_fade)} ${share_text(low)} ${share_text(high)} ${share_text(high + high_fade)}")
+            n.children.push(move range)
+        },
+        .Subject | .Sky | .Background => {
+            n.add_part("Mask/Image", part)
+            n.add("crs:MaskValue", "1")
+            n.add("crs:MaskSubType", if part.shape is .Subject { "1" } else if part.shape is .Sky { "2" } else { "0" })
+        },
+        .ColorRange { .. } | .Object { .. } => return .None,
+    }
+    .Some(move n)
+}
+
+/// The sides of the ellipse before it is turned, and how far it is turned clockwise.
+priv fn stored_ellipse(x: f32, y: f32, radius_x: f32, radius_y: f32, angle: f32, frame: PhotoFrame) -> (f32, f32, f32, f32, f32) {
+    let (cx, cy) = frame.to_stored(x, y)
+    let across = radius_x
+    let down = radius_y
+    if swaps_sides(frame.orientation) { std.mem.swap(mut across, mut down) }
+    // From parts of the longer side to parts of each.
+    let aspect = frame.stored_aspect()
+    if aspect >= 1.0 { down *= aspect } else { across /= aspect }
+    (cx - across, cy - down, cx + across, cy + down, if is_mirrored(frame.orientation) { -angle } else { angle })
+}
+
+/// Masks as Camera Raw writes them, without those that it can't show as they are.
+priv fn mask_nodes(masks: [engine.Mask], frame: PhotoFrame) -> Vec<XmpNode> {
+    let nodes: Vec<XmpNode> = []
+    for i in 0..masks.len() { if mask_node(masks[i], i, frame) is .Some(node) { nodes.push(node.clone()) } }
+    move nodes
+}
+
+priv fn mask_node(mask: engine.Mask, index: u64, frame: PhotoFrame) -> Option<XmpNode> {
+    if mask.parts.is_empty() || mask.parts[0].op != .Add || (mask.is_inverted && mask.parts.len() > 1) { return .None }
+    let id = sync_id("$index ${mask.name}")
+    let c = CameraRaw { is_writing: true }
+    c.to.add("crs:What", "Correction")
+    c.to.add("crs:CorrectionAmount", fixed(mask.amount.to_f64() / 100.0, 6))
+    c.to.add("crs:CorrectionActive", if mask.is_hidden { "false" } else { "true" })
+    c.to.add("crs:CorrectionName", mask.name)
+    c.to.add("crs:CorrectionSyncID", id)
+    let adjustments = mask.adjustments
+    c.local_sliders(mut adjustments)
+    let parts: Vec<XmpNode> = []
+    for k in 0..mask.parts.len() {
+        let part = mask.parts[k].clone()
+        if mask.is_inverted { part.is_inverted = !part.is_inverted }
+        let node = mask_part_node(part, frame)?
+        node.add("crs:MaskSyncID", sync_id("$k $id"))
+        parts.push(move node)
+    }
+    c.to.children.push(XmpNode { name: "crs:CorrectionMasks", kind: .Seq, children: move parts })
+    .Some(XmpNode { name: "rdf:li", kind: .Fields, children: move c.to.children })
+}
+
+priv fn read_masks(from: XmpNode, mut masks: Vec<engine.Mask>, keeps_digits: bool, frame: PhotoFrame) {
+    let has_any = false
+    for list in MASK_LISTS { if from.has(list) { has_any = true } }
+    let kept: Vec<engine.Mask> = []
+    if keeps_digits {
+        let own = XmpNode { children: mask_nodes(masks, frame) }
+        let found = XmpNode { children: from.items(MASK_LISTS[0]) }
+        if own.children.is_empty() && !has_any || !own.children.is_empty() && own.is_kept_in(found) { return }
+        // Other apps don't know about these.
+        for i in 0..masks.len() { if mask_node(masks[i], i, frame) is .None { kept.push(masks[i].clone()) } }
+    } else if !has_any { return }
+    masks = []
+    for list in MASK_LISTS {
+        for item in from.items(list) { if read_mask(item, list, masks.len(), frame) is .Some(mask) { masks.push(mask.clone()) } }
+    }
+    masks.append_move(move kept)
+}
+
+/// A mask, or nothing if a part of it is of a kind that we don't have: without the part, it would
+/// change more of the photo than it should.
+priv fn read_mask(n: XmpNode, list: str, index: u64, frame: PhotoFrame) -> Option<engine.Mask> {
+    let c = CameraRaw { is_writing: false, from: n.clone() }
+    let adjustments = engine.LocalAdjustments {}
+    c.local_sliders(mut adjustments)
+    let parts: Vec<engine.MaskPart> = []
+    let strokes: Vec<engine.Stroke> = []
+    for item in n.items("crs:CorrectionMasks") {
+        if item.flag("crs:MaskActive") == .Some(false) { continue }
+        // Older files list the strokes of one brush without anything around them.
+        if list == "crs:PaintBasedCorrections" && item.text("crs:What") == .Some("Mask/Paint") {
+            strokes.push(read_stroke(item, frame))
+            continue
+        }
+        let part = read_mask_part(item, list, frame)?
+        if parts.is_empty() { part.op = .Add }
+        parts.push(move part)
+    }
+    if !strokes.is_empty() { parts.push(engine.MaskPart { shape: .Brush { strokes: move strokes } }) }
+    if parts.is_empty() { return .None }
+    let name = n.text("crs:CorrectionName") ?? ""
+    .Some(engine.Mask {
+        name: if name.is_empty() { "Mask ${index + 1}" } else { move name }
+        parts: move parts, is_hidden: n.flag("crs:CorrectionActive") == .Some(false)
+        amount: std.f64.clamp((n.number("crs:CorrectionAmount") ?? 1.0) * 100.0, 0.0, 200.0).to_f32(), adjustments
+    })
+}
+
+priv fn read_mask_part(n: XmpNode, list: str, frame: PhotoFrame) -> Option<engine.MaskPart> {
+    let is_inverted = n.flag("crs:MaskInverted") ?? false
+    let shape: engine.MaskShape = match n.text("crs:What") ?? "" {
+        "Mask/Gradient" => {
+            let (x0, y0) = frame.to_upright(n.f32_or("crs:FullX", 0.5), n.f32_or("crs:FullY", 0.0))
+            let (x1, y1) = frame.to_upright(n.f32_or("crs:ZeroX", 0.5), n.f32_or("crs:ZeroY", 1.0))
+            .Linear { x0, y0, x1, y1 }
+        },
+        "Mask/CircularGradient" => {
+            // Newer files say what is inside with `Flipped`. The first ones changed the outside unless
+            // it was set, and those in between always the inside, with twice the feather.
+            let is_group = list == MASK_LISTS[0]
+            let is_newer = n.f32_or("crs:Version", 1.0) >= 2.0
+            let is_inside = if is_group && !is_newer { true } else { n.flag("crs:Flipped") ?? is_group }
+            if !is_inside { is_inverted = !is_inverted }
+            read_ellipse(n, if is_group && !is_newer { 0.5 } else { 1.0 }, frame)
+        },
+        "Mask/Paint" => .Brush { strokes: [read_stroke(n, frame)] },
+        "Mask/Aggregate" => {
+            let strokes: Vec<engine.Stroke> = []
+            for item in n.items("crs:Masks") {
+                if item.text("crs:What") != .Some("Mask/Paint") { return .None }
+                strokes.push(read_stroke(item, frame))
+            }
+            if strokes.is_empty() { return .None }
+            .Brush { strokes: move strokes }
+        },
+        "Mask/Image" => match n.text("crs:MaskSubType") ?? "" { "0" => .Background, "1" => .Subject, "2" => .Sky, _ => return .None },
+        "Mask/RangeMask" => {
+            let range = XmpNode { children: n.items("crs:CorrectionRangeMask") }
+            let numbers = split_numbers(range.text("crs:LumRange") ?? "")
+            if range.number("crs:Type") != .Some(2.0) || numbers.len() != 4 { return .None }
+            if range.flag("crs:Invert") == .Some(true) { is_inverted = !is_inverted }
+            let at: [f32; 4] = [(numbers[0] * 100.0).to_f32(), (numbers[1] * 100.0).to_f32(), (numbers[2] * 100.0).to_f32(), (numbers[3] * 100.0).to_f32()]
+            .LuminanceRange { low: at[1], high: at[2], low_fade: std.f32.max(at[1] - at[0], 0.0), high_fade: std.f32.max(at[3] - at[2], 0.0) }
+        },
+        _ => return .None,
+    }
+    let mode = n.f32_or("crs:MaskBlendMode", 0.0)
+    let op: engine.MaskOp = if mode == 0.0 { .Add } else if mode == 1.0 && is_inverted { .Subtract } else { .Intersect }
+    .Some(engine.MaskPart { op, shape: move shape, is_inverted: is_inverted && op != .Subtract })
+}
+
+priv fn read_ellipse(n: XmpNode, feathering: f32, frame: PhotoFrame) -> engine.MaskShape {
+    let left = n.f32_or("crs:Left", 0.25)
+    let top = n.f32_or("crs:Top", 0.25)
+    let right = n.f32_or("crs:Right", 0.75)
+    let bottom = n.f32_or("crs:Bottom", 0.75)
+    let (x, y) = frame.to_upright((left + right) * 0.5, (top + bottom) * 0.5)
+    let across = std.f32.abs(right - left) * 0.5
+    let down = std.f32.abs(bottom - top) * 0.5
+    let aspect = frame.stored_aspect()
+    if aspect >= 1.0 { down /= aspect } else { across *= aspect }
+    if swaps_sides(frame.orientation) { std.mem.swap(mut across, mut down) }
+    let angle = n.f32_or("crs:Angle", 0.0)
+    .Radial {
+        x, y, radius_x: across, radius_y: down, angle: if is_mirrored(frame.orientation) { -angle } else { angle }
+        feather: std.f32.clamp(n.f32_or("crs:Feather", 50.0) * feathering, 0.0, 100.0)
+    }
+}
+
+priv fn read_dabs(n: XmpNode, frame: PhotoFrame) -> Vec<engine.Dab> {
+    let points: Vec<engine.Dab> = []
+    for text in n.texts("crs:Dabs") {
+        let numbers = split_numbers(text)
+        if numbers.len() < 2 { continue }
+        let (x, y) = frame.to_upright(numbers[0].to_f32(), numbers[1].to_f32())
+        points.push(engine.Dab { x, y })
+    }
+    move points
+}
+
+priv fn read_stroke(n: XmpNode, frame: PhotoFrame) -> engine.Stroke {
+    let value = n.number("crs:MaskValue") ?? 1.0
+    engine.Stroke {
+        points: read_dabs(n, frame), size: ((n.number("crs:Radius") ?? 0.03) * 2.0).to_f32(), feather: percent(1.0 - (n.number("crs:CenterWeight") ?? 0.5))
+        flow: percent(n.number("crs:Flow") ?? 1.0), density: if value > 0.0 { percent(value) } else { 100.0 }, erases: value <= 0.0
+    }
+}
+
+/// Spots with a source. Camera Raw can't follow those that find one by themselves.
+priv fn spot_nodes(spots: [engine.Spot], frame: PhotoFrame) -> Vec<XmpNode> {
+    let nodes: Vec<XmpNode> = []
+    for spot in spots { if spot_node(spot, frame) is .Some(node) { nodes.push(node.clone()) } }
+    move nodes
+}
+
+priv fn spot_node(spot: engine.Spot, frame: PhotoFrame) -> Option<XmpNode> {
+    if spot.kind == .Remove || !spot.has_source || spot.points.is_empty() { return .None }
+    let first = spot.points[0]
+    let n = XmpNode { name: "rdf:li", kind: .Fields }
+    n.add("crs:SpotType", if spot.kind == .Clone { "clone" } else { "heal" })
+    n.add("crs:SourceState", "sourceSetExplicitly")
+    n.add("crs:Method", "gaussian")
+    add_point(mut n, "SourceX", "OffsetY", frame.to_stored(first.x + spot.source_dx, first.y + spot.source_dy))
+    n.add("crs:Opacity", fixed(spot.opacity.to_f64() / 100.0, 6))
+    n.add("crs:Feather", fixed(spot.feather.to_f64() / 100.0, 6))
+    n.add("crs:Seed", "-1")
+    let mask = XmpNode { name: "rdf:li", kind: .Fields }
+    let radius = fixed(spot.size.to_f64() / 2.0, 6)
+    let is_round = spot.points.len() == 1
+    mask.add("crs:What", if is_round { "Mask/Ellipse" } else { "Mask/Paint" })
+    mask.add("crs:MaskValue", "1")
+    if is_round {
+        add_point(mut mask, "X", "Y", frame.to_stored(first.x, first.y))
+        mask.add("crs:SizeX", radius)
+        mask.add("crs:SizeY", radius)
+        mask.add("crs:Alpha", "0")
+        mask.add("crs:CenterValue", "1")
+        mask.add("crs:PerimeterValue", "0")
+    } else {
+        mask.add("crs:Radius", radius)
+        mask.add("crs:Flow", "1")
+        mask.add("crs:CenterWeight", "0")
+        mask.children.push(dab_list(spot.points, frame))
+    }
+    n.children.push(XmpNode { name: "crs:Masks", kind: .Seq, children: [move mask] })
+    .Some(move n)
+}
+
+priv fn read_spots(from: XmpNode, mut spots: Vec<engine.Spot>, keeps_digits: bool, frame: PhotoFrame) {
+    let areas = XmpNode { children: from.items("crs:RetouchAreas") }
+    let kept: Vec<engine.Spot> = []
+    if keeps_digits {
+        let own = XmpNode { children: spot_nodes(spots, frame) }
+        if own.children.is_empty() && areas.children.is_empty() || !own.children.is_empty() && own.is_kept_in(areas) { return }
+        for spot in spots { if spot_node(spot, frame) is .None { kept.push(spot.clone()) } }
+    } else if !from.has("crs:RetouchAreas") { return }
+    spots = []
+    for area in areas.children { read_spot(area, frame, mut spots) }
+    spots.append_move(move kept)
+}
+
+/// An area can have several shapes, which all copy from the same distance.
+priv fn read_spot(n: XmpNode, frame: PhotoFrame, mut spots: Vec<engine.Spot>) {
+    let kind: engine.SpotKind = match n.text("crs:SpotType") ?? "" { "clone" => .Clone, "heal" => .Heal, _ => return }
+    let .Some(source_x) = n.number("crs:SourceX") else { return }
+    let .Some(source_y) = n.number("crs:OffsetY") else { return }
+    let (from_x, from_y) = frame.to_upright(source_x.to_f32(), source_y.to_f32())
+    let away: Option<(f32, f32)> = .None
+    for mask in n.items("crs:Masks") {
+        if (mask.number("crs:MaskValue") ?? 1.0) <= 0.0 || mask.flag("crs:MaskActive") == .Some(false) { continue }
+        let points = read_dabs(mask, frame)
+        let radius = mask.number("crs:Radius") ?? mask.number("crs:SizeX") ?? 0.0
+        if mask.number("crs:X") is .Some(x) && mask.number("crs:Y") is .Some(y) {
+            let (upright_x, upright_y) = frame.to_upright(x.to_f32(), y.to_f32())
+            points = [engine.Dab { x: upright_x, y: upright_y }]
+        }
+        if points.is_empty() || radius <= 0.0 { continue }
+        let (dx, dy) = away ?? (from_x - points[0].x, from_y - points[0].y)
+        away = .Some((dx, dy))
+        spots.push(engine.Spot {
+            kind, points: move points, size: (radius * 2.0).to_f32(), feather: percent(n.number("crs:Feather") ?? 0.0), opacity: percent(n.number("crs:Opacity") ?? 1.0)
+            has_source: true, source_dx: dx, source_dy: dy
+        })
+    }
+}

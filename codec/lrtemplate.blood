@@ -1,0 +1,117 @@
+/// Presets from before 2018, which are tables in Lua.
+namespace codec
+
+struct LuaReader { d: Vec<u8>, at: u64 = 0 }
+
+fn LuaReader.skip_space(mut r: LuaReader) {
+    while r.at < r.d.len() {
+        if r.d[r.at] <= ' ' {
+            r.at += 1
+        } else if r.d[r.at] == '-' && r.at + 1 < r.d.len() && r.d[r.at + 1] == '-' {
+            while r.at < r.d.len() && r.d[r.at] != '\n' { r.at += 1 }
+        } else { break }
+    }
+}
+
+/// Skips `byte` if it is next.
+fn LuaReader.takes(mut r: LuaReader, byte: u8) -> bool {
+    r.skip_space()
+    if r.at >= r.d.len() || r.d[r.at] != byte { return false }
+    r.at += 1
+    true
+}
+
+fn LuaReader.read_string(mut r: LuaReader) -> Option<str> {
+    let quote = r.d[r.at]
+    r.at += 1
+    let out: Vec<u8> = []
+    while r.at < r.d.len() {
+        let byte = r.d[r.at]
+        r.at += 1
+        if byte == quote { return .Some(std.text.from_utf8_lossy(out)) }
+        if byte == '\\' && r.at < r.d.len() {
+            byte = match r.d[r.at] { 'n' => '\n', 't' => '\t', 'r' => '\r', other => other }
+            r.at += 1
+        }
+        out.push(byte)
+    }
+    .None
+}
+
+/// A name, a number or a truth value.
+fn LuaReader.read_word(mut r: LuaReader) -> str {
+    let start = r.at
+    while r.at < r.d.len() {
+        let c = r.d[r.at]
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.' || c == '-' || c == '+') { break }
+        r.at += 1
+    }
+    std.text.from_utf8_lossy(r.d.view_of()[start..r.at])
+}
+
+fn LuaReader.read_value(mut r: LuaReader, name: str, depth: u64) -> Option<XmpNode> {
+    r.skip_space()
+    if r.at >= r.d.len() || depth > DEEPEST { return .None }
+    let byte = r.d[r.at]
+    if byte == '"' || byte == '\'' { return .Some(text_node(name, r.read_string()?)) }
+    if byte != '{' {
+        let word = r.read_word()
+        return if word.is_empty() { .None } else { .Some(text_node(name, word)) }
+    }
+    r.at += 1
+    let node = XmpNode { name: name.clone(), kind: .Fields }
+    while !r.takes('}') {
+        r.skip_space()
+        if r.at >= r.d.len() { return .None }
+        let key = "rdf:li"
+        let start = r.at
+        if r.d[r.at] == '[' {
+            r.at += 1
+            r.skip_space()
+            if r.at >= r.d.len() { return .None }
+            key = if r.d[r.at] == '"' || r.d[r.at] == '\'' { "crs:${r.read_string()?}" } else {
+                let _ = r.read_word()
+                "rdf:li"
+            }
+            if !r.takes(']') || !r.takes('=') { return .None }
+        } else if r.d[r.at] != '"' && r.d[r.at] != '\'' && r.d[r.at] != '{' {
+            let word = r.read_word()
+            if word.is_empty() { return .None }
+            if r.takes('=') { key = "crs:$word" } else { r.at = start }
+        }
+        node.children.push(r.read_value(key, depth + 1)?)
+        let _ = r.takes(',') || r.takes(';')
+    }
+    .Some(move node)
+}
+
+/// Curves are flat lists here, and lists of pairs in XMP.
+priv fn pair_curves(mut settings: XmpNode) {
+    for i in 0..settings.children.len() {
+        if !settings.children[i].name.starts_with("crs:ToneCurve") { continue }
+        let numbers = [item.value.clone() for item in settings.children[i].children]
+        if numbers.len() < 4 || numbers.len() % 2 == 1 { continue }
+        settings.children[i].children = [text_node("rdf:li", "${numbers[k * 2]}, ${numbers[k * 2 + 1]}") for k in 0..numbers.len() / 2]
+    }
+}
+
+/// The name in `$$$/some/key=Name`.
+priv fn plain_title(title: str) -> str {
+    if !title.starts_with("$$$") { return title.trim() }
+    let at = title.find("=") ?? return title.clone()
+    title[at + 1..title.len()].trim()
+}
+
+/// Reads an `.lrtemplate` preset, whose settings change `base`.
+pub fn parse_lrtemplate(text: str, base: engine.Settings) -> Option<Xmp> {
+    let start = text.find("{") ?? return .None
+    let reader = LuaReader { d: std.bytes.of_str(text), at: start }
+    let root = reader.read_value("", 0)?
+    let value = XmpNode { children: root.items("crs:value") }
+    let settings = XmpNode { children: value.items("crs:settings") }
+    if settings.children.is_empty() { return .None }
+    pair_curves(mut settings)
+    let title = root.text("crs:title") ?? ""
+    if title.is_empty() { title = root.text("crs:internalName") ?? "" }
+    .Some(Xmp { settings: .Some(read_camera_raw(settings, base, false, PhotoFrame {})), preset_name: plain_title(title) })
+}

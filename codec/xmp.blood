@@ -11,6 +11,100 @@ pub struct Xmp {
 }
 
 /// Reads `text`, whose settings change `base`. Settings use the names of Camera Raw.
-pub fn parse_xmp(_text: str, _base: engine.Settings) -> Option<Xmp> { .None }
+///
+/// Its size and orientation are those of the photo if the file says them. Positions then fit photos
+/// that the file stores in that orientation.
+pub fn parse_xmp(text: str, base: engine.Settings) -> Option<Xmp> { read_xmp(text, base, .None) }
 
-pub fn write_xmp(_xmp: Xmp, _is_raw: bool) -> str { "" }
+/// The same for the photo that has `photo` as its own metadata. Use this for files of other apps,
+/// which don't say how a photo was turned after the camera took it.
+pub fn parse_xmp_for(text: str, base: engine.Settings, photo: Metadata) -> Option<Xmp> { read_xmp(text, base, .Some(photo.clone())) }
+
+priv fn read_xmp(text: str, base: engine.Settings, photo: Option<Metadata>) -> Option<Xmp> {
+    let root = parse_xmp_tree(text)?
+    let x = Xmp {}
+    root.read_metadata(mut x.metadata, true)
+    let total = orientation_or(root.number("tiff:Orientation"), 0)
+    let own = if photo is .Some(p) { p.orientation } else { orientation_or(root.number("redroom:Orientation"), std.num.max(total, 1)) }
+    x.metadata.orientation = own
+    x.metadata.width = std.f64.max(root.number("tiff:ImageWidth") ?? 0.0, 0.0).to_u64()
+    x.metadata.height = std.f64.max(root.number("tiff:ImageLength") ?? 0.0, 0.0).to_u64()
+    if swaps_sides(own) { std.mem.swap(mut x.metadata.width, mut x.metadata.height) }
+    if photo is .Some(p) && p.width > 0 && p.height > 0 {
+        x.metadata.width = p.width
+        x.metadata.height = p.height
+    }
+    let frame = frame_of(x.metadata)
+
+    if root.has("crs:PresetType") || root.has("crs:Name") {
+        x.preset_name = root.text("crs:Name") ?? ""
+        x.preset_group = root.text("crs:Group") ?? ""
+    }
+    // Pictures that were made with settings also list them.
+    if !root.has_settings() || root.flag("crs:AlreadyApplied") == .Some(true) { return .Some(move x) }
+    let start = base.clone()
+    let is_ours = false
+    if root.text("redroom:Settings") is .Some(json) {
+        let saved = try { Option.Some(std.json.decode<engine.Settings>(json)?) } catch { std.json.Bad { .. } => Option<engine.Settings>.None }
+        if saved is .Some(s) {
+            start = s.clone()
+            is_ours = true
+        }
+    }
+    // The crop counts from the photo as it is shown, so the turns come first.
+    if total != 0 { turn_to(mut start.crop, own, total) }
+    let shown = if is_ours { without_hidden_panels(start) } else { start.clone() }
+    let read = read_camera_raw(root, shown, is_ours, frame)
+    // Nothing else changed the file since we wrote it, so even switched off panels keep their numbers.
+    x.settings = .Some(if read == shown { move start } else { move read })
+    .Some(move x)
+}
+
+priv fn orientation_or(found: Option<f64>, otherwise: u32) -> u32 { if found is .Some(n) && n >= 1.0 && n <= 8.0 { n.to_u32() } else { otherwise } }
+
+priv fn frame_of(m: Metadata) -> PhotoFrame {
+    let otherwise: f32 = if swaps_sides(m.orientation) { 2.0 / 3.0 } else { 1.5 }
+    PhotoFrame { orientation: m.orientation, aspect: if m.width > 0 && m.height > 0 { m.width.to_f32() / m.height.to_f32() } else { otherwise } }
+}
+
+/// Names that say something about a file or a preset, but change no photo.
+priv const OTHER_NAMES: [str; 20] = [
+    "Version", "ProcessVersion", "HasSettings", "HasCrop", "AlreadyApplied", "RawFileName", "PresetType", "Cluster", "UUID", "SupportsAmount",
+    "SupportsAmount2", "SupportsColor", "SupportsMonochrome", "SupportsHighDynamicRange", "SupportsNormalDynamicRange", "SupportsSceneReferred",
+    "SupportsOutputReferred", "Name", "ShortName", "Group",
+]
+
+fn XmpNode.has_settings(n: XmpNode) -> bool {
+    if n.has("redroom:Settings") { return true }
+    if n.flag("crs:HasSettings") == .Some(false) { return false }
+    n.children.any { child => child.name.starts_with("crs:") && !has(OTHER_NAMES, child.name[4..child.name.len()]) }
+}
+
+pub fn write_xmp(xmp: Xmp, is_raw: bool) -> str {
+    let root = XmpNode {}
+    let m = xmp.metadata
+    root.write_metadata(m)
+    if xmp.settings is .Some(settings) {
+        let total = total_orientation(m.orientation, settings.crop)
+        if m.width > 0 && m.height > 0 {
+            let is_turned = swaps_sides(m.orientation)
+            root.add("tiff:ImageWidth", "${if is_turned { m.height } else { m.width }}")
+            root.add("tiff:ImageLength", "${if is_turned { m.width } else { m.height }}")
+        }
+        if xmp.preset_name.is_empty() {
+            root.add("tiff:Orientation", "$total")
+            root.add("redroom:Orientation", "${m.orientation}")
+        }
+        write_camera_raw(mut root, settings, is_raw, frame_of(m))
+        // What the others have no names for, and every digit.
+        root.children.push(XmpNode { name: "redroom:Settings", value: std.json.encode(settings), kind: .LongText })
+    }
+    if !xmp.preset_name.is_empty() {
+        root.add("crs:PresetType", "Normal")
+        root.add("crs:UUID", sync_id("${xmp.preset_group}/${xmp.preset_name}"))
+        root.add("crs:Cluster", "")
+        root.children.push(list_node("crs:Name", .Alt, [xmp.preset_name.clone()]))
+        root.children.push(list_node("crs:Group", .Alt, [xmp.preset_group.clone()]))
+    }
+    root.to_packet()
+}

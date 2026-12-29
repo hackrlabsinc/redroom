@@ -96,6 +96,7 @@ priv fn write_dng(source: engine.Source, metadata: Metadata) -> Option<Vec<u8>> 
     fields.append_move(move layout)
     let iptc = write_iptc(m)
     if !iptc.is_empty() { fields.push(bytes_field(33723, 7, iptc)) }
+    fields.push(bytes_field(700, 1, embedded_xmp(m)))
     if dng_preview(photo, mut out) is .Some(at) { fields.push(long_field(330, [at])) }
     let first = push_directory(mut out, move fields)
     out.put_u32_le(4, first)

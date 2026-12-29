@@ -1,0 +1,375 @@
+/// Our settings under the names of Camera Raw, in both directions.
+namespace codec
+
+/// Reads settings from `from`, or writes them to `to`, so that one list of names serves both.
+struct CameraRaw {
+    is_writing: bool
+    /// Whether the settings that are being changed are the ones that wrote `from`. Then numbers that
+    /// only lost digits keep them.
+    keeps_digits: bool = false
+    from: XmpNode = XmpNode {}
+    to: XmpNode = XmpNode {}
+}
+
+priv fn fixed(x: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, digits)
+    // No negative zero.
+    if out.starts_with("-") && xmp_number(out) == .Some(0.0) { return out[1..out.len()].clone() }
+    move out
+}
+
+/// `value` is `scale` times the number in the file.
+fn CameraRaw.scaled(mut c: CameraRaw, name: str, mut value: f32, scale: f64, digits: u8) {
+    let full = "crs:$name"
+    let own = fixed(value.to_f64() / scale, digits)
+    if c.is_writing {
+        c.to.add(full, own)
+        return
+    }
+    let .Some(found) = c.from.number(full) else { return }
+    if c.keeps_digits && std.f64.abs(found - (xmp_number(own) ?? found + 1.0)) < 0.00002 { return }
+    value = (found * scale).to_f32()
+}
+
+/// A slider that is written with its sign.
+fn CameraRaw.signed(mut c: CameraRaw, name: str, mut value: f32, digits: u8) {
+    c.scaled(name, mut value, 1.0, digits)
+    if !c.is_writing || !(value > 0.0) { return }
+    let last = c.to.children.len() - 1
+    c.to.children[last].value = "+${c.to.children[last].value}"
+}
+
+fn CameraRaw.number(mut c: CameraRaw, name: str, mut value: f32) { c.scaled(name, mut value, 1.0, 0) }
+
+fn CameraRaw.flag(mut c: CameraRaw, name: str, mut value: bool, yes: str, no: str) {
+    if c.is_writing { c.to.add("crs:$name", if value { yes } else { no }) } else if c.from.flag("crs:$name") is .Some(found) { value = found }
+}
+
+fn CameraRaw.band(mut c: CameraRaw, prefix: str, mut band: engine.Band) {
+    let numbers = band.to_array()
+    for i in 0..8u64 {
+        let n = numbers[i]
+        c.signed("$prefix${engine.MIXER_HUES[i]}", mut n, 0)
+        numbers[i] = n
+    }
+    band = engine.Band.from_array(numbers)
+}
+
+fn CameraRaw.curve(mut c: CameraRaw, name: str, mut points: Vec<engine.CurvePoint>) {
+    let full = "crs:$name"
+    let own: Vec<str> = ["${fixed(p.x.to_f64(), 0)}, ${fixed(p.y.to_f64(), 0)}" for p in points]
+    if own.is_empty() { own = ["0, 0", "255, 255"] }
+    let node = list_node(full, .Seq, own)
+    if c.is_writing {
+        c.to.children.push(move node)
+        return
+    }
+    let .Some(at) = c.from.index_of(full) else { return }
+    if c.keeps_digits && node.is_kept_in(c.from.children[at]) { return }
+    let found: Vec<engine.CurvePoint> = []
+    for item in c.from.children[at].children {
+        let pair = split_numbers(item.value)
+        if pair.len() == 2 { found.push(engine.CurvePoint { x: std.f64.clamp(pair[0], 0.0, 255.0).to_f32(), y: std.f64.clamp(pair[1], 0.0, 255.0).to_f32() }) }
+    }
+    found.sort_by { a, b => a.x.cmp(b.x) }
+    let is_straight = found.len() == 2 && found[0].x == 0.0 && found[0].y == 0.0 && found[1].x == 255.0 && found[1].y == 255.0
+    points = if found.len() < 2 || is_straight { [] } else { move found }
+}
+
+/// Every setting that both apps have as a plain number.
+fn CameraRaw.sliders(mut c: CameraRaw, mut s: engine.Settings) {
+    c.signed("Exposure2012", mut s.tone.exposure, 2)
+    c.signed("Contrast2012", mut s.tone.contrast, 0)
+    c.signed("Highlights2012", mut s.tone.highlights, 0)
+    c.signed("Shadows2012", mut s.tone.shadows, 0)
+    c.signed("Whites2012", mut s.tone.whites, 0)
+    c.signed("Blacks2012", mut s.tone.blacks, 0)
+    c.signed("Texture", mut s.presence.texture, 0)
+    c.signed("Clarity2012", mut s.presence.clarity, 0)
+    c.signed("Dehaze", mut s.presence.dehaze, 0)
+    c.signed("Vibrance", mut s.presence.vibrance, 0)
+    c.signed("Saturation", mut s.presence.saturation, 0)
+
+    c.signed("ParametricShadows", mut s.curve.shadows, 0)
+    c.signed("ParametricDarks", mut s.curve.darks, 0)
+    c.signed("ParametricLights", mut s.curve.lights, 0)
+    c.signed("ParametricHighlights", mut s.curve.highlights, 0)
+    c.number("ParametricShadowSplit", mut s.curve.shadow_split)
+    c.number("ParametricMidtoneSplit", mut s.curve.midtone_split)
+    c.number("ParametricHighlightSplit", mut s.curve.highlight_split)
+    c.number("CurveRefineSaturation", mut s.curve.refine_saturation)
+    c.curve("ToneCurvePV2012", mut s.curve.rgb)
+    c.curve("ToneCurvePV2012Red", mut s.curve.red)
+    c.curve("ToneCurvePV2012Green", mut s.curve.green)
+    c.curve("ToneCurvePV2012Blue", mut s.curve.blue)
+
+    c.flag("ConvertToGrayscale", mut s.is_monochrome, "True", "False")
+    c.band("HueAdjustment", mut s.mixer.hue)
+    c.band("SaturationAdjustment", mut s.mixer.saturation)
+    c.band("LuminanceAdjustment", mut s.mixer.luminance)
+    c.band("GrayMixer", mut s.mixer.gray)
+
+    c.number("SplitToningShadowHue", mut s.grading.shadows.hue)
+    c.number("SplitToningShadowSaturation", mut s.grading.shadows.saturation)
+    c.signed("ColorGradeShadowLum", mut s.grading.shadows.luminance, 0)
+    c.number("ColorGradeMidtoneHue", mut s.grading.midtones.hue)
+    c.number("ColorGradeMidtoneSat", mut s.grading.midtones.saturation)
+    c.signed("ColorGradeMidtoneLum", mut s.grading.midtones.luminance, 0)
+    c.number("SplitToningHighlightHue", mut s.grading.highlights.hue)
+    c.number("SplitToningHighlightSaturation", mut s.grading.highlights.saturation)
+    c.signed("ColorGradeHighlightLum", mut s.grading.highlights.luminance, 0)
+    c.number("ColorGradeGlobalHue", mut s.grading.global.hue)
+    c.number("ColorGradeGlobalSat", mut s.grading.global.saturation)
+    c.signed("ColorGradeGlobalLum", mut s.grading.global.luminance, 0)
+    c.number("ColorGradeBlending", mut s.grading.blending)
+    c.signed("SplitToningBalance", mut s.grading.balance, 0)
+
+    c.number("Sharpness", mut s.sharpening.amount)
+    c.signed("SharpenRadius", mut s.sharpening.radius, 1)
+    c.number("SharpenDetail", mut s.sharpening.detail)
+    c.number("SharpenEdgeMasking", mut s.sharpening.masking)
+    c.number("LuminanceSmoothing", mut s.noise.luminance)
+    c.number("LuminanceNoiseReductionDetail", mut s.noise.luminance_detail)
+    c.number("LuminanceNoiseReductionContrast", mut s.noise.luminance_contrast)
+    c.number("ColorNoiseReduction", mut s.noise.color)
+    c.number("ColorNoiseReductionDetail", mut s.noise.color_detail)
+    c.number("ColorNoiseReductionSmoothness", mut s.noise.color_smoothness)
+
+    c.flag("LensProfileEnable", mut s.lens.uses_profile, "1", "0")
+    c.number("LensProfileDistortionScale", mut s.lens.profile_distortion)
+    c.number("LensProfileVignettingScale", mut s.lens.profile_vignetting)
+    c.flag("AutoLateralCA", mut s.lens.removes_chromatic_aberration, "1", "0")
+    c.signed("LensManualDistortionAmount", mut s.lens.distortion, 0)
+    c.signed("VignetteAmount", mut s.lens.vignetting, 0)
+    c.number("VignetteMidpoint", mut s.lens.vignetting_midpoint)
+    c.number("DefringePurpleAmount", mut s.lens.defringe_purple)
+    c.number("DefringeGreenAmount", mut s.lens.defringe_green)
+    // The range from 0 to 100 in XMP covers other hues in each. Its defaults are ours.
+    c.fringe_hue("DefringePurpleHueLo", mut s.lens.defringe_purple_from, 240.0, 1.0)
+    c.fringe_hue("DefringePurpleHueHi", mut s.lens.defringe_purple_to, 240.0, 1.0)
+    c.fringe_hue("DefringeGreenHueLo", mut s.lens.defringe_green_from, -60.0, 3.5)
+    c.fringe_hue("DefringeGreenHueHi", mut s.lens.defringe_green_to, -60.0, 3.5)
+
+    c.signed("PerspectiveVertical", mut s.transform.vertical, 0)
+    c.signed("PerspectiveHorizontal", mut s.transform.horizontal, 0)
+    c.signed("PerspectiveRotate", mut s.transform.rotate, 1)
+    c.signed("PerspectiveAspect", mut s.transform.aspect, 0)
+    c.number("PerspectiveScale", mut s.transform.scale)
+    c.signed("PerspectiveX", mut s.transform.offset_x, 2)
+    c.signed("PerspectiveY", mut s.transform.offset_y, 2)
+    c.flag("CropConstrainToWarp", mut s.transform.constrains_crop, "1", "0")
+
+    c.signed("PostCropVignetteAmount", mut s.effects.vignette, 0)
+    c.number("PostCropVignetteMidpoint", mut s.effects.vignette_midpoint)
+    c.number("PostCropVignetteFeather", mut s.effects.vignette_feather)
+    c.signed("PostCropVignetteRoundness", mut s.effects.vignette_roundness, 0)
+    c.number("PostCropVignetteHighlightContrast", mut s.effects.vignette_highlights)
+    c.number("GrainAmount", mut s.effects.grain)
+    c.number("GrainSize", mut s.effects.grain_size)
+    c.number("GrainFrequency", mut s.effects.grain_roughness)
+
+    c.signed("ShadowTint", mut s.calibration.shadow_tint, 0)
+    c.signed("RedHue", mut s.calibration.red_hue, 0)
+    c.signed("RedSaturation", mut s.calibration.red_saturation, 0)
+    c.signed("GreenHue", mut s.calibration.green_hue, 0)
+    c.signed("GreenSaturation", mut s.calibration.green_saturation, 0)
+    c.signed("BlueHue", mut s.calibration.blue_hue, 0)
+    c.signed("BlueSaturation", mut s.calibration.blue_saturation, 0)
+}
+
+fn CameraRaw.fringe_hue(mut c: CameraRaw, name: str, mut degrees: f32, start: f32, step: f64) {
+    let moved = degrees - start
+    let before = moved
+    c.scaled(name, mut moved, step, 0)
+    if moved != before { degrees = std.f32.clamp(moved + start, 0.0, 360.0) }
+}
+
+priv const WHITE_NAMES: [(engine.WhiteMode, str); 9] = [
+    (.AsShot, "As Shot"), (.Auto, "Auto"), (.Daylight, "Daylight"), (.Cloudy, "Cloudy"), (.Shade, "Shade"), (.Tungsten, "Tungsten"),
+    (.Fluorescent, "Fluorescent"), (.Flash, "Flash"), (.Custom, "Custom"),
+]
+priv const VIGNETTE_NAMES: [(engine.VignetteStyle, str); 3] = [(.HighlightPriority, "1"), (.ColorPriority, "2"), (.PaintOverlay, "3")]
+priv const UPRIGHT_NAMES: [(engine.Upright, str); 6] = [(.Off, "0"), (.Auto, "1"), (.Full, "2"), (.Level, "3"), (.Vertical, "4"), (.Guided, "5")]
+
+priv const LOOKS: [(engine.Profile, str); 22] = [
+    (.Color, "Adobe Color"), (.Neutral, "Adobe Neutral"), (.Vivid, "Adobe Vivid"), (.Landscape, "Adobe Landscape"), (.Portrait, "Adobe Portrait"),
+    (.Monochrome, "Adobe Monochrome"), (.Artistic1, "Artistic 01"), (.Artistic2, "Artistic 02"), (.Artistic3, "Artistic 03"), (.Artistic4, "Artistic 04"),
+    (.Modern1, "Modern 01"), (.Modern2, "Modern 02"), (.Modern3, "Modern 03"), (.Modern4, "Modern 04"), (.Vintage1, "Vintage 01"), (.Vintage2, "Vintage 02"),
+    (.Vintage3, "Vintage 03"), (.Vintage4, "Vintage 04"), (.Gray1, "B&W 01"), (.Gray2, "B&W 02"), (.Gray3, "B&W 03"), (.Gray4, "B&W 04"),
+]
+
+/// The settings that have names instead of numbers.
+fn CameraRaw.choices(mut c: CameraRaw, mut s: engine.Settings) {
+    if c.is_writing {
+        for (mode, name) in WHITE_NAMES { if mode == s.white.mode { c.to.add("crs:WhiteBalance", name) } }
+        for (style, name) in VIGNETTE_NAMES { if style == s.effects.vignette_style { c.to.add("crs:PostCropVignetteStyle", name) } }
+        for (upright, name) in UPRIGHT_NAMES { if upright == s.transform.upright { c.to.add("crs:PerspectiveUpright", name) } }
+        return
+    }
+    if c.from.text("crs:PostCropVignetteStyle") is .Some(found) { for (style, name) in VIGNETTE_NAMES { if name == found { s.effects.vignette_style = style } } }
+    if c.from.text("crs:PerspectiveUpright") is .Some(found) { for (upright, name) in UPRIGHT_NAMES { if name == found { s.transform.upright = upright } } }
+    if c.from.text("crs:WhiteBalance") is .Some(found) {
+        for (mode, name) in WHITE_NAMES { if name == found { s.white.mode = mode } }
+    } else if c.from.has("crs:Temperature") || c.from.has("crs:IncrementalTemperature") { s.white.mode = .Custom }
+    c.read_look(mut s)
+}
+
+fn CameraRaw.read_look(c: CameraRaw, mut s: engine.Settings) {
+    let look = XmpNode { children: c.from.items("crs:Look") }
+    if look.text("crs:Name") is .Some(found) {
+        for (profile, name) in LOOKS {
+            if name != found { continue }
+            s.profile = profile
+            s.profile_amount = std.f64.clamp((look.number("crs:Amount") ?? 1.0) * 100.0, 0.0, 200.0).to_f32()
+        }
+    } else if !c.keeps_digits && c.from.text("crs:CameraProfile") is .Some(found) {
+        // Older files have no looks, but the profiles made for each camera.
+        match found {
+            "Adobe Standard" => s.profile = .Standard,
+            "Camera Landscape" => s.profile = .Landscape,
+            "Camera Portrait" => s.profile = .Portrait,
+            "Camera Neutral" => s.profile = .Neutral,
+            "Camera Vivid" => s.profile = .Vivid,
+            _ => {},
+        }
+    }
+}
+
+/// Photos that aren't raw have a relative temperature, which XMP gives another name.
+fn CameraRaw.temperature(mut c: CameraRaw, mut white: engine.White, is_raw: bool) {
+    let is_relative = if c.is_writing { !is_raw } else { !c.from.has("crs:Temperature") }
+    if c.is_writing && white.mode != .Custom { return }
+    if is_relative {
+        c.signed("IncrementalTemperature", mut white.temperature, 0)
+        c.signed("IncrementalTint", mut white.tint, 0)
+    } else {
+        c.number("Temperature", mut white.temperature)
+        c.signed("Tint", mut white.tint, 0)
+    }
+}
+
+priv fn is_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.00002 }
+
+fn CameraRaw.crop(mut c: CameraRaw, mut s: engine.Settings, frame: PhotoFrame) {
+    let crop = s.crop
+    let is_whole = crop.left == 0.0 && crop.top == 0.0 && crop.right == 1.0 && crop.bottom == 1.0 && crop.angle == 0.0
+    let own = stored_crop(crop, frame)
+    if c.is_writing {
+        c.to.add("crs:HasCrop", if is_whole { "False" } else { "True" })
+        if is_whole { return }
+        c.to.add("crs:CropLeft", fixed(own.left.to_f64(), 6))
+        c.to.add("crs:CropTop", fixed(own.top.to_f64(), 6))
+        c.to.add("crs:CropRight", fixed(own.right.to_f64(), 6))
+        c.to.add("crs:CropBottom", fixed(own.bottom.to_f64(), 6))
+        c.to.add("crs:CropAngle", fixed(own.angle.to_f64(), 6))
+        return
+    }
+    let has_crop = c.from.flag("crs:HasCrop") ?? (c.from.has("crs:CropLeft") || c.from.has("crs:CropAngle"))
+    if !has_crop {
+        if c.from.has("crs:HasCrop") && !is_whole { s.crop = engine.Crop { turns: crop.turns, flips_horizontally: crop.flips_horizontally, flips_vertically: crop.flips_vertically } }
+        return
+    }
+    let found = StoredCrop {
+        left: c.from.f32_or("crs:CropLeft", 0.0), top: c.from.f32_or("crs:CropTop", 0.0)
+        right: c.from.f32_or("crs:CropRight", 1.0), bottom: c.from.f32_or("crs:CropBottom", 1.0)
+        angle: c.from.f32_or("crs:CropAngle", 0.0)
+    }
+    let is_same = is_near(found.left, own.left) && is_near(found.top, own.top) && is_near(found.right, own.right) && is_near(found.bottom, own.bottom) && is_near(found.angle, own.angle)
+    if c.keeps_digits && is_same { return }
+    if found.right <= found.left && found.bottom <= found.top { return }
+    place_crop(mut s.crop, found, frame)
+}
+
+/// Settings from before 2012, as close as the newer sliders get.
+priv fn read_old_sliders(from: XmpNode, mut s: engine.Settings) {
+    if from.has("crs:Exposure2012") || !from.has("crs:Exposure") { return }
+    // Raw files started with these numbers, which looked like 0 does now.
+    let is_raw = from.has("crs:Temperature")
+    let brightness = from.f32_or("crs:Brightness", 50.0) - 50.0
+    let contrast = from.f32_or("crs:Contrast", 25.0) - 25.0
+    let blacks = from.f32_or("crs:Shadows", 5.0) - 5.0
+    if !is_raw {
+        brightness = from.f32_or("crs:Brightness", 0.0)
+        contrast = from.f32_or("crs:Contrast", 0.0)
+        blacks = from.f32_or("crs:Shadows", 0.0)
+    }
+    s.tone.exposure = std.f32.clamp(from.f32_or("crs:Exposure", 0.0) + brightness / 100.0, -5.0, 5.0)
+    s.tone.contrast = std.f32.clamp(contrast, -100.0, 100.0)
+    s.tone.highlights = -std.f32.clamp(from.f32_or("crs:HighlightRecovery", 0.0), 0.0, 100.0)
+    s.tone.shadows = std.f32.clamp(from.f32_or("crs:FillLight", 0.0), 0.0, 100.0)
+    s.tone.blacks = -std.f32.clamp(blacks, -100.0, 100.0)
+    if from.number("crs:Clarity") is .Some(clarity) { s.presence.clarity = clarity.to_f32() }
+}
+
+/// Changes `base` by the settings in `from`.
+priv fn read_camera_raw(from: XmpNode, base: engine.Settings, keeps_digits: bool, frame: PhotoFrame) -> engine.Settings {
+    let c = CameraRaw { is_writing: false, keeps_digits, from: from.clone() }
+    let s = base.clone()
+    read_old_sliders(from, mut s)
+    c.sliders(mut s)
+    c.choices(mut s)
+    c.temperature(mut s.white, true)
+    // Before there was color grading, both tints met in the middle.
+    let has_tint = s.grading.shadows.saturation > 0.0 || s.grading.highlights.saturation > 0.0
+    if from.has("crs:SplitToningBalance") && !from.has("crs:ColorGradeBlending") && has_tint { s.grading.blending = 100.0 }
+    c.crop(mut s, frame)
+    read_masks(from, mut s.masks, keeps_digits, frame)
+    read_spots(from, mut s.spots, keeps_digits, frame)
+    move s
+}
+
+/// Adds everything in `s` that Camera Raw has to `to`.
+priv fn write_camera_raw(mut to: XmpNode, s: engine.Settings, is_raw: bool, frame: PhotoFrame) {
+    let c = CameraRaw { is_writing: true }
+    let shown = without_hidden_panels(s)
+    c.to.add("crs:Version", "15.0")
+    c.to.add("crs:ProcessVersion", "11.0")
+    c.to.add("crs:HasSettings", "True")
+    c.to.add("crs:AlreadyApplied", "False")
+    if is_raw { c.to.add("crs:CameraProfile", "Adobe Standard") }
+    c.choices(mut shown)
+    c.temperature(mut shown.white, is_raw)
+    c.sliders(mut shown)
+    let is_curved = !shown.curve.rgb.is_empty()
+    c.to.add("crs:ToneCurveName2012", if is_curved { "Custom" } else { "Linear" })
+    c.crop(mut shown, frame)
+    let masks = mask_nodes(shown.masks, frame)
+    if !masks.is_empty() { c.to.children.push(XmpNode { name: "crs:MaskGroupBasedCorrections", kind: .Seq, children: move masks }) }
+    let spots = spot_nodes(shown.spots, frame)
+    if !spots.is_empty() { c.to.children.push(XmpNode { name: "crs:RetouchAreas", kind: .Seq, children: move spots }) }
+    to.children.append_move(move c.to.children)
+}
+
+/// `s` with the panels that are off set to what they show: nothing.
+priv fn without_hidden_panels(s: engine.Settings) -> engine.Settings {
+    let p = s.panels
+    let shown = s.clone()
+    if !p.basic {
+        shown.white = engine.White {}
+        shown.tone = engine.Tone {}
+        shown.presence = engine.Presence {}
+    }
+    if !p.curve { shown.curve = engine.Curve {} }
+    if !p.mixer {
+        shown.mixer = engine.Mixer {}
+        shown.point_colors = []
+    }
+    if !p.grading { shown.grading = engine.Grading {} }
+    if !p.detail {
+        shown.sharpening = engine.Sharpening {}
+        shown.noise = engine.NoiseReduction {}
+    }
+    if !p.lens { shown.lens = engine.LensCorrections {} }
+    if !p.transform { shown.transform = engine.Transform {} }
+    if !p.effects { shown.effects = engine.Effects {} }
+    if !p.calibration { shown.calibration = engine.Calibration {} }
+    if !p.masks { shown.masks = [] }
+    if !p.spots {
+        shown.spots = []
+        shown.red_eyes = []
+    }
+    if !p.lens_blur { shown.lens_blur = engine.LensBlur {} }
+    shown.panels = engine.Panels {}
+    move shown
+}

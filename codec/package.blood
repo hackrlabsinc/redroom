@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "engine" }
         Dep { name: "image", source: .Blood }
+        Dep { name: "xml", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["redroom_*"]
