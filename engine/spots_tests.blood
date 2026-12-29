@@ -1,0 +1,134 @@
+namespace engine
+
+/// Grays that rise from left to right, with a black dot in the middle.
+priv fn dotted_ramp() -> Photo {
+    gray_photo(300, 200) { x, y =>
+        let dx = x.to_f32() - 149.5
+        let dy = y.to_f32() - 99.5
+        let root = 0.4 + x.to_f32() / 1000.0
+        if dx * dx + dy * dy < 36.0 { 0.0 } else { root * root }
+    }
+}
+
+priv fn round_spot(kind: SpotKind) -> Spot { Spot { kind, points: [Dab { x: 0.5, y: 0.5 }], size: 0.08 } }
+
+priv fn copy_photo(photo: Photo) -> Photo { Photo { width: photo.width, height: photo.height, pixels: photo.pixels.clone() } }
+
+priv fn root_at(photo: Photo, x: u64, y: u64) -> f32 { std.f32.sqrt(photo.pixels[(y * photo.width + x) * 3]) }
+
+test "a clone is an exact copy, and nothing outside of the spot changes" {
+    provide { std.tasks.PoolTasks } {
+        let before = gray_photo(300, 200) { x, y => ((x * 31 + y * 17) % 97).to_f32() / 97.0 }
+        let after = copy_photo(before)
+        retouch(mut after, [Spot { has_source: true, source_dx: 0.2, source_dy: -0.1, ..round_spot(.Clone) }], [])
+        for y in 0..200u64 {
+            for x in 0..300u64 {
+                let dx = x.to_f32() + 0.5 - 150.0
+                let dy = y.to_f32() + 0.5 - 100.0
+                let distance = std.f32.sqrt(dx * dx + dy * dy)
+                let at = (y * 300 + x) * 3
+                if distance < 10.5 { assert std.f32.abs(after.pixels[at] - before.pixels[((y - 20) * 300 + x + 60) * 3]) < 0.0001 }
+                if distance > 12.0 { assert after.pixels[at] == before.pixels[at] }
+            }
+        }
+    }
+}
+
+test "healing carries the light around the spot into it" {
+    provide { std.tasks.PoolTasks } {
+        // The source is 60 levels brighter, and the ramp goes on as if nothing had been there.
+        let photo = dotted_ramp()
+        retouch(mut photo, [Spot { has_source: true, source_dx: 0.2, ..round_spot(.Heal) }], [])
+        for x in 135..165u64 { assert std.f32.abs(root_at(photo, x, 100) - (0.4 + x.to_f32() / 1000.0)) < 0.002 }
+    }
+}
+
+test "removing finds a source by itself" {
+    provide { std.tasks.PoolTasks } {
+        let photo = dotted_ramp()
+        let found = find_spot_source(photo, round_spot(.Remove))
+        assert found.has_source
+        assert std.f32.abs(found.source_dx * 300.0) + std.f32.abs(found.source_dy * 200.0) > 20.0
+        retouch(mut photo, [round_spot(.Remove)], [])
+        for x in 135..165u64 { assert std.f32.abs(root_at(photo, x, 100) - (0.4 + x.to_f32() / 1000.0)) < 0.004 }
+    }
+}
+
+test "opacity blends, and half of the feather is half covered" {
+    provide { std.tasks.PoolTasks } {
+        let halves = gray_photo(300, 200) { x, _ => if x < 200 { 0.2 } else { 0.8 } }
+        let photo = copy_photo(halves)
+        retouch(mut photo, [Spot { has_source: true, source_dx: 0.33, opacity: 50.0, ..round_spot(.Clone) }], [])
+        assert std.f32.abs(photo.pixels[(100 * 300 + 150) * 3] - 0.5) < 0.001
+        let soft = copy_photo(halves)
+        retouch(mut soft, [Spot { has_source: true, source_dx: 0.33, feather: 100.0, ..round_spot(.Clone) }], [])
+        // The radius is 12 pixels.
+        assert std.f32.abs(soft.pixels[(100 * 300 + 156) * 3] - 0.5) < 0.06
+    }
+}
+
+test "a large removal continues the stripes through it" {
+    provide { std.tasks.PoolTasks } {
+        let stripes = gray_photo(400, 300) { _, y => if y / 10 % 2 == 0 { 0.6 } else { 0.1 } }
+        let photo = gray_photo(400, 300) { x, y => if x >= 170 && x < 230 && y >= 120 && y < 180 { 0.9 } else if y / 10 % 2 == 0 { 0.6 } else { 0.1 } }
+        let spot = Spot { kind: .Remove, points: [Dab { x: 0.5, y: 0.5 }], size: 0.24 }
+        let area = area_around(spot, 400, 300, 2.0)
+        let .Some(patch) = filled_patch(photo, spot, area) else { assert false; return }
+        meet_surroundings(mut patch, photo, area, true)
+        lay_patch(mut photo, area, patch, spot)
+        let wrong: u64 = 0
+        for i in 0..photo.width * photo.height { if std.f32.abs(photo.pixels[i * 3] - stripes.pixels[i * 3]) > 0.1 { wrong += 1 } }
+        // The spot has about 7200 pixels.
+        assert wrong < 200
+    }
+}
+
+test "spots at the edge and outside of the photo are fine" {
+    provide { std.tasks.PoolTasks } {
+        for kind in [SpotKind.Remove, SpotKind.Heal, SpotKind.Clone] {
+            for (x, y) in [(0.0f32, 0.0f32), (1.0f32, 0.5f32), (-0.5f32, 2.0f32)] {
+                for has_source in [false, true] {
+                    let photo = dotted_ramp()
+                    let spot = Spot { kind, points: [Dab { x, y }], size: 0.1, has_source, source_dx: 0.9, source_dy: -0.9 }
+                    retouch(mut photo, [move spot], [])
+                    for value in photo.pixels { assert value >= 0.0 && value < 1.0 }
+                }
+            }
+        }
+        let tiny = gray_photo(2, 2) { _, _ => 0.5 }
+        retouch(mut tiny, [round_spot(.Remove)], [RedEye { x: 0.5, y: 0.5, radius: 0.5 }])
+        assert tiny.pixels[0] == 0.5
+    }
+}
+
+/// Skin, with an eye whose pupil has the color `pupil`.
+priv fn eye_photo(pupil: [f32; 3]) -> Photo {
+    let pixels = Vec.from_fn(200 * 200 * 3) { i =>
+        let dx = (i / 3 % 200).to_f32() - 100.0
+        let dy = (i / 600).to_f32() - 100.0
+        let square = dx * dx + dy * dy
+        let color = if square < 100.0 { pupil } else if square < 400.0 { [0.06f32, 0.08, 0.1] } else { [0.5f32, 0.37, 0.27] }
+        color[i % 3]
+    }
+    Photo { width: 200, height: 200, pixels: move pixels }
+}
+
+test "a red pupil turns gray, and skin and iris stay" {
+    provide { std.tasks.PoolTasks } {
+        let photo = eye_photo([0.4, 0.08, 0.05])
+        let before = copy_photo(photo)
+        retouch(mut photo, [], [RedEye { x: 0.5, y: 0.5, radius: 0.15 }])
+        let pupil = color_at_index(photo, 100 * 200 + 100)
+        assert std.f32.abs(pupil[0] - pupil[1]) < 0.003 && pupil[0] < 0.05
+        for x in [115u64, 125, 140] { assert square_distance(color_at_index(photo, 100 * 200 + x), color_at_index(before, 100 * 200 + x)) < 0.00001 }
+    }
+}
+
+test "a glowing pet's pupil turns dark" {
+    provide { std.tasks.PoolTasks } {
+        let photo = eye_photo([0.5, 0.8, 0.4])
+        retouch(mut photo, [], [RedEye { x: 0.5, y: 0.5, radius: 0.09, is_pet: true }])
+        assert photo.pixels[(100 * 200 + 100) * 3 + 1] < 0.08
+        assert std.f32.abs(photo.pixels[(100 * 200 + 114) * 3 + 2] - 0.1) < 0.02
+    }
+}

@@ -478,7 +478,7 @@ priv fn splitting_value(values: [f32]) -> f32 {
         let between_groups = gap * gap / (below * (1.0 - below))
         if between_groups > best { best = between_groups; result = i }
     }
-    std.f32.clamp((result.to_f32() + 1.0) / 64.0, 0.28, 0.75)
+    std.f32.clamp((result.to_f32() + 1.0) / 63.0, 0.28, 0.75)
 }
 
 /// How much color has to change on the way to the edge of the photo, along the best way. Things

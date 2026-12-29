@@ -1,0 +1,313 @@
+/// Fills a larger spot from many places that look like its surroundings, so that lines and
+/// textures go on through it (PatchMatch, after Barnes et al. and Wexler et al.).
+namespace engine
+
+/// How far a patch goes from its middle.
+priv const PATCH_REACH: i64 = 3
+priv const NO_SOURCE: u32 = 0xffffffff
+
+/// A window at one size, while its hole fills up.
+priv struct FillLevel {
+    width: u64
+    height: u64
+    colors: Photo
+    is_hole: Vec<bool>
+    /// How much a pixel counts when patches are compared. It falls toward the middle of the hole.
+    trust: Vec<f32>
+}
+
+/// The index of the pixel that each pixel near the hole is copied from, and how well it fits.
+priv struct FillSources { from: Vec<u32>, cost: Vec<f32> }
+
+/// What `area` of the photo could look like without the spot, as square roots. None if there is
+/// too little around it to copy.
+priv fn filled_patch(photo: Photo, spot: Spot, area: SpotArea) -> Option<Photo> needs { std.tasks.Tasks } {
+    let window = window_around(photo, spot, 1.4)
+    let width = window.colors.width
+    let height = window.colors.height
+    if std.num.min(width, height) < 16 { return .None }
+    // Fill a bit more than the spot, to see how the filling meets what is around it.
+    let is_hole = [value < 2.5 for value in window.beyond]
+    let levels: Vec<FillLevel> = [new_fill_level(width, height, window.colors.pixels.clone(), move is_hole)]
+    while std.num.min(levels[levels.len() - 1].width, levels[levels.len() - 1].height) > 36 { levels.push(halved_level(levels[levels.len() - 1])) }
+    let .Some(sources) = fill_levels(mut levels) else { return .None }
+
+    let filled = Photo { width, height, pixels: levels[0].colors.pixels.clone() }
+    let scale_x = window.full_width.to_f32() / photo.width.to_f32()
+    let scale_y = window.full_height.to_f32() / photo.height.to_f32()
+    let pixels: Vec<f32> = Vec.filled(area.width * area.height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), area.width * 3) { row, mut out =>
+        for column in 0..area.width {
+            // Where this pixel is in the window.
+            let x = ((area.left + column).to_f32() + 0.5) * scale_x - window.left.to_f32()
+            let y = ((area.top + row).to_f32() + 0.5) * scale_y - window.top.to_f32()
+            let at = std.num.min(std.f32.max(y, 0.0).to_u64(), height - 1) * width + std.num.min(std.f32.max(x, 0.0).to_u64(), width - 1)
+            let coarse = color_between(filled, x, y)
+            let from = sources.from[at]
+            if from == NO_SOURCE { for c in 0..3u64 { out[column * 3 + c] = coarse[c] }; continue }
+            // The source adds the detail that the window is too small for.
+            let dx = (from.to_u64() % width).to_i64() - (at % width).to_i64()
+            let dy = (from.to_u64() / width).to_i64() - (at / width).to_i64()
+            let source_x = mirrored((area.left + column).to_i64() + std.f32.round(dx.to_f32() / scale_x).to_i64(), photo.width)
+            let source_y = mirrored((area.top + row).to_i64() + std.f32.round(dy.to_f32() / scale_y).to_i64(), photo.height)
+            let smooth = color_between(window.colors, x + dx.to_f32(), y + dy.to_f32())
+            for c in 0..3u64 {
+                let sharp = std.f32.sqrt(std.f32.max(photo.pixels[(source_y * photo.width + source_x) * 3 + c], 0.0))
+                out[column * 3 + c] = coarse[c] + sharp - smooth[c]
+            }
+        }
+    }
+    .Some(Photo { width: area.width, height: area.height, pixels: move pixels })
+}
+
+/// The color between the four pixels around a point, in pixels from the top left.
+priv fn color_between(photo: Photo, x: f32, y: f32) -> [f32; 3] {
+    let px = std.f32.clamp(x - 0.5, 0.0, (photo.width - 1).to_f32())
+    let py = std.f32.clamp(y - 0.5, 0.0, (photo.height - 1).to_f32())
+    let left = px.to_u64()
+    let top = py.to_u64()
+    let right = std.num.min(left + 1, photo.width - 1)
+    let bottom = std.num.min(top + 1, photo.height - 1)
+    let result = [0.0f32; 3]
+    for c in 0..3u64 {
+        let above = mix(photo.pixels[(top * photo.width + left) * 3 + c], photo.pixels[(top * photo.width + right) * 3 + c], px - left.to_f32())
+        let below = mix(photo.pixels[(bottom * photo.width + left) * 3 + c], photo.pixels[(bottom * photo.width + right) * 3 + c], px - left.to_f32())
+        result[c] = mix(above, below, py - top.to_f32())
+    }
+    result
+}
+
+priv fn new_fill_level(width: u64, height: u64, move colors: Vec<f32>, move is_hole: Vec<bool>) -> FillLevel {
+    // Counts the steps from the rim, ring by ring.
+    let trust = [if hole { 0.0f32 } else { 1.0f32 } for hole in is_hole]
+    let queue = [i for i in 0..is_hole.len() if !is_hole[i]]
+    let next: u64 = 0
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        for d in 0..4u64 {
+            let x = (i % width).to_i64() + NEIGHBOR_X[d]
+            let y = (i / width).to_i64() + NEIGHBOR_Y[d]
+            if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() { continue }
+            let other = y.to_u64() * width + x.to_u64()
+            if trust[other] > 0.0 { continue }
+            trust[other] = std.f32.max(trust[i] * 0.88, 0.05)
+            queue.push(other)
+        }
+    }
+    FillLevel { width, height, colors: Photo { width, height, pixels: move colors }, is_hole: move is_hole, trust: move trust }
+}
+
+priv fn halved_level(level: FillLevel) -> FillLevel {
+    let width = (level.width + 1) / 2
+    let height = (level.height + 1) / 2
+    let colors: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    let is_hole: Vec<bool> = Vec.filled(width * height, false)
+    for i in 0..width * height {
+        let known: f32 = 0.0
+        for y in i / width * 2..std.num.min(i / width * 2 + 2, level.height) {
+            for x in i % width * 2..std.num.min(i % width * 2 + 2, level.width) {
+                let from = y * level.width + x
+                if level.is_hole[from] { is_hole[i] = true; continue }
+                known += 1.0
+                for c in 0..3u64 { colors[i * 3 + c] += level.colors.pixels[from * 3 + c] }
+            }
+        }
+        for c in 0..3u64 { colors[i * 3 + c] /= std.f32.max(known, 1.0) }
+    }
+    new_fill_level(width, height, move colors, move is_hole)
+}
+
+/// Fills the hole of each level, from the smallest to the first, and returns what the first one is
+/// copied from.
+priv fn fill_levels(mut levels: Vec<FillLevel>) -> Option<FillSources> needs { std.tasks.Tasks } {
+    let result: Option<FillSources> = .None
+    let index = levels.len()
+    while index > 0 {
+        index -= 1
+        let is_first = result is .None
+        if is_first { smooth_over(mut levels[index]) }
+        let sees_hole = near_hole(levels[index])
+        let usable = whole_patches(sees_hole, levels[index].width)
+        let choices = [i.to_u32() for i in 0..usable.len() if usable[i]]
+        // A tiny level may have no whole patch outside of the hole, and a larger one still does.
+        if choices.len() < 16 { continue }
+        let sources = start_sources(levels[index], sees_hole, usable, choices, result, if index + 1 < levels.len() { levels[index + 1].width } else { 0 })
+        if !is_first { vote(mut levels[index], sources, false) }
+        let rounds: u64 = if is_first { 14 } else if index == 0 { 4 } else { 6 }
+        for round in 0..rounds {
+            for pass in 0..4u64 { sources = better_sources(levels[index], sources, usable, choices, round * 4 + pass) }
+            vote(mut levels[index], sources, index == 0 && round + 1 == rounds)
+        }
+        result = .Some(move sources)
+    }
+    result
+}
+
+/// Starts a hole with a smooth filling from its rim.
+priv fn smooth_over(mut level: FillLevel) needs { std.tasks.Tasks } {
+    let membrane = Membrane {
+        width: level.width, height: level.height
+        kinds: [if hole { OPEN_PIXEL } else { KNOWN_PIXEL } for hole in level.is_hole], values: level.colors.pixels.clone()
+    }
+    stretch_membrane(mut membrane)
+    level.colors.pixels = move membrane.values
+}
+
+/// Which pixels have a hole in the patch around them.
+priv fn near_hole(level: FillLevel) -> Vec<bool> {
+    let result: Vec<bool> = Vec.filled(level.is_hole.len(), false)
+    for i in 0..level.is_hole.len() {
+        if !level.is_hole[i] { continue }
+        let x = i % level.width
+        let y = i / level.width
+        let reach = PATCH_REACH.to_u64()
+        for row in y.saturating_sub(reach)..std.num.min(y + reach + 1, level.height) {
+            for column in x.saturating_sub(reach)..std.num.min(x + reach + 1, level.width) { result[row * level.width + column] = true }
+        }
+    }
+    result
+}
+
+/// Which pixels have a patch around them that is all known and inside the window.
+priv fn whole_patches(sees_hole: [bool], width: u64) -> Vec<bool> {
+    let height = sees_hole.len() / width
+    let reach = PATCH_REACH.to_u64()
+    Vec.from_fn(sees_hole.len()) { i =>
+        let x = i % width
+        let y = i / width
+        !sees_hole[i] && x >= reach && y >= reach && x + reach < width && y + reach < height
+    }
+}
+
+/// Numbers that look random, but are the same each time.
+priv fn scrambled(seed: u64) -> u64 {
+    let mixed = seed ^ (seed >> 31)
+    let a = mixed.wrapping_mul(0x7fb5d329728ea185)
+    let b = (a ^ (a >> 27)).wrapping_mul(0x81dadef4bc2dd44d)
+    b ^ (b >> 33)
+}
+
+/// Takes the sources of the level half as large, or random ones.
+priv fn start_sources(level: FillLevel, sees_hole: [bool], usable: [bool], choices: [u32], coarse: Option<FillSources>, coarse_width: u64) -> FillSources {
+    let count = sees_hole.len()
+    let sources = FillSources { from: Vec.filled(count, NO_SOURCE), cost: Vec.filled(count, 0.0) }
+    for i in 0..count {
+        if !sees_hole[i] { continue }
+        sources.from[i] = choices[scrambled(i + 1) % choices.len()]
+        let .Some(known) = coarse else { continue }
+        let x = i % level.width
+        let y = i / level.width
+        let from = known.from[y / 2 * coarse_width + x / 2]
+        if from == NO_SOURCE { continue }
+        let source = (from.to_u64() / coarse_width * 2 + y % 2) * level.width + from.to_u64() % coarse_width * 2 + x % 2
+        if source < count && usable[source] { sources.from[i] = source.to_u32() }
+    }
+    sources
+}
+
+/// The mean difference between the patches around two pixels. Stops early when it passes `limit`.
+priv fn patch_difference(level: FillLevel, target: u64, source: u64, limit: f32) -> f32 {
+    let width = level.width.to_i64()
+    let x = target.to_i64() % width
+    let y = target.to_i64() / width
+    let first = std.num.max(-PATCH_REACH, -x)
+    let last = std.num.min(PATCH_REACH, width - 1 - x)
+    let total: f32 = 0.0
+    let weight: f32 = 0.0
+    // All weights of a patch add up to 49 at most.
+    let enough = limit * 49.0
+    for dy in std.num.max(-PATCH_REACH, -y)..=std.num.min(PATCH_REACH, level.height.to_i64() - 1 - y) {
+        for dx in first..=last {
+            let a = (target.to_i64() + dy * width + dx).to_u64()
+            let b = (source.to_i64() + dy * width + dx).to_u64()
+            let trust = level.trust[a]
+            weight += trust
+            total += trust * square_distance(color_at_index(level.colors, a), color_at_index(level.colors, b))
+        }
+        if total > enough { return std.f32.MAX }
+    }
+    total / std.f32.max(weight, 0.001)
+}
+
+/// One round of PatchMatch: for each pixel, tries what its neighbors copy, and random places
+/// closer and closer to its source.
+priv fn better_sources(level: FillLevel, sources: FillSources, usable: [bool], choices: [u32], round: u64) -> FillSources needs { std.tasks.Tasks } {
+    let width = level.width.to_i64()
+    let height = level.height.to_i64()
+    let rows = std.tasks.par_map([y for y in 0..level.height]) { row =>
+        let line: Vec<(u32, f32)> = Vec.with_capacity(level.width)
+        for column in 0..level.width {
+            let target = row * level.width + column
+            let best = sources.from[target]
+            if best == NO_SOURCE { line.push((best, 0.0)); continue }
+            let cost = patch_difference(level, target, best.to_u64(), std.f32.MAX)
+            for reach in [1i64, 4] {
+                for d in 0..4u64 {
+                    let dx = NEIGHBOR_X[d] * reach
+                    let dy = NEIGHBOR_Y[d] * reach
+                    let x = column.to_i64() + dx
+                    let y = row.to_i64() + dy
+                    if x < 0 || y < 0 || x >= width || y >= height { continue }
+                    let other = sources.from[(y * width + x).to_u64()]
+                    if other == NO_SOURCE { continue }
+                    let source = other.to_i64() - dy * width - dx
+                    if source < 0 || source >= width * height || source == best.to_i64() || !usable[source.to_u64()] { continue }
+                    let difference = patch_difference(level, target, source.to_u64(), cost)
+                    if difference < cost { cost = difference; best = source.to_u32() }
+                }
+            }
+            let seed = scrambled(round * 1000003 + target + 7)
+            let reach = std.num.max(width, height) / 2
+            while reach >= 1 {
+                seed = scrambled(seed + 1)
+                let span = (reach * 2 + 1).to_u64()
+                let x = best.to_i64() % width + (seed % span).to_i64() - reach
+                let y = best.to_i64() / width + (seed / span % span).to_i64() - reach
+                reach /= 2
+                if x < 0 || y < 0 || x >= width || y >= height || !usable[(y * width + x).to_u64()] { continue }
+                let difference = patch_difference(level, target, (y * width + x).to_u64(), cost)
+                if difference < cost { cost = difference; best = (y * width + x).to_u32() }
+            }
+            let anywhere = choices[scrambled(seed + 1) % choices.len()]
+            let difference = patch_difference(level, target, anywhere.to_u64(), cost)
+            if difference < cost { cost = difference; best = anywhere }
+            line.push((best, cost))
+        }
+        line
+    }
+    let result = FillSources { from: Vec.with_capacity(sources.from.len()), cost: Vec.with_capacity(sources.from.len()) }
+    for line in rows { for (from, cost) in line { result.from.push(from); result.cost.push(cost) } }
+    result
+}
+
+/// Gives each pixel in the hole the mean of what the patches over it want there. Good patches count
+/// for more. A last vote mostly listens to the patch in the middle, which keeps textures sharp.
+priv fn vote(mut level: FillLevel, sources: FillSources, is_last: bool) needs { std.tasks.Tasks } {
+    let width = level.width.to_i64()
+    let height = level.height.to_i64()
+    let colors = level.colors.pixels.clone()
+    std.tasks.par_for_chunks_mut<f32>(mut colors.view_of_mut(), level.width * 3) { row, mut out =>
+        for column in 0..level.width {
+            if !level.is_hole[row * level.width + column] { continue }
+            let sum = [0.0f32; 3]
+            let total: f32 = 0.0
+            for dy in -PATCH_REACH..=PATCH_REACH {
+                for dx in -PATCH_REACH..=PATCH_REACH {
+                    let x = column.to_i64() + dx
+                    let y = row.to_i64() + dy
+                    if x < 0 || y < 0 || x >= width || y >= height { continue }
+                    let at = (y * width + x).to_u64()
+                    if sources.from[at] == NO_SOURCE { continue }
+                    let color = color_at_index(level.colors, (sources.from[at].to_i64() - dy * width - dx).to_u64())
+                    let nearness = 1.0 / (1 + dx * dx + dy * dy).to_f32()
+                    let weight = level.trust[at] / (sources.cost[at] + 0.0002) * if is_last { nearness * nearness * nearness } else { nearness }
+                    total += weight
+                    for c in 0..3u64 { sum[c] += color[c] * weight }
+                }
+            }
+            if total > 0.0 { for c in 0..3u64 { out[column * 3 + c] = sum[c] / total } }
+        }
+    }
+    level.colors.pixels = move colors
+}

@@ -1,0 +1,101 @@
+/// Spreads differences along the rim of a hole smoothly over it (Laplace's equation).
+namespace engine
+
+priv const ABSENT_PIXEL: u8 = 0
+/// A pixel whose value is known.
+priv const KNOWN_PIXEL: u8 = 1
+/// A pixel in the hole.
+priv const OPEN_PIXEL: u8 = 2
+
+/// Three numbers for each pixel, of which some are known.
+priv struct Membrane {
+    width: u64
+    height: u64
+    kinds: Vec<u8>
+    values: Vec<f32>
+}
+
+/// Makes each open pixel the mean of its neighbors. Smaller sizes come first, because values take
+/// many rounds to get across a large hole.
+priv fn stretch_membrane(mut m: Membrane) needs { std.tasks.Tasks } {
+    if std.num.max(m.width, m.height) > 6 {
+        let half = halved_membrane(m)
+        stretch_membrane(mut half)
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let i = y * m.width + x
+                if m.kinds[i] == OPEN_PIXEL { set_from_half(mut m.values[i * 3..i * 3 + 3], half, x, y) }
+            }
+        }
+        relax(mut m, 16)
+    } else {
+        relax(mut m, 60)
+    }
+}
+
+priv fn halved_membrane(m: Membrane) -> Membrane {
+    let width = (m.width + 1) / 2
+    let height = (m.height + 1) / 2
+    let half = Membrane { width, height, kinds: Vec.filled(width * height, ABSENT_PIXEL), values: Vec.filled(width * height * 3, 0.0) }
+    for i in 0..width * height {
+        let known: f32 = 0.0
+        for y in i / width * 2..std.num.min(i / width * 2 + 2, m.height) {
+            for x in i % width * 2..std.num.min(i % width * 2 + 2, m.width) {
+                let from = y * m.width + x
+                if m.kinds[from] == OPEN_PIXEL && half.kinds[i] == ABSENT_PIXEL { half.kinds[i] = OPEN_PIXEL }
+                if m.kinds[from] != KNOWN_PIXEL { continue }
+                half.kinds[i] = KNOWN_PIXEL
+                known += 1.0
+                for c in 0..3u64 { half.values[i * 3 + c] += m.values[from * 3 + c] }
+            }
+        }
+        if known > 0.0 { for c in 0..3u64 { half.values[i * 3 + c] /= known } }
+    }
+    half
+}
+
+/// Reads `half` between its four pixels closest to (`x`, `y`) of the larger size.
+priv fn set_from_half(mut out: [f32], half: Membrane, x: u64, y: u64) {
+    let column = x / 2
+    let row = y / 2
+    let beside = if x % 2 == 1 { std.num.min(column + 1, half.width - 1) } else { column.saturating_sub(1) }
+    let above = if y % 2 == 1 { std.num.min(row + 1, half.height - 1) } else { row.saturating_sub(1) }
+    let total: f32 = 0.0
+    let sum = [0.0f32; 3]
+    for (from, weight) in [
+        (row * half.width + column, 9.0f32), (row * half.width + beside, 3.0f32), (above * half.width + column, 3.0f32), (above * half.width + beside, 1.0f32),
+    ] {
+        if half.kinds[from] == ABSENT_PIXEL { continue }
+        total += weight
+        for c in 0..3u64 { sum[c] += half.values[from * 3 + c] * weight }
+    }
+    if total > 0.0 { for c in 0..3u64 { out[c] = sum[c] / total } }
+}
+
+priv fn relax(mut m: Membrane, rounds: u64) needs { std.tasks.Tasks } {
+    let next = m.values.clone()
+    let width = m.width
+    for _ in 0..rounds {
+        let kinds = m.kinds.view_of()
+        let values = m.values.view_of()
+        let last = m.height - 1
+        std.tasks.par_for_chunks_mut<f32>(mut next.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
+            for at in 0..rows.len() / 3 {
+                let i = band * BAND_ROWS * width + at
+                if kinds[i] != OPEN_PIXEL { continue }
+                let x = i % width
+                let y = i / width
+                let count: f32 = 0.0
+                let sum = [0.0f32; 3]
+                for (exists, from) in [(x > 0, i.wrapping_sub(1)), (x + 1 < width, i + 1), (y > 0, i.wrapping_sub(width)), (y < last, i + width)] {
+                    if !exists || kinds[from] == ABSENT_PIXEL { continue }
+                    count += 1.0
+                    for c in 0..3u64 { sum[c] += values[from * 3 + c] }
+                }
+                if count > 0.0 { for c in 0..3u64 { rows[at * 3 + c] = sum[c] / count } }
+            }
+        }
+        let previous = std.mem.replace(mut m.values, move next)
+        next = move previous
+    }
+}
