@@ -16,8 +16,13 @@ test "coordinates keep their zeros and their sign" {
 }
 
 test "facts that a photo doesn't have are empty" {
-    let c = catalog.Catalog { path: "" }
-    let photo = catalog.Photo { id: 1, folder: 0, file_name: "a.cr3" }
-    assert Fact.FileName.read(c, photo) == "a.cr3"
-    for fact in MetadataSet.Exif.facts() { if fact != .FileName { assert fact.read(c, photo).is_empty() } }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-metadata")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = catalog.Catalog.open(dir.join("t.catalog")?)?
+        let photo = catalog.Photo { id: 1, folder: 0, file_name: "a.cr3" }
+        assert Fact.FileName.read(c, photo) == "a.cr3"
+        for fact in MetadataSet.Exif.facts() { if fact != .FileName { assert fact.read(c, photo).is_empty() } }
+        c.close()
+    }
 }
