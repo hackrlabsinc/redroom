@@ -20,6 +20,11 @@ pub struct DevelopState {
     /// The part of the settings that the mixer and the grading panel show.
     pub mixer_tab: u64 = 0
     pub grading_tab: u64 = 0
+    pub past: Past = Past {}
+    pub trial: Option<Origin> = .None
+    pub applied: Option<AppliedPreset> = .None
+    pub dialog: DevelopDialog = .None
+    pub form: DialogForm = DialogForm {}
     /// The only slider to take from the next automatic settings, or none for all of them.
     auto_only: Option<Slider> = .None
     /// The photo that was open before this one, or 0.
@@ -36,6 +41,8 @@ pub struct DevelopPrefs {
     pub is_solo: bool = false
     /// Changes go to every selected photo.
     pub is_auto_sync: bool = false
+    /// The groups of presets that are open.
+    pub preset_groups: Vec<str> = []
 }
 
 pub enum DevelopMsg {
@@ -56,12 +63,24 @@ pub enum DevelopMsg {
     PickVignetteStyle(engine.VignetteStyle)
     PickBokeh(engine.Bokeh)
     AutoTone
-    AutoOne(Slider)
     ToggleSetting(Toggle)
     PickMixerTab(u64)
     PickGradingTab(u64)
     /// Copies the settings of the photo that was active before.
     UsePrevious
+    /// Shows in the navigator how the photo would look.
+    Try(Option<Origin>)
+    Apply(Origin)
+    PresetAmount(bloodyui.SliderRowEvent)
+    TogglePresetGroup(str)
+    ToggleFavorite(u64)
+    DeletePreset(u64)
+    DeleteSnapshot(u64)
+    ClearHistory
+    /// `None` closes the open one.
+    OpenDialog(DevelopDialog)
+    ConfirmDialog
+    Form(FormMsg)
 }
 
 /// Settings that are on or off.
@@ -73,7 +92,7 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
 } fails { catalog.Error } {
     app.load_develop()?
     match move msg {
-        .Slide { slider, event } => app.slide(slider, move event, mut cmds)?
+        .Slide { slider, event } => app.slide(slider, move event, mut cmds, jobs)?
         .Paused(count) => if count == app.develop.pauses { app.save_develop()? }
         .TogglePanel(panel) => { app.develop.prefs.toggle(panel); app.save_develop_prefs()? }
         .SwitchPanel(panel) => {
@@ -106,20 +125,33 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
             app.edit("Bokeh", bokeh_title(bokeh), .Now, mut cmds) { mut s => s.lens_blur.bokeh = bokeh }?
         }
         .AutoTone => { app.develop.auto_only = .None; app.ask(.AutoTone, jobs) }
-        .AutoOne(slider) => {
-            app.develop.auto_only = .Some(slider)
-            app.ask(if slider is .Temperature | .Tint { .AutoWhite } else { .AutoTone }, jobs)
-        }
         .ToggleSetting(toggle) => app.edit(toggle.title(), "", .Now, mut cmds) { mut s => toggle.flip(mut s) }?
         .PickMixerTab(tab) => app.develop.mixer_tab = tab
         .PickGradingTab(tab) => app.develop.grading_tab = tab
         .UsePrevious => app.use_previous(mut cmds)?
+        .Try(origin) => app.develop.trial = origin
+        .Apply(origin) => app.apply_origin(origin, mut cmds)?
+        .PresetAmount(event) => app.set_preset_amount(move event, mut cmds)?
+        .TogglePresetGroup(group) => {
+            if app.develop.prefs.preset_groups.contains(group) { app.develop.prefs.preset_groups.retain { open => open != group } } else { app.develop.prefs.preset_groups.push(move group) }
+            app.save_develop_prefs()?
+        }
+        .ToggleFavorite(id) => {
+            let is_favorite = app.catalog.presets.any { preset => preset.id == id && preset.is_favorite }
+            app.catalog.set_favorite(id, !is_favorite)?
+        }
+        .DeletePreset(id) => { app.develop.dialog = .None; app.catalog.delete_preset(id)? }
+        .DeleteSnapshot(id) => { app.catalog.delete_snapshot(id)?; app.develop.past = Past {} }
+        .ClearHistory => { app.save_develop()?; app.catalog.clear_history(app.develop.work.photo)?; app.develop.past = Past {} }
+        .OpenDialog(dialog) => app.open_develop_dialog(dialog, mut cmds)?
+        .ConfirmDialog => app.confirm_develop_dialog(mut cmds)?
+        .Form(msg) => app.update_form(move msg)
     }
 }
 
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
-    try { app.load_develop()? } catch { e => app.previews.error = e.message() }
+    try { app.load_develop()?; app.load_past()? } catch { e => app.previews.error = e.message() }
     let work = app.develop.work
     if work.photo == 0 { return }
     let path = app.catalog.photo_path(work.photo)
@@ -132,5 +164,3 @@ pub fn App.prepare_develop(mut app: App, mut window: ui.Window, jobs: Jobs) need
 pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
 
 pub fn develop_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}
-
-pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {}

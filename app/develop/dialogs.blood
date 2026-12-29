@@ -1,0 +1,181 @@
+/// The dialogs of the module: which settings to copy, sync or save as a preset, and names.
+namespace redroom
+
+@derive(Copy, Eq, Show)
+pub enum DevelopDialog { None, Copy, Sync, CreatePreset, EditPreset(u64), CreateSnapshot, RenameSnapshot(u64) }
+
+/// What someone fills in.
+pub struct DialogForm {
+    pub name: str = ""
+    pub group: str = ""
+    pub parts: catalog.SettingsParts = catalog.SettingsParts {}
+    /// Whether an edited preset takes the settings of the open photo.
+    pub takes_settings: bool = false
+}
+
+pub enum FormMsg {
+    Name(str)
+    Group(str)
+    TogglePart(Part)
+    /// All parts, those that the photo changed, or none.
+    PickAll
+    PickChanged
+    PickNone
+    ToggleTakes
+}
+
+const OWN_PRESETS: str = "My presets"
+
+fn App.open_develop_dialog(mut app: App, dialog: DevelopDialog, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    app.save_develop()?
+    let form = DialogForm { parts: app.copied_parts }
+    match dialog {
+        .CreatePreset => { form.group = OWN_PRESETS; form.parts = app.edited_parts() }
+        .EditPreset(id) => for preset in app.catalog.presets {
+            if preset.id == id { form.name = preset.name.clone(); form.group = preset.group.clone(); form.parts = preset.parts }
+        }
+        .CreateSnapshot => form.name = "Snapshot ${app.develop.past.snapshots.len() + 1}"
+        .RenameSnapshot(id) => for snapshot in app.develop.past.snapshots { if snapshot.id == id { form.name = snapshot.name.clone() } }
+        .None | .Copy | .Sync => ()
+    }
+    app.develop.form = move form
+    app.develop.dialog = dialog
+    let panel = ui.key("root").child("develop dialog").child("center").child("panel")
+    if dialog is .CreatePreset | .EditPreset(_) | .CreateSnapshot | .RenameSnapshot(_) { cmds.focus(panel.child("name").child("field")) }
+}
+
+/// The parts that the open photo changed.
+priv fn App.edited_parts(app: App) -> catalog.SettingsParts {
+    let work = app.develop.work
+    changed_parts(engine.Settings.initial(work.facts.is_raw), work.now)
+}
+
+fn App.update_form(mut app: App, move msg: FormMsg) {
+    let edited = app.edited_parts()
+    match move msg {
+        .Name(name) => app.develop.form.name = move name
+        .Group(group) => app.develop.form.group = move group
+        .TogglePart(part) => part.put(mut app.develop.form.parts, !part.is_in(app.develop.form.parts))
+        .PickAll => app.develop.form.parts = catalog.SettingsParts.all()
+        .PickChanged => app.develop.form.parts = edited
+        .PickNone => app.develop.form.parts = catalog.SettingsParts.none()
+        .ToggleTakes => app.develop.form.takes_settings = !app.develop.form.takes_settings
+    }
+}
+
+/// Does what the dialog is for, and closes it.
+fn App.confirm_develop_dialog(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let dialog = app.develop.dialog
+    let form = std.mem.replace(mut app.develop.form, DialogForm {})
+    let photo = app.develop.work.photo
+    app.develop.dialog = .None
+    match dialog {
+        .None => ()
+        .Copy => {
+            app.copied_parts = form.parts
+            app.copied = .Some(app.develop.work.now.clone())
+        }
+        .Sync => {
+            app.copied_parts = form.parts
+            let others = [other for other in app.browse.selection() if other != photo]
+            app.catalog.apply_settings(others, app.develop.work.now, form.parts, "Sync settings")?
+        }
+        .CreatePreset => {
+            let group = if form.group.trim().is_empty() { OWN_PRESETS } else { form.group.trim() }
+            let _ = app.catalog.add_preset(group, form.name.trim(), app.develop.work.now, form.parts)?
+            if !app.develop.prefs.preset_groups.contains(group) { app.develop.prefs.preset_groups.push(move group); app.save_develop_prefs()? }
+        }
+        .EditPreset(id) => {
+            app.catalog.rename_preset(id, form.group.trim(), form.name.trim())?
+            for i in 0..app.catalog.presets.len() {
+                if app.catalog.presets[i].id != id { continue }
+                let settings = if form.takes_settings { app.develop.work.now.clone() } else { app.catalog.presets[i].settings.clone() }
+                app.catalog.update_preset(id, settings, form.parts)?
+                break
+            }
+        }
+        .CreateSnapshot => { let _ = app.catalog.add_snapshot(photo, form.name.trim())?; app.develop.past = Past {} }
+        .RenameSnapshot(id) => { app.catalog.rename_snapshot(id, form.name.trim())?; app.develop.past = Past {} }
+    }
+}
+
+priv const COLUMNS: bloodyui.Class = bloodyui.css("w-full gap-6")
+priv const COLUMN: bloodyui.Class = bloodyui.css("w-full gap-4")
+priv const PART_GROUP: bloodyui.Class = bloodyui.css("w-full")
+priv const PART_TITLE: bloodyui.Class = bloodyui.css("w-full h-6 text-xs font-medium text-muted-foreground")
+priv const FOOTER: bloodyui.Class = bloodyui.css("w-full gap-2 items-center justify-end")
+priv const PICKS: bloodyui.Class = bloodyui.css("w-full gap-1 items-center")
+
+fn DevelopDialog.title(dialog: DevelopDialog) -> str {
+    match dialog {
+        .None => ""
+        .Copy => "Copy settings"
+        .Sync => "Sync settings"
+        .CreatePreset => "Create preset"
+        .EditPreset(_) => "Edit preset"
+        .CreateSnapshot => "Create snapshot"
+        .RenameSnapshot(_) => "Rename snapshot"
+    }
+}
+
+/// The open dialog of the module, if there is one. The window draws it over everything else.
+pub fn develop_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let dialog = app.develop.dialog
+    if dialog == .None { return }
+    let form = app.develop.form
+    let needs_name = !(dialog is .Copy | .Sync)
+    let has_parts = !(dialog is .CreateSnapshot | .RenameSnapshot(_))
+    let is_ready = if needs_name && form.name.trim().is_empty() { false } else { !has_parts || form.parts != catalog.SettingsParts.none() }
+    let action: str = match dialog { .Copy => "Copy", .Sync => "Sync", .CreatePreset | .CreateSnapshot => "Create", _ => "Save" }
+    bloodyui.dialog(mut v, t, "develop dialog", dialog.title(), .Develop(.OpenDialog(.None))) { mut v =>
+        if is_ready { v.key(.Enter, ui.Mods {}, .Develop(.ConfirmDialog)) }
+        if needs_name {
+            bloodyui.input(mut v, t, "name", bloodyui.Field { label: "Name", value: form.name.clone() }, { move name => .Develop(.Form(.Name(move name))) })
+        }
+        if dialog is .CreatePreset | .EditPreset(_) {
+            bloodyui.input(mut v, t, "group", bloodyui.Field { label: "Group", value: form.group.clone() }, { move group => .Develop(.Form(.Group(move group))) })
+        }
+        if has_parts { part_choices(form.parts, mut v, t) }
+        if dialog is .EditPreset(_) {
+            bloodyui.checkbox(mut v, t, "takes", "Use the settings of this photo", bloodyui.CheckState.of(form.takes_settings), bloodyui.CheckboxOptions {}, .Develop(.Form(.ToggleTakes)))
+        }
+        let footer = FOOTER.frame(mut v, t)
+        v.row("footer", footer) { mut v =>
+            if dialog is .EditPreset(id) {
+                bloodyui.button(mut v, t, "delete", "Delete", bloodyui.ButtonOptions { variant: .Destructive }, .Develop(.DeletePreset(id)))
+                v.space()
+            }
+            bloodyui.button(mut v, t, "cancel", "Cancel", bloodyui.ButtonOptions { variant: .Outline }, .Develop(.OpenDialog(.None)))
+            bloodyui.button(mut v, t, "confirm", action, bloodyui.ButtonOptions { is_disabled: !is_ready }, .Develop(.ConfirmDialog))
+        }
+    }
+}
+
+priv fn part_choices(parts: catalog.SettingsParts, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let picks = PICKS.frame(mut v, t)
+    let columns = COLUMNS.frame(mut v, t)
+    let column = COLUMN.frame(mut v, t)
+    let groups = part_groups()
+    v.row("picks", picks) { mut v =>
+        bloodyui.button(mut v, t, "all", "All", SMALL_GHOST, .Develop(.Form(.PickAll)))
+        bloodyui.button(mut v, t, "changed", "Changed", SMALL_GHOST, .Develop(.Form(.PickChanged)))
+        bloodyui.button(mut v, t, "none", "None", SMALL_GHOST, .Develop(.Form(.PickNone)))
+    }
+    v.row("parts", columns) { mut v =>
+        // Both columns are about as long.
+        for side in 0..2 {
+            v.col_ix(side, column) { mut v => for i in 0..groups.len() { if (i < 3) == (side == 0) { part_group(groups[i], parts, mut v, t) } } }
+        }
+    }
+}
+
+priv fn part_group(group: PartGroup, parts: catalog.SettingsParts, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let frame = PART_GROUP.frame(mut v, t)
+    v.col(group.title, frame) { mut v =>
+        bloodyui.text(mut v, t, "title", group.title, PART_TITLE)
+        v.describe_heading()
+        for part in group.parts {
+            bloodyui.checkbox(mut v, t, "$part", part.title(), bloodyui.CheckState.of(part.is_in(parts)), bloodyui.CheckboxOptions {}, .Develop(.Form(.TogglePart(part))))
+        }
+    }
+}

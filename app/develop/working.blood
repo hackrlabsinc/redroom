@@ -25,6 +25,8 @@ pub enum Timing {
     Live
     /// After a pause, so that a held key makes one step.
     Soon
+    /// With the next change, or when the photo or module changes.
+    Later
     Now
 }
 

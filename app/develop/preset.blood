@@ -1,0 +1,59 @@
+/// Applying presets, with an amount.
+namespace redroom
+
+/// The preset that was applied last, as long as nothing else changed since.
+pub struct AppliedPreset {
+    pub id: u64
+    /// From 0 to 200, where 100 is the preset as it was saved.
+    pub amount: f32 = 100.0
+    before: engine.Settings
+}
+
+/// `before` with `preset`, whose sliders go only `amount` percent of the way, or beyond it.
+pub fn blend_preset(before: engine.Settings, preset: catalog.Preset, amount: f32) -> engine.Settings {
+    let after = preset.parts.apply(preset.settings, before)
+    if amount == 100.0 { return after }
+    let share = amount / 100.0
+    let mixed = after.clone()
+    let facts = PhotoFacts { is_raw: true }
+    for slider in photo_sliders() {
+        // The numbers of the white mean something else for each kind of file.
+        if slider is .Temperature | .Tint { continue }
+        let from = slider.read(before, facts)
+        let to = slider.read(after, facts)
+        if from == to { continue }
+        // Without saturation a hue shows nothing, so there is nowhere to come from.
+        if slider is .Grade { part: .Hue, .. } { continue }
+        let spec = slider.spec(facts)
+        slider.write(mut mixed, std.num.clamp(from + (to - from) * share, spec.min, spec.max), facts)
+    }
+    mixed.curve.rgb = blend_points(before.curve.rgb, after.curve.rgb, share)
+    mixed.curve.red = blend_points(before.curve.red, after.curve.red, share)
+    mixed.curve.green = blend_points(before.curve.green, after.curve.green, share)
+    mixed.curve.blue = blend_points(before.curve.blue, after.curve.blue, share)
+    mixed
+}
+
+/// Moves each point of `to` along the line from the same place in `from`.
+priv fn blend_points(from: [engine.CurvePoint], to: [engine.CurvePoint], share: f32) -> Vec<engine.CurvePoint> {
+    if to.len() == 0 && share >= 1.0 { return [] }
+    let target = if to.len() == 0 { from.to_vec() } else { to.to_vec() }
+    let blended: Vec<engine.CurvePoint> = []
+    for point in target {
+        let start = height_at(from, point.x)
+        let end = height_at(to, point.x)
+        blended.push(engine.CurvePoint { x: point.x, y: std.num.clamp(start + (end - start) * share, 0.0, 255.0) })
+    }
+    blended
+}
+
+/// The height at `x` of straight lines through `points`. No points are the diagonal.
+priv fn height_at(points: [engine.CurvePoint], x: f32) -> f32 {
+    if points.len() == 0 { return x }
+    if x <= points[0].x { return points[0].y }
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        if x <= b.x { return if b.x == a.x { b.y } else { a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x) } }
+    }
+    points[points.len() - 1].y
+}

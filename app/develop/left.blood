@@ -1,0 +1,210 @@
+/// The panels on the left: presets, snapshots and the history of the open photo.
+namespace redroom
+
+priv const LIST: bloodyui.Class = bloodyui.css("w-full")
+priv const ROW: bloodyui.Class = bloodyui.css("w-full h-7 pl-2 pr-1 gap-1 items-center rounded-md hover:bg-sidebar-accent")
+priv const ROW_ON: bloodyui.Class = ROW.with("bg-sidebar-accent")
+priv const ROW_LABEL: bloodyui.Class = bloodyui.css("w-full text-xs text-foreground/80")
+priv const GROUP_ROW: bloodyui.Class = bloodyui.css("w-full h-7 px-1 gap-1 items-center rounded-md hover:bg-sidebar-accent")
+priv const GROUP_LABEL: bloodyui.Class = bloodyui.css("w-full text-xs font-medium")
+priv const PRESETS_IN_GROUP: bloodyui.Class = bloodyui.css("w-full pl-3")
+
+const FAVORITES: str = "Favorites"
+
+/// Something that settings can come from, which the navigator shows while the pointer is over it.
+@derive(Copy, Eq, Show)
+pub enum Origin { Preset(u64), Snapshot(u64), Step(u64) }
+
+/// What the panels list for the open photo. The catalog has to read it from its file.
+pub struct Past {
+    photo: u64 = 0
+    revision: u64 = 0
+    pub snapshots: Vec<catalog.Snapshot> = []
+    /// Oldest first.
+    pub steps: Vec<catalog.HistoryStep> = []
+}
+
+fn App.load_past(mut app: App) needs { std.sys.Fs } fails { catalog.Error } {
+    let work = app.develop.work
+    if app.develop.past.photo == work.photo && app.develop.past.revision == work.revision { return }
+    let photo = work.photo
+    let snapshots = app.catalog.snapshots(photo)?
+    let steps = app.catalog.history(photo)?
+    app.develop.past = Past { photo, revision: work.revision, snapshots: move snapshots, steps: move steps }
+}
+
+/// The settings that the photo would have from `origin`, or `None` if it is gone.
+fn App.settings_from(app: App, origin: Origin) -> Option<engine.Settings> {
+    let d = app.develop
+    match origin {
+        .Preset(id) => {
+            for preset in app.catalog.presets { if preset.id == id { return .Some(preset.parts.apply(preset.settings, d.work.now)) } }
+        }
+        .Snapshot(id) => for snapshot in d.past.snapshots { if snapshot.id == id { return .Some(snapshot.settings.clone()) } }
+        .Step(index) => if index < d.past.steps.len() { return .Some(d.past.steps[index].settings.clone()) }
+    }
+    .None
+}
+
+fn App.apply_origin(mut app: App, origin: Origin, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(settings) = app.settings_from(origin) else { return }
+    app.develop.trial = .None
+    match origin {
+        .Preset(id) => {
+            app.save_develop()?
+            let before = app.develop.work.now.clone()
+            let name = app.preset_name(id)
+            app.edit("Preset:", name, .Now, mut cmds) { mut s => s = settings.clone() }?
+            app.develop.applied = .Some(AppliedPreset { id, before: move before })
+        }
+        .Snapshot(id) => {
+            let name = ""
+            for snapshot in app.develop.past.snapshots { if snapshot.id == id { name = snapshot.name.clone() } }
+            app.edit("Snapshot:", name, .Now, mut cmds) { mut s => s = settings.clone() }?
+        }
+        // Stays out of the history until something else happens, so that looking around adds nothing.
+        .Step(index) => {
+            let name = app.develop.past.steps[index].name.clone()
+            app.edit("Back to", name, .Later, mut cmds) { mut s => s = settings.clone() }?
+        }
+    }
+}
+
+priv fn App.preset_name(app: App, id: u64) -> str {
+    for preset in app.catalog.presets { if preset.id == id { return preset.name.clone() } }
+    ""
+}
+
+/// Moves the amount of the preset that was just applied.
+fn App.set_preset_amount(mut app: App, move event: bloodyui.SliderRowEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let .Some(change) = app.develop.sliders.update(move event, mut cmds) else { return }
+    let .Some(applied) = app.develop.applied else { return }
+    let id = applied.id
+    let blended: Option<engine.Settings> = .None
+    for preset in app.catalog.presets { if preset.id == id { blended = .Some(blend_preset(applied.before, preset, change.value)) } }
+    let .Some(settings) = blended else { return }
+    let kept = applied.before.clone()
+    let name = app.preset_name(id)
+    app.edit("Preset:", "$name ${change.value.to_u64()}%", if change.is_final { .Now } else { .Live }, mut cmds) { mut s => s = settings.clone() }?
+    app.develop.applied = .Some(AppliedPreset { id, amount: change.value, before: move kept })
+}
+
+pub fn develop_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    if app.develop.work.photo == 0 { return }
+    presets_panel(app, mut v, t)
+    snapshots_panel(app, mut v, t)
+    history_panel(app, mut v, t)
+}
+
+/// A section with a button in its title.
+priv fn list_section(
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, panel: Panel, icon: bloodyui.Icon, label: str, move msg: Msg, body: (mut ui.View<Msg>) -> (),
+) {
+    let is_open = app.develop.prefs.open.contains(panel)
+    let title = panel.title()
+    section_with(mut v, t, title, title, is_open, .Develop(.TogglePanel(panel)), SectionActions {}, { mut v =>
+        bloodyui.icon_button(mut v, t, "action", label, icon, SMALL_GHOST, msg.clone())
+    }, body)
+}
+
+/// A row that applies `origin`, and shows it in the navigator while the pointer is over it.
+priv fn origin_row(
+    app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, origin: Origin, label: str, is_on: bool, buttons: (mut ui.View<Msg>) -> (),
+) {
+    let frame = (if is_on { ROW_ON } else { ROW }).frame(mut v, t)
+    let is_tried = app.develop.trial == .Some(origin)
+    v.row("$origin", frame) { mut v =>
+        v.on_click(.Develop(.Apply(origin)))
+        v.on_input_masked(ui.InputMask.pointer()) { move event =>
+            match event.kind {
+                .Move => if is_tried { .Pass } else { .Send(.Develop(.Try(.Some(origin)))) }
+                .Leave => if is_tried { .Send(.Develop(.Try(.None))) } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_label(label)
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.text(mut v, t, "label", label, ROW_LABEL)
+        v.decorative()
+        if v.hover_within(v.scope_id()) { buttons(mut v) }
+    }
+}
+
+priv fn presets_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    list_section(app, mut v, t, .Presets, .Plus, "Create preset", .Develop(.OpenDialog(.CreatePreset))) { mut v =>
+        if app.develop.applied is .Some(applied) {
+            let options = bloodyui.SliderRowOptions { max: 200.0, default_value: 100.0 }
+            bloodyui.slider_row(mut v, t, "amount", "Amount", applied.amount, options, app.develop.sliders, { move event => .Develop(.PresetAmount(move event)) })
+        }
+        let list = LIST.frame(mut v, t)
+        v.col("groups", list) { mut v =>
+            preset_group(app, mut v, t, FAVORITES)
+            let groups: Vec<str> = []
+            for preset in app.catalog.presets { if !groups.contains(preset.group) { groups.push(preset.group.clone()) } }
+            for group in groups { preset_group(app, mut v, t, group) }
+        }
+    }
+}
+
+priv fn preset_group(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, group: str) {
+    let is_favorites = group == FAVORITES
+    if is_favorites && !app.catalog.presets.any { preset => preset.is_favorite } { return }
+    let is_open = app.develop.prefs.preset_groups.contains(group)
+    let row = GROUP_ROW.frame(mut v, t)
+    let inside = PRESETS_IN_GROUP.frame(mut v, t)
+    v.row("group $group", row) { mut v =>
+        v.on_click(.Develop(.TogglePresetGroup(group.clone())))
+        v.describe_label(group)
+        v.describe(if is_open { ui.EXPANDED } else { 0 }, "")
+        bloodyui.icon(mut v, "chevron", if is_open { .ChevronDown } else { .ChevronRight }, 14.0, t.muted_foreground)
+        bloodyui.text(mut v, t, "label", group, GROUP_LABEL)
+        v.decorative()
+    }
+    bloodyui.expandable(mut v, "presets $group", is_open) { mut v =>
+        v.col("list", inside) { mut v =>
+            for preset in app.catalog.presets {
+                if if is_favorites { !preset.is_favorite } else { preset.group != group } { continue }
+                let id = preset.id
+                let is_on = if app.develop.applied is .Some(applied) { applied.id == id } else { false }
+                origin_row(app, mut v, t, .Preset(id), preset.name, is_on) { mut v =>
+                    let star = bloodyui.ButtonOptions { variant: .Ghost, size: .Small }
+                    bloodyui.icon_button(mut v, t, "favorite", if preset.is_favorite { "Remove from favorites" } else { "Add to favorites" }, if preset.is_favorite { .StarOff } else { .Star }, star, .Develop(.ToggleFavorite(id)))
+                    if !preset.is_built_in {
+                        bloodyui.icon_button(mut v, t, "edit", "Edit preset", .Pencil, star, .Develop(.OpenDialog(.EditPreset(id))))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn snapshots_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    list_section(app, mut v, t, .Snapshots, .Plus, "Create snapshot", .Develop(.OpenDialog(.CreateSnapshot))) { mut v =>
+        let list = LIST.frame(mut v, t)
+        v.col("list", list) { mut v =>
+            for snapshot in app.develop.past.snapshots {
+                let id = snapshot.id
+                origin_row(app, mut v, t, .Snapshot(id), snapshot.name, snapshot.settings == app.develop.work.now) { mut v =>
+                    bloodyui.icon_button(mut v, t, "edit", "Rename snapshot", .Pencil, SMALL_GHOST, .Develop(.OpenDialog(.RenameSnapshot(id))))
+                    bloodyui.icon_button(mut v, t, "delete", "Delete snapshot", .Trash2, SMALL_GHOST, .Develop(.DeleteSnapshot(id)))
+                }
+            }
+        }
+    }
+}
+
+priv fn history_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    list_section(app, mut v, t, .History, .Trash2, "Clear history", .Develop(.ClearHistory)) { mut v =>
+        let list = LIST.frame(mut v, t)
+        let steps = app.develop.past.steps
+        // The newest step with the settings on the screen is the one that shows.
+        let current: Option<u64> = .None
+        for i in 0..steps.len() { if steps[i].settings == app.develop.work.now { current = .Some(i) } }
+        v.col("list", list) { mut v =>
+            for back in 1..=steps.len() {
+                let index = steps.len() - back
+                origin_row(app, mut v, t, .Step(index), steps[index].name, current == .Some(index), { mut _v => () })
+            }
+        }
+    }
+}

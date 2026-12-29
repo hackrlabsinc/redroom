@@ -58,6 +58,30 @@ pub enum Slider {
     PupilSize(u64), PupilDarken(u64)
 }
 
+pub const MIXER_PARTS: [MixerPart; 4] = [.Hue, .Saturation, .Luminance, .Gray]
+pub const GRADES: [GradePart; 4] = [.Shadows, .Midtones, .Highlights, .Global]
+
+/// The sliders that every photo has, so none of masks, spots and point colors.
+pub fn photo_sliders() -> Vec<Slider> {
+    let all: Vec<Slider> = [
+        .ProfileAmount, .Temperature, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Texture, .Clarity, .Dehaze
+        .Vibrance, .Saturation, .CurveHighlights, .CurveLights, .CurveDarks, .CurveShadows, .RefineSaturation, .Blending, .Balance
+        .SharpenAmount, .SharpenRadius, .SharpenDetail, .SharpenMasking, .Noise, .NoiseDetail, .NoiseContrast, .ColorNoise, .ColorNoiseDetail
+        .ColorNoiseSmoothness, .ProfileDistortion, .ProfileVignetting, .Distortion, .LensVignetting, .LensMidpoint, .PurpleAmount, .PurpleFrom
+        .PurpleTo, .GreenAmount, .GreenFrom, .GreenTo, .Vertical, .Horizontal, .Rotate, .Aspect, .Scale, .OffsetX, .OffsetY, .BlurAmount
+        .BlurNear, .BlurFar, .BlurHighlights, .Vignette, .VignetteMidpoint, .VignetteRoundness, .VignetteFeather, .VignetteHighlights
+        .Grain, .GrainSize, .GrainRoughness, .ShadowTint, .RedHue, .RedSaturation, .GreenHue, .GreenSaturation, .BlueHue, .BlueSaturation
+        .CropAngle
+    ]
+    for part in MIXER_PARTS { for hue in 0..8 { all.push(.Mixer { part, hue }) } }
+    for tones in GRADES {
+        all.push(.Grade { tones, part: .Hue })
+        all.push(.Grade { tones, part: .Saturation })
+        all.push(.Grade { tones, part: .Luminance })
+    }
+    all
+}
+
 /// What the sliders need to know about the open photo.
 @derive(Copy, Eq, Show)
 pub struct PhotoFacts {
@@ -79,13 +103,15 @@ pub struct SliderSpec {
     pub step: f32 = 1.0
     pub decimals: u64 = 0
     pub default_value: f32 = 0.0
+    /// The value halfway along the track, if that isn't the one between the limits.
+    pub middle: Option<f32> = .None
 }
 
 priv fn from_zero(default_value: f32) -> SliderSpec { SliderSpec { min: 0.0, default_value } }
 
 pub fn Slider.spec(slider: Slider, facts: PhotoFacts) -> SliderSpec {
     match slider {
-        .Temperature => if facts.is_raw { SliderSpec { min: 2000.0, max: 50000.0, step: 10.0, default_value: facts.as_shot.temperature } } else { SliderSpec {} }
+        .Temperature => if facts.is_raw { SliderSpec { min: 2000.0, max: 50000.0, step: 10.0, default_value: facts.as_shot.temperature, middle: .Some(5500.0) } } else { SliderSpec {} }
         .Tint => if facts.is_raw { SliderSpec { min: -150.0, max: 150.0, default_value: facts.as_shot.tint } } else { SliderSpec {} }
         .Exposure | .Local { part: .Exposure, .. } => SliderSpec { min: -5.0, max: 5.0, step: 0.01, decimals: 2 }
         .ProfileAmount | .ProfileDistortion | .ProfileVignetting | .MaskAmount(_) => SliderSpec { min: 0.0, max: 200.0, default_value: 100.0 }

@@ -13,27 +13,13 @@ fn full_settings() -> engine.Settings {
 }
 
 fn all_sliders() -> Vec<Slider> {
-    let all: Vec<Slider> = [
-        .ProfileAmount, .Temperature, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Texture, .Clarity, .Dehaze
-        .Vibrance, .Saturation, .CurveHighlights, .CurveLights, .CurveDarks, .CurveShadows, .RefineSaturation, .Blending, .Balance
-        .SharpenAmount, .SharpenRadius, .SharpenDetail, .SharpenMasking, .Noise, .NoiseDetail, .NoiseContrast, .ColorNoise, .ColorNoiseDetail
-        .ColorNoiseSmoothness, .ProfileDistortion, .ProfileVignetting, .Distortion, .LensVignetting, .LensMidpoint, .PurpleAmount, .PurpleFrom
-        .PurpleTo, .GreenAmount, .GreenFrom, .GreenTo, .Vertical, .Horizontal, .Rotate, .Aspect, .Scale, .OffsetX, .OffsetY, .BlurAmount
-        .BlurNear, .BlurFar, .BlurHighlights, .Vignette, .VignetteMidpoint, .VignetteRoundness, .VignetteFeather, .VignetteHighlights
-        .Grain, .GrainSize, .GrainRoughness, .ShadowTint, .RedHue, .RedSaturation, .GreenHue, .GreenSaturation, .BlueHue, .BlueSaturation
-        .CropAngle, .MaskAmount(0), .PupilSize(0), .PupilDarken(0)
-        .Spot { index: 0, part: .Size }, .Spot { index: 0, part: .Feather }, .Spot { index: 0, part: .Opacity }
-        .Point { index: 0, part: .Hue }, .Point { index: 0, part: .Saturation }, .Point { index: 0, part: .Luminance }
-        .Point { index: 0, part: .Variance }, .Point { index: 0, part: .Range }
+    let all = photo_sliders()
+    let more: Vec<Slider> = [
+        .MaskAmount(0), .PupilSize(0), .PupilDarken(0), .Spot { index: 0, part: .Size }, .Spot { index: 0, part: .Feather }
+        .Spot { index: 0, part: .Opacity }, .Point { index: 0, part: .Hue }, .Point { index: 0, part: .Saturation }
+        .Point { index: 0, part: .Luminance }, .Point { index: 0, part: .Variance }, .Point { index: 0, part: .Range }
     ]
-    let mixer: [MixerPart; 4] = [.Hue, .Saturation, .Luminance, .Gray]
-    for part in mixer { for hue in 0..8 { all.push(.Mixer { part, hue }) } }
-    let tones: [GradePart; 4] = [.Shadows, .Midtones, .Highlights, .Global]
-    for wheel in tones {
-        all.push(.Grade { tones: wheel, part: .Hue })
-        all.push(.Grade { tones: wheel, part: .Saturation })
-        all.push(.Grade { tones: wheel, part: .Luminance })
-    }
+    for slider in more { all.push(slider) }
     for part in LOCAL_PARTS { all.push(.Local { mask: 0, part }) }
     all
 }
@@ -61,8 +47,7 @@ test "defaults are what a photo starts with" {
     for is_raw in [true, false] {
         let facts = PhotoFacts { is_raw }
         let s = engine.Settings.initial(is_raw)
-        for slider in all_sliders() {
-            if slider is .MaskAmount(_) | .Spot { .. } | .Point { .. } | .PupilSize(_) | .PupilDarken(_) { continue }
+        for slider in photo_sliders() {
             assert slider.read(s, facts) == slider.spec(facts).default_value
         }
     }
@@ -104,4 +89,30 @@ test "each group of settings is told apart" {
     assert changed_parts(a, b) == expected
     assert expected.apply(b, a) == b
     assert changed_parts(a, a) == catalog.SettingsParts.none()
+}
+
+test "half a preset goes half the way, and 100 percent is the preset" {
+    let before = engine.Settings.initial(true)
+    before.tone.contrast = 10.0
+    let look = engine.Settings { curve: engine.Curve { rgb: [engine.CurvePoint { x: 0.0, y: 40.0 }, engine.CurvePoint { x: 255.0, y: 255.0 }] } }
+    look.tone.contrast = 30.0
+    let parts = catalog.SettingsParts { contrast: true, curve: true, ..catalog.SettingsParts.none() }
+    let preset = catalog.Preset { id: 1, group: "Mine", name: "Look", settings: move look, parts }
+    let half = blend_preset(before, preset, 50.0)
+    assert half.tone.contrast == 20.0 && half.curve.rgb[0].y == 20.0 && half.sharpening == before.sharpening
+    assert blend_preset(before, preset, 200.0).tone.contrast == 50.0
+    assert blend_preset(before, preset, 100.0) == parts.apply(preset.settings, before)
+}
+
+test "each part has its own field" {
+    let count: u64 = 0
+    for group in part_groups() {
+        for part in group.parts {
+            let p = catalog.SettingsParts.none()
+            part.put(mut p, true)
+            count += 1
+            for other in part_groups() { for one in other.parts { assert one.is_in(p) == (one == part) } }
+        }
+    }
+    assert count == 30
 }

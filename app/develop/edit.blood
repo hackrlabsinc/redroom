@@ -18,6 +18,8 @@ pub fn App.load_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
     if work.photo != id {
         app.save_develop()?
         app.develop.previous = app.develop.work.photo
+        app.develop.applied = .None
+        app.develop.trial = .None
     }
     let settings = app.catalog.settings(id)?
     app.develop.work.load(id, revision, move settings, is_raw)
@@ -30,9 +32,10 @@ pub fn App.edit(
 ) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     if app.develop.work.is_about_other(subject) { app.save_develop()? }
     app.develop.work.edit(subject, value, timing, change)
+    app.develop.applied = .None
     app.develop.pauses += 1
     match timing {
-        .Live => ()
+        .Live | .Later => ()
         .Soon => cmds.after(std.time.millis(PAUSE_MS), .Develop(.Paused(app.develop.pauses)))
         .Now => app.save_develop()?
     }
@@ -58,7 +61,8 @@ pub fn App.save_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
 }
 
 /// What someone does to a slider.
-fn App.slide(mut app: App, slider: Slider, move event: bloodyui.SliderRowEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+fn App.slide(mut app: App, slider: Slider, move event: bloodyui.SliderRowEvent, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    if event is .Auto { app.develop.auto_only = .Some(slider); app.ask(if slider is .Temperature | .Tint { .AutoWhite } else { .AutoTone }, jobs); return }
     let is_step = event is .Set(_) | .Nudge { .. }
     let .Some(change) = app.develop.sliders.update(move event, mut cmds) else { return }
     app.set_slider(slider, change.value, if !change.is_final { .Live } else if is_step { .Soon } else { .Now }, mut cmds)?
