@@ -53,7 +53,24 @@ pub fn Catalog.set_location(mut c: Catalog, ids: [u64], location: Option<Locatio
         m.latitude = place.latitude
         m.longitude = place.longitude
         m.altitude = place.altitude
+        if location is .None { m.direction = .None }
     }?
+}
+
+/// Gives each photo its own place, such as from a tracklog.
+pub fn Catalog.set_locations(mut c: Catalog, places: [(u64, Location)]) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    for (id, place) in places {
+        let .Some(photo) = c.photo(id) else { continue }
+        let after = codec.Metadata { has_location: true, latitude: place.latitude, longitude: place.longitude, altitude: place.altitude, ..photo.metadata.clone() }
+        if after != photo.metadata { changes.push(.Metadata { photo: id, before: Box.new(photo.metadata.clone()), after: Box.new(move after) }) }
+    }
+    c.commit("Change location", move changes)?
+}
+
+/// Where the camera pointed, in degrees clockwise from north. Photos without a location stay.
+pub fn Catalog.set_direction(mut c: Catalog, ids: [u64], direction: Option<f64>) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.edit_metadata("Change direction", ids) { mut m => if m.has_location { m.direction = direction } }?
 }
 
 priv fn Catalog.edit_metadata(mut c: Catalog, name: str, ids: [u64], edit: |mut codec.Metadata| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {

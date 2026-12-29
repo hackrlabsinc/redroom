@@ -12,6 +12,8 @@ pub struct MapPrefs {
     pub places: Vec<SavedPlace> = []
     /// The id of the next saved place. 0 means none.
     pub next_place: u64 = 1
+    /// Where the last tracklog was.
+    pub track_folder: str = ""
     pub closed_sections: Vec<str> = []
 }
 
@@ -45,6 +47,11 @@ pub struct MapState {
     place_list: std.cell.Cell<ui.Id> = no_node()
     search: MapSearch = MapSearch {}
     sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    track: Option<LoadedTrack> = .None
+    /// In hours, added to the time of the photos.
+    track_offset: f64 = 0.0
+    offset_slider: bloodyui.SliderRowState = bloodyui.SliderRowState {}
+    pub picker: TrackPicker = TrackPicker {}
     filter: FilterKind = .All
     menu: bloodyui.MenuState = bloodyui.MenuState {}
     menu_target: MapTarget = .Place { latitude: 0.0, longitude: 0.0 }
@@ -83,6 +90,7 @@ pub enum MapMsg {
     RemoveAllLocation
     Places(PlaceMsg)
     Search(SearchMsg)
+    Track(TrackMsg)
     ToggleSection(str)
     OpenMenu { target: MapTarget, x: f32, y: f32 }
     Menu(bloodyui.MenuEvent)
@@ -118,6 +126,7 @@ pub fn App.update_map(mut app: App, move msg: MapMsg, mut cmds: ui.Cmds<Msg>, jo
         .RemoveAllLocation => app.remove_location(true)?
         .Places(msg) => app.update_places(move msg, mut cmds)?
         .Search(msg) => app.update_search(move msg, jobs)?
+        .Track(msg) => app.update_track(move msg, mut cmds, jobs)?
         .ToggleSection(name) => {
             if app.map.prefs.closed_sections.find_index({ other => other == name }) is .Some(at) { let _ = try app.map.prefs.closed_sections.remove(at) } else { app.map.prefs.closed_sections.push(move name) }
             app.save_map()?
@@ -186,6 +195,7 @@ pub fn App.receive_map(mut app: App, mut window: ui.Window, move done: MapDone) 
         .Tile { tile, is_dark, width, height, pixels, is_fresh } => app.map.tiles.receive(mut window, tile, is_dark, width, height, pixels, is_fresh)
         // A place that can't be saved is only forgotten after a restart.
         .Found { text, places } => try { app.receive_found(text, move places)? } catch { _ => () }
+        .Track { path, points } => try { app.receive_track(path, move points)? } catch { _ => () }
         .Fetched { tiles, failed } => app.map.tiles.receive_fetched(tiles, failed, std.sys.Clock.now())
     }
 }

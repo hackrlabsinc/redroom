@@ -135,7 +135,7 @@ pub fn hide_private(move m: codec.Metadata, places: [SavedPlace]) -> codec.Metad
     for place in places {
         if place.contains(m) {
             return codec.Metadata {
-                has_location: false, latitude: 0.0, longitude: 0.0, altitude: 0.0, sublocation: "", city: "", state: "", country: "", country_code: "", ..m
+                has_location: false, latitude: 0.0, longitude: 0.0, altitude: 0.0, direction: .None, sublocation: "", city: "", state: "", country: "", country_code: "", ..m
             }
         }
     }

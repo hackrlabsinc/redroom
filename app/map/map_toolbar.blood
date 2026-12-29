@@ -58,7 +58,9 @@ pub fn map_actions(app: App) -> Vec<Action> {
         Action { label: "Zoom out", msg: .Map(.ZoomOut), keys: letter('-', PLAIN), is_disabled: app.map.prefs.place.zoom <= MIN_ZOOM }
         Action { label: "Show selected photos", msg: .Map(.ShowSelected), is_disabled: !has_place }
         Action { label: "Lock pins", msg: .Map(.ToggleLock), is_checked: app.map.prefs.is_locked, starts_group: true }
-        Action { label: "Remove GPS coordinates", msg: .Map(.RemoveLocation), keys: .Some(Keys { key: .Backspace }), is_disabled: !has_place }
+        Action { label: "Load tracklog…", msg: .Map(.Track(.OpenPicker)), starts_group: true }
+        Action { label: "Auto-tag selected photos", msg: .Map(.Track(.Tag)), is_disabled: app.track_matches().is_empty() }
+        Action { label: "Remove GPS coordinates", msg: .Map(.RemoveLocation), keys: .Some(Keys { key: .Backspace }), is_disabled: !has_place, starts_group: true }
         Action { label: "Remove all location metadata", msg: .Map(.RemoveAllLocation), keys: .Some(Keys { key: .Backspace, mods: CTRL }), is_disabled: app.browse.active == 0 }
     ]
 }

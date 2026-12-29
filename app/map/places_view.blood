@@ -21,6 +21,7 @@ pub fn map_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
             for i in order { place_row(app, mut v, t, app.map.prefs.places[i]) }
         }
     }
+    track_section(app, mut v, t)
 }
 
 /// A section of the map's panels that stays open or closed after a restart.

@@ -202,8 +202,10 @@ fn encode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.select(x <= all8(0.0031308), x * all8(12.92), all8(1.055) * power8(x, 0.41666667) - all8(0.055))
 }
 
+/// Gives 0 for numbers below 0, which sharpening can leave.
 @inline(always)
-fn decode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
+fn decode_srgb8(encoded: simd<f32, 8>) -> simd<f32, 8> {
+    let x = higher8(encoded, all8(0.0))
     std.simd.f32x8.select(x <= all8(0.04045), x * all8(0.07739938), power8((x + all8(0.055)) * all8(0.94786730), 2.4))
 }
 

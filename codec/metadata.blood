@@ -39,6 +39,8 @@ pub struct Metadata {
     pub longitude: f64 = 0.0
     /// In meters.
     pub altitude: f64 = 0.0
+    /// Where the camera pointed, in degrees clockwise from north.
+    pub direction: Option<f64> = .None
 
     pub title: str = ""
     pub caption: str = ""

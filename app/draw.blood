@@ -25,7 +25,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     v.stack("root", page) { mut v =>
         if app.is_presenting() { draw_player(app, mut v); return }
         let has_dialog = app.import.is_open || app.export.is_open || app.merge.is_open || app.enhance.is_open || app.command.is_open
-            || app.develop.dialog != .None || app.has_library_dialog()
+            || app.develop.dialog != .None || app.map.picker.is_open || app.has_library_dialog()
         if !has_dialog {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
@@ -48,6 +48,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if app.enhance.is_open { enhance_dialog(app, mut v, t) }
         if app.merge.is_open { merge_dialog(app, mut v, t) }
         if app.module == .Develop { develop_dialog(app, mut v, t) }
+        if app.map.picker.is_open { track_dialog(app, mut v, t) }
         if app.command.is_open {
             bloodyui.command_menu(mut v, t, "command", app.command, app.commands(), { move event => .Command(move event) })
         }

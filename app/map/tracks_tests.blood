@@ -1,0 +1,21 @@
+namespace redroom
+
+test "a point without a time doesn't take that of the next one" {
+    let points = parse_gpx("<trkpt lat=\"1\" lon=\"2\"/><trkpt lat=\"3\" lon=\"4\"><time>2026-05-01T10:00:00Z</time></trkpt>")
+    assert points.len() == 1 && points[0].latitude == 3.0
+}
+
+test "the time of a photo in UTC uses its own zone first" {
+    assert time_in_utc(codec.Metadata { captured: 10_000, utc_offset: .Some(120) }, 3600) == .Some(2800)
+    assert time_in_utc(codec.Metadata { captured: 10_000 }, 3600) == .Some(6400)
+    assert time_in_utc(codec.Metadata {}, 3600) == .None
+}
+
+test "a track is drawn without what is out of view or too small" {
+    let place = MapPlace { latitude: 0.0, longitude: 0.0, zoom: 10.0 }
+    let frame = MapFrame { w: 800.0, h: 600.0 }
+    let near = [to_world(0.0, 0.0), to_world(0.0, 0.000001), to_world(0.0, 0.1), to_world(0.1, 0.1)]
+    assert track_lines(near, place, frame).len() == 2
+    assert track_lines([to_world(40.0, 40.0), to_world(41.0, 41.0)], place, frame).is_empty()
+    assert track_lines([], place, frame).is_empty()
+}
