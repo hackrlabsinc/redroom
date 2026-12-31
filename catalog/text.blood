@@ -8,12 +8,10 @@ namespace catalog
 /// Names in lowercase by id, to write the texts of many photos.
 priv struct Names { folders: Map<u64, str>, keywords: Map<u64, str> }
 
-priv fn Catalog.names(c: Catalog) -> Names {
-    let folders = Map.new<u64, str>()
-    let keywords = Map.new<u64, str>()
-    for folder in c.folders { folders.insert(folder.id, one_line(folder.path)) }
-    for keyword in c.keywords { keywords.insert(keyword.id, c.keyword_text(keyword.id)) }
-    Names { folders, keywords }
+/// Adds the names that the text of a photo needs.
+priv fn Catalog.know_names(c: Catalog, mut names: Names, p: Photo) {
+    if !names.folders.contains(p.folder) && c.folder(p.folder) is .Some(folder) { names.folders.insert(p.folder, one_line(folder.path)) }
+    for keyword in p.keywords { if !names.keywords.contains(keyword) { names.keywords.insert(keyword, c.keyword_text(keyword)) } }
 }
 
 /// A keyword, the ones above it, and all their synonyms.
@@ -69,14 +67,16 @@ priv fn push_line(mut text: str, items: [view str]) {
 }
 
 fn Catalog.index_texts(mut c: Catalog) {
-    let names = c.names()
-    c.texts = [search_text(photo, names) for photo in c.photos]
+    c.texts = Vec.filled<str>(c.photos.len(), "")
+    c.index_texts_of([photo.id for photo in c.photos])
 }
 
 fn Catalog.index_texts_of(mut c: Catalog, ids: [u64]) {
-    let names = c.names()
+    let names = Names { folders: Map.new<u64, str>(), keywords: Map.new<u64, str>() }
     for id in ids {
-        if c.places.lookup(id) is .Some(at) { c.texts[at] = search_text(c.photos[at], names) }
+        let .Some(at) = c.places.lookup(id) else { continue }
+        c.know_names(mut names, c.photos[at])
+        c.texts[at] = search_text(c.photos[at], names)
     }
 }
 

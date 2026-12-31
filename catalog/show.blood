@@ -1,88 +1,124 @@
 /// Shows saved changes in the lists of `Catalog`, and keeps the indexes of photos.
 namespace catalog
 
+/// What has to be worked out again after some changes.
+priv struct Stale {
+    folders: bool = false
+    collections: bool = false
+    keywords: bool = false
+    presets: bool = false
+    /// Whether folders or keywords, which are in the texts of many photos, have other names.
+    names: bool = false
+    /// The counts of folders and keywords.
+    counts: bool = false
+    /// Photos whose text changed.
+    texts: Set<u64> = Set.new<u64>()
+    /// Photos that are gone.
+    gone: Set<u64> = Set.new<u64>()
+    /// How many more photos have a keyword now.
+    tagged: Map<u64, i64> = Map.new<u64, i64>()
+    /// Photos that rules of smart collections could see differently, as places in `photos`.
+    edited: Vec<u64> = []
+    /// Whether smart collections could have changed in any other way.
+    smart: bool = false
+}
+
 fn Catalog.show(mut c: Catalog, changes: [Change]) {
     c.serial += 1
-    let lists_changed = false
-    let counts_changed = false
-    let is_renamed = false
-    let gone = Set.new<u64>()
-    let stale = Set.new<u64>()
-    for change in changes {
-        match change {
-            .Photo(swap) => {
-                counts_changed = true
-                for after in swap.after {
-                    c.places.insert(after.id, c.photos.len())
-                    c.photos.push(after.clone())
-                    c.texts.push("")
-                    c.know_file(c.photos.len() - 1)
-                    let _ = stale.insert(after.id)
-                }
-                for before in swap.before { let _ = gone.insert(before.id) }
-            }
-            .Marks { photo, after, .. } => if c.places.lookup(photo) is .Some(at) { c.photos[at].set_marks(after) }
-            .Place { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
-                counts_changed = true
-                c.photos[at].folder = after.folder
-                c.photos[at].file_name = after.file_name.clone()
-                c.photos[at].size_bytes = after.size_bytes
-                c.photos[at].modified_ns = after.modified_ns
-                c.photos[at].is_missing = after.is_missing
-                let _ = stale.insert(photo)
-            }
-            .Tags { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
-                counts_changed = true
-                c.photos[at].keywords = after.clone()
-                let _ = stale.insert(photo)
-            }
-            .CopyName { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
-                c.photos[at].copy_name = after.clone()
-                let _ = stale.insert(photo)
-            }
-            .Metadata { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
-                let rating = c.photos[at].metadata.rating
-                c.photos[at].metadata = after.get()
-                c.photos[at].metadata.rating = rating
-                let _ = stale.insert(photo)
-            }
-            .Settings { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
-                c.photos[at].is_edited = after.is_edited
-                c.photos[at].is_cropped = after.is_cropped
-                c.photos[at].revision = c.revision
-            }
-            .Step(_) | .Snapshot(_) => {}
-            .Folder(swap) => {
-                lists_changed = true
-                is_renamed = is_renamed || (!swap.before.is_empty() && !swap.after.is_empty())
-                for before in swap.before { c.folders.retain { folder => folder.id != before.id } }
-                for after in swap.after { c.folders.push(after.clone()) }
-            }
-            .Collection(swap) => {
-                lists_changed = true
-                for before in swap.before { c.collections.retain { collection => collection.id != before.id } }
-                for after in swap.after { c.collections.push(after.clone()) }
-            }
-            .Keyword(swap) => {
-                lists_changed = true
-                is_renamed = is_renamed || (!swap.before.is_empty() && !swap.after.is_empty())
-                for before in swap.before { c.keywords.retain { keyword => keyword.id != before.id } }
-                for after in swap.after { c.keywords.push(after.clone()) }
-            }
-            .Preset(swap) => {
-                lists_changed = true
-                for before in swap.before { c.presets.retain { preset => preset.id != before.id } }
-                for after in swap.after { c.presets.push(after.clone()) }
-            }
-        }
-    }
-    if !gone.is_empty() {
-        c.photos.retain { photo => !gone.contains(photo.id) }
+    let stale = Stale {}
+    for change in changes { c.show_change(change, mut stale) }
+    if !stale.gone.is_empty() {
+        c.photos.retain { photo => !stale.gone.contains(photo.id) }
         c.index_photos()
     }
-    if lists_changed { c.sort_lists() }
-    if is_renamed || !gone.is_empty() { c.index_texts() } else if !stale.is_empty() { c.index_texts_of(stale.items_view()) }
-    if lists_changed || counts_changed { c.count_photos() }
+    if stale.folders { c.sort_folders() }
+    if stale.collections { c.sort_collections() }
+    if stale.keywords { c.sort_keywords() }
+    if stale.presets { c.sort_presets() }
+    if stale.names || !stale.gone.is_empty() { c.index_texts() } else if !stale.texts.is_empty() { c.index_texts_of(stale.texts.items_view()) }
+    if stale.counts || stale.folders || stale.keywords { c.count_photos() } else { c.count_tags(stale.tagged) }
+    if stale.smart || stale.counts || stale.folders || stale.keywords { c.smart_day = .None } else {
+        for at in stale.edited { let _ = c.smart_changes.insert(at) }
+    }
+}
+
+priv fn Catalog.show_change(mut c: Catalog, change: Change, mut stale: Stale) {
+    match change {
+        .Photo(swap) => {
+            stale.counts = true
+            for after in swap.after {
+                c.places.insert(after.id, c.photos.len())
+                c.photos.push(after.clone())
+                c.texts.push("")
+                c.know_file(c.photos.len() - 1)
+                let _ = stale.texts.insert(after.id)
+            }
+            for before in swap.before { let _ = stale.gone.insert(before.id) }
+        }
+        .Marks { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.edited.push(at)
+            c.photos[at].set_marks(after)
+        }
+        .Place { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.counts = true
+            c.photos[at].folder = after.folder
+            c.photos[at].file_name = after.file_name.clone()
+            c.photos[at].size_bytes = after.size_bytes
+            c.photos[at].modified_ns = after.modified_ns
+            c.photos[at].is_missing = after.is_missing
+            let _ = stale.texts.insert(photo)
+        }
+        .Tags { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.edited.push(at)
+            for tag in c.photos[at].keywords { stale.tagged.insert(tag, (stale.tagged.lookup(tag) ?? 0) - 1) }
+            for tag in after { stale.tagged.insert(tag, (stale.tagged.lookup(tag) ?? 0) + 1) }
+            c.photos[at].keywords = after.clone()
+            let _ = stale.texts.insert(photo)
+        }
+        .CopyName { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.edited.push(at)
+            c.photos[at].copy_name = after.clone()
+            let _ = stale.texts.insert(photo)
+        }
+        .Metadata { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.edited.push(at)
+            let rating = c.photos[at].metadata.rating
+            c.photos[at].metadata = after.get()
+            c.photos[at].metadata.rating = rating
+            let _ = stale.texts.insert(photo)
+        }
+        .Settings { photo, after, .. } => if c.places.lookup(photo) is .Some(at) {
+            stale.edited.push(at)
+            c.photos[at].is_edited = after.is_edited
+            c.photos[at].is_cropped = after.is_cropped
+            c.photos[at].revision = c.revision
+        }
+        .Step(_) | .Snapshot(_) => {}
+        .Folder(swap) => {
+            stale.folders = true
+            stale.names = stale.names || (!swap.before.is_empty() && !swap.after.is_empty())
+            for before in swap.before { c.folders.retain { folder => folder.id != before.id } }
+            for after in swap.after { c.folders.push(after.clone()) }
+        }
+        .Collection(swap) => {
+            stale.collections = true
+            let is_manual = if swap.thing() is .Some(it) { it.kind == .Manual } else { false }
+            stale.smart = stale.smart || !is_manual || c.has_nested_rules()
+            for before in swap.before { c.collections.retain { collection => collection.id != before.id } }
+            for after in swap.after { c.collections.push(after.clone()) }
+        }
+        .Keyword(swap) => {
+            stale.keywords = true
+            stale.names = stale.names || (!swap.before.is_empty() && !swap.after.is_empty())
+            for before in swap.before { c.keywords.retain { keyword => keyword.id != before.id } }
+            for after in swap.after { c.keywords.push(after.clone()) }
+        }
+        .Preset(swap) => {
+            stale.presets = true
+            for before in swap.before { c.presets.retain { preset => preset.id != before.id } }
+            for after in swap.after { c.presets.push(after.clone()) }
+        }
+    }
 }
 
 fn Photo.marks(p: Photo) -> Marks {
@@ -125,13 +161,13 @@ priv fn Catalog.know_file(mut c: Catalog, at: u64) {
     c.known_files.insert(move key, c.photos[at].id)
 }
 
-/// Keeps the lists in the order that a window shows them.
-fn Catalog.sort_lists(mut c: Catalog) {
-    c.folders.sort_by { a, b => std.text.cmp(a.path, b.path) }
-    c.collections.sort_by { a, b => compare_collections(a, b) }
+/// These keep the lists in the order that a window shows them.
+fn Catalog.sort_folders(mut c: Catalog) { c.folders.sort_by { a, b => std.text.cmp(a.path, b.path) } }
+fn Catalog.sort_collections(mut c: Catalog) { c.collections.sort_by { a, b => compare_collections(a, b) } }
+fn Catalog.sort_presets(mut c: Catalog) { c.presets.sort_by { a, b => compare_presets(a, b) } }
+fn Catalog.sort_keywords(mut c: Catalog) {
     c.keywords.sort_by { a, b => compare_names(a.name, b.name) }
     c.index_keywords()
-    c.presets.sort_by { a, b => compare_presets(a, b) }
 }
 
 priv fn Collection.rank(c: Collection) -> u64 {
@@ -174,6 +210,14 @@ fn Catalog.count_photos(mut c: Catalog) {
     for folder in mut c.folders {
         folder.count = in_folder.lookup(folder.id) ?? 0
         folder.total = totals.lookup(folder.id) ?? 0
+    }
+}
+
+/// Adds to the counts of keywords.
+priv fn Catalog.count_tags(mut c: Catalog, tagged: Map<u64, i64>) {
+    for keyword in tagged.keys_view() {
+        let more = tagged.lookup(keyword) ?? 0
+        if c.keyword_places.lookup(keyword) is .Some(at) { c.keywords[at].count = (c.keywords[at].count.to_i64() + more).to_u64() }
     }
 }
 

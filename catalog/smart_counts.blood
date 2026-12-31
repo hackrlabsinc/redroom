@@ -1,0 +1,52 @@
+/// Counts the photos of smart collections. Each collection remembers who is in it, with one byte for
+/// each photo of the catalog, so that an edit of a few photos only checks those again.
+namespace catalog
+
+priv struct SmartMembers { id: u64, is_in: Vec<bool>, count: u64 }
+
+/// With more changed photos than one in so many, starting over is as quick.
+priv const FEW: u64 = 8
+
+/// How many photos each smart collection has, by id.
+pub fn Catalog.count_smart_collections(mut c: Catalog) -> Map<u64, u64> needs { std.sys.Clock } {
+    let now = today()
+    if c.smart_day != .Some(now.day) || c.smart_changes.len() * FEW > c.photos.len() { c.find_smart_members(now) } else { c.check_changed_photos(now) }
+    c.smart_day = .Some(now.day)
+    c.smart_changes.clear()
+    let counts = Map.new<u64, u64>()
+    for one in c.smart { counts.insert(one.id, one.count) }
+    counts
+}
+
+priv fn Catalog.find_smart_members(mut c: Catalog, now: Today) {
+    let found: Vec<SmartMembers> = []
+    for collection in c.collections {
+        if collection.kind != .Smart { continue }
+        let is_in = c.collection_mask(collection.id, now, [])
+        let count: u64 = 0
+        for is_member in is_in { if is_member { count += 1 } }
+        found.push(SmartMembers { id: collection.id, is_in: move is_in, count })
+    }
+    c.smart = move found
+}
+
+priv fn Catalog.check_changed_photos(mut c: Catalog, now: Today) {
+    if c.smart_changes.is_empty() { return }
+    let smart = std.mem.replace(mut c.smart, [])
+    for one in mut smart {
+        let .Some(collection) = c.collection(one.id) else { continue }
+        let rules = c.compile_rules(collection.rules, now, [one.id])
+        for at in c.smart_changes.items_view() {
+            let is_member = rules.matches(c, at)
+            if is_member == one.is_in[at] { continue }
+            one.is_in[at] = is_member
+            if is_member { one.count += 1 } else { one.count -= 1 }
+        }
+    }
+    c.smart = move smart
+}
+
+/// Whether the rules of any collection look at who is in another one.
+fn Catalog.has_nested_rules(c: Catalog) -> bool {
+    c.collections.any { collection => collection.rules.rules.any { rule => rule.field.kind() == .Reference && rule.field != .Folder } }
+}

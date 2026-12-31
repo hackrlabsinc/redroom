@@ -52,7 +52,10 @@ fn Catalog.load(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
         })
     }
     c.show_favorites()
-    c.sort_lists()
+    c.sort_folders()
+    c.sort_collections()
+    c.sort_keywords()
+    c.sort_presets()
     c.load_photos()?
     c.count_photos()
 }

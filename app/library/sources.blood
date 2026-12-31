@@ -226,8 +226,8 @@ pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
     for one in app.catalog.collections {
         if one.kind == .Manual && one.id != catalog.PREVIOUS_IMPORT { for photo in one.photos { let _ = counts.collected.insert(photo) } }
     }
-    let ids = [one.id for one in app.catalog.collections if one.kind != .Set]
-    for id in ids { counts.collections.insert(id, app.catalog.collection_count(id)) }
+    counts.collections = app.catalog.count_smart_collections()
+    for one in app.catalog.collections { if one.kind == .Manual { counts.collections.insert(one.id, one.photos.len()) } }
     app.library.counts = move counts
     app.library.folder_items = folder_items(app.catalog.folders)
     app.library.collection_items = collection_items(app.catalog.collections, app.library.counts.collections)

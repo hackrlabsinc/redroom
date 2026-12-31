@@ -36,6 +36,12 @@ pub struct Catalog {
     priv keyword_names: Map<str, u64> = Map.new<str, u64>()
     /// What a text search looks through, for each of `photos`. See `search_text`.
     priv texts: Vec<str> = []
+    /// The smart collections, for `count_smart_collections`.
+    priv smart: Vec<SmartMembers> = []
+    /// The day that `smart` is of, or none if it has to start over.
+    priv smart_day: Option<i64> = .None
+    /// Where the photos are that changed since `smart` was worked out.
+    priv smart_changes: Set<u64> = Set.new<u64>()
     /// Photos by `duplicate_key`.
     priv known_files: Map<str, u64> = Map.new<str, u64>()
     priv preferences: Map<str, str> = Map.new<str, str>()

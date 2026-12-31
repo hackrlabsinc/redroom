@@ -1,0 +1,46 @@
+/// Smart collections that are counted again after an edit.
+namespace catalog
+
+test "smart collections count the same as when they start over" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-smart")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("library.redroom")?)?
+        let ids = c.add_photos([shot("/photos/${n / 20}/$n.arw", 1_700_000_000 + n.to_i64()) for n in 0..40])?
+        let good = c.add_collection("Good", 0, .Smart, RuleSet { rules: [Rule { field: .Rating, op: .AtLeast, value: "4" }] })?
+        let words = c.add_collection("Words", 0, .Smart, RuleSet { rules: [Rule { field: .Keywords, op: .Contains, value: "heron" }] })?
+        let manual = c.add_collection("Mine", 0, .Manual, RuleSet {})?
+        let nested = c.add_collection("Nested", 0, .Smart, RuleSet { rules: [Rule { field: .Collection, op: .Is, value: "$manual" }] })?
+        let inner = c.add_collection("Inner", 0, .Smart, RuleSet { rules: [Rule { field: .Collection, op: .Is, value: "$good" }] })?
+        check_counts(mut c, [0, 0, 0, 0], [good, words, nested, inner])
+
+        c.set_rating([ids[3], ids[30]], 5)?
+        check_counts(mut c, [2, 0, 0, 2], [good, words, nested, inner])
+        c.set_rating([ids[3]], 1)?
+        check_counts(mut c, [1, 0, 0, 1], [good, words, nested, inner])
+        let heron = c.add_keyword("Animals|Heron")?
+        c.tag([ids[1], ids[2]], heron)?
+        check_counts(mut c, [1, 2, 0, 1], [good, words, nested, inner])
+        c.rename_keyword(heron, "Robin")?
+        check_counts(mut c, [1, 0, 0, 1], [good, words, nested, inner])
+        let _ = c.undo()?
+        check_counts(mut c, [1, 2, 0, 1], [good, words, nested, inner])
+        c.add_to_collection(manual, [ids[7], ids[8], ids[9]])?
+        check_counts(mut c, [1, 2, 3, 1], [good, words, nested, inner])
+        c.remove_photos([ids[1], ids[7]])?
+        check_counts(mut c, [1, 1, 2, 1], [good, words, nested, inner])
+        let _ = c.undo()?
+        check_counts(mut c, [1, 2, 3, 1], [good, words, nested, inner])
+        c.set_rules(good, RuleSet { rules: [Rule { field: .Rating, op: .AtLeast, value: "1" }] })?
+        check_counts(mut c, [2, 2, 3, 2], [good, words, nested, inner])
+        c.close()
+    }
+}
+
+priv fn check_counts(mut c: Catalog, expected: [u64], collections: [u64]) needs { std.sys.Clock, std.test.Asserts } {
+    let counts = c.count_smart_collections()
+    for i in 0..collections.len() {
+        std.r#test.assert_eq("count", counts.lookup(collections[i]) ?? 0, expected[i])
+        std.r#test.assert_eq("count from the start", c.collection_count(collections[i]), expected[i])
+    }
+}
