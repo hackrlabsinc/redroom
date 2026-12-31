@@ -1,0 +1,13 @@
+namespace redroom
+
+test "files are read together up to a number and a size" {
+    let sizes: [u64; 5] = [400_000_000, 500_000_000, 200_000_000, 3_000_000_000, 1]
+    let large = [catalog.Found { path: "$size.tif", pair: "", size_bytes: size, modified_ns: 0 } for size in sizes]
+    assert end_of_batch(large, 0) == 2
+    assert end_of_batch(large, 2) == 3
+    assert end_of_batch(large, 3) == 4
+    assert end_of_batch(large, 4) == 5
+    let small = [catalog.Found { path: "$i.jpg", pair: "", size_bytes: 10_000_000, modified_ns: 0 } for i in 0..40u64]
+    assert end_of_batch(small, 0) == 32
+    assert end_of_batch(small, 32) == 40
+}

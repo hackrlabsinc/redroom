@@ -11,6 +11,9 @@ pub struct ScanJob {
 /// Reading metadata from a slow card takes a while, so files arrive in batches.
 priv const SCAN_BATCH: u64 = 32
 
+/// Some files have to be read whole, all of a batch at the same time.
+priv const SCAN_BATCH_BYTES: u64 = 1_000_000_000
+
 pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     for folder in job.folders {
         let all = try { catalog.scan_folder(folder, job.includes_subfolders)? } catch { e => {
@@ -22,13 +25,25 @@ pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.
         let from: u64 = 0
         while from < found.len() {
             if jobs.scan_serial.load(.Acquire) != job.serial { return }
-            let end = std.num.min(from + SCAN_BATCH, found.len())
+            let end = end_of_batch(found, from)
             let files = std.tasks.par_map(found.view_of()[from..end]) { entry => read_found(entry) }
             let _ = jobs.done.try_send(.Side(.Scanned { serial: job.serial, files: move files, is_last: false }))
             from = end
         }
     }
     let _ = jobs.done.try_send(.Side(.Scanned { serial: job.serial, files: [], is_last: true }))
+}
+
+/// Where the batch that starts at `from` ends. It has at least one file, of any size.
+priv fn end_of_batch(found: [catalog.Found], from: u64) -> u64 {
+    let end = from + 1
+    let bytes = found[from].size_bytes
+    while end < found.len() && end - from < SCAN_BATCH {
+        bytes += found[end].size_bytes
+        if bytes > SCAN_BATCH_BYTES { break }
+        end += 1
+    }
+    end
 }
 
 /// A file that can't tell about itself still shows up, with the date of the file.
