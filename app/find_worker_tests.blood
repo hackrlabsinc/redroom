@@ -1,69 +1,15 @@
 namespace redroom
 
-priv fn masks_of(shapes: [engine.MaskShape]) -> engine.Settings {
-    let settings = engine.Settings {}
-    for shape in shapes { settings.masks.push(engine.Mask { name: "", parts: [engine.MaskPart { shape: shape.clone() }], is_inverted: true }) }
-    settings
+priv fn wanted(photo: u64) -> FindJob {
+    let d = engine.Developer.new(engine.Source { photo: engine.Photo { width: 1, height: 1, pixels: [0.0, 0.0, 0.0] } })
+    .Find(Wanted { photo, opening: photo * 10, search: vision.Search.new(vision.Finder.new(), d, .Subject) })
 }
 
-test "only masks that still need something cover nothing" {
-    let s = masks_of([.Subject, .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, .Sky])
-    s.lens_blur.is_on = true
-    let o = engine.RenderOptions { width: 10, height: 10, shown: .Depth }
-    assert without_selections(s, o, []) == (s.clone(), o)
-    let (without_sky, same) = without_selections(s, o, [.Sky])
-    assert [mask.parts.len() for mask in without_sky.masks] == [1, 1, 0]
-    assert [mask.is_inverted for mask in without_sky.masks] == [true, true, false]
-    assert without_sky.lens_blur.is_on && same.shown == .Depth
-    let (without_depth, other) = without_selections(s, o, [.Depth])
-    assert without_depth.masks == s.masks
-    assert !without_depth.lens_blur.is_on && other.shown == .Photo
-}
-
-/// Whether the next render is complete. It has to be for the job `wanted`.
-priv fn next_render(jobs: Jobs, wanted: u64) -> bool {
-    loop {
-        match try jobs.done.recv() {
-            .Ok(.Rendered { serial, is_complete, .. }) => { assert serial == wanted; return is_complete }
-            .Ok(_) => continue
-            .Err(_) => return true
-        }
-    }
-}
-
-test "a photo shows before its masks are found, and then with them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native } {
-        let dir = std.r#test.TempDir.with_prefix("redroom-find")?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("a.png")?
-        let pixels: Vec<u8> = []
-        for i in 0..240 * 160i64 {
-            let (x, y) = (i % 240 - 120, i / 240 - 80)
-            let is_ball = x * x + y * y < 1600
-            pixels.append_copy(if is_ball { [220, 60, 30, 255] } else { [40, 45, 50, 255] })
-        }
-        std.sys.Fs.write(path, codec.encode(codec.Picture { width: 240, height: 160, pixels: move pixels }, codec.EncodeOptions { format: .Png })?)?
-        let settings = masks_of([.Subject, .Sky])
-        settings.masks[0].adjustments.exposure = -2.0
-        let options = engine.RenderOptions { width: 240, height: 160 }
-        let jobs = Jobs.new()
-        defer Jobs.release(move jobs)
-        scope {
-            let develop = fork { run_develop(jobs) }
-            let opener = fork { run_opener(jobs) }
-            let finds = fork { run_finds(jobs) }
-            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path: path.clone(), settings: settings.clone(), options, file: FileSize { width: 240, height: 160 }, slot: .Fit, serial: 1 }))
-            let shown: Vec<bool> = []
-            while !shown.contains(true) { shown.push(next_render(jobs, 1)) }
-            // One render at first, one after each search but the last, and a full one.
-            assert shown == (if vision.can_find(.Subject) && vision.can_find(.Sky) { [false, false, true] } else { [true] })
-            // Now everything is known.
-            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path, settings: settings.clone(), options, file: FileSize { width: 240, height: 160 }, slot: .Fit, serial: 2 }))
-            assert next_render(jobs, 2)
-            Jobs.close(jobs)
-            develop.join_ok()
-            opener.join_ok()
-            finds.join_ok()
-        }
-    }
+test "masks of the photo on the screen are found first, and those of closed photos not at all" {
+    let q = FindQueue {}
+    for photo in [1u64, 2, 3, 4] { q.take(wanted(photo)) }
+    q.take(.Forget(20))
+    let order: Vec<u64> = []
+    while q.next(3) is .Some(one) { order.push(one.photo) }
+    assert order == [3, 1, 4]
 }

@@ -4,33 +4,53 @@ namespace redroom
 pub enum FindJob {
     /// Someone is about to make a mask.
     OpenModels
-    /// `opening` is that of `Opened`.
-    Find { opening: u64, search: vision.Search }
+    Find(Wanted)
+    /// The photo with this `opening` was closed.
+    Forget(u64)
 }
+
+/// `opening` is that of `Opened`.
+pub struct Wanted { photo: u64, opening: u64, search: vision.Search }
 
 /// Models close when nobody used them for so many seconds, also those that exports opened.
 priv const CLOSE_AFTER: u32 = 90
 priv const LOOK_EVERY: u64 = 30_000_000_000
 
-/// Finds until the channel closes. Each result goes back to the task that renders.
+/// What `run_finds` still has to do.
+struct FindQueue {
+    wanted: Vec<Wanted> = []
+    /// Models to open while there is nothing to find.
+    to_open: Vec<engine.Selection> = []
+}
+
+/// Finds until the app closes. Each result goes back to the task that renders.
 pub fn run_finds(jobs: Jobs) needs { vision.Native, std.tasks.Tasks } {
-    // Models to open while there is nothing to find.
-    let to_open: Vec<engine.Selection> = []
-    loop {
-        let next = if to_open.is_empty() { jobs.finds.recv_timeout(LOOK_EVERY) } else { jobs.finds.recv_timeout(0) }
-        match move next {
-            .Ok(.OpenModels) => to_open = [.Subject, .Sky, .Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, .People(.Everything)]
-            .Ok(.Find { opening, search }) => {
-                search.run()
-                let _ = jobs.develop.try_send(.Found { opening, search: move search })
-            }
-            .Err(.Timeout) => if to_open.is_empty() { let _ = vision.close_unused_models(CLOSE_AFTER) } else {
-                vision.open_models(to_open[0])
-                let _ = try to_open.remove(0)
-            }
-            .Err(.Closed) => return
+    let queue = FindQueue {}
+    while !jobs.is_closing.load(.Acquire) {
+        while jobs.finds.try_recv() is .Ok(next) { queue.take(move next) }
+        if queue.next(jobs.shown.load(.Acquire)) is .Some(wanted) {
+            wanted.search.run()
+            let _ = jobs.develop.try_send(.Found { opening: wanted.opening, search: move wanted.search })
+            continue
         }
+        if (try queue.to_open.pop()).ok() is .Some(selection) { vision.open_models(selection); continue }
+        if jobs.finds.recv_timeout(LOOK_EVERY) is .Ok(next) { queue.take(move next) } else { let _ = vision.close_unused_models(CLOSE_AFTER) }
     }
+}
+
+fn FindQueue.take(mut q: FindQueue, move next: FindJob) {
+    match move next {
+        // The last one opens first.
+        .OpenModels => q.to_open = [.People(.Everything), .Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, .Sky, .Subject]
+        .Find(wanted) => q.wanted.push(move wanted)
+        .Forget(opening) => q.wanted.retain { one => one.opening != opening }
+    }
+}
+
+/// The search for the photo on the screen, or else the one that waits the longest.
+fn FindQueue.next(mut q: FindQueue, shown: u64) -> Option<Wanted> {
+    let first = q.wanted.find_index({ one => one.photo == shown }) ?? 0
+    (try q.wanted.remove(first)).ok()
 }
 
 /// `s` and `o` without what still has to be found: those masks cover nothing, and depth doesn't blur.

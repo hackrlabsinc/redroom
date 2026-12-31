@@ -6,7 +6,7 @@ namespace redroom
 pub fn thumb_tasks(width: u64) -> u64 { std.num.clamp(width / 4, 3, 8) }
 
 pub fn run_thumbs(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let picture = (try load_thumb(mut job)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
         let image.Image { w, h, pixels } = move picture
@@ -39,7 +39,7 @@ priv fn load_thumb(mut job: ThumbJob) -> image.Image needs { codec.Native, visio
 }
 
 priv fn make_thumb(job: ThumbJob) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
-    if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
+    if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest, true)? } else { preview_of(job.path, job.longest)? }
 }
 
 priv fn read_cached(path: str) -> Option<image.Image> needs { std.sys.Fs } {
@@ -73,12 +73,13 @@ priv fn preview_of(path: str, longest: u64) -> image.Image needs { codec.Native,
     try { codec.thumbnail(path, longest)? } catch { _ => develop_thumb(path, engine.Settings.initial(codec.is_raw(path)), longest)? }
 }
 
-/// The photo with its settings, so that its longest side is `longest`.
-fn develop_thumb(path: str, settings: engine.Settings, longest: u64) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+/// The photo with its settings, so that its longest side is `longest`. With `can_stop` it fails while
+/// the app closes, if it would have to look for masks.
+fn develop_thumb(path: str, settings: engine.Settings, longest: u64, can_stop: bool = false) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     let developer = engine.Developer.new(codec.open(path, longest * 2)?)
     let (width, height) = fit_size(developer.size(settings), longest, longest)
     let options = engine.RenderOptions { width, height }
-    vision.supply(mut developer, settings, options)
+    if !vision.supply(mut developer, settings, options, can_stop) { fail codec.Error.Unreadable { path: path.clone(), why: "Redroom is closing" } }
     let picture = developer.render(settings, options)
     let engine.Rendered { pixels, .. } = move picture
     image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }

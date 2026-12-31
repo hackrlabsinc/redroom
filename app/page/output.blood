@@ -114,7 +114,7 @@ priv fn develop_for_page(photo: PagePhoto, scale: f32, o: PageOutput, mut failur
         // Twice the size leaves enough for a crop.
         let developer = engine.Developer.new(codec.open(source.path, std.num.max(width, height) * 2)?)
         let options = engine.RenderOptions { width, height, sharpening: o.sharpening, sharpening_amount: o.sharpening_amount }
-        vision.supply(mut developer, source.settings, options)
+        let _ = vision.supply(mut developer, source.settings, options)
         let engine.Rendered { pixels, .. } = developer.render(source.settings, options)
         image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
     } catch { e => { failures.push(ExportFailure { path: source.path.clone(), why: describe(e) }); no_picture() } }

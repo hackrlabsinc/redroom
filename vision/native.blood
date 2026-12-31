@@ -4,6 +4,14 @@ namespace vision
 pub shareable extern service Native {
     priv fn has(name: [u8]) -> u32 = "redroom_vision_has"
     priv fn open(name: [u8], threads: u32) -> u32 = "redroom_vision_open"
+    /// Takes the turn of those that nobody waits for, or returns 0. They have one turn together, and none
+    /// while someone waits for a search and shortly after, since masks often need several.
+    priv fn begin_later(now: u64) -> u32 = "redroom_vision_begin_later"
+    priv fn stop() = "redroom_vision_stop"
+    priv fn is_stopped() -> u32 = "redroom_vision_is_stopped"
+    priv fn end_later() = "redroom_vision_end_later"
+    priv fn begin_now() = "redroom_vision_begin_now"
+    priv fn end_now(now: u64) = "redroom_vision_end_now"
     priv fn close_unused(seconds: u32) -> u32 = "redroom_vision_close_unused"
     /// Returns a handle for the results, or 0.
     priv fn run(name: [u8], threads: u32, values: [f32], shapes: [i64]) -> u64 = "redroom_vision_run"

@@ -35,7 +35,7 @@ struct Opening { photo: u64, side: u64 }
 /// Renders until the channel closes.
 pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     let desk = Desk {}
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         // Look again before each job, so that renders of a photo that was passed by drop out.
         while jobs.develop.try_recv() is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()) }
         while desk.next_to_open(std.perf.now_ns()) is .Some(job) {
@@ -54,7 +54,7 @@ pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, 
         }
         if desk.has_freed {
             if jobs.develop.recv_timeout(REST_NS) is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()); continue }
-            if !jobs.is_closing.load(.Acquire) { let _ = std.mem.trim_heap() }
+            let _ = std.mem.trim_heap()
             desk.has_freed = false
             continue
         }
@@ -64,12 +64,12 @@ pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, 
 }
 
 fn Desk.take(mut d: Desk, move next: DevelopJob, jobs: Jobs, now: u64) needs { std.tasks.Tasks } {
-    if next is .Render(render) && render.slot == .Fit { d.show(render.photo, now) }
+    if next is .Render(render) && render.slot == .Fit { d.show(render.photo, jobs, now) }
     match move next {
         .Arrived(arrival) => d.receive(move arrival, jobs)
         .Found { opening, search } => d.take_found(opening, move search, jobs)
         .Near(near) => {
-            if !near.is_empty() { d.show(near[0].photo, now) }
+            if !near.is_empty() { d.show(near[0].photo, jobs, now) }
             d.near = move near
             d.drop_passed(jobs)
         }
@@ -77,8 +77,9 @@ fn Desk.take(mut d: Desk, move next: DevelopJob, jobs: Jobs, now: u64) needs { s
     }
 }
 
-priv fn Desk.show(mut d: Desk, photo: u64, now: u64) {
+priv fn Desk.show(mut d: Desk, photo: u64, jobs: Jobs, now: u64) {
     if d.shown == photo { return }
+    jobs.shown.store(photo, .Release)
     // The next edit of the one before does its steps again. Until then, only its pixels stay.
     let before = d.shown
     for opened in mut d.open { if opened.photo == before { opened.developer.forget_steps(); d.has_freed = true } }
@@ -197,7 +198,10 @@ priv fn Desk.receive(mut d: Desk, move arrival: Arrival, jobs: Jobs) needs { std
         // One with fewer pixels. What waits for its masks now waits for this one.
         if d.open.find_index({ old => old.photo == photo }) is .Some(at) {
             let old = try d.open.remove(at)
-            if move old is .Ok(fewer) { open.held.append_move(move fewer.held) }
+            if move old is .Ok(fewer) {
+                open.held.append_move(std.mem.take(mut fewer.held))
+                fewer.drop_held(jobs)
+            }
         }
         if d.found.find_index({ one => one.0 == open.opening }) is .Some(at) {
             if move d.take_found_at(at) is .Some(search) { open.finder = .Some(search.finish(mut open.developer)) }
@@ -313,12 +317,15 @@ priv fn Opened.find(mut opened: Opened, settings: engine.Settings, options: engi
     let missing = finder.supply_quick(mut opened.developer, settings, options)
     if missing.is_empty() { opened.finder = .Some(move finder); return [] }
     let search = vision.Search.new(move finder, opened.developer, missing[0])
-    let _ = jobs.finds.try_send(.Find { opening: opened.opening, search: move search })
+    let _ = jobs.finds.try_send(.Find(Wanted { photo: opened.photo, opening: opened.opening, search: move search }))
     missing
 }
 
 /// Gives up what waits for something to be found. The thumbnails still have to be made.
-priv fn Opened.drop_held(mut opened: Opened, jobs: Jobs) { drop_renders(mut opened.held, jobs) { _ => true } }
+priv fn Opened.drop_held(mut opened: Opened, jobs: Jobs) {
+    drop_renders(mut opened.held, jobs) { _ => true }
+    if opened.finder is .None { let _ = jobs.finds.try_send(.Forget(opened.opening)) }
+}
 
 /// The size of what a render shows, in pixels of the open photo.
 priv fn shown_size(mut developer: engine.Developer, settings: engine.Settings, options: engine.RenderOptions) -> (u64, u64) needs { std.tasks.Tasks } {

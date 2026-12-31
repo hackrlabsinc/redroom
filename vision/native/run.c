@@ -38,6 +38,56 @@ static model_t models[MAX_MODELS];
 static size_t model_count;
 static uint32_t thread_count;
 
+// Who may start the next search. `lock` alone would let those in that nobody waits for.
+static pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool is_later_running, is_stopped;
+static uint32_t now_count;
+static uint64_t last_now;
+
+// Someone who looks at a photo often needs several searches, one after the other.
+static const uint64_t REST_NS = 200000000;
+
+// Returns whether a search that nobody waits for may start.
+uint32_t redroom_vision_begin_later(uint64_t now) {
+    pthread_mutex_lock(&turn_lock);
+    bool can_start = !is_later_running && now_count == 0 && (last_now == 0 || now >= last_now + REST_NS);
+    if (can_start) is_later_running = true;
+    pthread_mutex_unlock(&turn_lock);
+    return can_start;
+}
+
+void redroom_vision_end_later(void) {
+    pthread_mutex_lock(&turn_lock);
+    is_later_running = false;
+    pthread_mutex_unlock(&turn_lock);
+}
+
+void redroom_vision_begin_now(void) {
+    pthread_mutex_lock(&turn_lock);
+    now_count++;
+    pthread_mutex_unlock(&turn_lock);
+}
+
+void redroom_vision_end_now(uint64_t now) {
+    pthread_mutex_lock(&turn_lock);
+    now_count--;
+    last_now = now;
+    pthread_mutex_unlock(&turn_lock);
+}
+
+void redroom_vision_stop(void) {
+    pthread_mutex_lock(&turn_lock);
+    is_stopped = true;
+    pthread_mutex_unlock(&turn_lock);
+}
+
+uint32_t redroom_vision_is_stopped(void) {
+    pthread_mutex_lock(&turn_lock);
+    bool result = is_stopped;
+    pthread_mutex_unlock(&turn_lock);
+    return result;
+}
+
 static bool succeeded(OrtStatus *status) {
     if (!status) return true;
     fprintf(stderr, "redroom: %s\n", api->GetErrorMessage(status));
@@ -280,6 +330,12 @@ void redroom_vision_close(uint64_t handle) {
 }
 
 #else
+uint32_t redroom_vision_begin_later(uint64_t now) { return 1; }
+void redroom_vision_end_later(void) {}
+void redroom_vision_begin_now(void) {}
+void redroom_vision_end_now(uint64_t now) {}
+void redroom_vision_stop(void) {}
+uint32_t redroom_vision_is_stopped(void) { return 0; }
 uint32_t redroom_vision_open(const uint8_t *name, size_t length, uint32_t threads) { return 0; }
 uint32_t redroom_vision_close_unused(uint32_t seconds) { return 0; }
 uint32_t redroom_vision_has(const uint8_t *name, size_t length) { return 0; }

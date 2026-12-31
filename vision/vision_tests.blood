@@ -126,3 +126,18 @@ test "an empty or tiny photo is left alone" {
         }
     }
 }
+
+test "searches that nobody waits for have one turn, and none right after one that someone waited for" {
+    provide { Native } {
+        let start: u64 = 1_000_000_000
+        assert Native.begin_later(start) != 0
+        assert Native.begin_later(start) == 0
+        Native.begin_now()
+        Native.end_later()
+        assert Native.begin_later(start) == 0
+        Native.end_now(start)
+        assert Native.begin_later(start + 100_000_000) == 0
+        assert Native.begin_later(start + 200_000_000) != 0
+        Native.end_later()
+    }
+}

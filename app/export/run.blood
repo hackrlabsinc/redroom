@@ -173,7 +173,7 @@ fn encode_photo(photo: ExportPhoto, mut developer: engine.Developer, batch: Expo
     if s.format == .Dng { return codec.encode_dng(developer.source, metadata)? }
     let (width, height) = s.output_size(developer.size(photo.settings))
     let options = engine.RenderOptions { width, height, space: s.space, sharpening: s.sharpening, sharpening_amount: s.sharpening_amount }
-    vision.supply(mut developer, photo.settings, options)
+    let _ = vision.supply(mut developer, photo.settings, options)
     let picture = if s.format.has_depth() && s.is_16_bit {
         let engine.Rendered16 { pixels, .. } = developer.render_16(photo.settings, options)
         if batch.watermark is .Some(w) { w.draw_onto_16(picture, mut pixels, width, height) }

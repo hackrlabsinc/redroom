@@ -71,6 +71,8 @@ pub fn Search.new(move finder: Finder, d: engine.Developer, selection: engine.Se
 }
 
 pub fn Search.run(mut s: Search) needs { Native, std.tasks.Tasks } {
+    Native.begin_now()
+    defer Native.end_now(std.perf.now_ns())
     let shown = as_shown(s.photo)
     s.plane = s.finder.find(s.photo, s.version, .Some(move shown), s.selection)
 }
@@ -90,11 +92,23 @@ pub fn for_subject_focus(s: engine.Settings) -> (engine.Settings, engine.RenderO
     (both, engine.RenderOptions { width: 1, height: 1, shown: .Depth })
 }
 
-/// `Finder.supply` for a photo that is rendered once.
-pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
+/// `Finder.supply` for a photo that is rendered once, such as for a file or a thumbnail. Every `Search`
+/// goes first. With `can_stop` it returns false after `stop_waiting`, and the render would lack masks.
+pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions, can_stop: bool = false) -> bool needs { Native, std.tasks.Tasks } {
+    if findable(mut d, s, o).is_empty() { return true }
+    loop {
+        if can_stop && Native.is_stopped() != 0 { return false }
+        if Native.begin_later(std.perf.now_ns()) != 0 { break }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    defer Native.end_later()
     let finder = Finder.new()
     finder.supply(mut d, s, o)
+    true
 }
+
+/// Has each `supply` that can stop do so, because the app closes.
+pub fn stop_waiting() needs { Native } { Native.stop() }
 
 priv fn is_too_small(photo: engine.Photo) -> bool { photo.width < 32 || photo.height < 32 }
 
@@ -114,6 +128,7 @@ pub fn can_find(selection: engine.Selection) -> bool needs { Native } { models_f
 /// Opens the models that find `selection`, which takes up to a second, so that the first use of them
 /// is as fast as the others.
 pub fn open_models(selection: engine.Selection) needs { Native, std.tasks.Tasks } {
+    if !can_find(selection) { return }
     for name in models_for(selection) { let _ = Native.open(std.bytes.of_str(name), model_threads()) }
 }
 

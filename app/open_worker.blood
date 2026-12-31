@@ -43,7 +43,7 @@ fn FileSize.side_for(f: FileSize, s: engine.Settings, o: engine.RenderOptions) -
 
 /// Opens photos until the channel closes.
 pub fn run_opener(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         let job = try { jobs.opens.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let OpenJob { photo, path, side, first } = move job
         let opened: Option<Opened> = .None
