@@ -1,10 +1,11 @@
 // Runs ONNX models on the CPU, through ONNX Runtime. Models are files in the folder that the
-// environment variable REDROOM_MODELS names. Each opens once and stays open.
+// environment variable REDROOM_MODELS names. Each stays open until nobody used it for a while.
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if __has_include(<onnxruntime_c_api.h>)
 #include <onnxruntime_c_api.h>
@@ -17,8 +18,11 @@ enum { MAX_MODELS = 16, MAX_VALUES = 16, MAX_RANK = 8, MAX_NAME = 64 };
 
 typedef struct {
     char name[MAX_NAME];
-    // Null if the model can't be opened, so that it isn't tried again.
+    // Null if the model is closed.
     OrtSession *session;
+    // So that a damaged model isn't tried again.
+    bool is_damaged;
+    time_t last_use;
 } model_t;
 
 typedef struct {
@@ -32,6 +36,7 @@ static const OrtApi *api;
 static OrtEnv *environment;
 static model_t models[MAX_MODELS];
 static size_t model_count;
+static uint32_t thread_count;
 
 static bool succeeded(OrtStatus *status) {
     if (!status) return true;
@@ -56,6 +61,7 @@ static bool copy_name(const uint8_t *name, size_t length, char out[MAX_NAME]) {
 
 static bool open_environment(uint32_t threads) {
     if (environment) return true;
+    thread_count = threads;
     if (!api) api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
     if (!api) return false;
     OrtThreadingOptions *options = nullptr;
@@ -68,26 +74,66 @@ static bool open_environment(uint32_t threads) {
     return is_ready;
 }
 
-static OrtSession *open_session(const char *name) {
+// OpenVINO runs these models two to five times as fast as ONNX Runtime does by itself, on any x86-64
+// processor. It takes longer to open one, so small models are better off without it, and the subject's
+// isn't faster with it but needs 5 GB.
+static bool suits_openvino(const char *name) {
+    return strcmp(name, "sky") == 0 || strcmp(name, "depth") == 0 || strcmp(name, "object-view") == 0;
+}
+
+static bool has_openvino(void) {
+    char **providers = nullptr;
+    int count = 0;
+    if (!succeeded(api->GetAvailableProviders(&providers, &count))) return false;
+    bool is_there = false;
+    for (int i = 0; i < count; i++) if (strcmp(providers[i], "OpenVINOExecutionProvider") == 0) is_there = true;
+    if (!succeeded(api->ReleaseAvailableProviders(providers, count))) return false;
+    return is_there;
+}
+
+static bool use_openvino(OrtSessionOptions *options) {
+    char config[128];
+    snprintf(config, sizeof config, "{\"CPU\":{\"INFERENCE_NUM_THREADS\":\"%u\",\"INFERENCE_PRECISION_HINT\":\"f32\"}}", thread_count);
+    const char *keys[] = {"device_type", "load_config"};
+    const char *values[] = {"CPU", config};
+    return succeeded(api->SessionOptionsAppendExecutionProvider_OpenVINO_V2(options, keys, values, 2));
+}
+
+static bool use_processor(OrtSessionOptions *options, const char *name) {
+    if (!succeeded(api->DisablePerSessionThreads(options)) || !succeeded(api->DisableMemPattern(options))) return false;
+    // The last level changes how pixels lie in memory, which costs the subject's model more than it saves.
+    return strcmp(name, "subject") != 0 || succeeded(api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_EXTENDED));
+}
+
+static OrtSession *open_session(const char *name, bool with_openvino) {
     char path[4096];
     if (!path_of(name, path, sizeof path)) return nullptr;
     OrtSessionOptions *options = nullptr;
     if (!succeeded(api->CreateSessionOptions(&options))) return nullptr;
     OrtSession *session = nullptr;
-    // Without the arena, the memory of a run goes back to the system after it.
-    bool is_ready = succeeded(api->DisablePerSessionThreads(options)) && succeeded(api->DisableCpuMemArena(options))
-        && succeeded(api->DisableMemPattern(options)) && succeeded(api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_ERROR));
+    bool is_ready = succeeded(api->SetSessionLogSeverityLevel(options, ORT_LOGGING_LEVEL_ERROR))
+        && (with_openvino ? use_openvino(options) : use_processor(options, name));
     if (is_ready && !succeeded(api->CreateSession(environment, path, options, &session))) session = nullptr;
     api->ReleaseSessionOptions(options);
     return session;
 }
 
-static OrtSession *session_of(const char *name) {
-    for (size_t i = 0; i < model_count; i++) if (strcmp(models[i].name, name) == 0) return models[i].session;
+static model_t *model_called(const char *name) {
+    for (size_t i = 0; i < model_count; i++) if (strcmp(models[i].name, name) == 0) return &models[i];
     if (model_count == MAX_MODELS) return nullptr;
     model_t *model = &models[model_count++];
     strcpy(model->name, name);
-    model->session = open_session(name);
+    return model;
+}
+
+static OrtSession *session_of(const char *name) {
+    model_t *model = model_called(name);
+    if (!model) return nullptr;
+    model->last_use = time(nullptr);
+    if (model->session || model->is_damaged) return model->session;
+    if (suits_openvino(name) && has_openvino()) model->session = open_session(name, true);
+    if (!model->session) model->session = open_session(name, false);
+    model->is_damaged = !model->session;
     return model->session;
 }
 
@@ -125,6 +171,15 @@ static bool wrap_inputs(const float *values, size_t value_count, const int64_t *
     return is_ready && at == shape_count && used == value_count;
 }
 
+// Reusing memory during a run saves the subject a third of its time. This gives it back afterwards.
+static OrtRunOptions *frugal_run(void) {
+    OrtRunOptions *options = nullptr;
+    if (!succeeded(api->CreateRunOptions(&options))) return nullptr;
+    if (succeeded(api->AddRunConfigEntry(options, "memory.enable_memory_arena_shrinkage", "cpu:0"))) return options;
+    api->ReleaseRunOptions(options);
+    return nullptr;
+}
+
 static results_t *run_session(OrtSession *session, const float *values, size_t value_count, const int64_t *shapes, size_t shape_count) {
     OrtAllocator *allocator = nullptr;
     size_t input_count = 0, output_count = 0;
@@ -135,11 +190,13 @@ static results_t *run_session(OrtSession *session, const float *values, size_t v
     if (!results) return nullptr;
     char *input_names[MAX_VALUES] = {}, *output_names[MAX_VALUES] = {};
     OrtValue *inputs[MAX_VALUES] = {};
+    OrtRunOptions *options = frugal_run();
     bool is_done = read_names(session, allocator, api->SessionGetInputName, input_count, input_names)
         && read_names(session, allocator, api->SessionGetOutputName, output_count, output_names)
         && wrap_inputs(values, value_count, shapes, shape_count, input_count, inputs)
-        && succeeded(api->Run(session, nullptr, (const char *const *)input_names, (const OrtValue *const *)inputs, input_count, (const char *const *)output_names, output_count, results->values));
+        && succeeded(api->Run(session, options, (const char *const *)input_names, (const OrtValue *const *)inputs, input_count, (const char *const *)output_names, output_count, results->values));
     for (size_t i = 0; i < input_count; i++) if (inputs[i]) api->ReleaseValue(inputs[i]);
+    if (options) api->ReleaseRunOptions(options);
     free_names(allocator, input_names);
     free_names(allocator, output_names);
     if (is_done) results->count = output_count;
@@ -154,6 +211,30 @@ uint32_t redroom_vision_has(const uint8_t *name, size_t length) {
     FILE *file = fopen(path, "rb");
     if (file) fclose(file);
     return file != nullptr;
+}
+
+// Opens a model, so that its first run doesn't have to. Returns whether it is open.
+uint32_t redroom_vision_open(const uint8_t *name, size_t length, uint32_t threads) {
+    char text[MAX_NAME];
+    if (!copy_name(name, length, text)) return 0;
+    pthread_mutex_lock(&lock);
+    bool is_open = open_environment(threads) && session_of(text);
+    pthread_mutex_unlock(&lock);
+    return is_open;
+}
+
+// Closes the models that nobody used for so many seconds. Returns how many stay open.
+uint32_t redroom_vision_close_unused(uint32_t seconds) {
+    uint32_t open_count = 0;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < model_count; i++) {
+        if (!models[i].session) continue;
+        if (time(nullptr) - models[i].last_use < (time_t)seconds) { open_count++; continue; }
+        api->ReleaseSession(models[i].session);
+        models[i].session = nullptr;
+    }
+    pthread_mutex_unlock(&lock);
+    return open_count;
 }
 
 // Runs a model on inputs that lie one after the other in `values`. Returns a `results_t *`, or 0.
@@ -183,11 +264,12 @@ uint64_t redroom_vision_length(uint64_t handle, uint32_t index) {
     return is_known && type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? length : 0;
 }
 
-void redroom_vision_copy(uint64_t handle, uint32_t index, float *out, size_t count) {
+// Copies the numbers of a result from the one at `from` on.
+void redroom_vision_copy(uint64_t handle, uint32_t index, uint64_t from, float *out, size_t count) {
     uint64_t length = redroom_vision_length(handle, index);
     void *data = nullptr;
-    if (length == 0 || !succeeded(api->GetTensorMutableData(((results_t *)(uintptr_t)handle)->values[index], &data))) return;
-    memcpy(out, data, (count < length ? count : length) * sizeof(float));
+    if (from >= length || !succeeded(api->GetTensorMutableData(((results_t *)(uintptr_t)handle)->values[index], &data))) return;
+    memcpy(out, (const float *)data + from, (count < length - from ? count : length - from) * sizeof(float));
 }
 
 void redroom_vision_close(uint64_t handle) {
@@ -198,11 +280,13 @@ void redroom_vision_close(uint64_t handle) {
 }
 
 #else
+uint32_t redroom_vision_open(const uint8_t *name, size_t length, uint32_t threads) { return 0; }
+uint32_t redroom_vision_close_unused(uint32_t seconds) { return 0; }
 uint32_t redroom_vision_has(const uint8_t *name, size_t length) { return 0; }
 uint64_t redroom_vision_run(
     const uint8_t *name, size_t length, uint32_t threads, const float *values, size_t value_count, const int64_t *shapes, size_t shape_count
 ) { return 0; }
 uint64_t redroom_vision_length(uint64_t handle, uint32_t index) { return 0; }
-void redroom_vision_copy(uint64_t handle, uint32_t index, float *out, size_t count) {}
+void redroom_vision_copy(uint64_t handle, uint32_t index, uint64_t from, float *out, size_t count) {}
 void redroom_vision_close(uint64_t handle) {}
 #endif

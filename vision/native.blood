@@ -3,10 +3,13 @@ namespace vision
 
 pub shareable extern service Native {
     priv fn has(name: [u8]) -> u32 = "redroom_vision_has"
+    priv fn open(name: [u8], threads: u32) -> u32 = "redroom_vision_open"
+    priv fn close_unused(seconds: u32) -> u32 = "redroom_vision_close_unused"
     /// Returns a handle for the results, or 0.
     priv fn run(name: [u8], threads: u32, values: [f32], shapes: [i64]) -> u64 = "redroom_vision_run"
     priv fn length(results: u64, index: u32) -> u64 = "redroom_vision_length"
-    priv fn copy(results: u64, index: u32, mut out: [f32]) = "redroom_vision_copy"
+    /// The numbers of a result from the one at `from` on.
+    priv fn copy(results: u64, index: u32, from: u64, mut out: [f32]) = "redroom_vision_copy"
     priv fn close(results: u64) = "redroom_vision_close"
 }
 
@@ -16,26 +19,27 @@ priv const MOST_THREADS: u64 = 8
 /// The inputs of a model, one after the other.
 priv struct Inputs { values: Vec<f32> = [], shapes: Vec<i64> = [] }
 
-priv fn add_input(mut i: Inputs, values: [f32], shape: [u64]) {
-    i.values.append_copy(values.to_vec())
+priv fn add_input(mut i: Inputs, move values: Vec<f32>, shape: [u64]) {
+    if i.values.is_empty() { i.values = move values } else { i.values.append_copy(values) }
     i.shapes.push(shape.len().to_i64())
     for side in shape { i.shapes.push(side.to_i64()) }
 }
 
 priv fn has_model(name: str) -> bool needs { Native } { Native.has(std.bytes.of_str(name)) != 0 }
 
+priv fn model_threads() -> u32 needs { std.tasks.Tasks } { std.num.clamp(std.tasks.Tasks.width() / 2, 1, MOST_THREADS).to_u32() }
+
 /// Runs the model called `name`, and returns the results with these indices. Nothing if the model
 /// is missing or damaged, or if a result doesn't have the length it should.
 priv fn run_model(name: str, inputs: Inputs, wanted: [(u32, u64)]) -> Option<Vec<Vec<f32>>> needs { Native, std.tasks.Tasks } {
-    let threads = std.num.clamp(std.tasks.Tasks.width() / 2, 1, MOST_THREADS)
-    let handle = Native.run(std.bytes.of_str(name), threads.to_u32(), inputs.values, inputs.shapes)
+    let handle = Native.run(std.bytes.of_str(name), model_threads(), inputs.values, inputs.shapes)
     if handle == 0 { return .None }
     defer Native.close(handle)
     let results: Vec<Vec<f32>> = []
     for (index, length) in wanted {
         if Native.length(handle, index) != length { return .None }
         let values: Vec<f32> = Vec.filled(length, 0.0)
-        Native.copy(handle, index, mut values.view_of_mut())
+        Native.copy(handle, index, 0, mut values.view_of_mut())
         results.push(move values)
     }
     .Some(move results)

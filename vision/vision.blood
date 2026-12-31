@@ -41,15 +41,27 @@ pub fn supply(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptio
 
 priv fn is_too_small(photo: engine.Photo) -> bool { photo.width < 32 || photo.height < 32 }
 
-priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } {
+priv fn models_for(selection: engine.Selection) -> Vec<str> {
     match selection {
-        .Sky => has_model("sky") && has_model("scene")
-        .Subject => has_model("subject")
-        .Object { .. } => has_model("object-view") && has_model("object")
-        .People(_) => has_model("faces") && has_model("face") && has_model("person") && has_model("scene")
-        .Depth => has_model("depth")
+        .Sky => ["sky", "scene"]
+        .Subject => ["subject"]
+        .Object { .. } => ["object-view", "object"]
+        .People(_) => ["scene", "faces", "person", "face"]
+        .Depth => ["depth"]
     }
 }
+
+priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } { models_for(selection).all { name => has_model(name) } }
+
+/// Opens the models that find `selection`, which takes up to a second, so that the first use of them
+/// is as fast as the others.
+pub fn open_models(selection: engine.Selection) needs { Native, std.tasks.Tasks } {
+    for name in models_for(selection) { let _ = Native.open(std.bytes.of_str(name), model_threads()) }
+}
+
+/// Closes the models that nobody used for so many seconds. An open one takes 50 to 450 MB. Returns
+/// whether any stay open.
+pub fn close_unused_models(seconds: u32) -> bool needs { Native } { Native.close_unused(seconds) > 0 }
 
 priv fn Finder.find(mut f: Finder, d: engine.Developer, shown: Option<engine.Photo>, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
     match selection {

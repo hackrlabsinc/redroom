@@ -94,11 +94,13 @@ priv fn resized(photo: engine.Photo, width: u64, height: u64) -> engine.Photo ne
 }
 
 /// The channels one after the other, with the usual mean and spread taken out.
-priv fn usual_planes(photo: engine.Photo) -> Vec<f32> {
-    let count = photo.width * photo.height
-    let values: Vec<f32> = Vec.with_capacity(count * 3)
-    for c in 0..3u64 {
-        for i in 0..count { values.push((photo.pixels[i * 3 + c] - USUAL_MEAN[c]) / USUAL_SPREAD[c]) }
+priv fn usual_planes(photo: engine.Photo) -> Vec<f32> needs { std.tasks.Tasks } {
+    let values: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
+    let from = photo.pixels.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut values.view_of_mut(), photo.width) { line, mut out =>
+        let c = line / photo.height
+        let row = from[line % photo.height * photo.width * 3..(line % photo.height + 1) * photo.width * 3]
+        for x in 0..out.len() { out[x] = (row[x * 3 + c] - USUAL_MEAN[c]) / USUAL_SPREAD[c] }
     }
     values
 }

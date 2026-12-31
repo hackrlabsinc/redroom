@@ -44,6 +44,20 @@ test "a missing model or a wrong input gives nothing" {
     }
 }
 
+test "a closed model opens again" {
+    provide { std.tasks.PoolTasks, Native } {
+        if !has_models_for(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
+        let photo = ball().source.photo
+        let whole = engine.Region { x: 0, y: 0, width: photo.width, height: photo.height }
+        open_models(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
+        assert close_unused_models(1000)
+        let first = encode_view(photo, whole, 1)
+        assert !close_unused_models(0)
+        let second = encode_view(photo, whole, 1)
+        assert first is .Some(a) && second is .Some(b) && a.values == b.values
+    }
+}
+
 test "resizing keeps a plain photo plain" {
     provide { std.tasks.PoolTasks } {
         let photo = engine.Photo { width: 50, height: 30, pixels: Vec.filled(4500, 0.25) }

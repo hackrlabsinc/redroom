@@ -1,6 +1,6 @@
 # Trained models
 
-The `vision` package finds skies, subjects, people, objects and depth with small trained models. They run on the CPU, on this computer, through [ONNX Runtime](https://onnxruntime.ai) (MIT). No photo leaves the computer.
+The `vision` package finds skies, subjects, people, objects and depth with small trained models. They run on the CPU, on this computer, through [ONNX Runtime](https://onnxruntime.ai) (MIT). No photo leaves the computer. Where ONNX Runtime comes with [OpenVINO](https://docs.openvino.ai) (Apache-2.0), as on Linux with Nix, that runs the models for skies, objects and depth, two to five times as fast and with the same results.
 
 `flake.nix` downloads each file once, by its hash, and names their folder in `REDROOM_MODELS`. The development shell, `nix run .#dev` and the packaged app set that variable. Without it, or without a file in it, the engine's own methods in `engine/select.blood` and `engine/depth.blood` do the work, except for people, which only the models find. To run Redroom without Nix, download the files below, name them as in the first column, and set the variable to their folder.
 

@@ -95,7 +95,8 @@ priv fn widened(values: [f32], width: u64, reach: u64) -> Vec<f32> {
 /// person, or everywhere with `is_better`.
 priv fn People.add_kinds(mut p: People, shown: engine.Photo, area: engine.Region, is_better: bool) -> Option<()> needs { Native, std.tasks.Tasks } {
     let inputs = Inputs {}
-    add_input(mut inputs, resized(part_of_photo(shown, area), PARTS_SIDE, PARTS_SIDE).pixels, [1, PARTS_SIDE, PARTS_SIDE, 3])
+    let engine.Photo { pixels, .. } = resized(part_of_photo(shown, area), PARTS_SIDE, PARTS_SIDE)
+    add_input(mut inputs, move pixels, [1, PARTS_SIDE, PARTS_SIDE, 3])
     let results = run_model("person", inputs, [(0, PARTS_SIDE * PARTS_SIDE * PART_KINDS)])?
     let shares = std.mem.take(mut results[0])
     std.tasks.par_for_chunks_mut<f32>(mut shares.view_of_mut(), PART_KINDS) { _, mut scores => to_shares(mut scores) }

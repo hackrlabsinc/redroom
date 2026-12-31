@@ -74,7 +74,7 @@ priv fn find_object(view: View, sides: [f32; 4], width: u64, height: u64) -> Opt
         corners.append_copy([std.f32.clamp(x, 0.0, 1.0) * view_width.to_f32(), std.f32.clamp(y, 0.0, 1.0) * view_height.to_f32()])
     }
     let inputs = Inputs {}
-    add_input(mut inputs, view.values, [1, 256, 64, 64])
+    add_input(mut inputs, view.values.clone(), [1, 256, 64, 64])
     add_input(mut inputs, corners, [1, 2, 2])
     add_input(mut inputs, [FIRST_CORNER, LAST_CORNER], [1, 2])
     // No earlier drawing of the object to improve.
