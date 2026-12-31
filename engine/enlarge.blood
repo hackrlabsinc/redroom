@@ -9,9 +9,6 @@ namespace engine
 @derive(Copy)
 struct EdgeDirection { x: f32, y: f32, clarity: f32 }
 
-@inline
-priv fn gray_at(values: [f32], at: u64) -> f32 { 0.2627 * values[at * 3] + 0.678 * values[at * 3 + 1] + 0.0593 * values[at * 3 + 2] }
-
 /// The mean around each pixel of its slopes multiplied: x by x, x by y, or y by y.
 priv fn slope_products(roots: Photo, index: u64) -> Plane needs { std.tasks.Tasks } {
     let width = roots.width
@@ -23,8 +20,8 @@ priv fn slope_products(roots: Photo, index: u64) -> Plane needs { std.tasks.Task
         for x in 0..width {
             let left = std.num.max(x, 1) - 1
             let right = std.num.min(x + 1, width - 1)
-            let gx = gray_at(roots.pixels, y * width + right) - gray_at(roots.pixels, y * width + left)
-            let gy = gray_at(roots.pixels, down * width + x) - gray_at(roots.pixels, up * width + x)
+            let gx = luminance_at(roots.pixels, y * width + right) - luminance_at(roots.pixels, y * width + left)
+            let gy = luminance_at(roots.pixels, down * width + x) - luminance_at(roots.pixels, up * width + x)
             out[x] = if index == 0 { gx * gx } else if index == 1 { gx * gy } else { gy * gy }
         }
     }

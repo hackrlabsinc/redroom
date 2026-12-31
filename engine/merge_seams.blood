@@ -21,14 +21,16 @@ priv fn reduced_photo(photo: Photo, step: u64) -> Photo needs { std.tasks.Tasks 
     let source: [f32] = photo.pixels
     let share = 1.0 / (step * step).to_f32()
     std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 3) { row, mut out =>
+        let sums: Vec<f32> = Vec.filled(width * 3, 0.0)
         for line in row * step..(row + 1) * step {
             let from = source[line * photo.width * 3..(line + 1) * photo.width * 3]
             for x in 0..width {
                 for k in x * step..(x + 1) * step {
-                    for c in 0..3u64 { out[x * 3 + c] += share * from[k * 3 + c] }
+                    for c in 0..3u64 { sums[x * 3 + c] += share * from[k * 3 + c] }
                 }
             }
         }
+        for i in 0..width * 3 { out[i] = sums[i] }
     }
     Photo { width, height, pixels: move pixels }
 }
@@ -289,10 +291,11 @@ priv fn min_cut(is_active: [bool], price: [f32], move ties: Vec<i32>, width: u64
     let level: Vec<i32> = Vec.filled(count, -1)
     let tried: Vec<u8> = Vec.filled(count, 0)
     let queue: Vec<u64> = Vec.with_capacity(count)
+    let active = [at for at in 0..count if is_active[at]]
     while true {
-        for at in 0..count { level[at] = -1; tried[at] = 0 }
+        for at in queue { level[at] = -1; tried[at] = 0 }
         queue.clear()
-        for at in 0..count {
+        for at in active {
             if ties[at] > 0 { level[at] = 0; queue.push(at) }
         }
         let starts = queue.len()
@@ -422,6 +425,9 @@ priv fn full_labels(cameras: [PanoramaCamera], view: PanoramaView, area: Region,
                 small.labels[y0 * small.width + x0], small.labels[y0 * small.width + x1],
                 small.labels[y1 * small.width + x0], small.labels[y1 * small.width + x1],
             ]
+            // Away from the cuts, all four agree.
+            let agree = near[0] != NO_PHOTO && near[0] == near[1] && near[0] == near[2] && near[0] == near[3]
+            if agree && is_inside(cameras[near[0].to_u64()], rows[near[0].to_u64()], x) { out[x] = near[0]; continue }
             let shares = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
             let best = NO_PHOTO
             let most = 0.0f64
@@ -490,7 +496,7 @@ priv fn halved(level: BlendLevel) -> BlendLevel needs { std.tasks.Tasks } {
 }
 
 /// Row `y` of a level with twice the size of `level`, smooth between its pixels.
-priv fn doubled_row(level: BlendLevel, y: u64, width: u64, mut out: Vec<f32>) {
+priv fn doubled_row(level: BlendLevel, y: u64, width: u64, mut out: [f32]) {
     let at = (y / 2).to_i64()
     let a = level_row(level, at - 1)
     let b = level_row(level, at)
@@ -501,16 +507,15 @@ priv fn doubled_row(level: BlendLevel, y: u64, width: u64, mut out: Vec<f32>) {
     } else {
         for i in 0..level.width * 4 { mixed[i] = 0.5 * (b[i] + c[i]) }
     }
-    out.clear()
     let last = level.width - 1
     for x in 0..width {
         let middle = std.num.min(x / 2, last)
         let right = std.num.min(middle + 1, last)
         if x % 2 == 0 {
             let left = std.num.max(middle, 1) - 1
-            for k in 0..4u64 { out.push(0.125 * (mixed[left * 4 + k] + mixed[right * 4 + k]) + 0.75 * mixed[middle * 4 + k]) }
+            for k in 0..4u64 { out[x * 4 + k] = 0.125 * (mixed[left * 4 + k] + mixed[right * 4 + k]) + 0.75 * mixed[middle * 4 + k] }
         } else {
-            for k in 0..4u64 { out.push(0.5 * (mixed[middle * 4 + k] + mixed[right * 4 + k])) }
+            for k in 0..4u64 { out[x * 4 + k] = 0.5 * (mixed[middle * 4 + k] + mixed[right * 4 + k]) }
         }
     }
 }
@@ -580,8 +585,8 @@ priv fn add_details(mut total: BlendLevel, level: BlendLevel, coarse: Option<Ble
     let columns = std.num.min(level.width, total.width - left)
     std.tasks.par_for_chunks_mut(mut total.values.slice_mut(top * stride, (top + rows) * stride), stride) { row, mut out =>
         let mine = level.values[row * level.width * 4..(row + 1) * level.width * 4]
-        let smooth: Vec<f32> = Vec.with_capacity(level.width * 4)
-        if coarse is .Some(half) { doubled_row(half, row, level.width, mut smooth) } else { for _ in 0..level.width * 4 { smooth.push(0.0) } }
+        let smooth: Vec<f32> = Vec.filled(level.width * 4, 0.0)
+        if coarse is .Some(half) { doubled_row(half, row, level.width, mut smooth) }
         for x in 0..columns {
             let weight = mine[x * 4 + 3]
             if weight <= 0.0 { continue }
@@ -602,7 +607,10 @@ priv fn blend_photos(sources: [Source], cameras: [PanoramaCamera], view: Panoram
     let width = area.width
     let height = area.height
     for _ in 0..depth + 1 {
-        totals.push(BlendLevel { width, height, values: Vec.filled(width * height * 4, 0.0) })
+        let values: Vec<f32> = Vec.filled(width * height * 4, 0.0)
+        // Adding to new memory makes the kernel map it twice, so write to it first.
+        std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width * 4) { _, mut out => out.fill(0.0) }
+        totals.push(BlendLevel { width, height, values: move values })
         width = (width + 1) / 2
         height = (height + 1) / 2
     }
@@ -613,7 +621,7 @@ priv fn blend_photos(sources: [Source], cameras: [PanoramaCamera], view: Panoram
         for k in 0..depth {
             let half = Option.Some(halved(level))
             add_details(mut totals[k], level, half, part.x >> k, part.y >> k)
-            if half is .Some(h) { level = h.clone() }
+            if move half is .Some(h) { level = h }
         }
         add_details(mut totals[depth], level, .None, part.x >> depth, part.y >> depth)
     }
@@ -625,7 +633,7 @@ priv fn blend_photos(sources: [Source], cameras: [PanoramaCamera], view: Panoram
         let stride = next.width * 4
         let columns = next.width
         std.tasks.par_for_chunks_mut(mut next.values.view_of_mut(), stride) { row, mut out =>
-            let smooth: Vec<f32> = Vec.with_capacity(stride)
+            let smooth: Vec<f32> = Vec.filled(stride, 0.0)
             doubled_row(result, row, columns, mut smooth)
             for x in 0..stride { out[x] += smooth[x] }
         }

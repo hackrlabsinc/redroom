@@ -231,6 +231,9 @@ priv fn find_homography(pairs: [PointPair], tolerance: f64, stiffness: f64) -> O
     .Some(HomographyFit { map: move best, inliers: move inliers })
 }
 
+@inline(always)
+priv fn luminance_at(pixels: [f32], at: u64) -> f32 { 0.2627 * pixels[at * 3] + 0.678 * pixels[at * 3 + 1] + 0.0593 * pixels[at * 3 + 2] }
+
 /// The luminance of `photo` with a gamma of about 2, no longer than `longest` on a side. Also gives
 /// how many pixels of the photo one of its pixels covers.
 pub fn gray_plane(photo: Photo, longest: u64) -> (Plane, f64) needs { std.tasks.Tasks } {
@@ -242,17 +245,22 @@ pub fn gray_plane(photo: Photo, longest: u64) -> (Plane, f64) needs { std.tasks.
     let source: [f32] = photo.pixels
     let share = 1.0 / (step * step).to_f32()
     std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { row, mut out =>
+        if step == 1 {
+            let from = source[row * width * 3..(row + 1) * width * 3]
+            for x in 0..width { out[x] = std.f32.sqrt(std.f32.maximum(luminance_at(from, x), 0.0)) }
+            return
+        }
+        // Not added up in `out`: reading new memory before it is written makes the kernel map it twice.
+        let sums: Vec<f32> = Vec.filled(width, 0.0)
         for line in row * step..(row + 1) * step {
             let from = source[line * photo.width * 3..(line + 1) * photo.width * 3]
             for x in 0..width {
                 let sum = 0.0f32
-                for k in x * step..(x + 1) * step {
-                    sum += 0.2627 * from[k * 3] + 0.678 * from[k * 3 + 1] + 0.0593 * from[k * 3 + 2]
-                }
-                out[x] += sum * share
+                for k in x * step..(x + 1) * step { sum += luminance_at(from, k) }
+                sums[x] += sum * share
             }
         }
-        for x in 0..width { out[x] = std.f32.sqrt(std.f32.maximum(out[x], 0.0)) }
+        for x in 0..width { out[x] = std.f32.sqrt(std.f32.maximum(sums[x], 0.0)) }
     }
     (Plane { width, height, values: move values }, step.to_f64())
 }

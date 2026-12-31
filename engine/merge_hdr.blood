@@ -226,17 +226,16 @@ priv fn cell_means(photo: Photo, e: Exposure, columns: u64, rows: u64) -> Vec<f3
     let limit_y = (photo.height - 1).to_f64()
     std.tasks.par_for_chunks_mut(mut means.view_of_mut(), columns * 3) { row, mut out =>
         for column in 0..columns {
+            let mean = [0.0f32; 3]
             for part in 0..4u64 {
                 let x = (column * CELL + 2 * (part % 2)).to_f64() + 0.5
                 let y = (row * CELL + 2 * (part / 2)).to_f64() + 0.5
                 let (u, v) = e.map.apply(x, y)
-                if u < 0.0 || v < 0.0 || u > limit_x || v > limit_y {
-                    for c in 0..3u64 { out[column * 3 + c] = -1.0 }
-                    break
-                }
+                if u < 0.0 || v < 0.0 || u > limit_x || v > limit_y { mean = [-1.0; 3]; break }
                 let light = sample_photo_linear(photo.pixels, photo.width, photo.height, u, v)
-                for c in 0..3u64 { out[column * 3 + c] += 0.25 * light[c] }
+                for c in 0..3u64 { mean[c] += 0.25 * light[c] }
             }
+            for c in 0..3u64 { out[column * 3 + c] = mean[c] }
         }
     }
     move means
@@ -245,28 +244,27 @@ priv fn cell_means(photo: Photo, e: Exposure, columns: u64, rows: u64) -> Vec<f3
 @inline
 priv fn color_at(values: [f32], at: u64) -> [f32; 3] { [values[at * 3], values[at * 3 + 1], values[at * 3 + 2]] }
 
-/// How different two lights are, as the largest natural logarithm of their ratio. `floor` is the
-/// light that noise hides.
-@inline
-priv fn log_difference(a: [f32; 3], b: [f32; 3], floor: f32) -> f32 {
+/// How different two lights are, as their largest ratio. `floor` is the light that noise hides.
+@inline(always)
+priv fn largest_ratio(a: [f32; 3], b: [f32; 3], floor: f32) -> f32 {
     let largest = 0.0f32
     for c in 0..3u64 {
         let ratio = (std.f32.maximum(a[c], 0.0) + floor) / (std.f32.maximum(b[c], 0.0) + floor)
         largest = std.f32.maximum(largest, std.f32.maximum(ratio, 1.0 / ratio))
     }
-    std.f32.ln(largest)
+    largest
 }
 
-/// The least difference between a cell and any of the 9 around the same place in `known`, so that
+/// The least difference, as a natural logarithm, between a cell and any of the 9 around the same place in `known`, so that
 /// edges which don't line up exactly don't count as movement.
 priv fn nearby_difference(known: [f32], columns: u64, rows: u64, column: u64, row: u64, light: [f32; 3], floor: f32) -> f32 {
     let least = std.f32.INFINITY
     for y in std.num.max(row, 1) - 1..std.num.min(row + 2, rows) {
         for x in std.num.max(column, 1) - 1..std.num.min(column + 2, columns) {
-            least = std.f32.minimum(least, log_difference(color_at(known, y * columns + x), light, floor))
+            least = std.f32.minimum(least, largest_ratio(color_at(known, y * columns + x), light, floor))
         }
     }
-    least
+    std.f32.ln(least)
 }
 
 /// Finds where each photo disagrees with those closer to the reference, and marks it in `ghosts`.
@@ -327,7 +325,7 @@ priv fn usual_difference(known: [f32], trust: [f32], means: [f32], gains: [f32; 
         let raw = color_at(means, at)
         if trust[at] < 0.5 || raw[1] < 0.0 || unclipped(raw) < 0.5 { continue }
         let light = [raw[0] * gains[0], raw[1] * gains[1], raw[2] * gains[2]]
-        differences.push(log_difference(color_at(known, at), light, floor))
+        differences.push(std.f32.ln(largest_ratio(color_at(known, at), light, floor)))
     }
     std.f32.minimum(median_of(mut differences), 0.2)
 }
