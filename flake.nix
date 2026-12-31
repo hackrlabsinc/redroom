@@ -34,6 +34,18 @@
         # The snapshot has the fixes that nixpkgs adds to 0.22.
         patches = [];
         buildInputs = (previous.buildInputs or []) ++ [pkgs.zlib pkgs.libjpeg];
+        # Faster decoders, which LibRaw's own ones back up.
+        postPatch =
+          (previous.postPatch or "")
+          + ''
+            cp ${./codec/libraw/fast_decoders.h} src/decoders/fast_decoders.h
+            substituteInPlace internal/libraw_internal_funcs.h \
+              --replace-fail "void        samsung3v2_load_raw();" "void        samsung3v2_load_raw(); struct fast_decoders;"
+            substituteInPlace src/decoders/unpack.cpp \
+              --replace-fail '#include "../../internal/libraw_cxx_defs.h"' '#include "../../internal/libraw_cxx_defs.h"
+            #include "fast_decoders.h"' \
+              --replace-fail "(this->*load_raw)();" "if (!fast_decoders{*this}.load()) (this->*load_raw)();"
+          '';
       });
       codecLibraries = [libraw] ++ (with pkgs; [lcms2 lensfun libheif libjpeg libjxl libwebp onnxruntime zlib]);
       uiLibraries = with pkgs; [

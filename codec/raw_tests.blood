@@ -1,0 +1,62 @@
+namespace codec
+
+priv const BAYER: [u8] = [0, 1, 1, 2]
+/// Gets brighter to the right and downward.
+priv fn ramp(x: u64, y: u64, width: u64, height: u64) -> f32 { (x + 2 * y).to_f32() / (width + 2 * height).to_f32() * 0.8 + 0.1 }
+
+/// A raw file of a gray ramp, whose sites have `bits` each and no compression.
+priv fn mosaic_dng(pattern: [u8], width: u64, height: u64, bits: u32) -> Vec<u8> {
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let highest = (1u32 << bits) - 1
+    for y in 0..height {
+        let waiting: u32 = 0
+        let count: u32 = 0
+        for x in 0..width {
+            let site = (ramp(x, y, width, height) * highest.to_f32() + 0.5).to_u32()
+            if bits == 16 { out.push_u16_le(site.to_u16()); continue }
+            waiting = waiting << bits | site
+            count += bits
+            while count >= 8 {
+                count -= 8
+                out.push((waiting >> count & 255).to_u8())
+            }
+        }
+        if count > 0 { out.push((waiting << (8 - count) & 255).to_u8()) }
+    }
+    let side: u32 = if pattern.len() == 36 { 6 } else { 2 }
+    let length = out.len().to_u32() - 8
+    let first = push_directory(mut out, [
+        long_field(254, [0]), long_field(256, [width.to_u32()]), long_field(257, [height.to_u32()]), short_field(258, [bits]), short_field(259, [1]),
+        short_field(262, [32803]), text_field(271, "Redroom"), text_field(272, "Test"), long_field(273, [8]), short_field(277, [1]), long_field(278, [height.to_u32()]),
+        long_field(279, [length]), short_field(33421, [side, side]), bytes_field(33422, 1, pattern), bytes_field(50706, 1, [1, 4, 0, 0]),
+        bytes_field(50707, 1, [1, 4, 0, 0]), text_field(50708, "Redroom Test"), long_field(50717, [highest]), matrix_field(50721, Matrix.identity()),
+        neutral_field([1.0, 1.0, 1.0]), short_field(50778, [21]),
+    ])
+    out.put_u32_le(4, first)
+    move out
+}
+
+priv fn assert_opens_as_ramp(pattern: [u8], width: u64, height: u64, bits: u32) needs {
+    Native, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+} fails { Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("redroom-codec")?
+    defer std.r#test.TempDir.close(move dir)?
+    let path = dir.join("a.dng")?
+    std.sys.Fs.write(path, mosaic_dng(pattern, width, height, bits))?
+    let photo = open(path, 0)?.photo
+    assert photo.width == width && photo.height == height
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3u64 { assert std.f32.abs(photo.pixels[(y * width + x) * 3 + c] - ramp(x, y, width, height)) < 0.012 }
+        }
+    }
+}
+
+test "sites of any size unpack" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Native } {
+        for bits in [10u32, 12, 14, 16] {
+            assert_opens_as_ramp(BAYER, 300, 200, bits)?
+            assert_opens_as_ramp(BAYER, 302, 201, bits)?
+        }
+    }
+}
