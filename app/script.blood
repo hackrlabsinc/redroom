@@ -14,6 +14,8 @@
 /// - `look FOLDER` shows a folder in the import dialog
 /// - `time STEP` does another step, and prints how long it took until everything showed
 /// - `drag X Y X Y STEPS` drags the pointer, and prints how long each move took to show
+/// - `keys NAME COUNT MS` presses a key again and again, and prints how long the last photo took
+/// - `memory` prints how much memory the app takes
 /// - `frames COUNT` draws everything again and again, and prints how long a frame took
 /// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
 namespace redroom
@@ -53,6 +55,8 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
                 meter.report(line)
             }
             "drag" => if !drag(mut turns, mut window, mut scene, mut app, jobs, words, line) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "keys" => if !repeat_key(mut turns, mut window, mut scene, mut app, jobs, words, line) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "memory" => std.sys.Stdio.eprintln("memory: ${memory_text()}")
             "frames" => {
                 let meter = Meter {}
                 meter.redraw(mut turns, mut window, mut scene, mut app, jobs, std.num.parse_u64(rest) ?? 100)
@@ -169,7 +173,31 @@ priv fn drag(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scen
     send(mut scene, mut app, jobs, .Up { x: numbers[2], y: numbers[3] })
     let last = meter.until_settled(mut turns, mut window, mut scene, mut app, jobs, from)
     meter.report(line)
-    std.sys.Stdio.eprintln("  sharp after letting go: ${rounded(last.to_f64() / 1_000_000.0)} ms")
+    std.sys.Stdio.eprintln("  after letting go: sharp in ${in_ms(meter.sharp)} ms, with the thumbnail in ${in_ms(last)} ms")
+    true
+}
+
+/// Presses a key as often as a keyboard does while it is held.
+priv fn repeat_key(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], line: str) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    if words.len() != 4 { return false }
+    let .Some((key, mods)) = parse_key(words[1]) else { return false }
+    let count = std.num.parse_u64(words[2]) ?? return false
+    let pause = (std.num.parse_u64(words[3]) ?? return false) * 1_000_000
+    let meter = Meter {}
+    let from = std.perf.now_ns()
+    for i in 1..=count {
+        from = std.perf.now_ns()
+        send(mut scene, mut app, jobs, .Key { key, mods })
+        while i < count && std.perf.now_ns() < from + pause {
+            meter.frame(mut turns, mut window, mut scene, mut app, jobs)
+            wait_until(std.num.min(std.perf.now_ns() + 1_000_000, from + pause))
+        }
+    }
+    meter.waits.push(meter.until_settled(mut turns, mut window, mut scene, mut app, jobs, from))
+    meter.report(line)
+    std.sys.Stdio.eprintln("  last photo sharp in ${in_ms(meter.sharp)} ms")
     true
 }
 

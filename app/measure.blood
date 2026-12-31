@@ -4,7 +4,14 @@ namespace redroom
 
 /// How long each frame took to prepare and to draw, how long each step took to show in a first frame,
 /// and until its last picture was there.
-struct Meter { prepare: Vec<u64> = [], draw: Vec<u64> = [], first: Vec<u64> = [], waits: Vec<u64> = [] }
+struct Meter {
+    prepare: Vec<u64> = []
+    draw: Vec<u64> = []
+    first: Vec<u64> = []
+    waits: Vec<u64> = []
+    /// When the large picture was there, for the last of `waits`. Thumbnails may take longer.
+    sharp: u64 = 0
+}
 
 priv const QUIET_FRAMES: u64 = 3
 priv const FRAME_NS: u64 = 16_666_667
@@ -23,6 +30,8 @@ priv fn at(sorted: [u64], share: u64) -> f64 {
     rounded(sorted[std.num.min(sorted.len() * share / 100, sorted.len() - 1)].to_f64() / 1_000_000.0)
 }
 
+fn in_ms(ns: u64) -> f64 { rounded(ns.to_f64() / 1_000_000.0) }
+
 fn rounded(ms: f64) -> f64 { std.f64.round(ms * 100.0) / 100.0 }
 
 fn Meter.report(m: Meter, name: str) needs { std.sys.Stdio } {
@@ -37,7 +46,7 @@ fn Meter.report(m: Meter, name: str) needs { std.sys.Stdio } {
 priv fn App.is_settled(app: App) -> bool { !app.previews.is_working && !app.thumbs.is_waiting() && app.activity is .None }
 
 /// One turn of the window's loop.
-priv fn Meter.frame(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs) needs {
+fn Meter.frame(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs) needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, bloodyui.NativeHost, lettering.Native
 } {
     let start = std.perf.now_ns()
@@ -55,10 +64,12 @@ fn Meter.until_settled(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Wi
     // A frame can ask for pictures that the next one sends for, so one quiet frame isn't enough.
     let (quiet, settled): (u64, u64) = (0, 0)
     let is_first = true
+    m.sharp = 0
     loop {
         m.frame(mut turns, mut window, mut scene, mut app, jobs)
         let spent = std.perf.now_ns() - from
         if is_first { m.first.push(spent); is_first = false }
+        if app.previews.is_working { m.sharp = 0 } else if m.sharp == 0 { m.sharp = spent }
         if spent > MOST_NS { return spent }
         if app.is_settled() {
             if quiet == 0 { settled = spent }
@@ -82,7 +93,22 @@ fn Meter.redraw(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, m
 }
 
 /// Waits for the rest of a frame at 60 Hz that started at `from`.
-fn rest_of_frame(from: u64) needs { std.tasks.Tasks } {
-    let spent = std.perf.now_ns() - from
-    if spent < FRAME_NS { let _ = try std.tasks.sleep(std.time.nanos(FRAME_NS - spent)) }
+fn rest_of_frame(from: u64) needs { std.tasks.Tasks } { wait_until(from + FRAME_NS) }
+
+fn wait_until(end: u64) needs { std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    if now < end { let _ = try std.tasks.sleep(std.time.nanos(end - now)) }
+}
+
+/// How much memory the app takes now, where the system says so.
+fn memory_text() -> str needs { std.sys.Fs } {
+    let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? return "unknown"
+    for line in status.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        for word in line.split(" ") {
+            let kilobytes = std.num.parse_u64(word) ?? 0
+            if kilobytes > 0 { return "${kilobytes / 1024} MB" }
+        }
+    }
+    "unknown"
 }
