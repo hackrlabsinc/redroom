@@ -38,7 +38,7 @@ priv fn edge_directions(roots: Photo) -> Vec<EdgeDirection> needs { std.tasks.Ta
     let xx = slope_products(roots, 0)
     let xy = slope_products(roots, 1)
     let yy = slope_products(roots, 2)
-    let directions: Vec<EdgeDirection> = Vec.filled(width * height, EdgeDirection { x: 1.0, y: 0.0, clarity: 0.0 })
+    let directions: Vec<EdgeDirection> = Vec.filled(width * height, EdgeDirection { x: 0.0, y: 0.0, clarity: 0.0 })
     std.tasks.par_for_chunks_mut(mut directions.view_of_mut(), width) { row, mut out =>
         for x in 0..width {
             let at = row * width + x
@@ -51,7 +51,7 @@ priv fn edge_directions(roots: Photo) -> Vec<EdgeDirection> needs { std.tasks.Ta
             let vx = if a > c { strongest - c } else { b }
             let vy = if a > c { b } else { strongest - a }
             let size = std.f32.sqrt(vx * vx + vy * vy)
-            if size < 1e-9 { continue }
+            if size < 1e-9 { out[x] = EdgeDirection { x: 1.0, y: 0.0, clarity: 0.0 }; continue }
             // Slopes as weak as noise have no direction.
             let clarity = spread / (a + c + 2e-5)
             out[x] = EdgeDirection { x: vx / size, y: vy / size, clarity: clarity * clarity }
@@ -60,95 +60,141 @@ priv fn edge_directions(roots: Photo) -> Vec<EdgeDirection> needs { std.tasks.Ta
     move directions
 }
 
-/// Weights by the squared distance, from 0 to 9 in steps of a 64th: Lanczos's window with 3 lobes.
-priv fn lanczos_table() -> Vec<f32> {
-    let table: Vec<f32> = []
-    for i in 0..9 * 64 + 2u64 {
-        let d = std.f64.sqrt(i.to_f64() / 64.0)
-        let weight = if d < 1e-6 { 1.0 } else if d >= 3.0 { 0.0 } else {
-            let a = 3.14159265359 * d
-            3.0 * std.f64.sin(a) * std.f64.sin(a / 3.0) / (a * a)
-        }
-        table.push(weight.to_f32())
-    }
-    move table
+/// Lanczos's window with 3 lobes as a polynomial of the squared distance, for `u` from -1 at 0 to 1 at
+/// 9. It is off by less than 0.00003.
+priv const LANCZOS: [f32; 10] = [0.01999874, 0.12934007, -0.43089449, 0.26842937, 0.33650686, -0.64116556, 0.48408989, -0.23420948, 0.090274287, -0.022392306]
+
+@inline(always)
+priv fn lanczos8(squared: simd<f32, 8>) -> simd<f32, 8> {
+    let u = std.simd.f32x8.fma(squared, std.simd.f32x8.splat(1.0 / 4.5), std.simd.f32x8.splat(-1.0))
+    let weight = std.simd.f32x8.splat(LANCZOS[9])
+    for i in 1..10u64 { weight = std.simd.f32x8.fma(weight, u, std.simd.f32x8.splat(LANCZOS[9 - i])) }
+    std.simd.f32x8.select(squared < std.simd.f32x8.splat(9.0), weight, std.simd.f32x8.splat(0.0))
 }
+
+/// How far the pixels that make a new one are away, and how many are across.
+const TAP_REACH: u64 = 3
+const NEAR_TAPS: u64 = 7
 
 priv fn doubled_photo(photo: Photo) -> Photo needs { std.tasks.Tasks } {
     let width = photo.width
     let height = photo.height
-    let roots: Vec<f32> = photo.pixels.clone()
-    std.tasks.par_for_chunks_mut(mut roots.view_of_mut(), width * 3) { _, mut out => for x in 0..width * 3 { out[x] = signed_root(out[x]) } }
+    let roots: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut roots.view_of_mut(), width * 3) { y, mut out =>
+        let line = photo.pixels[y * width * 3..(y + 1) * width * 3]
+        for x in 0..width * 3 { out[x] = signed_root(line[x]) }
+    }
     let rooted_photo = Photo { width, height, pixels: move roots }
     let directions = edge_directions(rooted_photo)
-    let table = lanczos_table()
     let pixels: Vec<f32> = Vec.filled(width * height * 12, 0.0)
-    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 6) { y, mut out =>
-        for x in 0..width * 2 {
-            let color = doubled_pixel(rooted_photo, directions, table, x, y)
-            for c in 0..3u64 { out[x * 3 + c] = if color[c] < 0.0 { -color[c] * color[c] } else { color[c] * color[c] } }
+    // Two rows at a time, which come from the same pixels.
+    std.tasks.par_for_chunks_mut(mut pixels.view_of_mut(), width * 12) { y, mut out =>
+        let near = NearRows.new(rooted_photo, directions[y * width..(y + 1) * width], y)
+        for lower in 0..2u64 {
+            for right in 0..2u64 { near.double(lower, right, mut out[lower * width * 6..(lower + 1) * width * 6]) }
         }
     }
     let large = Photo { width: width * 2, height: height * 2, pixels: move pixels }
-    for _ in 0..3u64 { match_original(mut large, photo) }
+    let missing: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    for _ in 0..3u64 { match_original(mut large, photo, mut missing) }
     move large
 }
 
-/// One pixel of the doubled photo, as the root of its light.
-@inline
-priv fn doubled_pixel(roots: Photo, directions: [EdgeDirection], table: [f32], x: u64, y: u64) -> [f32; 3] {
-    let width = roots.width.to_i64()
-    let height = roots.height.to_i64()
-    let near_x = (x / 2).to_i64()
-    let near_y = (y / 2).to_i64()
-    let e = directions[(near_y * width + near_x).to_u64()]
-    // The new pixel is a quarter of a pixel away from the middle of the old one.
-    let shift_x: f32 = if x % 2 == 0 { -0.25 } else { 0.25 }
-    let shift_y: f32 = if y % 2 == 0 { -0.25 } else { 0.25 }
-    let along = 1.0 - 0.55 * e.clarity
-    let sum = [0.0f32; 3]
-    let total = 0.0f32
-    let low = [std.f32.INFINITY; 3]
-    let high = [-std.f32.INFINITY; 3]
-    for dy in -3..4i64 {
-        let row = std.num.clamp(near_y + dy, 0, height - 1)
-        for dx in -3..4i64 {
-            let ox = dx.to_f32() - shift_x
-            let oy = dy.to_f32() - shift_y
-            let across = ox * e.x + oy * e.y
-            let beside = (oy * e.x - ox * e.y) * along
-            let squared = across * across + beside * beside
-            if squared >= 9.0 { continue }
-            let place = squared * 64.0
-            let i = place.to_u64()
-            let part = place - i.to_f32()
-            let weight = table[i] * (1.0 - part) + table[i + 1] * part
-            let at = ((row * width + std.num.clamp(near_x + dx, 0, width - 1)) * 3).to_u64()
-            total += weight
-            let is_next = dx * dx <= 1 && dy * dy <= 1
-            for c in 0..3u64 {
-                let v = roots.pixels[at + c]
-                sum[c] += weight * v
-                if is_next {
-                    low[c] = std.f32.minimum(low[c], v)
-                    high[c] = std.f32.maximum(high[c], v)
-                }
-            }
+/// The pixels around one row, with each color by itself and what is beyond the sides filled in.
+priv struct NearRows {
+    width: u64
+    /// Colors by rows by pixels.
+    values: Vec<f32>
+    /// The length of one of those rows, and of the others here: 8 pixels at a time fit.
+    stride: u64
+    edge_x: Vec<f32>
+    edge_y: Vec<f32>
+    /// How much less distance counts along the edge.
+    along: Vec<f32>
+}
+
+priv fn NearRows.new(roots: Photo, directions: [EdgeDirection], y: u64) -> NearRows {
+    let width = roots.width
+    let stride = width + 2 * TAP_REACH + 8
+    let values: Vec<f32> = Vec.filled(3 * NEAR_TAPS * stride, 0.0)
+    for k in 0..NEAR_TAPS {
+        let row = std.num.min(std.num.max(y + k, TAP_REACH) - TAP_REACH, roots.height - 1)
+        let line = roots.pixels[row * width * 3..(row + 1) * width * 3]
+        for c in 0..3u64 {
+            let out = (c * NEAR_TAPS + k) * stride
+            for x in 0..width { values[out + TAP_REACH + x] = line[x * 3 + c] }
+            for x in 0..TAP_REACH { values[out + x] = line[c]; values[out + TAP_REACH + width + x] = line[(width - 1) * 3 + c] }
         }
     }
-    for c in 0..3u64 {
-        // Rings around edges would go beyond what is there. A little beyond is a fine line.
-        let slack = 0.1 * (high[c] - low[c])
-        sum[c] = std.f32.minimum(std.f32.maximum(sum[c] / total, low[c] - slack), high[c] + slack)
+    let near = NearRows { width, values: move values, stride, edge_x: Vec.filled(width + 8, 1.0), edge_y: Vec.filled(width + 8, 0.0), along: Vec.filled(width + 8, 1.0) }
+    for x in 0..width {
+        near.edge_x[x] = directions[x].x
+        near.edge_y[x] = directions[x].y
+        near.along[x] = 1.0 - 0.55 * directions[x].clarity
     }
-    sum
+    near
+}
+
+/// Every other pixel of the upper or lower new row, from the first or the second one.
+priv fn NearRows.double(n: NearRows, lower: u64, right: u64, mut out: [f32]) {
+    // The new pixel is a quarter of a pixel away from the middle of the old one.
+    let shift_x = right.to_f32() * 0.5 - 0.25
+    let shift_y = lower.to_f32() * 0.5 - 0.25
+    let from = 0u64
+    while from < n.width {
+        let edge_x = std.simd.f32x8.load_slice(n.edge_x, from)
+        let edge_y = std.simd.f32x8.load_slice(n.edge_y, from)
+        let along = std.simd.f32x8.load_slice(n.along, from)
+        let total = std.simd.f32x8.splat(0.0)
+        let sums = [std.simd.f32x8.splat(0.0); 3]
+        for row in 0..NEAR_TAPS {
+            let oy = std.simd.f32x8.splat(row.to_f32() - TAP_REACH.to_f32() - shift_y)
+            let red = n.values[row * n.stride + from..][..NEAR_TAPS + 7]
+            let green = n.values[(NEAR_TAPS + row) * n.stride + from..][..NEAR_TAPS + 7]
+            let blue = n.values[(2 * NEAR_TAPS + row) * n.stride + from..][..NEAR_TAPS + 7]
+            for column in 0..NEAR_TAPS {
+                let ox = std.simd.f32x8.splat(column.to_f32() - TAP_REACH.to_f32() - shift_x)
+                let across = ox * edge_x + oy * edge_y
+                let beside = (oy * edge_x - ox * edge_y) * along
+                let weight = lanczos8(across * across + beside * beside)
+                total += weight
+                sums[0] = std.simd.f32x8.fma(weight, std.simd.f32x8.load_slice(red, column), sums[0])
+                sums[1] = std.simd.f32x8.fma(weight, std.simd.f32x8.load_slice(green, column), sums[1])
+                sums[2] = std.simd.f32x8.fma(weight, std.simd.f32x8.load_slice(blue, column), sums[2])
+            }
+        }
+        for c in 0..3u64 {
+            // Rings around edges would go beyond what is there. A little beyond is a fine line.
+            let (low, high) = n.range(c, from)
+            let slack = (high - low) * std.simd.f32x8.splat(0.1)
+            let root = std.simd.f32x8.min(std.simd.f32x8.max(sums[c] / total, low - slack), high + slack)
+            let light = std.simd.f32x8.to_array(root * std.simd.f32x8.abs(root))
+            for i in 0..std.num.min(8, n.width - from) { out[(from + i) * 6 + right * 3 + c] = light[i] }
+        }
+        from += 8
+    }
+}
+
+/// The least and the most of a color in the squares of 3 by 3 around 8 pixels.
+@inline(always)
+priv fn NearRows.range(n: NearRows, color: u64, from: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (low, high) = (std.simd.f32x8.splat(std.f32.INFINITY), std.simd.f32x8.splat(-std.f32.INFINITY))
+    for row in TAP_REACH - 1..TAP_REACH + 2 {
+        let line = n.values[(color * NEAR_TAPS + row) * n.stride + from + TAP_REACH - 1..][..10]
+        for i in 0..3u64 {
+            let v = std.simd.f32x8.load_slice(line, i)
+            low = std.simd.f32x8.min(low, v)
+            high = std.simd.f32x8.max(high, v)
+        }
+    }
+    (low, high)
 }
 
 /// Moves each pixel towards having the light of the original where four of them cover one of its.
-priv fn match_original(mut large: Photo, original: Photo) needs { std.tasks.Tasks } {
+/// `missing` is memory to work in, as large as the original.
+priv fn match_original(mut large: Photo, original: Photo, mut missing: Vec<f32>) needs { std.tasks.Tasks } {
     let width = original.width
     let height = original.height
-    let missing: Vec<f32> = Vec.filled(width * height * 3, 0.0)
     std.tasks.par_for_chunks_mut(mut missing.view_of_mut(), width * 3) { y, mut out =>
         let upper = large.pixels[2 * y * width * 6..(2 * y + 1) * width * 6]
         let lower = large.pixels[(2 * y + 1) * width * 6..(2 * y + 2) * width * 6]
