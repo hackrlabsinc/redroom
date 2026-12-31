@@ -127,7 +127,7 @@ priv fn decode_psd(d: [u8]) -> Option<Raster> {
 }
 
 /// With a `thumbnail` size, decodes a small version in the file if there is one that big.
-priv fn decode_heif(d: [u8], thumbnail: u64) -> Option<Picked> needs { Native } {
+priv fn decode_heif(d: [u8], thumbnail: u64) -> Option<Picked> needs { Native, std.tasks.Tasks } {
     let handle = Native.heif_open(d)
     if handle == 0 { return .None }
     defer Native.heif_close(handle)
@@ -143,8 +143,9 @@ priv fn decode_heif(d: [u8], thumbnail: u64) -> Option<Picked> needs { Native } 
     let width = info.width.to_u64()
     let height = info.height.to_u64()
     if width == 0 || height == 0 || width * height > MAX_PIXELS || info.bits > 16 { return .None }
+    if Native.heif_decode(handle) == 0 { return .None }
     let samples: Vec<u16> = Vec.filled(width * height * 4, 0)
-    if Native.heif_decode(handle, mut samples.view_of_mut(), info.width, info.height) == 0 { return .None }
+    std.tasks.par_for_chunks_mut<u16>(mut samples.view_of_mut(), width * 4) { row, mut out => Native.heif_row(handle, row.to_u32(), mut out) }
     let highest = (1u32 << info.bits) - 1
     let raster = Raster { width, height, colors: 3, channels: 4, highest, has_alpha: info.has_alpha != 0, samples: .Words(move samples) }
     let colors = match read_profile(icc, 3, false) {

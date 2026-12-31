@@ -114,3 +114,35 @@ test "a JPEG in strips has no seams" {
         }
     }
 }
+
+test "AVIF keeps colors in place, with odd sizes and few colors" {
+    provide { std.tasks.PoolTasks, Native } {
+        let width: u64 = 301
+        let height: u64 = 203
+        let bytes: Vec<u8> = []
+        let words: Vec<u16> = []
+        for y in 0..height { for x in 0..width {
+            for value in [if x < 150 { 200u8 } else { 60 }, if y < 100 { 180u8 } else { 70 }, (x / 2).to_u8(), 255] { bytes.push(value) }
+            for c in 0..3u64 { words.push(bytes[(y * width + x) * 4 + c].to_u16() * 257) }
+        } }
+        for is_deep in [false, true] {
+            let picture = Picture { width, height, pixels: bytes.clone(), pixels_16: if is_deep { words.clone() } else { [] } }
+            // The colors have half the size below 80.
+            for quality in [98u32, 75] {
+                let file = encode(picture, EncodeOptions { format: .Avif, quality, is_16_bit: is_deep })?
+                let raster = (decode_heif(file, 0) ?? fail image.Error.Malformed).raster
+                let .Words(back) = raster.samples else { fail image.Error.Malformed }
+                assert raster.width == width && raster.height == height && raster.highest == if is_deep { 1023 } else { 255 }
+                for y in 0..height { for x in 0..width {
+                    // Next to the edges, where colors may blend.
+                    if x >= 146 && x < 154 || y >= 96 && y < 104 { continue }
+                    for c in 0..3u64 {
+                        let at = (y * width + x) * 4 + c
+                        let change = back[at].to_f32() / raster.highest.to_f32() - bytes[at].to_f32() / 255.0
+                        assert std.f32.abs(change) < 0.06
+                    }
+                } }
+            }
+        }
+    }
+}

@@ -49,7 +49,8 @@ pub shareable extern service Native {
     priv fn heif_close(handle: u64) = "redroom_heif_close"
     priv fn heif_info(handle: u64, mut out: HeifInfo) = "redroom_heif_info"
     priv fn heif_use_thumbnail(handle: u64, longest: u32) = "redroom_heif_use_thumbnail"
-    priv fn heif_decode(handle: u64, mut out: [u16], width: u32, height: u32) -> i32 = "redroom_heif_decode"
+    priv fn heif_decode(handle: u64) -> i32 = "redroom_heif_decode"
+    priv fn heif_row(handle: u64, row: u32, mut out: [u16]) = "redroom_heif_row"
     priv fn heif_part(handle: u64, which: u32) -> u64 = "redroom_heif_part"
     priv fn heif_encode(pixels: [u16], width: u32, height: u32, bits: u32, quality: u32, is_avif: u32, icc: [u8], exif: [u8], xmp: [u8]) -> u64 = "redroom_heif_encode"
 
