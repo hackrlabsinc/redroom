@@ -46,3 +46,21 @@ test "an open photo knows how much memory it takes" {
         assert used < counted + counted / 8 && counted < used + used / 8
     }
 }
+
+test "a photo that gave up its steps renders the same again" {
+    provide { std.tasks.PoolTasks } {
+        let options = RenderOptions { width: 300, height: 200 }
+        let settings = busy_settings()
+        let d = Developer.new(Source { photo: chart(600, 400), is_raw: true })
+        let first = d.render(settings, options)
+        let before = d.bytes()
+        d.forget_steps()
+        assert d.bytes() + 300 * 200 * 12 < before
+        assert d.render(settings, options).pixels == first.pixels
+        let brighter = settings.clone()
+        brighter.tone.exposure = 1.0
+        d.forget_steps()
+        let second = d.render(brighter, options)
+        assert render_new(chart(600, 400), brighter, options).pixels == second.pixels
+    }
+}

@@ -1,4 +1,4 @@
-/// How much memory an open photo takes.
+/// How much memory an open photo takes, and how it gives some back.
 namespace engine
 
 /// Everything that the photo keeps between renders, in bytes, apart from its settings.
@@ -14,6 +14,21 @@ pub fn Developer.bytes(d: Developer) -> u64 {
     for strip in d.strips { numbers += strip.pixels.len() + strip.light.values.len() }
     if d.tone_fit is .Some(fit) { numbers += fit.slope.values.len() + fit.offset.values.len() }
     numbers * 4
+}
+
+/// Gives up what the last render left for the next one, for a photo that isn't on the screen. The next
+/// render does those steps again. What is slow to find in the photo stays, such as its masks' selections.
+pub fn Developer.forget_steps(mut d: Developer) {
+    // The counts go on, so that nothing takes a later step for an earlier one.
+    d.base = Base { revision: d.base.revision }
+    d.look = Look { revision: d.look.revision }
+    d.locals = Locals { revision: d.locals.revision }
+    d.planes = []
+    d.touched = Touched {}
+    d.scene = Scene {}
+    d.work = blank_photo(0, 0)
+    d.sharp = blank_photo(0, 0)
+    d.strips = []
 }
 
 priv fn SelectionCache.count_numbers(c: SelectionCache) -> u64 {

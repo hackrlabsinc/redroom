@@ -9,6 +9,8 @@ priv const OPEN_BYTES: u64 = 1_200_000_000
 /// How long someone stays at a photo before it may take the last opener. While they go through photos
 /// faster than those open, the others are busy with some that they passed by.
 const STAY_NS: u64 = 200_000_000
+/// How long nothing may happen before the allocator gives back what closed photos took.
+priv const REST_NS: u64 = 1_000_000_000
 
 /// Which photos are open or about to be, and what to do with them.
 struct Desk {
@@ -23,6 +25,8 @@ struct Desk {
     shown: u64 = 0
     shown_since: u64 = 0
     most_bytes: u64 = OPEN_BYTES
+    /// Whether photos gave up memory that the allocator may still have.
+    has_freed: bool = false
 }
 
 @derive(Copy)
@@ -48,6 +52,12 @@ pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, 
             if jobs.develop.recv_timeout(STAY_NS / 10) is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()) }
             continue
         }
+        if desk.has_freed {
+            if jobs.develop.recv_timeout(REST_NS) is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()); continue }
+            if !jobs.is_closing.load(.Acquire) { let _ = std.mem.trim_heap() }
+            desk.has_freed = false
+            continue
+        }
         let next = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         desk.take(move next, jobs, std.perf.now_ns())
     }
@@ -69,6 +79,9 @@ fn Desk.take(mut d: Desk, move next: DevelopJob, jobs: Jobs, now: u64) needs { s
 
 priv fn Desk.show(mut d: Desk, photo: u64, now: u64) {
     if d.shown == photo { return }
+    // The next edit of the one before does its steps again. Until then, only its pixels stay.
+    let before = d.shown
+    for opened in mut d.open { if opened.photo == before { opened.developer.forget_steps(); d.has_freed = true } }
     d.shown = photo
     d.shown_since = now
 }
@@ -238,6 +251,7 @@ priv fn Desk.close_one(mut d: Desk, jobs: Jobs) -> bool {
     }
     if worst_place == 0 { return false }
     if move (try d.open.remove(worst)).ok() is .Some(closed) { closed.drop_held(jobs) }
+    d.has_freed = true
     if worst_place < d.near.len() { let _ = try d.near.remove(worst_place) }
     true
 }
@@ -289,6 +303,7 @@ fn run_render(mut open: Opened, move render: RenderJob, jobs: Jobs) needs { code
         thumb.made = move small
         let _ = jobs.thumbs.try_send(move thumb)
     }
+    if slot == .Ahead { open.developer.forget_steps() }
 }
 
 /// Finds what is quick, and has `run_finds` look for the rest, one thing at a time. Returns what isn't
