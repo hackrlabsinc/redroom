@@ -38,13 +38,15 @@ fn Catalog.save(mut c: Catalog, changes: [Change]) needs { std.sys.Clock, std.sy
         if change is .Settings { .. } { c.revision = std.num.max(c.revision + 1, (std.time.wall_ns() / 1_000_000).to_u64()) }
     }
     let db = std.hot.box_take<bsqlite.Database>(c.db)
-    let result = try save_changes(mut db, changes, c.next_id, c.revision)
+    let is_late = c.flushes_later && changes.all { change => change.can_flush_later() }
+    let result = try save_changes(mut db, changes, c.next_id, c.revision, is_late)
     let is_broken = db.is_poisoned()
     std.hot.box_put<bsqlite.Database>(c.db, move db)
     if result is .Err(e) {
         if is_broken { c.reload()? }
         fail storage_error(c.path, e)
     }
+    if is_late { c.has_unflushed = true }
     c.show(changes)
     for change in changes {
         match change {
@@ -57,7 +59,7 @@ fn Catalog.save(mut c: Catalog, changes: [Change]) needs { std.sys.Clock, std.sy
 /// Opens the file again after a failure that leaves it unclear whether the last change was saved.
 priv fn Catalog.reload(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
     c.close()
-    c = Catalog { path: c.path.clone(), serial: c.serial + 1 }
+    c = Catalog { path: c.path.clone(), serial: c.serial + 1, flushes_later: c.flushes_later }
     c.connect()?
     c.load()?
 }

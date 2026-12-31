@@ -8,7 +8,11 @@ priv fn integer(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
 /// Each kind of change has one statement, which the database prepares once for all of them. No two
 /// kinds change the same thing, so only the order within a kind matters, except that photos come
 /// first: other changes are about them.
-priv fn save_changes(mut db: bsqlite.Database, changes: [Change], next_id: u64, revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+///
+/// With `is_late` they are in the log, but not yet on the disk. See `Catalog.take_unflushed`.
+priv fn save_changes(mut db: bsqlite.Database, changes: [Change], next_id: u64, revision: u64, is_late: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // A full one also flushes the late ones before it.
+    let _ = db.exec(if is_late { "PRAGMA synchronous = NORMAL" } else { "PRAGMA synchronous = FULL" })?
     db.transaction { mut db =>
         save_photos(mut db, changes)?
         save_settings(mut db, changes, revision)?

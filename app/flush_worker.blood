@@ -1,0 +1,12 @@
+/// The task that flushes edits to the disk, so that the window never waits for it.
+namespace redroom
+
+/// Runs until the channel closes. What is left then is flushed when the catalog closes.
+pub fn run_flushes(jobs: Jobs) needs { std.sys.Fs } {
+    loop {
+        let path = try { jobs.flushes.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // One flush is enough for everything so far.
+        while jobs.flushes.try_recv() is .Ok(_) {}
+        if !catalog.flush_log(path) { let _ = jobs.done.try_send(.FlushFailed) }
+    }
+}

@@ -1,0 +1,36 @@
+/// Flushes edits to the disk without holding up the window, which takes up to 15 ms each time.
+///
+/// A crash of the app loses nothing either way. A power cut loses what wasn't flushed, and nothing else:
+/// each change in the write-ahead log has a checksum, so the file opens as it was after some change. The
+/// database flushes the log before it moves changes to the catalog, and the catalog before it reuses the log.
+namespace catalog
+
+/// Whether nothing outside of the catalog, such as a file, depends on the change.
+fn Change.can_flush_later(change: Change) -> bool {
+    match change {
+        .Marks { .. } | .Tags { .. } | .CopyName { .. } | .Metadata { .. } | .Settings { .. } | .Step(_) | .Snapshot(_) => true
+        .Photo(_) | .Place { .. } | .Folder(_) | .Collection(_) | .Keyword(_) | .Preset(_) => false
+    }
+}
+
+/// The log to pass to `flush_log`, if there are changes that aren't on the disk yet.
+pub fn Catalog.take_unflushed(mut c: Catalog) -> Option<str> {
+    if !std.mem.replace(mut c.has_unflushed, false) { return .None }
+    .Some("${c.path}-wal")
+}
+
+/// Flushes everything that was written to the log so far, from any task. Returns whether that worked.
+pub fn flush_log(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Ordered)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Call it if `flush_log` failed. From now on each change is flushed before it shows.
+pub fn Catalog.flush_at_once(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
+    c.flushes_later = false
+    let _ = c.query("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+}

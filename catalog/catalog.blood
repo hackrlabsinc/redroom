@@ -23,6 +23,9 @@ pub struct Catalog {
     /// Counts up with each change, so that what an app works out from the catalog can stay as it is
     /// until then.
     pub serial: u64 = 0
+    /// Whether edits may be flushed to the disk by someone else. See `take_unflushed`.
+    pub flushes_later: bool = false
+    priv has_unflushed: bool = false
     /// A `std.hot` box with the database, since a struct with the database itself couldn't be in the
     /// state of a window. 0 after `close`.
     priv db: u64 = 0
@@ -101,7 +104,7 @@ pub fn Catalog.backup(mut c: Catalog, folder: str) -> str needs { std.sys.Clock,
 }
 
 /// Fails unless the database at `path` is in order.
-priv fn check_file(path: str) needs { std.sys.Fs } fails { Error } {
+fn check_file(path: str) needs { std.sys.Fs } fails { Error } {
     let answer: str = try {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)

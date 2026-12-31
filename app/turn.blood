@@ -35,6 +35,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     app.prepare_merge(mut window, jobs)
     app.prepare_enhance(mut window, jobs)
     app.pages.sweep(mut window)
+    if app.catalog.take_unflushed() is .Some(log) { let _ = jobs.flushes.try_send(log) }
     has_changed || app.shown() != shown
 }
 
@@ -60,6 +61,8 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done, jobs: Jobs
         .Opened { photo, as_shot, has_lens_profile } => app.develop.receive_opened(photo, as_shot, has_lens_profile)
         .OpenFailed { photo, why } => if photo == app.browse.active { app.previews.error = move why; app.previews.is_working = false }
         .Answered { photo, answer } => app.receive_answer(photo, move answer)
+        // If the disk is broken, the next edit says so.
+        .FlushFailed => { let _ = try app.catalog.flush_at_once() }
         .Families(names) => app.pages.families = move names
         .MergePreview(done) => app.receive_merge_preview(mut window, move done)
         .EnhancePreview(done) => app.receive_enhance_preview(mut window, move done)

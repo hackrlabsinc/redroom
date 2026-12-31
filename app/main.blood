@@ -67,6 +67,7 @@ fn run(options: Options) -> u8 needs {
 } fails { catalog.Error } {
     let path = if options.catalog.is_empty() { default_catalog() } else { options.catalog.clone() }
     let open = catalog.Catalog.open(path)?
+    open.flushes_later = true
     let app = App { catalog: move open, thumbs: Thumbs { cache: "$path.previews" } }
     app.refresh()
     // Scripts always start the same way.
@@ -96,6 +97,7 @@ fn run(options: Options) -> u8 needs {
         let thumb_count = thumb_tasks(std.tasks.Tasks.width())
         let thumbs = fork { std.tasks.for_n_unordered(thumb_count, thumb_count) { _ => run_thumbs(jobs) } }
         let warm = fork { run_warm(jobs) }
+        let flushes = fork { run_flushes(jobs) }
         if !options.paths.is_empty() { app.open_paths(options.paths, jobs) }
         if options.script.is_empty() {
             bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) }) { mut app, mut window =>
@@ -119,6 +121,7 @@ fn run(options: Options) -> u8 needs {
         merges.join_ok()
         thumbs.join_ok()
         warm.join_ok()
+        flushes.join_ok()
     }
     Jobs.release(move jobs)
     app.save_shell()?

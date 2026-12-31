@@ -1,0 +1,74 @@
+namespace catalog
+
+/// Which parts of `after` reached the disk before the power went, in any order. Blocks that didn't have
+/// what `before` had there, or zeros.
+priv fn torn(before: [u8], after: [u8], seed: u64) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
+    // From nearly nothing to nearly everything.
+    let share = r.below(101)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < after.len() {
+        let end = std.num.min(at + 512, after.len())
+        let was_there = end <= before.len() && before[at..end] == after[at..end]
+        let is_written = was_there || r.below(100) < share
+        for i in at..end { out.push(if is_written { after[i] } else if i < before.len() { before[i] } else { 0 }) }
+        at = end
+    }
+    if r.below(3) == 0 { out.truncate(std.num.max(before.len(), r.below(out.len() + 1))) }
+    out
+}
+
+test "a power cut loses only edits that weren't flushed, the last ones first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-power")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        c.flushes_later = true
+        let id = c.photos[0].id
+        // Goes over the length at which the database empties the log.
+        for round in 0..12u64 {
+            for i in 0..20u64 { c.set_settings(id, engine.Settings { tone: engine.Tone { exposure: (round * 100 + i).to_f32() / 1000.0 } }, "Exposure")? }
+            let .Some(log) = c.take_unflushed() else { assert false; return }
+            assert flush_log(log) && c.take_unflushed() is .None
+            let flushed = round * 100 + 19
+            let before = std.sys.Fs.read(log)?
+            let main = std.sys.Fs.read(c.path)?
+            for i in 50..56u64 { c.set_settings(id, engine.Settings { tone: engine.Tone { exposure: (round * 100 + i).to_f32() / 1000.0 } }, "Exposure")? }
+            // The database flushed by itself if it emptied the log.
+            if std.sys.Fs.read(c.path)? != main { continue }
+            let after = std.sys.Fs.read(log)?
+            for seed in 0..20u64 {
+                let cut = dir.join("cut.redroom")?
+                std.sys.Fs.write(cut, main)?
+                std.sys.Fs.write("$cut-wal", torn(before, after, round * 1000 + seed))?
+                let copy = Catalog.open(cut)?
+                let found = std.f32.round(copy.settings(id)?.tone.exposure * 1000.0).to_u64()
+                assert found == flushed || found >= round * 100 + 50 && found <= round * 100 + 55
+                copy.close()
+                check_file(cut)?
+            }
+        }
+        c.close()
+    }
+}
+
+test "changes that files depend on are flushed at once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-flush")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        c.set_rating([c.photos[0].id], 3)?
+        assert c.take_unflushed() is .None
+        c.flushes_later = true
+        c.remove_photos([c.photos[1].id])?
+        assert c.take_unflushed() is .None
+        c.set_rating([c.photos[0].id], 4)?
+        assert c.take_unflushed() is .Some(_)
+        assert !flush_log("${c.path}-no-such-log")
+        c.flush_at_once()?
+        c.set_rating([c.photos[0].id], 5)?
+        assert c.take_unflushed() is .None
+        c.close()
+    }
+}

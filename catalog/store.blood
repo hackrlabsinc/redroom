@@ -65,7 +65,7 @@ priv fn file_error(e: std.sys.IoError) -> Error { .Unreadable { path: e.path.clo
 /// Opens the file at `path`, and creates it and its folder if they are missing. The connection keeps
 /// the file to itself, so a second one fails with `InUse`.
 ///
-/// Each change is on the disk when its transaction ends: a write-ahead log with a full flush for each
+/// Unless `Catalog.flushes_later` is set, each change is on the disk when its transaction ends: a write-ahead log with a full flush for each
 /// commit, which takes one flush instead of the three or more of a rollback journal.
 priv fn open_database(path: str, migrations: [str]) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
     try {
