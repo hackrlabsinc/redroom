@@ -26,6 +26,18 @@ fn clamp8(x: simd<f32, 8>, low: f32, high: f32) -> simd<f32, 8> { lower8(higher8
 @inline(always)
 fn count8(first: f32) -> simd<f32, 8> { all8(first) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) }
 
+/// `a * b + c`.
+@inline(always)
+fn fma8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// `terms[0] + x * terms[1] + x^2 * terms[2]` and so on.
+@inline(always)
+fn polynomial8(x: simd<f32, 8>, terms: [f32]) -> simd<f32, 8> {
+    let sum = all8(terms[terms.len() - 1])
+    for i in 1..terms.len() { sum = fma8(sum, x, all8(terms[terms.len() - 1 - i])) }
+    sum
+}
+
 @inline(always)
 fn mix8(a: simd<f32, 8>, b: simd<f32, 8>, t: simd<f32, 8>) -> simd<f32, 8> { a + (b - a) * t }
 
@@ -158,8 +170,8 @@ fn log8(x: simd<f32, 8>) -> simd<f32, 8> {
     let bits = bits_of8(x)
     let exponent = std.simd.u32x8.to_f32(bits >> std.simd.u32x8.splat(23)) - all8(127.0)
     let m = from_bits8((bits & std.simd.u32x8.splat(0x7fffff)) | std.simd.u32x8.splat(0x3f800000)) - all8(1.0)
-    let bend = all8(0.44266644) + m * (all8(-0.27788773) + m * (all8(0.19543603) + m * (all8(-0.12970292) + m * (all8(0.06332493) + m * all8(-0.015208741)))))
-    exponent + m + m * (all8(1.0) - m) * bend
+    let bend = polynomial8(m, [0.44266644, -0.27788773, 0.19543603, -0.12970292, 0.06332493, -0.015208741])
+    fma8(m * (all8(1.0) - m), bend, exponent + m)
 }
 
 /// Added to a small number, this leaves its nearest whole number in the lowest bits.
@@ -171,8 +183,8 @@ fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
     let shifted = x - all8(0.5) + all8(WHOLE_IN_BITS)
     let t = x - (shifted - all8(WHOLE_IN_BITS))
     let scale = from_bits8((bits_of8(shifted) + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23))
-    let bend = all8(0.30684702) + t * (all8(0.0666999) + t * (all8(0.010844602) + t * all8(0.0018968487)))
-    scale * (all8(1.0) + t - t * (all8(1.0) - t) * bend)
+    let bend = polynomial8(t, [0.30684702, 0.0666999, 0.010844602, 0.0018968487])
+    scale * fma8(t * (t - all8(1.0)), bend, all8(1.0) + t)
 }
 
 /// The bits of `WHOLE_IN_BITS`.
@@ -197,16 +209,37 @@ fn power8(x: simd<f32, 8>, power: f32) -> simd<f32, 8> {
     std.simd.f32x8.select(x > tiny, exp8(log8(higher8(x, tiny)) * all8(power)), all8(0.0))
 }
 
-@inline(always)
-fn encode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.select(x <= all8(0.0031308), x * all8(12.92), all8(1.055) * power8(x, 0.41666667) - all8(0.055))
+/// The cube root, and 0 where `x` is 0 or less.
+@inline(always) @overflow(wrap)
+fn cube_root8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let tiny = all8(0.000000000001)
+    let some = higher8(x, tiny)
+    // A third of the bits is close to a third of the logarithm.
+    let third = bits_of8(fma8(std.simd.u32x8.to_f32(bits_of8(some) >> std.simd.u32x8.splat(12)), all8(THIRD), all8(WHOLE_IN_BITS)))
+    let inverse = from_bits8(std.simd.u32x8.splat(0x54a24000) - ((third - std.simd.u32x8.splat(WHOLE_BITS)) << std.simd.u32x8.splat(12)))
+    for _ in 0..2u64 {
+        let miss = all8(1.0) - some * inverse * inverse * inverse
+        inverse = fma8(inverse * miss, fma8(miss, all8(0.22222222), all8(THIRD)), inverse)
+    }
+    std.simd.f32x8.select(x > tiny, some * inverse * inverse, all8(0.0))
 }
 
-/// Gives 0 for numbers below 0, which sharpening can leave.
+/// Within 0.000003 up to 4. A power of 5/12 is almost a straight line of the fourth root.
+@inline(always)
+fn encode_srgb8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let root = std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(higher8(x, all8(0.0031308))))
+    let bent = polynomial8(root, [-0.0596037558, 0.13972568, 1.36978446, -0.880413238, 0.735272013, -0.42943795, 0.146344768, -0.0216699917])
+    std.simd.f32x8.select(x <= all8(0.0031308), x * all8(12.92), bent)
+}
+
+/// Gives 0 for numbers below 0, which sharpening can leave. Like `encode_srgb8`, it is for light up to 4.
 @inline(always)
 fn decode_srgb8(encoded: simd<f32, 8>) -> simd<f32, 8> {
     let x = higher8(encoded, all8(0.0))
-    std.simd.f32x8.select(x <= all8(0.04045), x * all8(0.07739938), power8((x + all8(0.055)) * all8(0.94786730), 2.4))
+    let v = fma8(x, all8(0.94786730), all8(0.052132701))
+    let root = std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(v))
+    let bent = v * v * polynomial8(root, [-0.0155371295, 0.264722778, 1.0008326, -0.355381714, 0.127053063, -0.021690013])
+    std.simd.f32x8.select(x <= all8(0.04045), x * all8(0.07739938), bent)
 }
 
 /// `rise` for eight numbers.

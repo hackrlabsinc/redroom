@@ -158,9 +158,9 @@ struct Lab8 { light: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8> }
 
 @inline(always)
 fn Lab8.of(c: Colors8) -> Lab8 {
-    let l = power8(all8(0.6167558) * c.r + all8(0.3601984) * c.g + all8(0.0230458) * c.b, THIRD)
-    let m = power8(all8(0.2651331) * c.r + all8(0.6358394) * c.g + all8(0.0990276) * c.b, THIRD)
-    let s = power8(all8(0.1001026) * c.r + all8(0.2039065) * c.g + all8(0.6959908) * c.b, THIRD)
+    let l = cube_root8(all8(0.6167558) * c.r + all8(0.3601984) * c.g + all8(0.0230458) * c.b)
+    let m = cube_root8(all8(0.2651331) * c.r + all8(0.6358394) * c.g + all8(0.0990276) * c.b)
+    let s = cube_root8(all8(0.1001026) * c.r + all8(0.2039065) * c.g + all8(0.6959908) * c.b)
     Lab8 {
         light: all8(0.2104543) * l + all8(0.7936178) * m - all8(0.0040720) * s
         a: all8(1.9779985) * l - all8(2.4285922) * m + all8(0.4505937) * s

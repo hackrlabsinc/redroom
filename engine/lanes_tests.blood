@@ -9,18 +9,23 @@ test "logarithms, powers and the curve of sRGB for eight numbers" {
         let logs = std.simd.f32x8.to_array(log8(lanes))
         let powers = std.simd.f32x8.to_array(exp8(lanes - all8(9.0)))
         let roots = std.simd.f32x8.to_array(power8(lanes, THIRD))
-        let encoded = std.simd.f32x8.to_array(encode_srgb8(lanes))
-        let decoded = std.simd.f32x8.to_array(decode_srgb8(encode_srgb8(lanes)))
+        let cubed = std.simd.f32x8.to_array(cube_root8(lanes))
         let values = std.simd.f32x8.to_array(lanes)
         for k in 0..LANES {
             let v = values[k]
             assert is_near(logs[k], std.f32.log2(v), 0.000003)
             assert is_near(powers[k] / std.f32.exp2(v - 9.0), 1.0, 0.000002)
             assert is_near(roots[k] / std.f32.cbrt(v), 1.0, 0.000003)
-            assert is_near(encoded[k], encode_srgb(v), 0.000004 * std.f32.max(v, 1.0))
-            assert is_near(decoded[k], v, 0.00001 * std.f32.max(v, 1.0))
+            assert is_near(cubed[k] / std.f32.cbrt(v), 1.0, 0.000001)
         }
     }
+    for i in 0..=4000u64 {
+        let light = i.to_f32() * 0.001
+        let encoded = encode_srgb8(all8(light))
+        assert is_near(std.simd.f32x8.to_array(encoded)[0], encode_srgb(light), 0.000004)
+        assert is_near(std.simd.f32x8.to_array(decode_srgb8(encoded))[0], light, 0.00001 * std.f32.max(light, 1.0))
+    }
+    assert std.simd.f32x8.to_array(cube_root8(all8(0.0)))[0] == 0.0 && std.simd.f32x8.to_array(cube_root8(all8(-1.0)))[0] == 0.0
     assert std.simd.f32x8.to_array(power8(all8(0.0), 2.4))[0] == 0.0 && std.simd.f32x8.to_array(power8(all8(-1.0), 2.4))[0] == 0.0
     assert std.simd.f32x8.to_array(decode_srgb8(all8(-0.02)))[0] == 0.0
 }
