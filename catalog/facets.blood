@@ -48,31 +48,110 @@ priv fn Photo.facet_value(p: Photo, facet: Facet) -> str {
     }
 }
 
+/// A number that photos with the same value share, for facets whose text takes a while to write.
+priv fn Photo.facet_number(p: Photo, facet: Facet) -> Option<u64> {
+    let m = p.metadata
+    match facet {
+        .Date | .Month | .Year => .Some(if m.captured == 0 { std.u64.MAX } else { unsigned(m.captured.div_floor(DAY)) })
+        .Iso => .Some(m.iso.to_u64())
+        .Aperture => .Some(m.aperture.to_bits().to_u64())
+        .ShutterSpeed => .Some(m.exposure_time.to_bits())
+        .FocalLength => .Some(m.focal_length.to_bits().to_u64())
+        _ => .None
+    }
+}
+
+/// A value, how many photos have it, and where one of them is.
+priv struct FacetRow { value: str, count: u64, example: u64 }
+
 /// The values that the photos `ids` have, and how many have each. Values are in the order of a list
 /// for people, with the empty one, which means unknown, last. Keywords are paths such as
 /// `Animals|Birds`.
 pub fn Catalog.facets(c: Catalog, ids: [u64], by: Facet) -> Vec<(str, u64)> {
+    let found: Vec<u32> = []
+    for id in ids { if c.places.lookup(id) is .Some(at) { found.push(at.to_u32()) } }
+    c.count_values(found, by)
+}
+
+/// The values of each column of the filter's `facets`. A column counts the photos that pass
+/// everything to its left, so that a choice narrows only the columns after it.
+pub fn Catalog.facet_columns(c: Catalog, source: Source, filter: Filter, facets: [Facet], collapses_stacks: bool) -> Vec<Vec<(str, u64)>> needs { std.sys.Clock } {
+    let keeps = c.source_mask(source, today())
+    c.apply_filter(Filter { columns: [], ..filter.clone() }, mut keeps)
+    let columns: Vec<Vec<(str, u64)>> = []
+    for by in facets {
+        columns.push(c.count_values(c.shown_places(keeps, collapses_stacks), by))
+        for column in filter.columns { if column.by == by { c.apply_column(column, mut keeps) } }
+    }
+    columns
+}
+
+/// The photos in `keeps` as places in `photos`, with only the top one of each stack if `collapses`.
+priv fn Catalog.shown_places(c: Catalog, keeps: [bool], collapses: bool) -> Vec<u32> {
+    let kept: Vec<u32> = [at.to_u32() for at in 0..keeps.len() if keeps[at]]
+    if !collapses { return kept }
+    let tops = Map.new<u64, (u32, u32)>()
+    for at in kept {
+        let photo = c.photos[at.to_u64()]
+        if photo.stack == 0 { continue }
+        let place = (photo.stack_order, at)
+        if tops.lookup(photo.stack) is .Some(top) && top <= place { continue }
+        tops.insert(photo.stack, place)
+    }
+    if tops.is_empty() { return kept }
+    [at for at in kept if tops.lookup(c.photos[at.to_u64()].stack) is .None || tops.lookup(c.photos[at.to_u64()].stack) == .Some((c.photos[at.to_u64()].stack_order, at))]
+}
+
+/// Leaves only photos with one of the column's values in `keeps`.
+fn Catalog.apply_column(c: Catalog, column: MetadataFilter, mut keeps: Vec<bool>) {
+    if column.values.is_empty() { return }
+    let wanted = Set.new<str>()
+    for value in column.values { let _ = wanted.insert(value.clone()) }
+    let paths = c.keyword_paths(column.by)
+    let known = Map.new<u64, bool>()
+    for at in 0..keeps.len() {
+        if !keeps[at] { continue }
+        let photo = c.photos[at]
+        let number = photo.facet_number(column.by)
+        if number is .Some(n) && known.lookup(n) is .Some(is_wanted) { keeps[at] = is_wanted; continue }
+        keeps[at] = photo.facet_values(column.by, paths).any { value => wanted.contains(value) }
+        if number is .Some(n) { known.insert(n, keeps[at]) }
+    }
+}
+
+/// `found` are places in `photos`.
+priv fn Catalog.count_values(c: Catalog, found: [u32], by: Facet) -> Vec<(str, u64)> {
     let paths = c.keyword_paths(by)
-    let counts = Map.new<str, u64>()
-    // One photo for each value, whose numbers sort shutter speeds.
-    let examples = Map.new<str, u64>()
-    for id in ids {
-        let .Some(at) = c.places.lookup(id) else { continue }
-        for value in c.photos[at].facet_values(by, paths) {
-            let slot = counts.ensure_str(value, 0)
-            if counts.values_view()[slot] == 0 { examples.insert(value.clone(), at) }
-            counts.with_value_mut(slot) { mut count => count += 1 }
+    let rows: Vec<FacetRow> = []
+    let row_of = Map.new<str, u64>()
+    let row_of_number = Map.new<u64, u64>()
+    for place in found {
+        let at = place.to_u64()
+        let photo = c.photos[at]
+        let number = photo.facet_number(by)
+        if number is .Some(n) && row_of_number.lookup(n) is .Some(row) { rows[row].count += 1; continue }
+        for value in photo.facet_values(by, paths) {
+            let row = row_of.ensure_str(value, rows.len())
+            if row == rows.len() { rows.push(FacetRow { value: value.clone(), count: 0, example: at }) }
+            rows[row].count += 1
+            if number is .Some(n) { row_of_number.insert(n, row) }
         }
     }
-    let rows = [(value.clone(), counts.get_str(value) ?? 0) for value in counts.keys_view()]
-    rows.sort_by { a, b =>
-        if a.0.is_empty() || b.0.is_empty() {
-            a.0.is_empty().cmp(b.0.is_empty())
-        } else if by == .ShutterSpeed {
-            let first = c.photos[examples.get_str(a.0) ?? 0].metadata.exposure_time
-            let second = c.photos[examples.get_str(b.0) ?? 0].metadata.exposure_time
-            if first < second { Ordering.Less } else if first > second { Ordering.Greater } else { Ordering.Equal }
-        } else { compare_names(a.0, b.0) }
+    c.sort_values(mut rows, by)
+    [(row.value.clone(), row.count) for row in rows]
+}
+
+priv fn Catalog.sort_values(c: Catalog, mut rows: Vec<FacetRow>, by: Facet) {
+    if by == .ShutterSpeed {
+        // Unknown ones have no time, and go last.
+        rows.sort_by { a, b =>
+            let (first, second) = (c.photos[a.example].metadata.exposure_time, c.photos[b.example].metadata.exposure_time)
+            if a.value.is_empty() || b.value.is_empty() { a.value.is_empty().cmp(b.value.is_empty()) }
+                else if first < second { Ordering.Less } else if first > second { Ordering.Greater } else { Ordering.Equal }
+        }
+        return
     }
-    rows
+    let keyed = [(row.value.is_empty(), natural_key(row.value), row.clone()) for row in rows]
+    keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.text.cmp(a.1, b.1) } }
+    rows = [entry.2.clone() for entry in keyed]
 }

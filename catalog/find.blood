@@ -7,7 +7,7 @@ namespace catalog
 @derive(Copy)
 struct Today { day: i64, offset: i64 }
 
-priv fn today() -> Today needs { std.sys.Clock } {
+fn today() -> Today needs { std.sys.Clock } {
     let local = local_now()
     Today { day: local.div_floor(DAY), offset: local - now() }
 }
@@ -32,7 +32,7 @@ pub fn Catalog.collection_count(c: Catalog, id: u64) -> u64 needs { std.sys.Cloc
     count
 }
 
-priv fn Catalog.source_mask(c: Catalog, source: Source, today: Today) -> Vec<bool> {
+fn Catalog.source_mask(c: Catalog, source: Source, today: Today) -> Vec<bool> {
     match source {
         .All => Vec.filled<bool>(c.photos.len(), true)
         .Folder { id, includes_subfolders } => c.folder_mask(id, includes_subfolders)
@@ -75,7 +75,7 @@ fn Catalog.collection_mask(c: Catalog, id: u64, today: Today, inside: [u64]) -> 
     mask
 }
 
-priv fn Catalog.apply_filter(c: Catalog, filter: Filter, mut keeps: Vec<bool>) {
+fn Catalog.apply_filter(c: Catalog, filter: Filter, mut keeps: Vec<bool>) {
     let kind: TextTest = match filter.text_rule {
         .ContainsAll => .All
         .Contains => .Any
@@ -89,15 +89,7 @@ priv fn Catalog.apply_filter(c: Catalog, filter: Filter, mut keeps: Vec<bool>) {
         let has_text = query.is_empty() || query.matches(text_of(c.texts[at], filter.text_field))
         keeps[at] = has_text && filter.passes_marks(c.photos[at])
     }
-    for column in filter.columns {
-        if column.values.is_empty() { continue }
-        let wanted = Set.new<str>()
-        for value in column.values { let _ = wanted.insert(value.clone()) }
-        let paths = c.keyword_paths(column.by)
-        for at in 0..keeps.len() {
-            if keeps[at] { keeps[at] = c.photos[at].facet_values(column.by, paths).any { value => wanted.contains(value) } }
-        }
-    }
+    for column in filter.columns { c.apply_column(column, mut keeps) }
 }
 
 priv fn Filter.passes_marks(f: Filter, p: Photo) -> bool {
@@ -120,7 +112,7 @@ priv fn is_wanted(wanted: Option<bool>, fact: bool) -> bool { if wanted is .Some
 @derive(Copy)
 priv struct SortRow { first: u64, second: u64, at: u32 }
 
-priv fn unsigned(n: i64) -> u64 { (n + (1 << 62)).to_u64() }
+fn unsigned(n: i64) -> u64 { (n + (1 << 62)).to_u64() }
 
 /// The start of `text` as a number that sorts the same way.
 priv fn leading_bytes(text: str) -> u64 {

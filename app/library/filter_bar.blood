@@ -16,7 +16,12 @@ priv const DOT: bloodyui.Class = bloodyui.css("w-[12px] h-[12px] rounded-full bo
 priv const FILTER_GAP: bloodyui.Class = bloodyui.css("w-[8px] h-[1px]")
 priv const FACET_ROW: bloodyui.Class = bloodyui.css("w-full px-3 pb-3 gap-3 items-start")
 priv const FACET_COLUMN: bloodyui.Class = bloodyui.css("w-full gap-1")
-priv const VALUES: bloodyui.Class = bloodyui.css("w-full h-[132px]")
+priv const VALUES: bloodyui.Class = bloodyui.css("w-full h-[132px] overflow-hidden")
+priv const VALUES_HEIGHT: f32 = 132.0
+priv const VALUE_HEIGHT: f32 = 24.0
+priv const VALUES_SIDE: bloodyui.Class = bloodyui.css("w-full h-full justify-end")
+priv const VALUES_GRIP: bloodyui.Class = bloodyui.css("w-[8px] h-full items-center")
+priv const VALUES_THUMB: bloodyui.Class = bloodyui.css("w-[6px] rounded-full bg-muted-foreground/40")
 priv const VALUE: bloodyui.Class = bloodyui.css("w-full h-6 px-2 gap-2 items-center rounded-sm hover:bg-accent/60")
 priv const VALUE_ON: bloodyui.Class = VALUE.with("bg-accent")
 priv const VALUE_NAME: bloodyui.Class = bloodyui.css("w-full text-xs")
@@ -193,34 +198,87 @@ priv fn draw_column(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, i: u64) {
     if i >= app.library.facet_values.len() { return }
     let chosen: Vec<str> = []
     for entry in app.browse.filter.columns { if entry.by == by { chosen = entry.values.clone() } }
-    bloodyui.scroll_area(mut v, t, "values", VALUES) { mut v =>
-        for (value, count) in app.library.facet_values[i] {
-            let is_on = chosen.contains(value)
-            let frame = if is_on { VALUE_ON.frame(mut v, t) } else { VALUE.frame(mut v, t) }
-            let name: str = if value.is_empty() { "None" } else { value.clone() }
-            v.row("value-$value", frame) { mut v =>
-                v.on_click(.Library(.ToggleFacet { column: i, value: value.clone() }))
-                v.describe_label("$name, $count")
-                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-                bloodyui.text(mut v, t, "name", name, VALUE_NAME)
-                v.decorative()
-                bloodyui.text(mut v, t, "count", "$count", VALUE_COUNT)
-                v.decorative()
+    let values = app.library.facet_values[i]
+    let hidden = std.num.max(values.len().to_f32() * VALUE_HEIGHT - VALUES_HEIGHT, 0.0)
+    let top = std.num.min(app.library.facet_tops.lookup(i) ?? 0.0, hidden)
+    // Years of dates are thousands of values, so only those in view are drawn.
+    let first = (top / VALUE_HEIGHT).to_u64()
+    let end = std.num.min(first + (VALUES_HEIGHT / VALUE_HEIGHT).to_u64() + 2, values.len())
+    let area = VALUES.frame(mut v, t)
+    v.stack("values", area) { mut v =>
+        // Content longer than its parent sticks out at the start, where it is cut off.
+        let length = (end - first).to_f32() * VALUE_HEIGHT
+        v.col("above", ui.Box { h: .Fixed(first.to_f32() * VALUE_HEIGHT - top + length), justify: .End }) { mut v =>
+            v.col("strip", ui.Box { h: .Fixed(length) }) { mut v =>
+                for at in first..end { draw_value(mut v, t, i, values[at], chosen.contains(values[at].0)) }
             }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move event =>
+            let .Wheel { dy, .. } = event.kind else { return .Pass }
+            let next = std.num.clamp(top + dy, 0.0, hidden)
+            // At either end, what is around the list scrolls instead.
+            if next == top { .Pass } else { .Send(.Library(.ScrollFacet { column: i, top: next })) }
+        }
+        if hidden > 0.0 {
+            draw_values_fades(mut v, t, top, hidden - top)
+            draw_values_thumb(mut v, t, i, top, hidden)
         }
     }
 }
 
-/// Counts the values of each column. Each one counts the photos that pass everything to its left,
-/// so that a choice narrows only the columns after it.
-pub fn App.count_facets(mut app: App) needs { std.sys.Clock } {
-    app.library.facet_values = []
-    if !app.library.prefs.shows_filter { return }
-    let filter = app.browse.filter.clone()
-    let columns = std.mem.replace(mut filter.columns, [])
-    for by in app.library.prefs.facets {
-        let photos = app.catalog.find(app.browse.source, filter, app.browse.sort, app.browse.collapses_stacks)
-        app.library.facet_values.push(app.catalog.facets(photos, by))
-        for entry in columns { if entry.by == by { filter.columns.push(entry.clone()) } }
+priv fn draw_value(mut v: ui.View<Msg>, t: bloodyui.Theme, column: u64, entry: (str, u64), is_on: bool) {
+    let frame = if is_on { VALUE_ON.frame(mut v, t) } else { VALUE.frame(mut v, t) }
+    let (value, count) = (entry.0.clone(), entry.1)
+    let name: str = if value.is_empty() { "None" } else { value.clone() }
+    v.row("value-$value", frame) { mut v =>
+        v.on_click(.Library(.ToggleFacet { column, value: value.clone() }))
+        v.describe_label("$name, $count")
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        bloodyui.text(mut v, t, "name", name, VALUE_NAME)
+        v.decorative()
+        bloodyui.text(mut v, t, "count", "$count", VALUE_COUNT)
+        v.decorative()
     }
+}
+
+/// Fades the values out at the edges, where `above` and `below` points of them are hidden.
+priv fn draw_values_fades(mut v: ui.View<Msg>, t: bloodyui.Theme, above: f32, below: f32) {
+    let clear = t.sidebar.with_alpha(0.0)
+    let top = v.style(ui.Style { opacity: ui.clamp01(above / VALUE_HEIGHT), gradient: .Some(ui.Gradient { from: t.sidebar, to: clear, vertical: true }) })
+    let bottom = v.style(ui.Style { opacity: ui.clamp01(below / VALUE_HEIGHT), gradient: .Some(ui.Gradient { from: clear, to: t.sidebar, vertical: true }) })
+    v.col("fades", ui.Box { h: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.rect("top", ui.Box { style: top, h: .Fixed(VALUE_HEIGHT) })
+        v.decorative()
+        v.rect("bottom", ui.Box { style: bottom, h: .Fixed(VALUE_HEIGHT) })
+        v.decorative()
+    }
+}
+
+/// The scrollbar of a column, after scrolling `top` of `hidden` points. A drag puts its middle at
+/// the pointer.
+priv fn draw_values_thumb(mut v: ui.View<Msg>, t: bloodyui.Theme, column: u64, top: f32, hidden: f32) {
+    let height = std.num.max(VALUES_HEIGHT * VALUES_HEIGHT / (VALUES_HEIGHT + hidden), 24.0)
+    let travel = VALUES_HEIGHT - height
+    let side = VALUES_SIDE.frame(mut v, t)
+    let grip = VALUES_GRIP.frame(mut v, t)
+    let thumb = VALUES_THUMB.frame(mut v, t)
+    v.row("side", side) { mut v =>
+        v.col("grip", grip) { mut v =>
+            v.spacer("offset", .Fill, .Fixed(travel * top / hidden))
+            v.rect("thumb", ui.Box { h: .Fixed(height), ..thumb })
+        }
+        v.on_drag { event =>
+            let share = std.num.clamp((event.y - event.rect.y - height / 2.0) / travel, 0.0, 1.0)
+            .Some(.Library(.ScrollFacet { column, top: share * hidden }))
+        }
+        v.decorative()
+    }
+}
+
+/// Counts the values of each column.
+pub fn App.count_facets(mut app: App) needs { std.sys.Clock } {
+    let prefs = app.library.prefs
+    app.library.facet_values = if prefs.shows_filter {
+        app.catalog.facet_columns(app.browse.source, app.browse.filter, prefs.facets, app.browse.collapses_stacks)
+    } else { [] }
 }

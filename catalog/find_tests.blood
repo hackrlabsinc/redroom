@@ -89,6 +89,26 @@ test "facets" {
     }
 }
 
+test "columns narrow the ones after them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-columns")?
+        defer (move dir).close()?
+        let c = gallery(dir.join("library.redroom")?)?
+        let _ = c.stack([c.photos[1].id, c.photos[2].id])?
+        for facet in FACETS {
+            for value in c.facets([photo.id for photo in c.photos], facet) {
+                for collapses_stacks in [true, false] {
+                    let column = MetadataFilter { by: facet, values: [value.0.clone()] }
+                    let columns = c.facet_columns(.All, Filter { columns: [column.clone()] }, [facet, .FileType], collapses_stacks)
+                    assert columns[0] == c.facets(c.find(.All, Filter {}, Sort {}, collapses_stacks), facet)
+                    assert columns[1] == c.facets(c.find(.All, Filter { columns: [move column] }, Sort {}, collapses_stacks), .FileType)
+                }
+            }
+        }
+        c.close()
+    }
+}
+
 test "sorting" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("redroom-sort")?

@@ -67,6 +67,8 @@ pub struct LibraryState {
     pub menu: FilterMenu = .None
     /// The values and counts of each column of the filter bar.
     pub facet_values: Vec<Vec<(str, u64)>> = []
+    /// How far each column of them has scrolled.
+    pub facet_tops: Map<u64, f32> = Map.new<u64, f32>()
     pub dialog: LibraryDialog = .None
     pub form: LibraryForm = LibraryForm {}
     /// When to write the XMP files of changed photos, or 0 if none changed.
@@ -99,6 +101,7 @@ pub enum LibraryMsg {
     SetFilter(catalog.Filter)
     ToggleFacet { column: u64, value: str }
     SetFacet { column: u64, facet: catalog.Facet }
+    ScrollFacet { column: u64, top: f32 }
     ToggleFilterBar
     ToggleFiltering
     ToggleFilterLock
@@ -160,9 +163,11 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
             if column >= app.library.prefs.facets.len() { return }
             app.library.menu = .None
             app.library.prefs.facets[column] = facet
+            app.library.facet_tops.insert(column, 0.0)
             app.set_filter(keep_facets(app.browse.filter, app.library.prefs.facets))
             app.save_library()?
         }
+        .ScrollFacet { column, top } => app.library.facet_tops.insert(column, top)
         .ToggleFilterBar => { app.library.prefs.shows_filter = !app.library.prefs.shows_filter; app.count_facets(); app.save_library()? }
         .ToggleFiltering => { app.browse.is_filtering = !app.browse.is_filtering; app.refresh() }
         .ToggleFilterLock => { app.library.prefs.is_filter_locked = !app.library.prefs.is_filter_locked; app.save_library()? }
