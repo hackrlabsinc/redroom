@@ -46,23 +46,26 @@ pub fn run_opener(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, s
     while !jobs.is_closing.load(.Acquire) {
         let job = try { jobs.opens.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let OpenJob { photo, path, side, first } = move job
-        let opened: Option<Opened> = .None
-        if move open_photo(photo, path, side, jobs) is .Some(open) {
-            if move first is .Some(render) { run_render(mut open, move render, jobs) }
-            opened = .Some(move open)
-        } else if move first is .Some(render) { pass_on_thumb(move render, jobs) }
-        let _ = jobs.develop.try_send(.Arrived(Arrival { photo, side, opened: move opened }))
+        match move open_photo(photo, path, side, jobs) {
+            .Ok(open) => {
+                if move first is .Some(render) { run_render(mut open, move render, jobs) }
+                let _ = jobs.develop.try_send(.Arrived(Arrival { photo, side, opened: .Some(move open) }))
+            }
+            .Err(e) => {
+                if move first is .Some(render) { pass_on_thumb(move render, jobs) }
+                // The window hears of it last. A render that it sent before is dropped, and a later one tries again.
+                let _ = jobs.develop.try_send(.Arrived(Arrival { photo, side, opened: .None }))
+                let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
+            }
+        }
     }
 }
 
-priv fn open_photo(photo: u64, path: str, side: u64, jobs: Jobs) -> Option<Opened> needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
-    let source = try { codec.open(path, side)? } catch { e => {
-        let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
-        return .None
-    } }
+priv fn open_photo(photo: u64, path: str, side: u64, jobs: Jobs) -> Result<Opened, codec.Error> needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let source = try { codec.open(path, side)? } catch { e => return .Err(e) }
     let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
     let longest = std.num.max(source.photo.width, source.photo.height)
     // A file with fewer pixels than that has no more.
     let has = if longest < side { ALL_PIXELS } else { longest }
-    .Some(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), side: has })
+    .Ok(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), side: has })
 }

@@ -1,0 +1,16 @@
+namespace redroom
+
+test "the window hears last of a file that can't be read, so that a later render tries again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native } {
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let _ = jobs.opens.try_send(OpenJob { photo: 1, path: "/no such folder/1.jpg", side: PREVIEW_SIDE, first: .None })
+        scope {
+            let opener = fork { run_opener(jobs) }
+            assert jobs.done.recv_timeout(5_000_000_000) is .Ok(done) && done is .OpenFailed { .. }
+            assert jobs.develop.try_recv() is .Ok(job) && job is .Arrived(arrival) && arrival.opened is .None
+            Jobs.close(jobs)
+            opener.join_ok()
+        }
+    }
+}
