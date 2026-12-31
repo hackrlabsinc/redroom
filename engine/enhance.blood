@@ -162,62 +162,132 @@ const SEARCH_REACH: u64 = 12
 const SQUARE_STEP: u64 = 4
 /// The side of the parts of a photo that are filtered at a time.
 const FILTER_TILE: u64 = 192
+/// The squares of a part reach outside of it, by `SEARCH_REACH` before and more after.
+const FILTER_SIDE: u64 = 224
+/// The numbers of a part: three planes of sums and then three of weights.
+const PART_SIZE: u64 = 301056
+/// About how many parts are in memory at a time. Each takes 1.2 MB.
+const PARTS_AT_ONCE: u64 = 256
 
-/// The matrix of the cosine transform, one frequency per row.
-priv fn cosine_matrix() -> [f32; 64] {
-    let m = [0.0f32; 64]
-    for k in 0..8u64 {
-        let scale: f64 = if k == 0 { 0.35355339059 } else { 0.5 }
-        for i in 0..8u64 { m[k * 8 + i] = (scale * std.f64.cos(3.14159265359 * (i.to_f64() + 0.5) * k.to_f64() / 8.0)).to_f32() }
-    }
-    m
-}
-
-priv fn flipped_matrix(m: [f32; 64]) -> [f32; 64] {
-    let out = [0.0f32; 64]
-    for row in 0..8u64 { for column in 0..8u64 { out[row * 8 + column] = m[column * 8 + row] } }
-    out
-}
-
-/// `left * square * right`, for squares of 8 by 8.
-@inline
-priv fn transform_square(left: [f32], right: [f32], square: [f32], from: u64, stride: u64, mut out: [f32], to: u64) {
+@inline(always)
+priv fn load_square(from: [f32], start: u64, stride: u64) -> [simd<f32, 8>; 8] {
     let rows = [std.simd.f32x8.splat(0.0); 8]
-    for k in 0..8u64 {
-        let line = std.simd.f32x8.load_slice(square, from + k * stride)
-        for i in 0..8u64 { rows[i] = std.simd.f32x8.fma(std.simd.f32x8.splat(left[i * 8 + k]), line, rows[i]) }
-    }
-    let basis = [std.simd.f32x8.splat(0.0); 8]
-    for k in 0..8u64 { basis[k] = std.simd.f32x8.load_slice(right, k * 8) }
-    for i in 0..8u64 {
-        let numbers = std.simd.f32x8.to_array(rows[i])
-        let sum = std.simd.f32x8.splat(0.0)
-        for k in 0..8u64 { sum = std.simd.f32x8.fma(std.simd.f32x8.splat(numbers[k]), basis[k], sum) }
-        std.simd.f32x8.store_slice(sum, mut out, to + i * 8)
+    for k in 0..8u64 { rows[k] = std.simd.f32x8.load_slice(from, start + k * stride) }
+    rows
+}
+
+/// The cosine transform of each column.
+@inline(always)
+priv fn to_frequencies(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let (s0, s1, s2, s3) = (x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4])
+    let (d0, d1, d2, d3) = (x[0] - x[7], x[1] - x[6], x[2] - x[5], x[3] - x[4])
+    let (e0, e1, e2, e3) = (s0 + s3, s1 + s2, s0 - s3, s1 - s2)
+    [
+        (e0 + e1) * std.simd.f32x8.splat(0.35355339)
+        weighed([d0, d1, d2, d3], [0.49039264, 0.41573481, 0.27778512, 0.09754516])
+        std.simd.f32x8.fma(e2, std.simd.f32x8.splat(0.46193977), e3 * std.simd.f32x8.splat(0.19134172))
+        weighed([d0, d1, d2, d3], [0.41573481, -0.09754516, -0.49039264, -0.27778512])
+        (e0 - e1) * std.simd.f32x8.splat(0.35355339)
+        weighed([d0, d1, d2, d3], [0.27778512, -0.49039264, 0.09754516, 0.41573481])
+        std.simd.f32x8.fma(e2, std.simd.f32x8.splat(0.19134172), e3 * std.simd.f32x8.splat(-0.46193977))
+        weighed([d0, d1, d2, d3], [0.09754516, -0.27778512, 0.41573481, -0.49039264])
+    ]
+}
+
+/// Undoes `to_frequencies`.
+@inline(always)
+priv fn from_frequencies(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let p = (x[0] + x[4]) * std.simd.f32x8.splat(0.35355339)
+    let q = (x[0] - x[4]) * std.simd.f32x8.splat(0.35355339)
+    let r = std.simd.f32x8.fma(x[2], std.simd.f32x8.splat(0.46193977), x[6] * std.simd.f32x8.splat(0.19134172))
+    let t = std.simd.f32x8.fma(x[2], std.simd.f32x8.splat(0.19134172), x[6] * std.simd.f32x8.splat(-0.46193977))
+    let (e0, e1, e2, e3) = (p + r, q + t, q - t, p - r)
+    let odd = [x[1], x[3], x[5], x[7]]
+    let o0 = weighed(odd, [0.49039264, 0.41573481, 0.27778512, 0.09754516])
+    let o1 = weighed(odd, [0.41573481, -0.09754516, -0.49039264, -0.27778512])
+    let o2 = weighed(odd, [0.27778512, -0.49039264, 0.09754516, 0.41573481])
+    let o3 = weighed(odd, [0.09754516, -0.27778512, 0.41573481, -0.49039264])
+    [e0 + o0, e1 + o1, e2 + o2, e3 + o3, e3 - o3, e2 - o2, e1 - o1, e0 - o0]
+}
+
+@inline(always)
+priv fn weighed(x: [simd<f32, 8>; 4], by: [f32; 4]) -> simd<f32, 8> {
+    let sum = x[0] * std.simd.f32x8.splat(by[0])
+    for k in 1..4u64 { sum = std.simd.f32x8.fma(x[k], std.simd.f32x8.splat(by[k]), sum) }
+    sum
+}
+
+/// Swaps the rows and columns of a square.
+@inline(always)
+priv fn flipped(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let b = flipped_quarters(x)
+    [
+        joined_low(b[0], b[4]), joined_low(b[1], b[5]), joined_low(b[2], b[6]), joined_low(b[3], b[7])
+        joined_high(b[0], b[4]), joined_high(b[1], b[5]), joined_high(b[2], b[6]), joined_high(b[3], b[7])
+    ]
+}
+
+/// Swaps the rows and columns of each square of 4 by 4. Not inlined, as the compiler would mix it with
+/// what is around and need four times as many instructions.
+@inline(never)
+priv fn flipped_quarters(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = [zipped_low(x[0], x[1]), zipped_high(x[0], x[1]), zipped_low(x[2], x[3]), zipped_high(x[2], x[3]), zipped_low(x[4], x[5]), zipped_high(x[4], x[5]), zipped_low(x[6], x[7]), zipped_high(x[6], x[7])]
+    [paired_low(a[0], a[2]), paired_high(a[0], a[2]), paired_low(a[1], a[3]), paired_high(a[1], a[3]), paired_low(a[4], a[6]), paired_high(a[4], a[6]), paired_low(a[5], a[7]), paired_high(a[5], a[7])]
+}
+
+// Each of these is one instruction.
+@inline(always)
+priv fn zipped_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [0, 8, 1, 9, 4, 12, 5, 13]) }
+@inline(always)
+priv fn zipped_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [2, 10, 3, 11, 6, 14, 7, 15]) }
+@inline(always)
+priv fn paired_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [0, 1, 8, 9, 4, 5, 12, 13]) }
+@inline(always)
+priv fn paired_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [2, 3, 10, 11, 6, 7, 14, 15]) }
+@inline(always)
+priv fn joined_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [0, 1, 2, 3, 8, 9, 10, 11]) }
+@inline(always)
+priv fn joined_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { picked(a, b, [4, 5, 6, 7, 12, 13, 14, 15]) }
+
+/// simd<f32, 8> of `a`, from 0, and of `b`, from 8.
+@inline(always)
+priv fn picked(a: simd<f32, 8>, b: simd<f32, 8>, from: [u64; 8]) -> simd<f32, 8> {
+    let lanes = [0.0f32; 8]
+    for i in 0..8u64 { lanes[i] = if from[i] < 8 { std.simd.f32x8.lane(a, from[i]) } else { std.simd.f32x8.lane(b, from[i] - 8) } }
+    std.simd.f32x8.from_array(lanes)
+}
+
+/// The frequencies of a square: `k` across and lane `i` down.
+@inline(always)
+priv fn transformed(square: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] { to_frequencies(flipped(to_frequencies(square))) }
+
+/// Sums and differences between the squares of a group. Doing it twice multiplies them by `count`.
+priv fn mix_group(mut group: [simd<f32, 8>; 128], count: u64) {
+    // With the count known, the compiler unrolls all of it.
+    match count {
+        2 => mix_squares(mut group, 2)
+        4 => mix_squares(mut group, 4)
+        8 => mix_squares(mut group, 8)
+        16 => mix_squares(mut group, 16)
+        _ => return
     }
 }
 
-/// Sums and differences between the squares of a group. Doing it twice changes nothing.
-@inline
-priv fn mix_group(mut group: [f32], count: u64) {
-    let half = std.simd.f32x8.splat(1.0 / ROOT_2)
-    let reach: u64 = 1
-    while reach < count {
-        let start: u64 = 0
-        while start < count {
-            for i in start..start + reach {
-                for k in 0..8u64 {
-                    let one = i * SQUARE_SIZE + k * 8
-                    let two = (i + reach) * SQUARE_SIZE + k * 8
-                    let a = std.simd.f32x8.load_slice(group, one)
-                    let b = std.simd.f32x8.load_slice(group, two)
-                    std.simd.f32x8.store_slice((a + b) * half, mut group, one)
-                    std.simd.f32x8.store_slice((a - b) * half, mut group, two)
-                }
+@inline(always)
+priv fn mix_squares(mut group: [simd<f32, 8>; 128], count: u64) {
+    for k in 0..SQUARE {
+        let line = [std.simd.f32x8.splat(0.0); 16]
+        for i in 0..count { line[i] = group[i * SQUARE + k] }
+        for reach in [1u64, 2, 4, 8] {
+            if reach >= count { break }
+            for i in 0..count {
+                if i & reach != 0 { continue }
+                let (a, b) = (line[i], line[i + reach])
+                line[i] = a + b
+                line[i + reach] = a - b
             }
-            start += 2 * reach
         }
-        reach *= 2
+        for i in 0..count { group[i * SQUARE + k] = line[i] }
     }
 }
 
@@ -255,8 +325,6 @@ priv fn noise_spectrum(planes: EvenPlanes, index: u64, is_cut: [bool]) -> [f32; 
     if spreads.len() < 40 { return spectrum }
     spreads.sort_by { a, b => descending(b.0, a.0) }
     let count = std.num.min(std.num.max(spreads.len() / 30, 40), 4000)
-    let forward = cosine_matrix()
-    let backward = flipped_matrix(forward)
     let powers: Vec<f32> = Vec.filled(count * SQUARE_SIZE, 0.0)
     let numbers = [0.0f32; 64]
     let mixed = [0.0f32; 64]
@@ -269,7 +337,8 @@ priv fn noise_spectrum(planes: EvenPlanes, index: u64, is_cut: [bool]) -> [f32; 
             let below = one + SQUARE * width
             mixed[k] = 0.5 * (plane[one] - plane[one + SQUARE] - plane[below] + plane[below + SQUARE])
         }
-        transform_square(forward, backward, mixed, 0, SQUARE, mut numbers, 0)
+        let found = transformed(load_square(mixed, 0, SQUARE))
+        for k in 0..SQUARE { std.simd.f32x8.store_slice(found[k], mut numbers, k * SQUARE) }
         for k in 0..SQUARE_SIZE { powers[i * SQUARE_SIZE + k] = numbers[k] * numbers[k] }
     }
     for k in 1..SQUARE_SIZE {
@@ -288,7 +357,7 @@ const MIXED_RISE: [f32; 3] = [3.5, 25.0, 45.0]
 /// kept within what cameras have, compared to finer noise.
 priv fn limit_spectrum(mut spectrum: [f32; 64], plane: u64) {
     let finest = 0.25 * (spectrum[63] + spectrum[62] + spectrum[55] + spectrum[54])
-    let middle = 0.25 * (spectrum[36] + spectrum[35] + spectrum[28] + spectrum[44])
+    let middle = 0.25 * (spectrum[36] + spectrum[35] + spectrum[28] + spectrum[37])
     // Pixels mixed from their neighbors, as in raw photos, have little of the finest noise, and
     // brightness less so than colors. Otherwise noise is equally strong at all sizes.
     let is_mixed = middle > 2.5 * finest
@@ -342,8 +411,6 @@ priv fn cut_squares(photo: Photo) -> Vec<bool> needs { std.tasks.Tasks } {
 struct SquareFilter {
     /// The noise of each frequency of each plane.
     noise: [[f32; 64]; 3]
-    forward: [f32; 64]
-    backward: [f32; 64]
     /// Fades squares out towards their edges, where the least is known.
     window: [f32; 64]
     /// How different squares of a group may be.
@@ -351,9 +418,9 @@ struct SquareFilter {
 }
 
 /// Filters all three planes. `guide` is an earlier result, which tells how strong each frequency of
-/// the photo is (Wiener's filter). Without one, frequencies as weak as noise are dropped.
-priv fn filter_squares(noisy: EvenPlanes, guide: Option<EvenPlanes>, noise: [[f32; 64]; 3]) -> EvenPlanes needs { std.tasks.Tasks } {
-    let forward = cosine_matrix()
+/// the photo is (Wiener's filter). Without one, frequencies as weak as noise are dropped. `parts` is
+/// memory to work in, which grows as needed.
+priv fn filter_squares(noisy: EvenPlanes, guide: Option<EvenPlanes>, noise: [[f32; 64]; 3], mut parts: Vec<f32>) -> EvenPlanes needs { std.tasks.Tasks } {
     let window = [0.0f32; 64]
     for i in 0..SQUARE_SIZE {
         let y = ((i / 8).to_f32() - 3.5) / 4.6
@@ -363,179 +430,302 @@ priv fn filter_squares(noisy: EvenPlanes, guide: Option<EvenPlanes>, noise: [[f3
     let mean = 0.0f32
     for v in noise[0] { mean += v / SQUARE_SIZE.to_f32() }
     let limit = SQUARE_SIZE.to_f32() * mean * (if guide is .Some(_) { 1.0 } else { 5.0 })
-    let filter = SquareFilter { noise, forward, backward: flipped_matrix(forward), window, limit }
-    let width = noisy.width
-    let height = noisy.height
-    let tiles: Vec<Region> = []
-    let y: u64 = 0
-    while y < height {
-        let x: u64 = 0
-        while x < width {
-            tiles.push(Region { x, y, width: std.num.min(FILTER_TILE, width - x), height: std.num.min(FILTER_TILE, height - y) })
-            x += FILTER_TILE
-        }
-        y += FILTER_TILE
-    }
-    let parts = std.tasks.par_map_dynamic(tiles, 1) { t => if guide is .Some(g) { filter_tile(noisy, g, true, filter, t) } else { filter_tile(noisy, noisy, false, filter, t) } }
+    let filter = SquareFilter { noise, window, limit }
+    let (width, height) = (noisy.width, noisy.height)
     let columns = (width + FILTER_TILE - 1) / FILTER_TILE
-    EvenPlanes {
-        width
-        height
-        planes: [
-            gathered_plane(parts, columns, width, height, 0)
-            gathered_plane(parts, columns, width, height, 1)
-            gathered_plane(parts, columns, width, height, 2)
-        ]
+    let rows = (height + FILTER_TILE - 1) / FILTER_TILE
+    let result = EvenPlanes { width, height, planes: [Vec.filled(width * height, 0.0), Vec.filled(width * height, 0.0), Vec.filled(width * height, 0.0)] }
+    // Parts overlap, so a row of the result is ready once the row of parts below it is. Rows of parts
+    // take turns in the memory.
+    let at_once = std.num.min(std.num.max(PARTS_AT_ONCE / columns, 2), rows)
+    let needed = at_once * columns * PART_SIZE
+    if parts.len() < needed { parts = Vec.filled(needed, 0.0) }
+    let (first, done): (u64, u64) = (0, 0)
+    while first < rows {
+        // The last row of parts from before stays.
+        let next = std.num.min(first + at_once - std.num.min(first, 1), rows)
+        std.tasks.par_for_chunks_mut(mut parts[..needed], PART_SIZE) { i, mut part =>
+            let row = first + (i / columns + at_once - first % at_once) % at_once
+            if row >= next { return }
+            let (left, top) = (i % columns * FILTER_TILE, row * FILTER_TILE)
+            if guide is .Some(g) { filter_tile(noisy, g, true, filter, left, top, mut part) } else { filter_tile(noisy, noisy, false, filter, left, top, mut part) }
+        }
+        let ready = if next == rows { height } else { next * FILTER_TILE - SEARCH_REACH }
+        for c in 0..3u64 { gather_rows(mut result.planes[c], parts, c, columns, at_once, next, width, done, ready) }
+        first = next
+        done = ready
     }
+    result
 }
 
-priv fn gathered_plane(parts: [Vec<f32>], columns: u64, width: u64, height: u64, channel: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let values: Vec<f32> = Vec.filled(width * height, 0.0)
-    std.tasks.par_for_chunks_mut(mut values.view_of_mut(), width) { y, mut out =>
-        for column in 0..columns {
-            let left = column * FILTER_TILE
-            let wide = std.num.min(FILTER_TILE, width - left)
-            let part: [f32] = parts[y / FILTER_TILE * columns + column]
-            let size = part.len() / 3
-            let from = channel * size + y % FILTER_TILE * wide
-            let line = part[from..from + wide]
-            for x in 0..wide { out[left + x] = line[x] }
+/// Adds up the parts for the rows from `top` to `bottom`. There are `rows` rows of parts so far.
+priv fn gather_rows(mut plane: Vec<f32>, parts: [f32], channel: u64, columns: u64, at_once: u64, rows: u64, width: u64, top: u64, bottom: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut plane[top * width..bottom * width], width) { i, mut out =>
+        // Counted from where the first part reaches to, so that nothing is below 0.
+        let y = top + i + SEARCH_REACH
+        // Not added up in `out`: reading new memory before it is written makes the kernel map it twice.
+        let totals: Vec<f32> = Vec.filled(width, 0.0)
+        let weights: Vec<f32> = Vec.filled(width, 0.0)
+        for row in (if y < FILTER_SIDE { 0 } else { (y - FILTER_SIDE) / FILTER_TILE + 1 })..std.num.min(y / FILTER_TILE + 1, rows) {
+            for column in 0..columns {
+                let part = parts[(row % at_once * columns + column) * PART_SIZE..][..PART_SIZE]
+                let line = (channel * FILTER_SIDE + y - row * FILTER_TILE) * FILTER_SIDE
+                let left = column * FILTER_TILE
+                let skipped = if column == 0 { SEARCH_REACH } else { 0 }
+                let to = left + skipped - SEARCH_REACH
+                let wide = std.num.min(FILTER_SIDE - skipped, width - to)
+                let sums = part[line + skipped..line + skipped + wide]
+                let shares = part[line + skipped + PART_SIZE / 2..line + skipped + PART_SIZE / 2 + wide]
+                for x in 0..wide { totals[to + x] += sums[x] }
+                for x in 0..wide { weights[to + x] += shares[x] }
+            }
         }
+        for x in 0..width { out[x] = totals[x] / std.f32.maximum(weights[x], 1e-30) }
     }
-    move values
 }
 
 /// The squares that look the most like the one at a place, starting with itself.
-struct SquareGroup { count: u64, places: [u64; 16], costs: [f32; 16] }
+@derive(Copy)
+struct SquareGroup { count: u64 = 0, places: [u64; 16] = [0; 16], costs: [f32; 16] = [0.0; 16] }
 
+fn SquareGroup.start(mut g: SquareGroup, place: u64) {
+    g.count = 1
+    g.places[0] = place
+    g.costs[0] = -1.0
+}
+
+/// How much a square may differ to get in.
+@inline
+fn SquareGroup.worst(g: SquareGroup, limit: f32) -> f32 { if g.count == GROUP_SIZE { g.costs[GROUP_SIZE - 1] } else { limit } }
+
+fn SquareGroup.add(mut g: SquareGroup, place: u64, cost: f32) {
+    let at = std.num.min(g.count, GROUP_SIZE - 1)
+    while at > 0 && g.costs[at - 1] > cost {
+        g.costs[at] = g.costs[at - 1]
+        g.places[at] = g.places[at - 1]
+        at -= 1
+    }
+    g.costs[at] = cost
+    g.places[at] = place
+    g.count = std.num.min(g.count + 1, GROUP_SIZE)
+}
+
+/// Mixing works for 1, 2, 4, 8 and 16 squares.
+fn SquareGroup.finish(mut g: SquareGroup) {
+    let size: u64 = 1
+    while size * 2 <= g.count { size *= 2 }
+    g.count = size
+}
+
+/// Fills the group of one square.
 priv fn find_alike(plane: [f32], width: u64, height: u64, x: u64, y: u64, limit: f32, mut group: SquareGroup) {
-    let mine = [std.simd.f32x8.splat(0.0); 8]
-    for k in 0..8u64 { mine[k] = std.simd.f32x8.load_slice(plane, (y + k) * width + x) }
-    group.count = 1
-    group.places[0] = y * width + x
-    group.costs[0] = -1.0
-    let left = std.num.max(x, SEARCH_REACH) - SEARCH_REACH
-    let right = std.num.min(x + SEARCH_REACH, width - SQUARE)
+    let mine = load_square(plane, y * width + x, width)
+    group.start(y * width + x)
     for row in std.num.max(y, SEARCH_REACH) - SEARCH_REACH..std.num.min(y + SEARCH_REACH, height - SQUARE) + 1 {
-        for column in left..right + 1 {
-            let place = row * width + column
+        for column in std.num.max(x, SEARCH_REACH) - SEARCH_REACH..std.num.min(x + SEARCH_REACH, width - SQUARE) + 1 {
             if row == y && column == x { continue }
-            let worst = if group.count == GROUP_SIZE { group.costs[GROUP_SIZE - 1] } else { limit }
             let sum = std.simd.f32x8.splat(0.0)
-            for k in 0..4u64 {
-                let d = std.simd.f32x8.load_slice(plane, place + k * width) - mine[k]
-                sum = std.simd.f32x8.fma(d, d, sum)
-            }
-            if std.simd.f32x8.reduce_add(sum) >= worst { continue }
-            for k in 4..8u64 {
-                let d = std.simd.f32x8.load_slice(plane, place + k * width) - mine[k]
+            for k in 0..8u64 {
+                let d = std.simd.f32x8.load_slice(plane, (row + k) * width + column) - mine[k]
                 sum = std.simd.f32x8.fma(d, d, sum)
             }
             let cost = std.simd.f32x8.reduce_add(sum)
-            if cost >= worst { continue }
-            let at = std.num.min(group.count, GROUP_SIZE - 1)
-            while at > 0 && group.costs[at - 1] > cost {
-                group.costs[at] = group.costs[at - 1]
-                group.places[at] = group.places[at - 1]
-                at -= 1
-            }
-            group.costs[at] = cost
-            group.places[at] = place
-            group.count = std.num.min(group.count + 1, GROUP_SIZE)
+            if cost < group.worst(limit) { group.add(row * width + column, cost) }
         }
     }
-    // Mixing works for 1, 2, 4, 8 and 16 squares.
-    let size: u64 = 1
-    while size * 2 <= group.count { size *= 2 }
-    group.count = size
+    group.finish()
 }
 
-/// Filters one part. The result has its three planes one after the other.
-priv fn filter_tile(noisy: EvenPlanes, guide: EvenPlanes, is_guided: bool, f: SquareFilter, tile: Region) -> Vec<f32> {
-    let width = noisy.width
-    let height = noisy.height
-    let size = tile.width * tile.height
-    let sums: Vec<f32> = Vec.filled(size * 3, 0.0)
-    let weights: Vec<f32> = Vec.filled(size * 3, 0.0)
-    let group = SquareGroup { count: 0, places: [0; 16], costs: [0.0; 16] }
-    let values = [0.0f32; 1024]
-    let known = [0.0f32; 1024]
-    let square = [0.0f32; 64]
-    // Squares from outside of the part also reach into it.
-    let margin = SEARCH_REACH + SQUARE
-    let last_x = width - SQUARE
-    let last_y = height - SQUARE
-    let y = (std.num.max(tile.y, margin) - margin) / SQUARE_STEP * SQUARE_STEP
-    while y < tile.y + tile.height + SEARCH_REACH + SQUARE_STEP {
-        let row = std.num.min(y, last_y)
-        let x = (std.num.max(tile.x, margin) - margin) / SQUARE_STEP * SQUARE_STEP
-        while x < tile.x + tile.width + SEARCH_REACH + SQUARE_STEP {
-            let column = std.num.min(x, last_x)
-            find_alike(guide.planes[0], width, height, column, row, f.limit, mut group)
-            let count = group.count
-            for channel in 0..3u64 {
-                let noise: [f32] = f.noise[channel]
-                for i in 0..count { transform_square(f.forward, f.backward, noisy.planes[channel], group.places[i], width, mut values, i * SQUARE_SIZE) }
-                mix_group(mut values, count)
-                let kept = 0.0f32
-                if is_guided {
-                    for i in 0..count { transform_square(f.forward, f.backward, guide.planes[channel], group.places[i], width, mut known, i * SQUARE_SIZE) }
-                    mix_group(mut known, count)
-                    for i in 0..count {
-                        for k in 0..SQUARE_SIZE {
-                            let at = i * SQUARE_SIZE + k
-                            let power = known[at] * known[at]
-                            let share = power / (power + noise[k])
-                            values[at] *= share
-                            kept += share * share * noise[k]
-                        }
-                    }
-                } else {
-                    for i in 0..count {
-                        for k in 0..SQUARE_SIZE {
-                            let at = i * SQUARE_SIZE + k
-                            let is_strong = values[at] * values[at] > 7.3 * noise[k] || at == 0
-                            values[at] = if is_strong { values[at] } else { 0.0 }
-                            kept += if is_strong { noise[k] } else { 0.0 }
-                        }
-                    }
-                }
-                mix_group(mut values, count)
-                let weight = 1.0 / std.f32.maximum(kept, 1e-9)
-                for i in 0..count {
-                    let left = group.places[i] % width
-                    let top = group.places[i] / width
-                    if left + SQUARE <= tile.x || top + SQUARE <= tile.y || left >= tile.x + tile.width || top >= tile.y + tile.height { continue }
-                    transform_square(f.backward, f.forward, values, i * SQUARE_SIZE, SQUARE, mut square, 0)
-                    add_square(mut sums, mut weights, channel * size, tile, left, top, square, f.window, weight)
+/// How many places a search looks at, to each side and in all.
+const PLACES: u64 = 25
+const ALL_PLACES: u64 = 625
+/// The most squares that look at a time, `SQUARE_STEP` apart, and what they are padded to.
+const LOOKING: u64 = 48
+const LOOKING_PADDED: u64 = 56
+/// No square with pixels from outside of the photo is like any other.
+const BEYOND_PHOTO: f32 = 1e15
+
+/// Finds the groups for whole rows of squares. Differences are summed for cells of 4 by 4 pixels, which
+/// neighboring squares share, and for 8 cells at a time.
+struct RowSearch {
+    /// The pixels around a part. Of each row, first those at 0, 4, 8 and so on, then those at 1, 5, 9.
+    pixels: Vec<f32>
+    /// How much the lower cells of the last row of squares differ from those at each place.
+    lower: Vec<f32>
+}
+
+/// The cells across `RowSearch.pixels`, and the pixels.
+const NEAR_CELLS: u64 = 64
+const NEAR_WIDTH: u64 = 256
+/// The rows of it: a part, one more cell, and the reach to both sides.
+const NEAR_ROWS: u64 = 220
+
+fn RowSearch.new(plane: [f32], width: u64, height: u64, left: u64, top: u64) -> RowSearch {
+    let pixels: Vec<f32> = Vec.filled(NEAR_WIDTH * NEAR_ROWS, BEYOND_PHOTO)
+    for i in 0..NEAR_ROWS {
+        if top + i < SEARCH_REACH || top + i - SEARCH_REACH >= height { continue }
+        let line = plane[(top + i - SEARCH_REACH) * width..(top + i - SEARCH_REACH + 1) * width]
+        for k in std.num.max(left, SEARCH_REACH) - left..std.num.min(NEAR_WIDTH, width + SEARCH_REACH - left) {
+            pixels[i * NEAR_WIDTH + k % SQUARE_STEP * NEAR_CELLS + k / SQUARE_STEP] = line[left + k - SEARCH_REACH]
+        }
+    }
+    RowSearch { pixels: move pixels, lower: Vec.filled(ALL_PLACES * LOOKING_PADDED, 0.0) }
+}
+
+/// How much the cells in the row `y` of the part differ from those at a place.
+@inline(always)
+priv fn RowSearch.differences(s: RowSearch, y: u64, down: u64, across: u64) -> [simd<f32, 8>; 7] {
+    let sums = [std.simd.f32x8.splat(0.0); 7]
+    for k in 0..SQUARE_STEP {
+        let mine = s.pixels[(y + SEARCH_REACH + k) * NEAR_WIDTH..][..NEAR_WIDTH]
+        let other = s.pixels[(y + down + k) * NEAR_WIDTH..][..NEAR_WIDTH]
+        for p in 0..SQUARE_STEP {
+            let from = p * NEAR_CELLS + SEARCH_REACH / SQUARE_STEP
+            let to = (p + across) % SQUARE_STEP * NEAR_CELLS + (p + across) / SQUARE_STEP
+            for b in 0..7u64 {
+                let d = std.simd.f32x8.load_slice(mine, from + b * 8) - std.simd.f32x8.load_slice(other, to + b * 8)
+                sums[b] = std.simd.f32x8.fma(d, d, sums[b])
+            }
+        }
+    }
+    sums
+}
+
+/// Fills `groups` for the squares at `start`, 4 pixels further and so on. `y` counts from the top of the
+/// part, and grows by 4 with each call.
+fn RowSearch.find(mut s: RowSearch, y: u64, start: u64, width: u64, limit: f32, mut groups: [SquareGroup]) {
+    let worst = [-1.0f32; 48]
+    for i in 0..groups.len() { groups[i].start(start + i * SQUARE_STEP); worst[i] = limit }
+    let cells = [0.0f32; 56]
+    for down in 0..PLACES {
+        for across in 0..PLACES {
+            let from = (down * PLACES + across) * LOOKING_PADDED
+            if y == 0 {
+                let first = s.differences(0, down, across)
+                for b in 0..7u64 { std.simd.f32x8.store_slice(first[b], mut s.lower, from + b * 8) }
+            }
+            // Both rows of cells together, and then two neighbors.
+            let below = s.differences(y + SQUARE_STEP, down, across)
+            for b in 0..7u64 {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(s.lower, from + b * 8) + below[b], mut cells, b * 8)
+                std.simd.f32x8.store_slice(below[b], mut s.lower, from + b * 8)
+            }
+            if down == SEARCH_REACH && across == SEARCH_REACH { continue }
+            for b in 0..6u64 {
+                let costs = std.simd.f32x8.load_slice(cells, b * 8) + std.simd.f32x8.load_slice(cells, b * 8 + 1)
+                let better = std.simd.boolx8.bitmask(costs < std.simd.f32x8.load_slice(worst, b * 8))
+                while better != 0 {
+                    let lane = std.u32.trailing_zeros(better).to_u64()
+                    better &= better - 1
+                    let i = b * 8 + lane
+                    groups[i].add(start + i * SQUARE_STEP + down * width + across - SEARCH_REACH * width - SEARCH_REACH, std.simd.f32x8.to_array(costs)[lane])
+                    worst[i] = groups[i].worst(limit)
                 }
             }
-            if x >= last_x { break }
-            x += SQUARE_STEP
         }
-        if y >= last_y { break }
+    }
+    for i in 0..groups.len() { groups[i].finish() }
+}
+
+/// Filters the squares of one part, and adds up where they lie. `out` gets three planes of sums
+/// and then three of weights, each `FILTER_SIDE` wide and starting `SEARCH_REACH` before the part.
+priv fn filter_tile(noisy: EvenPlanes, guide: EvenPlanes, is_guided: bool, f: SquareFilter, left: u64, top: u64, mut out: [f32]) {
+    let (width, height) = (noisy.width, noisy.height)
+    out.fill(0.0)
+    let search = RowSearch.new(guide.planes[0], width, height, left, top)
+    let groups = [SquareGroup {}; 48]
+    let alone = SquareGroup {}
+    let (last_x, last_y) = (width - SQUARE, height - SQUARE)
+    let squares = if left > last_x { 0 } else { std.num.min((last_x - left) / SQUARE_STEP + 1, LOOKING) }
+    // The last squares touch the edge of the photo, wherever it is.
+    let has_last = last_x % SQUARE_STEP != 0 && last_x >= left && last_x < left + FILTER_TILE
+    let y = top
+    while y < std.num.min(top + FILTER_TILE, last_y + 1) {
+        search.find(y - top, y * width + left, width, f.limit, mut groups[0..squares])
+        for i in 0..squares { filter_group(noisy, guide, is_guided, f, groups[i], left, top, mut out) }
+        if has_last {
+            find_alike(guide.planes[0], width, height, last_x, y, f.limit, mut alone)
+            filter_group(noisy, guide, is_guided, f, alone, left, top, mut out)
+        }
         y += SQUARE_STEP
     }
-    for i in 0..size * 3 { sums[i] /= std.f32.maximum(weights[i], 1e-30) }
-    move sums
-}
-
-/// Adds the part of a filtered square that is in `tile`.
-@inline
-priv fn add_square(mut sums: [f32], mut weights: [f32], start: u64, tile: Region, left: u64, top: u64, square: [f32], window: [f32], weight: f32) {
-    for row in 0..SQUARE {
-        let y = top + row
-        if y < tile.y || y >= tile.y + tile.height { continue }
-        let line = start + (y - tile.y) * tile.width
-        for column in 0..SQUARE {
-            let x = left + column
-            if x < tile.x || x >= tile.x + tile.width { continue }
-            let at = line + x - tile.x
-            let w = weight * window[row * SQUARE + column]
-            sums[at] += w * square[row * SQUARE + column]
-            weights[at] += w
+    if last_y % SQUARE_STEP != 0 && last_y >= top && last_y < top + FILTER_TILE {
+        for i in 0..squares + (if has_last { 1 } else { 0 }) {
+            find_alike(guide.planes[0], width, height, std.num.min(left + i * SQUARE_STEP, last_x), last_y, f.limit, mut alone)
+            filter_group(noisy, guide, is_guided, f, alone, left, top, mut out)
         }
     }
+}
+
+priv fn filter_group(noisy: EvenPlanes, guide: EvenPlanes, is_guided: bool, f: SquareFilter, group: SquareGroup, left: u64, top: u64, mut out: [f32]) {
+    let width = noisy.width
+    let count = group.count
+    let values = [std.simd.f32x8.splat(0.0); 128]
+    let known = [std.simd.f32x8.splat(0.0); 128]
+    for channel in 0..3u64 {
+        let noise = load_square(f.noise[channel], 0, SQUARE)
+        // Mixing makes the noise that much stronger.
+        let grown = [std.simd.f32x8.splat(0.0); 8]
+        for k in 0..SQUARE { grown[k] = noise[k] * std.simd.f32x8.splat(count.to_f32()) }
+        load_group(noisy.planes[channel], width, group, mut values)
+        let kept = std.simd.f32x8.splat(0.0)
+        let always = 0.0f32
+        if is_guided {
+            load_group(guide.planes[channel], width, group, mut known)
+            for i in 0..count {
+                for k in 0..SQUARE {
+                    let v = known[i * SQUARE + k]
+                    let share = v * v / std.simd.f32x8.fma(v, v, grown[k])
+                    values[i * SQUARE + k] = values[i * SQUARE + k] * share
+                    kept = std.simd.f32x8.fma(share * share, noise[k], kept)
+                }
+            }
+        } else {
+            let mean = values[0]
+            let nothing = std.simd.f32x8.splat(0.0)
+            for i in 0..count {
+                for k in 0..SQUARE {
+                    let v = values[i * SQUARE + k]
+                    let is_strong = v * v > grown[k] * std.simd.f32x8.splat(7.3)
+                    values[i * SQUARE + k] = std.simd.f32x8.select(is_strong, v, nothing)
+                    kept += std.simd.f32x8.select(is_strong, noise[k], nothing)
+                }
+            }
+            // The mean of the group stays, however weak.
+            if std.simd.f32x8.lane(values[0], 0) == 0.0 {
+                values[0] = std.simd.f32x8.select(std.simd.boolx8.from_array([true, false, false, false, false, false, false, false]), mean, values[0])
+                always = f.noise[channel][0]
+            }
+        }
+        mix_group(mut values, count)
+        let weight = 1.0 / std.f32.maximum(std.simd.f32x8.reduce_add(kept) + always, 1e-9)
+        for i in 0..count {
+            let across = group.places[i] % width + SEARCH_REACH - left
+            let down = group.places[i] / width + SEARCH_REACH - top
+            let found = [std.simd.f32x8.splat(0.0); 8]
+            for k in 0..SQUARE { found[k] = values[i * SQUARE + k] }
+            let square = from_frequencies(flipped(from_frequencies(found)))
+            for k in 0..SQUARE {
+                let at = (channel * FILTER_SIDE + down + k) * FILTER_SIDE + across
+                let window = std.simd.f32x8.load_slice(f.window, k * 8)
+                let w = window * std.simd.f32x8.splat(weight)
+                let sum = std.simd.f32x8.fma(window * std.simd.f32x8.splat(weight / count.to_f32()), square[k], std.simd.f32x8.load_slice(out, at))
+                std.simd.f32x8.store_slice(sum, mut out, at)
+                let share = at + 3 * FILTER_SIDE * FILTER_SIDE
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, share) + w, mut out, share)
+            }
+        }
+    }
+}
+
+/// The frequencies of a group, mixed.
+@inline(always)
+priv fn load_group(plane: [f32], width: u64, group: SquareGroup, mut out: [simd<f32, 8>; 128]) {
+    for i in 0..group.count {
+        let square = transformed(load_square(plane, group.places[i], width))
+        for k in 0..SQUARE { out[i * SQUARE + k] = square[k] }
+    }
+    mix_group(mut out, group.count)
 }
 
 /// Every pixel is the mean of four, which halves the noise.
@@ -564,12 +754,12 @@ priv fn shrunk_plane(from: [f32], stride: u64, width: u64, height: u64) -> Vec<f
 }
 
 /// Removes noise with details of up to 8 pixels, and then coarser blotches from halved photos.
-priv fn denoised_planes(noisy: EvenPlanes, noise: [[f32; 64]; 3], halvings: u64) -> EvenPlanes needs { std.tasks.Tasks } {
-    let first = filter_squares(noisy, .None, noise)
-    let result = filter_squares(noisy, .Some(move first), noise)
+priv fn denoised_planes(noisy: EvenPlanes, noise: [[f32; 64]; 3], halvings: u64, mut parts: Vec<f32>) -> EvenPlanes needs { std.tasks.Tasks } {
+    let first = filter_squares(noisy, .None, noise, mut parts)
+    let result = filter_squares(noisy, .Some(move first), noise, mut parts)
     if halvings == 0 || std.num.min(noisy.width, noisy.height) < 64 { return move result }
     let left = [halved_spectrum(noise[0]), halved_spectrum(noise[1]), halved_spectrum(noise[2])]
-    let coarse = denoised_planes(halved_planes(noisy), left, halvings - 1)
+    let coarse = denoised_planes(halved_planes(noisy), left, halvings - 1, mut parts)
     let own = halved_planes(result)
     for c in 0..3u64 { add_coarse_change(mut result.planes[c], result.width, coarse.planes[c], own.planes[c], coarse.width, coarse.height) }
     move result
@@ -595,17 +785,21 @@ priv fn add_coarse_change(mut plane: Vec<f32>, width: u64, coarse: [f32], own: [
 }
 
 priv fn denoised_photo(photo: Photo, amount: f32) -> Photo needs { std.tasks.Tasks } {
-    let models = [measure_noise(photo, 0), measure_noise(photo, 1), measure_noise(photo, 2)]
+    let channels = [0u64, 1, 2]
+    let measured = std.tasks.par_map(channels) { c => measure_noise(photo, c) }
+    let models = [measured[0], measured[1], measured[2]]
     let planes = to_even_planes(photo, models)
     let is_cut = cut_squares(photo)
     // At 50 the photo loses the noise that was measured, and at 100 even twice as strong noise.
     let strength = std.f32.clamp(amount / 50.0, 0.0, 2.0)
     let noise: [[f32; 64]; 3] = [[0.0; 64]; 3]
+    let spectra = std.tasks.par_map(channels) { c => noise_spectrum(planes, c, is_cut) }
     for c in 0..3u64 {
-        noise[c] = noise_spectrum(planes, c, is_cut)
+        noise[c] = spectra[c]
         for k in 0..SQUARE_SIZE { noise[c][k] *= strength * strength }
     }
-    let result = denoised_planes(planes, noise, 2)
+    let parts: Vec<f32> = []
+    let result = denoised_planes(planes, noise, 2, mut parts)
     let clean = from_even_planes(result, models)
     // Clipped light has no noise, and what is beyond the measured range has to stay as it is.
     std.tasks.par_for_chunks_mut(mut clean.pixels.view_of_mut(), photo.width * 3) { y, mut out =>

@@ -146,3 +146,48 @@ test "very small photos can be enhanced" {
         }
     }
 }
+
+test "squares become frequencies and back" {
+    let square: Vec<f32> = [((i * 37 % 64).to_f32() - 31.5) / 9.0 for i in 0..64u64]
+    let found = transformed(load_square(square, 0, 8))
+    let back = from_frequencies(flipped(from_frequencies(found)))
+    for row in 0..8u64 {
+        for column in 0..8u64 {
+            assert std.f32.abs(std.simd.f32x8.to_array(back[row])[column] - square[row * 8 + column]) < 1e-5
+            // The definition: across in columns of the result, and down in its lanes.
+            let sum = 0.0f64
+            for y in 0..8u64 {
+                for x in 0..8u64 {
+                    let turn = std.f64.cos(3.14159265 * (x.to_f64() + 0.5) * row.to_f64() / 8.0) * std.f64.cos(3.14159265 * (y.to_f64() + 0.5) * column.to_f64() / 8.0)
+                    sum += square[y * 8 + x].to_f64() * turn
+                }
+            }
+            let scale = (if row == 0 { 0.125 } else { 0.1767767 }) * (if column == 0 { 1.0 } else { 1.4142136 })
+            assert std.f64.abs(std.simd.f32x8.to_array(found[row])[column].to_f64() - sum * scale) < 1e-4
+        }
+    }
+}
+
+test "searching for whole rows finds the same squares as one at a time" {
+    let (width, height) = (237u64, 211u64)
+    let plane: Vec<f32> = [((i * 7919 % 1013) % 97).to_f32() / 97.0 + std.f32.sin((i % width).to_f32() / 9.0) for i in 0..width * height]
+    let alone = SquareGroup {}
+    let found = 0u64
+    for (left, top) in [(0u64, 0u64), (192, 0), (0, 192), (192, 192)] {
+        let search = RowSearch.new(plane, width, height, left, top)
+        let count = std.num.min((width - 8 - left) / 4 + 1, 48)
+        let groups = [SquareGroup {}; 48]
+        let y = top
+        while y < std.num.min(top + 192, height - 7) {
+            search.find(y - top, y * width + left, width, 9.0, mut groups[0..count])
+            for i in 0..count {
+                find_alike(plane, width, height, left + i * 4, y, 9.0, mut alone)
+                assert groups[i].count == alone.count
+                for k in 0..alone.count { assert std.f32.abs(groups[i].costs[k] - alone.costs[k]) < 1e-3 }
+                found += alone.count - 1
+            }
+            y += 4
+        }
+    }
+    assert found > 1000
+}
