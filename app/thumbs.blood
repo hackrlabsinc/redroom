@@ -75,6 +75,17 @@ priv fn Thumbs.mark_waiting(mut t: Thumbs, photo: u64) {
     let _ = t.by_photo.update_or_insert(photo, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
 }
 
+/// The job for the picture of a photo whose settings changed since the last one, for a render that
+/// can do it on the way. Whoever takes it has to send it on.
+pub fn Thumbs.take_job(mut t: Thumbs, c: catalog.Catalog, id: u64) -> Option<ThumbJob> needs { std.sys.Fs } {
+    let .Some(photo) = c.photo(id) else { return .None }
+    let has_old = t.get(id) is .Some(thumb) && !thumb.image.is_none()
+    if !has_old || t.is_current(id, photo.revision) { return .None }
+    let job = t.job_for(c, photo)
+    t.mark_waiting(id)
+    .Some(move job)
+}
+
 priv fn Thumbs.request_files(mut t: Thumbs, jobs: Jobs) {
     for (id, path) in std.mem.replace(mut t.wanted_files, []) {
         if t.is_current(id, 0) { continue }

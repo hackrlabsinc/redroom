@@ -141,7 +141,7 @@ priv fn App.read_loupe(mut app: App, photo: u64, is_candidate: bool) needs { std
     }
 }
 
-priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) {
+priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) needs { std.sys.Fs } {
     let photo = if is_candidate { app.library.other.photo } else { app.library.loupe.photo }
     let settings = if is_candidate { app.library.other.settings.clone() } else { app.library.loupe.settings.clone() }
     // Both photos in Compare get the same room.
@@ -153,7 +153,8 @@ priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) {
     let longest = app.longest_side(photo)
     let path = app.catalog.photo_path(photo)
     let (part, ratio, fit) = if is_candidate { (app.library.other.viewer.visible_part(), app.library.other.viewer.ratio(), app.previews.before) } else { (app.library.loupe.viewer.visible_part(), app.library.loupe.viewer.ratio(), app.previews.fit) }
-    app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, longest)
+    let thumb = if is_candidate || app.previews.has_asked(.Fit, photo, settings, whole) { Option<ThumbJob>.None } else { app.thumbs.take_job(app.catalog, photo) }
+    app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, longest, move thumb)
     if tile_options(fit, photo, part, ratio, whole) is .Some(tile) {
         app.previews.request(jobs, if is_candidate { .BeforeDetail } else { .Detail }, photo, path, settings, tile, longest)
     }

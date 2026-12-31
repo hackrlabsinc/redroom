@@ -44,6 +44,9 @@ pub fn Working.load(mut w: Working, photo: u64, revision: u64, move settings: en
     w = Working { photo, now: settings.clone(), saved: move settings, facts: PhotoFacts { is_raw, as_shot }, revision }
 }
 
+/// Whether the catalog has the settings on the screen.
+pub fn Working.is_saved(w: Working) -> bool { w.subject.is_empty() && !w.is_live }
+
 /// Whether an unsaved change isn't about `subject`, so that it needs a step of its own.
 fn Working.is_about_other(w: Working, subject: str) -> bool { !w.subject.is_empty() && w.subject != subject }
 

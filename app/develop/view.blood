@@ -195,7 +195,8 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     // The part in view goes first. While someone drags, nothing outside of it is worth the time.
     if tile is .Some(options) && has_after { app.previews.request(jobs, .Detail, photo, path, settings, options, longest) }
     if tile is .None || !work.is_live || !has_after {
-        app.previews.request(jobs, .Fit, photo, path, settings, whole, longest)
+        let thumb = if app.previews.has_asked(.Fit, photo, settings, whole) || !work.is_saved() || !is_plain(whole) { Option<ThumbJob>.None } else { app.thumbs.take_job(app.catalog, photo) }
+        app.previews.request(jobs, .Fit, photo, path, settings, whole, longest, move thumb)
     }
     if app.develop.view.compare == .Reference && app.develop.view.reference_photo != 0 { app.look_only_at(jobs, [photo, app.develop.view.reference_photo]) }
     else { app.look_ahead(jobs, photo, whole, app.develop.view.viewer.zoom != .Fit) }
@@ -217,6 +218,12 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
             if tile is .Some(options) { app.previews.request(jobs, .BeforeDetail, photo, path, before, engine.RenderOptions { is_draft: false, shown: .Photo, ..options }, longest) }
         }
     }
+}
+
+/// Whether a picture shows only the finished photo, so that a thumbnail can be made of it.
+fn is_plain(o: engine.RenderOptions) -> bool {
+    !o.is_draft && !o.ignores_crop && o.shown == .Photo && !o.warns_about_shadows && !o.warns_about_highlights && o.proof is .None
+        && std.num.max(o.width, o.height) >= THUMB_SIDE
 }
 
 /// How large the picture in the navigator is, for the longer side.
