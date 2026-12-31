@@ -1,0 +1,56 @@
+namespace engine
+
+priv fn dot_spot(kind: SpotKind, x: f32, y: f32) -> Spot { Spot { kind, points: [Dab { x, y }], size: 0.05, has_source: true, source_dx: 0.12, source_dy: 0.06 } }
+
+/// How far `d` is from a developer that never rendered anything else, at most.
+priv fn distance_to_fresh(mut d: Developer, photo: Photo, s: Settings, o: RenderOptions) -> i64 needs { std.tasks.Tasks } {
+    let fresh = Developer.new(Source { photo: copy_photo(photo), is_raw: true })
+    let expected = fresh.render(s, o).pixels
+    let found = d.render(s, o).pixels
+    let most: i64 = 0
+    for i in 0..found.len() { most = std.num.max(most, (found[i].to_i64() - expected[i].to_i64()).abs()) }
+    most
+}
+
+test "changing spots again and again looks like doing all of them at once" {
+    provide { std.tasks.PoolTasks } {
+        let photo = gray_photo(640, 420) { x, y => 0.05 + 0.4 * ((x * 31 + y * 17) % 97).to_f32() / 97.0 + 0.3 * ((x / 40 + y / 30) % 2).to_f32() }
+        for (is_warped, has_noise) in [(false, false), (true, false), (true, true)] {
+            let d = Developer.new(Source { photo: copy_photo(photo), is_raw: true })
+            let s = Settings {}
+            if is_warped {
+                s.crop.angle = 7.0
+                s.lens.distortion = 30.0
+            }
+            if has_noise { s.noise = NoiseReduction { luminance: 30.0, color: 40.0 } }
+            let o = RenderOptions { width: 317, height: 211 }
+            let near = dot_spot(.Heal, 0.3, 0.4)
+            // It copies what the one before covered.
+            let copies = Spot { source_dx: -0.1, source_dy: 0.0, ..dot_spot(.Clone, 0.4, 0.4) }
+            let corner = dot_spot(.Remove, 0.02, 0.97)
+            let moved = dot_spot(.Heal, 0.33, 0.45)
+            let steps: [Vec<Spot>] = [
+                [near.clone()], [near.clone(), copies.clone()], [moved.clone(), copies.clone()], [moved.clone(), copies.clone(), corner.clone()],
+                [copies.clone(), corner.clone()], [corner.clone()], [],
+            ]
+            let _ = d.render(s, o)
+            for spots in steps {
+                s.spots = spots.clone()
+                let _ = d.render(s, RenderOptions { is_draft: true, ..o })
+                assert distance_to_fresh(mut d, photo, s, o) <= 1
+            }
+            s.red_eyes = [RedEye { x: 0.5, y: 0.5, radius: 0.03 }]
+            assert distance_to_fresh(mut d, photo, s, o) <= 1
+            s.spots = [near.clone()]
+            s.red_eyes = []
+            assert distance_to_fresh(mut d, photo, s, o) <= 1
+        }
+    }
+}
+
+test "only a part of the result changes with a spot" {
+    let g = Geometry.new(600, 400, Settings {}, .None, IDENTITY, false)
+    let .Some(all) = changed_region([], [dot_spot(.Heal, 0.5, 0.5)], [], g, 600, 400) else { assert false; return }
+    assert all.x <= 285 && all.x + all.width >= 315 && all.width < 80
+    assert changed_region([dot_spot(.Heal, 0.5, 0.5)], [dot_spot(.Heal, 0.5, 0.5)], [], g, 600, 400) == .Some(Region {})
+}

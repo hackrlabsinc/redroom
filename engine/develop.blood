@@ -22,7 +22,7 @@ pub fn KnownUpright.fits(k: KnownUpright, t: Transform, lens: Geometry) -> bool 
 
 /// What the pixels of `Base` depend on.
 @derive(Eq)
-priv struct BaseKey {
+struct BaseKey {
     geometry: Geometry
     width: u64
     height: u64
@@ -207,12 +207,63 @@ priv fn Developer.fill_base(mut d: Developer, s: Settings, o: RenderOptions, g: 
         key.is_draft = o.is_draft
         if o.is_draft && old == key { return }
     }
+    if d.patch_base(s, o, key, scale) { return }
     key.is_draft = o.is_draft
     let photo = std.mem.replace(mut d.base.photo, blank_photo(0, 0))
     d.sample(s, o, g, area, mut photo)
-    if noise.removes_noise() && !o.is_draft { reduce_noise(mut photo, noise, scale) }
-    if key.lens.defringe_purple > 0.0 || key.lens.defringe_green > 0.0 { defringe(mut photo, key.lens, [], scale) }
+    key.clean(mut photo, scale)
     d.base = Base { key: .Some(move key), photo: move photo, tones: [], revision: d.base.revision + 1 }
+}
+
+/// Reduces noise and fringes.
+fn BaseKey.clean(k: BaseKey, mut photo: Photo, scale: f32) needs { std.tasks.Tasks } {
+    if k.noise.removes_noise() && !k.is_draft { reduce_noise(mut photo, k.noise, scale) }
+    if k.lens.defringe_purple > 0.0 || k.lens.defringe_green > 0.0 { defringe(mut photo, k.lens, [], scale) }
+}
+
+/// If only the repairs are different from those of the last render, does the part again that they
+/// change. That is quick enough to skip drafts. Says whether it did.
+priv fn Developer.patch_base(mut d: Developer, s: Settings, o: RenderOptions, key: BaseKey, scale: f32) -> bool needs { std.tasks.Tasks } {
+    let .Some(old) = d.base.key else { return false }
+    if old.is_draft && !o.is_draft { return false }
+    let new = key.clone()
+    new.is_draft = old.is_draft
+    if old != (BaseKey { spots: old.spots.clone(), eyes: old.eyes.clone(), ..new.clone() }) { return false }
+    let eyes = old.eyes.clone()
+    eyes.append_copy(new.eyes)
+    let .Some(repaired) = changed_region(old.spots, new.spots, eyes, new.geometry, o.width, o.height) else { return false }
+    let area = new.area
+    let reach = if new.noise.removes_noise() && !new.is_draft { noise_reach(scale) } else { 0 }
+    let changed = repaired.grown(reach, o.width, o.height).within(area)
+    if changed.width > 0 && changed.height > 0 {
+        // What the filters read around it. It starts at an even pixel, because color noise is
+        // reduced at half the size.
+        let around = changed.grown(reach * 2 + 16, o.width, o.height).within(area)
+        let (extra_x, extra_y) = ((around.x - area.x) % 2, (around.y - area.y) % 2)
+        around = Region { x: around.x - extra_x, y: around.y - extra_y, width: around.width + extra_x, height: around.height + extra_y }
+        let part = blank_photo(0, 0)
+        d.sample(s, RenderOptions { is_draft: new.is_draft, ..o }, new.geometry, around, mut part)
+        new.clean(mut part, scale)
+        for y in changed.y..changed.y + changed.height {
+            let to = ((y - area.y) * area.width + changed.x - area.x) * 3
+            let row = photo_row(part, y - around.y)[(changed.x - around.x) * 3..(changed.x - around.x + changed.width) * 3]
+            let _ = std.slice.copy_from(mut d.base.photo.pixels[to..to + row.len()], row)
+        }
+    }
+    d.base.key = .Some(move new)
+    d.base.tones = []
+    d.base.revision += 1
+    true
+}
+
+/// The part of `area` that is also in `other`.
+priv fn Region.within(area: Region, other: Region) -> Region {
+    let x = std.num.max(area.x, other.x)
+    let y = std.num.max(area.y, other.y)
+    Region {
+        x, y, width: std.num.min(area.x + area.width, other.x + other.width).saturating_sub(x)
+        height: std.num.min(area.y + area.height, other.y + other.height).saturating_sub(y)
+    }
 }
 
 /// Brings the source to the size of the result.

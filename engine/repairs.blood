@@ -1,0 +1,137 @@
+/// Spots and red eyes in the levels of the pyramid, and what of a render they change.
+namespace engine
+
+/// A part of a photo as it was before a repair.
+priv struct Patch { x: u64, y: u64, width: u64, height: u64, pixels: Vec<f32> }
+
+/// Which repairs one level of the pyramid has at the moment, and what was under each one before it.
+pub struct Repairs {
+    level: u64 = 0
+    spots: Vec<Spot> = []
+    eyes: Vec<RedEye> = []
+    patches: Vec<Patch> = []
+}
+
+priv fn Repairs.is_empty(r: Repairs) -> bool { r.spots.is_empty() && r.eyes.is_empty() }
+
+/// Copies the part of `photo` around positions from 0 to 1, with `reach` as a fraction of its
+/// longer side.
+priv fn Patch.around(photo: Photo, points: [Dab], reach: f32) -> Patch {
+    let low_x: f32 = 1.0
+    let low_y: f32 = 1.0
+    let high_x: f32 = 0.0
+    let high_y: f32 = 0.0
+    for point in points {
+        low_x = std.f32.min(low_x, point.x)
+        low_y = std.f32.min(low_y, point.y)
+        high_x = std.f32.max(high_x, point.x)
+        high_y = std.f32.max(high_y, point.y)
+    }
+    let width = photo.width.to_f32()
+    let height = photo.height.to_f32()
+    let far = reach * std.f32.max(width, height) + 8.0
+    let x = std.num.min((low_x * width - far).to_u64(), photo.width)
+    let y = std.num.min((low_y * height - far).to_u64(), photo.height)
+    let right = std.num.clamp((high_x * width + far).to_u64(), x, photo.width)
+    let bottom = std.num.clamp((high_y * height + far).to_u64(), y, photo.height)
+    let pixels: Vec<f32> = Vec.with_capacity((right - x) * (bottom - y) * 3)
+    for row in y..bottom { pixels.append_copy(photo_row(photo, row)[x * 3..right * 3].to_vec()) }
+    Patch { x, y, width: right - x, height: bottom - y, pixels: move pixels }
+}
+
+priv fn Patch.put_back(p: Patch, mut photo: Photo) {
+    for row in 0..p.height {
+        let to = ((p.y + row) * photo.width + p.x) * 3
+        let from = row * p.width * 3
+        for i in 0..p.width * 3 { photo.pixels[to + i] = p.pixels[from + i] }
+    }
+}
+
+/// How many of the first spots are the same in both. Later ones may have copied what an earlier one
+/// repaired, so they are done again after a change.
+priv fn same_spots(a: [Spot], b: [Spot]) -> u64 {
+    let count = std.num.min(a.len(), b.len())
+    for i in 0..count { if a[i] != b[i] { return i } }
+    count
+}
+
+fn Developer.undo_repairs(mut d: Developer) { d.keep_repairs(0) }
+
+/// Takes away all repairs but the first `count` spots.
+priv fn Developer.keep_repairs(mut d: Developer, count: u64) {
+    while d.repairs.patches.len() > count {
+        let last = d.repairs.patches.len() - 1
+        if d.repairs.level == 0 { d.repairs.patches[last].put_back(mut d.source.photo) } else {
+            d.repairs.patches[last].put_back(mut d.levels[d.repairs.level - 1])
+        }
+        d.repairs.patches.truncate(last)
+    }
+    d.repairs.spots.truncate(count)
+    d.repairs.eyes.clear()
+}
+
+/// Applies the spots and red eyes to a level, in place: a copy of a large photo would take more
+/// time and memory than the few pixels under the repairs.
+fn Developer.repair_level(mut d: Developer, index: u64, s: Settings) needs { std.tasks.Tasks } {
+    let nothing = Settings {}
+    let spots: [Spot] = if s.panels.spots { s.spots } else { nothing.spots }
+    let eyes: [RedEye] = if s.panels.spots { s.red_eyes } else { nothing.red_eyes }
+    if d.repairs.level != index { d.undo_repairs() }
+    let same = same_spots(d.repairs.spots, spots)
+    if same == spots.len() && same == d.repairs.spots.len() && d.repairs.eyes.view_of() == eyes { return }
+    d.keep_repairs(same)
+    d.repairs.level = index
+    for i in same..spots.len() {
+        d.repairs.patches.push(Patch.around(d.level(index), spots[i].points, spots[i].size * 2.0))
+        d.repair_with(index, spots[i..i + 1], [])
+        d.repairs.spots.push(spots[i].clone())
+    }
+    for i in 0..eyes.len() {
+        d.repairs.patches.push(Patch.around(d.level(index), [Dab { x: eyes[i].x, y: eyes[i].y }], eyes[i].radius * 2.0))
+        d.repair_with(index, [], eyes[i..i + 1])
+        d.repairs.eyes.push(eyes[i])
+    }
+}
+
+priv fn Developer.repair_with(mut d: Developer, index: u64, spots: [Spot], eyes: [RedEye]) needs { std.tasks.Tasks } {
+    if index == 0 { retouch(mut d.source.photo, spots, eyes) } else { retouch(mut d.levels[index - 1], spots, eyes) }
+}
+
+/// How many pixels a repair can spread in a result by sampling, besides the filters.
+priv const REPAIR_MARGIN: f32 = 16.0
+
+/// The part of a result with `width` by `height` pixels that looks different with other repairs.
+/// `None` if it is everything.
+fn changed_region(old: [Spot], new: [Spot], eyes: [RedEye], g: Geometry, width: u64, height: u64) -> Option<Region> {
+    let first = same_spots(old, new)
+    let (left, top, right, bottom): (f32, f32, f32, f32) = (std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX)
+    let add = [Spot { points: [Dab { x: eye.x, y: eye.y }], size: eye.radius * 2.0 } for eye in eyes]
+    for spots in [old[first..old.len()], new[first..new.len()], add.view_of()] {
+        for spot in spots {
+            let reach_x = spot.size * 0.5 * g.longer_side() / g.source_width
+            let reach_y = spot.size * 0.5 * g.longer_side() / g.source_height
+            for p in spot.points {
+                // Around the dab, since a warp can bend its square.
+                for i in 0..16u64 {
+                    let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 8.0)
+                    let (x, y) = g.to_result(p.x + cos * reach_x * 1.1, p.y + sin * reach_y * 1.1)
+                    if !(std.f32.abs(x) < 100.0 && std.f32.abs(y) < 100.0) { return .None }
+                    left = std.f32.min(left, x)
+                    right = std.f32.max(right, x)
+                    top = std.f32.min(top, y)
+                    bottom = std.f32.max(bottom, y)
+                }
+            }
+        }
+    }
+    if left > right { return .Some(Region {}) }
+    let (from_x, to_x) = pixels_between(left, right, width)
+    let (from_y, to_y) = pixels_between(top, bottom, height)
+    .Some(Region { x: from_x, y: from_y, width: to_x - from_x, height: to_y - from_y })
+}
+
+priv fn pixels_between(from: f32, to: f32, count: u64) -> (u64, u64) {
+    let most = count.to_f32()
+    let first = std.f32.clamp(std.f32.floor(from * most) - REPAIR_MARGIN, 0.0, most).to_u64()
+    (first, std.num.max(std.f32.clamp(std.f32.ceil(to * most) + REPAIR_MARGIN, 0.0, most).to_u64(), first))
+}
