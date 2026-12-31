@@ -106,6 +106,14 @@ test "a catalog with 50 000 photos is fast" {
             std.sys.Stdio.eprintln("facet ${facet.title()}: ${milliseconds(start)} for ${values.len()}")
         }
         start = std.perf.now_ns()
+        let _ = c.facet_columns(.All, Filter { text: "heron" }, [.Date, .Camera, .Lens, .Label], true)
+        std.sys.Stdio.eprintln("four columns: ${milliseconds(start)}")
+        let _ = c.count_smart_collections()
+        c.set_rating([ids[3]], 1)?
+        start = std.perf.now_ns()
+        let _ = c.count_smart_collections()
+        std.sys.Stdio.eprintln("count smart collections after an edit: ${milliseconds(start)}")
+        start = std.perf.now_ns()
         c.rename_keyword(c.keywords[0].id, "Renamed")?
         std.sys.Stdio.eprintln("rename keyword: ${milliseconds(start)}")
         start = std.perf.now_ns()

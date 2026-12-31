@@ -13,3 +13,21 @@ test "a photo keeps its shape in its cell" {
     assert fit_shape(2.0, 100.0, 100.0) == (100.0, 50.0)
     assert fit_shape(0.5, 100.0, 100.0) == (50.0, 100.0)
 }
+
+test "a large selection shows the part with the active photo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-survey")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("s.catalog")?)?, thumbs: Thumbs { cache: "" } }
+        app.browse.photos = [id for id in 1..=SURVEY_MOST * 2 + 5]
+        app.browse.select(1, .Only)
+        assert app.surveyed() == [1]
+        app.browse.select_all()
+        assert app.surveyed() == [id for id in 1..=SURVEY_MOST]
+        app.browse.select(SURVEY_MOST + 1, .Activate)
+        assert app.surveyed() == [id for id in SURVEY_MOST + 1..=SURVEY_MOST * 2]
+        app.browse.select(SURVEY_MOST * 2 + 5, .Activate)
+        assert app.surveyed().len() == 5
+        app.catalog.close()
+    }
+}

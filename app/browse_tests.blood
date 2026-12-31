@@ -64,3 +64,19 @@ test "a range after a new list starts at the active photo" {
         assert b.selected.len() == 3 && ids.len() == 4
     }
 }
+
+test "the selection stays in the order of the photos, and counts its changes" {
+    let b = Browse { photos: [7, 3, 9, 4] }
+    b.select(9, .Only)
+    b.select(7, .Toggle)
+    assert b.selection() == [7, 9] && b.selected_count() == 2
+    let before = b.serial
+    b.select_all()
+    assert b.selection() == [7, 3, 9, 4] && b.serial > before
+    b.show_only([4, 3])
+    assert b.selection() == [3, 4] && b.active == 3
+    b.invert()
+    assert b.selection() == [7, 9]
+    b.select_none()
+    assert b.selection() == [b.active]
+}

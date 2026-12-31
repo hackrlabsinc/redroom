@@ -124,3 +124,10 @@ test "slideshow settings survive being saved" {
     try { assert std.json.decode<SlideshowSettings>(std.json.encode(s))? == s } catch { _ => assert false }
     assert clock_text(125.4) == "2:05"
 }
+
+test "slides count their photos, and a repeat starts over" {
+    let slides: Vec<Slide> = [.Intro, .Photo(4), .Photo(5), .Ending, .Photo(4), .Photo(5)]
+    let numbers = SlideNumbers.of(slides)
+    assert [numbers.place_of(slides, i).number for i in 0..slides.len()] == [0, 1, 2, 2, 1, 2]
+    assert numbers.place_of(slides, 1).total == 2 && numbers.place_of(slides, 1).slide == .Photo(4)
+}

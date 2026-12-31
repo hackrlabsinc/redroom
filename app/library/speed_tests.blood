@@ -36,7 +36,22 @@ test "the library keeps up with 50 000 photos" {
         start = std.perf.now_ns()
         let _ = duplicate_photos(app.catalog.photos)
         std.sys.Stdio.eprintln("find duplicates: ${since(start)} ms")
+        app.browse.select_all()
+        start = std.perf.now_ns()
+        app.prepare_facts()
+        let selected = since(start)
+        std.sys.Stdio.eprintln("compare all photos for the panels: $selected ms")
+        start = std.perf.now_ns()
+        for _ in 0..1000 { app.prepare_facts() }
+        let idle = since(start) / 1000.0
+        std.sys.Stdio.eprintln("the same again for a frame without changes: $idle ms")
+        start = std.perf.now_ns()
+        app.catalog.edit_settings(app.browse.selection()[0..5000], "Exposure") { _, mut settings => settings.tone.exposure += 1.0 }?
+        let edited = since(start)
+        std.sys.Stdio.eprintln("change the exposure of 5000 photos: $edited ms")
         app.catalog.close()
-        assert rated < 500.0
+        assert rated < 500.0 && selected < 500.0 && edited < 1500.0
+        // Frames may not take a look at each photo.
+        assert idle < 0.1
     }
 }
