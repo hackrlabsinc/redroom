@@ -229,17 +229,18 @@ pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
     let ids = [one.id for one in app.catalog.collections if one.kind != .Set]
     for id in ids { counts.collections.insert(id, app.catalog.collection_count(id)) }
     app.library.counts = move counts
+    app.library.folder_items = folder_items(app.catalog.folders)
+    app.library.collection_items = collection_items(app.catalog.collections, app.library.counts.collections)
+    app.library.counted = .Some(app.catalog.serial)
 }
 
 /// What the selected photos that someone drags would go into.
 pub fn App.drag_photos(mut app: App, x: f32, y: f32) {
     app.library.drag_x = x
     app.library.drag_y = y
-    app.library.keyword_tree.drop_target = app.library.keyword_tree.item_at(app.keyword_tree_items(), x, y)
-    let folders = folder_items(app.catalog.folders)
-    let collections = collection_items(app.catalog.collections, app.library.counts.collections)
-    app.library.folder_tree.drop_target = app.library.folder_tree.item_at(folders, x, y)
-    let over = app.library.collection_tree.item_at(collections, x, y)
+    app.library.keyword_tree.drop_target = app.library.keyword_tree.item_at(app.facts.keyword_items, x, y)
+    app.library.folder_tree.drop_target = app.library.folder_tree.item_at(app.library.folder_items, x, y)
+    let over = app.library.collection_tree.item_at(app.library.collection_items, x, y)
     let takes = if over is .Some(id) && app.catalog.collection(id) is .Some(one) { one.kind == .Manual } else { false }
     app.library.collection_tree.drop_target = if takes { over } else { .None }
 }
@@ -319,8 +320,7 @@ pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         bloodyui.icon_button(mut v, t, "add", "Add folder", .Plus, small, .Library(.Picker(.Open(.AddFolder))))
     }) { mut v =>
         app.library.folder_tree_id.set(v.scope_id().child("tree"))
-        let items = folder_items(app.catalog.folders)
-        bloodyui.tree(mut v, t, "tree", items, bloodyui.TreeOptions { label: "Folders", fits: true }, app.library.folder_tree) { move event =>
+        bloodyui.tree(mut v, t, "tree", app.library.folder_items, bloodyui.TreeOptions { label: "Folders", fits: true }, app.library.folder_tree) { move event =>
             .Library(.Sources(.Folders(event)))
         }
     }
@@ -330,8 +330,7 @@ pub fn source_panels(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         bloodyui.icon_button(mut v, t, "new", "New collection", .Plus, small, .Library(.Sources(.NewCollection(.Manual))))
     }) { mut v =>
         app.library.collection_tree_id.set(v.scope_id().child("tree"))
-        let items = collection_items(app.catalog.collections, app.library.counts.collections)
-        bloodyui.tree(mut v, t, "tree", items, bloodyui.TreeOptions { label: "Collections", fits: true }, app.library.collection_tree) { move event =>
+        bloodyui.tree(mut v, t, "tree", app.library.collection_items, bloodyui.TreeOptions { label: "Collections", fits: true }, app.library.collection_tree) { move event =>
             .Library(.Sources(.Collections(event)))
         }
     }

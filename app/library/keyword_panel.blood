@@ -53,18 +53,11 @@ priv fn App.tag_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs 
 
 fn App.toggle_path(mut app: App, path: str) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     let photos = app.browse.selection()
-    let id = app.keyword_at(path)
+    let id = app.catalog.find_keyword(path)
     if id != 0 && !photos.is_empty() && (keyword_counts(app.catalog, photos).get(id) ?? 0) == photos.len() {
         app.catalog.untag(photos, id)?
         app.refresh()
     } else { app.tag_path(path)? }
-}
-
-/// The keyword with this path, or 0.
-fn App.keyword_at(app: App, path: str) -> u64 {
-    let wanted = std.text.lower(path)
-    for keyword in app.catalog.keywords { if std.text.lower(app.catalog.keyword_path(keyword.id)) == wanted { return keyword.id } }
-    0
 }
 
 /// The keywords of the open set. The first set has the recent ones.
@@ -88,26 +81,26 @@ priv const KEYWORD_CELL_ON: bloodyui.Class = KEYWORD_CELL.with("bg-accent")
 priv const CELL_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-center")
 
 pub fn keyword_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    let photos = app.browse.selection()
-    if photos.is_empty() { return }
-    let counts = keyword_counts(app.catalog, photos)
-    draw_adding(app, mut v, t, counts, photos.len())
+    let total = app.browse.selected_count()
+    if total == 0 { return }
+    let counts = app.facts.keywords
+    draw_adding(app, mut v, t, counts, total)
     let list = KEYWORD_LIST.frame(mut v, t)
     v.col("list", list) { mut v =>
         for keyword in app.catalog.keywords {
             let count = counts.get(keyword.id) ?? 0
-            if count > 0 { draw_keyword(mut v, t, keyword, count, photos.len()) }
+            if count > 0 { draw_keyword(mut v, t, keyword, count, total) }
         }
     }
-    let suggested = [app.catalog.keyword_path(id) for id in suggested_keywords(app.catalog, photos)]
+    let suggested = app.facts.suggested
     if !suggested.is_empty() {
         let group = KEYWORD_GROUP.frame(mut v, t)
         v.col("suggested", group) { mut v =>
             bloodyui.text(mut v, t, "title", "Suggestions", KEYWORD_NOTE)
-            draw_words(app, mut v, t, suggested, counts, photos.len(), { i => .Library(.Keywords(.TagPath(suggested[i].clone()))) })
+            draw_words(app, mut v, t, suggested, counts, total, { i => .Library(.Keywords(.TagPath(suggested[i].clone()))) })
         }
     }
-    draw_set(app, mut v, t, counts, photos.len())
+    draw_set(app, mut v, t, counts, total)
 }
 
 priv fn draw_adding(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, counts: Map<u64, u64>, total: u64) {
@@ -181,7 +174,7 @@ priv fn draw_words(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, words: [str
         v.row_ix(start, line) { mut v =>
             for i in start * 3..start * 3 + 3 {
                 if i >= words.len() { v.spacer("empty-$i", .Fill, .Fixed { pt: 28.0 }); continue }
-                let is_on = (counts.get(app.keyword_at(words[i])) ?? 0) == total
+                let is_on = (counts.get(app.catalog.find_keyword(words[i])) ?? 0) == total
                 let frame = if is_on { KEYWORD_CELL_ON.frame(mut v, t) } else { KEYWORD_CELL.frame(mut v, t) }
                 let names = words[i].split("|")
                 v.row_ix(i, frame) { mut v =>

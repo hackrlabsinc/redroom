@@ -82,26 +82,20 @@ fn App.save_place_draft(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
 }
 
 pub fn map_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
-    let photos = app.browse.selection()
-    if photos.is_empty() { return }
+    if app.browse.selected_count() == 0 { return }
     map_section(app, mut v, t, "location", "Location", { mut _v => () }) { mut v =>
         let group = FIELD_GROUP.frame(mut v, t)
-        let facts: [Fact; 2] = [.FileName, .Captured]
         v.col("facts", group) { mut v =>
-            for fact in facts {
-                let value = shared_of(app.catalog, photos, { photo => fact.read(app.catalog, photo) })
-                if value != .Empty { draw_fact(mut v, t, fact.title(), value) }
-            }
+            for (fact, value) in app.facts.facts { if value != .Empty { draw_fact(mut v, t, fact.title(), value) } }
         }
-        v.col("place", group) { mut v => for field in PLACE_FIELDS { draw_place_field(app, mut v, t, photos, field) } }
-        v.col("names", group) { mut v => for field in PLACE_NAMES { draw_metadata_field(app, mut v, t, photos, field) } }
+        v.col("place", group) { mut v => for (field, saved) in app.facts.places { draw_place_field(app, mut v, t, field, saved) } }
+        v.col("names", group) { mut v => for (field, saved) in app.facts.fields { draw_metadata_field(app, mut v, t, field, saved) } }
     }
 }
 
-priv fn draw_place_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photos: [u64], field: PlaceField) {
+priv fn draw_place_field(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, field: PlaceField, saved: Shared) {
     // Without a location there is nothing to add these to.
     if field != .Gps && !app.has_placed_selection() { return }
-    let saved = shared_of(app.catalog, photos, { photo => field.read(photo.metadata) })
     let value = saved.text()
     if app.map.draft is .Some(draft) && draft.field == field { value = draft.text.clone() }
     let row = FACT_ROW.frame(mut v, t)

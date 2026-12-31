@@ -73,7 +73,7 @@ priv fn App.has_paint(app: App, photo: u64) -> bool {
         .Keywords => {
             let paths = typed_keywords(app.library.painter.words)
             if paths.is_empty() { return false }
-            for path in paths { if !p.keywords.contains(app.keyword_at(path)) { return false } }
+            for path in paths { if !p.keywords.contains(app.catalog.find_keyword(path)) { return false } }
             true
         }
         .Rating(rating) => p.metadata.rating == rating
@@ -88,7 +88,7 @@ priv fn App.paint_photo(mut app: App, photo: u64) needs { std.sys.Clock, std.sys
     let takes_off = app.library.painter.takes_off
     match app.library.painter.paint {
         .Keywords => for path in typed_keywords(app.library.painter.words) {
-            if takes_off { app.catalog.untag([photo], app.keyword_at(path))? } else {
+            if takes_off { app.catalog.untag([photo], app.catalog.find_keyword(path))? } else {
                 let id = app.catalog.add_keyword(path)?
                 app.catalog.tag([photo], id)?
             }
@@ -105,7 +105,6 @@ priv fn App.paint_photo(mut app: App, photo: u64) needs { std.sys.Clock, std.sys
         }
     }
     // Listing the photos again could move them away under the pointer, which waits for the end.
-    app.library.is_stale = true
 }
 
 /// The collection that B and the painter fill.

@@ -24,16 +24,26 @@ pub fn Shared.add(mut s: Shared, value: str, is_first: bool) {
 pub fn Shared.text(s: Shared) -> str { if s is .Same(value) { value.clone() } else { "" } }
 
 /// The value that `read` gives for all of `photos`.
-pub fn shared_of(c: catalog.Catalog, photos: [u64], read: (catalog.Photo) -> str) -> Shared {
+pub fn shared_of(c: catalog.Catalog, photos: [u64], read: (catalog.Photo) -> str) -> Shared { shared_at(c, c.places_of(photos), read) }
+
+/// `shared_of` for places in `Catalog.photos`, which saves looking them up for each value.
+fn shared_at(c: catalog.Catalog, places: [u64], read: (catalog.Photo) -> str) -> Shared {
     let shared: Shared = .Empty
     let is_first = true
-    for id in photos {
-        let .Some(photo) = c.photo(id) else { continue }
-        shared.add(read(photo), is_first)
+    for at in places {
+        shared.add(read(c.photos[at]), is_first)
         is_first = false
         if shared == .Mixed { break }
     }
     shared
+}
+
+/// `shared_at` for a field, which doesn't need a copy of each value.
+fn shared_field(c: catalog.Catalog, places: [u64], field: catalog.MetadataField) -> Shared {
+    if places.is_empty() { return .Empty }
+    let first = field.read(c.photos[places[0]].metadata).to_owned()
+    if places.any({ at => field.read(c.photos[at].metadata) != first }) { return .Mixed }
+    if first.is_empty() { .Empty } else { .Same(first) }
 }
 
 /// How many of `photos` have each keyword.

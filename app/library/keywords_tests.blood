@@ -44,7 +44,7 @@ test "completion finds names first, then synonyms, and nearby photos suggest the
         assert keyword_names(c, matching_keywords(c, "sea", 1)) == ["Sea"]
         assert matching_keywords(c, " ", 5).is_empty()
         // The first photo has "Sea" already, and "Night" is popular but from another day.
-        assert keyword_names(c, suggested_keywords(c, [c.photos[0].id])) == ["Boat", "Night"]
+        assert keyword_names(c, suggested_keywords(c, [c.photos[0].id], keyword_counts(c, [c.photos[0].id]))) == ["Boat", "Night"]
         c.close()
     }
 }

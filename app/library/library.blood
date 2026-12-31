@@ -43,6 +43,8 @@ pub struct LibraryState {
     /// The photo next to the active one while comparing, or 0.
     pub candidate: u64 = 0
     pub grid: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
+    /// The `Browse.serial` that the grid shows.
+    grid_shows: u64 = 0
     pub loupe: LoupePhoto = LoupePhoto {}
     /// The candidate in Compare.
     pub other: LoupePhoto = LoupePhoto {}
@@ -53,8 +55,11 @@ pub struct LibraryState {
     pub folder_tree: bloodyui.TreeState = bloodyui.TreeState {}
     pub collection_tree: bloodyui.TreeState = bloodyui.TreeState {}
     pub counts: SourceCounts = SourceCounts {}
-    /// Whether the catalog changed since the last count.
-    pub is_stale: bool = true
+    /// What the two trees show.
+    folder_items: Vec<bloodyui.TreeItem> = []
+    collection_items: Vec<bloodyui.TreeItem> = []
+    /// The `Catalog.serial` that `counts` and the trees are of.
+    priv counted: Option<u64> = .None
     pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
     pub draft: Option<FieldDraft> = .None
     pub typed_keywords: str = ""
@@ -324,8 +329,9 @@ fn keep_facets(filter: catalog.Filter, facets: [catalog.Facet]) -> catalog.Filte
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     app.load_library()
-    if app.library.is_stale { app.library.is_stale = false; app.count_sources() }
+    if app.library.counted != .Some(app.catalog.serial) { app.count_sources() }
     app.follow_source()
+    app.prepare_facts()
     app.library.device_scale = bloodyui.pixels_per_point(window)
     match app.library.view {
         .Grid => {

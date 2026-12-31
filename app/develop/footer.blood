@@ -17,7 +17,7 @@ pub fn develop_footer(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, is_left:
             return
         }
         // With several photos selected, settings go to the others. Otherwise they come from the last one.
-        if app.browse.selection().len() > 1 {
+        if app.browse.selected_count() > 1 {
             let is_auto = app.develop.prefs.is_auto_sync
             if !is_auto { bloodyui.button(mut v, t, "sync", "Sync…", plain, .Develop(.OpenDialog(.Sync))) }
             bloodyui.checkbox(mut v, t, "auto sync", "Auto sync", bloodyui.CheckState.of(is_auto), bloodyui.CheckboxOptions {}, .Develop(.ToggleAutoSync))

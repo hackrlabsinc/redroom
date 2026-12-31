@@ -22,13 +22,7 @@ pub fn App.grid_options(app: App) -> bloodyui.PhotoGridOptions {
 
 pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     if app.paint_with(event)? { return }
-    let has_changed = app.library.grid.update(event, app.browse.photos.len(), app.grid_options())
-    if has_changed {
-        app.browse.selected = Set.new()
-        for i in app.library.grid.selected() { if i < app.browse.photos.len() { let _ = app.browse.selected.insert(app.browse.photos[i]) } }
-        app.browse.active = if app.library.grid.active is .Some(i) && i < app.browse.photos.len() { app.browse.photos[i] } else { 0 }
-        app.browse.anchor = app.browse.active
-    }
+    if app.library.grid.update(event, app.browse.photos.len(), app.grid_options()) { app.browse.take_selection(app.library.grid) }
     match event {
         .Open(_) => app.show_library_view(.Loupe)
         .Menu { index, x, y } => app.open_photo_menu(index, x, y)
@@ -41,11 +35,7 @@ pub fn App.update_grid(mut app: App, event: bloodyui.PhotoGridEvent, mut cmds: u
 
 /// Has the grid show the shared selection, and asks for the pictures in view.
 pub fn App.prepare_grid(mut app: App) {
-    let active = app.browse.index_of(app.browse.active)
-    let selected: Vec<u64> = [i for i in 0..app.browse.photos.len() if app.browse.selected.contains(app.browse.photos[i])]
-    let has_moved = app.library.grid.active != active
-    app.library.grid.select(selected, active)
-    if has_moved && active is .Some(index) { app.library.grid.scroll_to(index) }
+    app.browse.show_in(mut app.library.grid, mut app.library.grid_shows)
     let (first, end) = app.library.grid.visible()
     let last = std.num.min(end, app.browse.photos.len())
     app.thumbs.want([app.browse.photos[i] for i in std.num.min(first, last)..last])

@@ -74,6 +74,7 @@ fn App.select_pin(mut app: App, id: u64, replaces: bool) {
     for photo in photos { let _ = app.browse.selected.insert(photo) }
     if !photos.contains(app.browse.active) { app.browse.active = photos[0] }
     app.browse.anchor = app.browse.active
+    app.browse.note_selection()
 }
 
 /// Follows photos that someone drags out of the filmstrip.

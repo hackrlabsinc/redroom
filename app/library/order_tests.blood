@@ -1,6 +1,5 @@
 namespace redroom
 
-priv fn set_of(ids: [u64]) -> Set<u64> { let set: Set<u64> = Set.new(); for id in ids { let _ = set.insert(id) }; set }
 
 priv fn rating_of(app: App, photo: u64) -> u32 { if app.catalog.photo(photo) is .Some(found) { found.metadata.rating } else { 99 } }
 

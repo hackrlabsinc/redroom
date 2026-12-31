@@ -1,0 +1,60 @@
+/// What the panels say about the selected photos. Each fact takes a look at all of them, so they are
+/// only worked out again when the selection or the catalog changed, and not for each frame.
+namespace redroom
+
+/// What the facts depend on.
+@derive(Eq)
+priv struct FactsKey { module: Module, set: MetadataSet, search: str, selection: u64, catalog: u64 }
+
+pub struct SelectionFacts {
+    priv key: Option<FactsKey> = .None
+    pub facts: Vec<(Fact, Shared)> = []
+    pub fields: Vec<(catalog.MetadataField, Shared)> = []
+    /// For the map.
+    pub places: Vec<(PlaceField, Shared)> = []
+    /// How many of the photos have each keyword.
+    pub keywords: Map<u64, u64> = Map.new()
+    /// Paths of keywords to offer.
+    pub suggested: Vec<str> = []
+    /// The tree of all keywords.
+    pub keyword_items: Vec<bloodyui.TreeItem> = []
+}
+
+/// Brings the facts for the panels of the open module up to date.
+fn App.prepare_facts(mut app: App) {
+    let set = app.library.prefs.metadata_set
+    let key = FactsKey { module: app.module, set, search: app.library.keyword_search.clone(), selection: app.browse.serial, catalog: app.catalog.serial }
+    if app.facts.key is .Some(known) && known == key { return }
+    let photos = app.browse.selection()
+    app.facts = if app.module == .Map { map_facts(app.catalog, photos) } else { library_facts(app.catalog, photos, set) }
+    app.facts.keyword_items = app.keyword_tree_items()
+    app.facts.key = .Some(move key)
+}
+
+priv fn library_facts(c: catalog.Catalog, photos: [u64], set: MetadataSet) -> SelectionFacts {
+    let places = c.places_of(photos)
+    let keywords = keyword_counts(c, photos)
+    SelectionFacts {
+        facts: shared_facts(c, places, set.facts())
+        fields: shared_fields(c, places, set.fields())
+        suggested: [c.keyword_path(id) for id in suggested_keywords(c, photos, keywords)]
+        keywords
+    }
+}
+
+priv fn map_facts(c: catalog.Catalog, photos: [u64]) -> SelectionFacts {
+    let places = c.places_of(photos)
+    SelectionFacts {
+        facts: shared_facts(c, places, [.FileName, .Captured])
+        fields: shared_fields(c, places, PLACE_NAMES)
+        places: [(field, shared_at(c, places, { photo => field.read(photo.metadata) })) for field in PLACE_FIELDS]
+    }
+}
+
+priv fn shared_facts(c: catalog.Catalog, places: [u64], facts: [Fact]) -> Vec<(Fact, Shared)> {
+    [(fact, shared_at(c, places, { photo => fact.read(c, photo) })) for fact in facts]
+}
+
+priv fn shared_fields(c: catalog.Catalog, places: [u64], fields: [catalog.MetadataField]) -> Vec<(catalog.MetadataField, Shared)> {
+    [(field, shared_field(c, places, field)) for field in fields]
+}

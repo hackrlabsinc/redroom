@@ -24,33 +24,31 @@ pub fn keyword_items(c: catalog.Catalog, text: str, applied: Set<u64>) -> Vec<bl
         let at = keyword.id
         while at != 0 && shown.insert(at) { at = if c.keyword(at) is .Some(found) { found.parent } else { 0 } }
     }
+    let inside: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..c.keywords.len() { if shown.contains(c.keywords[i].id) { inside.push_entry(c.keywords[i].parent, i) } }
     let items: Vec<bloodyui.TreeItem> = []
-    add_keyword_items(c.keywords, shown, applied, 0, 0, mut items)
+    add_keyword_items(c.keywords, inside, applied, 0, 0, mut items)
     items
 }
 
-priv fn add_keyword_items(keywords: [catalog.Keyword], shown: Set<u64>, applied: Set<u64>, parent: u64, depth: u64, mut items: Vec<bloodyui.TreeItem>) {
-    let here: Vec<u64> = [i for i in 0..keywords.len() if keywords[i].parent == parent && shown.contains(keywords[i].id)]
+/// `inside` has the places of the keywords in each one.
+priv fn add_keyword_items(keywords: [catalog.Keyword], inside: Map<u64, Vec<u64>>, applied: Set<u64>, parent: u64, depth: u64, mut items: Vec<bloodyui.TreeItem>) {
+    let here = inside.get(parent) ?? return
     here.sort_by { a, b => std.text.cmp(std.text.lower(keywords[a].name), std.text.lower(keywords[b].name)) }
     for i in here {
         let one = keywords[i]
-        let has_children = false
-        for other in keywords { if other.parent == one.id && shown.contains(other.id) { has_children = true } }
         items.push(bloodyui.TreeItem {
             id: one.id, label: one.name.clone(), depth, icon: .Some(if applied.contains(one.id) { .Check } else { .Tag }), count: .Some(one.count)
-            has_children, can_rename: true, can_drag: true, can_drop: true
+            has_children: inside.contains(one.id), can_rename: true, can_drag: true, can_drop: true
         })
-        add_keyword_items(keywords, shown, applied, one.id, depth + 1, mut items)
+        add_keyword_items(keywords, inside, applied, one.id, depth + 1, mut items)
     }
 }
 
 fn App.keyword_tree_items(app: App) -> Vec<bloodyui.TreeItem> {
-    let photos = app.browse.selection()
-    let counts = keyword_counts(app.catalog, photos)
+    let total = app.browse.selected_count()
     let applied: Set<u64> = Set.new()
-    for keyword in app.catalog.keywords {
-        if !photos.is_empty() && (counts.get(keyword.id) ?? 0) == photos.len() { let _ = applied.insert(keyword.id) }
-    }
+    for keyword in app.facts.keywords.keys_view() { if (app.facts.keywords.get(keyword) ?? 0) == total { let _ = applied.insert(keyword) } }
     keyword_items(app.catalog, app.library.keyword_search, applied)
 }
 
@@ -74,7 +72,7 @@ pub fn App.update_keyword_list(mut app: App, move msg: KeywordListMsg, mut cmds:
             let above = if parent == 0 { "" } else { "${app.catalog.keyword_path(parent)}|" }
             let name: str = "New keyword"
             let number: u64 = 2
-            while app.keyword_at("$above$name") != 0 { name = "New keyword $number"; number += 1 }
+            while app.catalog.find_keyword("$above$name") != 0 { name = "New keyword $number"; number += 1 }
             let id = app.catalog.add_keyword("$above$name")?
             app.library.keyword_tree.start_rename(app.keyword_tree_items(), id, app.library.keyword_tree_id.get(), mut cmds)
         }
@@ -140,7 +138,7 @@ fn keyword_menu_items(app: App) -> Vec<bloodyui.MenuItem<Msg>> {
 pub fn keyword_list_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     bloodyui.search_input(mut v, t, "search", bloodyui.Field { placeholder: "Filter keywords", value: app.library.keyword_search.clone() }) { move text => .Library(.KeywordList(.Search(move text))) }
     app.library.keyword_tree_id.set(v.scope_id().child("tree"))
-    bloodyui.tree(mut v, t, "tree", app.keyword_tree_items(), bloodyui.TreeOptions { label: "Keywords", fits: true }, app.library.keyword_tree) { move event =>
+    bloodyui.tree(mut v, t, "tree", app.facts.keyword_items, bloodyui.TreeOptions { label: "Keywords", fits: true }, app.library.keyword_tree) { move event =>
         .Library(.KeywordList(.Tree(move event)))
     }
 }

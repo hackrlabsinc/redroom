@@ -25,14 +25,8 @@ priv fn App.drop_from_strip(mut app: App, x: f32, y: f32) needs { std.sys.Fs } f
     }
 }
 
-/// Has the strip show the shared selection, and scrolls to the active photo when it changed.
-pub fn App.prepare_strip(mut app: App) {
-    let active = app.browse.index_of(app.browse.active)
-    let selected: Vec<u64> = [i for i in 0..app.browse.photos.len() if app.browse.selected.contains(app.browse.photos[i])]
-    let has_moved = app.shell.strip.active != active
-    app.shell.strip.select(selected, active)
-    if has_moved && active is .Some(index) { app.shell.strip.scroll_to(index) }
-}
+/// Has the strip show the shared selection.
+pub fn App.prepare_strip(mut app: App) { app.browse.show_in(mut app.shell.strip, mut app.shell.strip_shows) }
 
 /// The photos in view, for `Thumbs.want`.
 pub fn App.strip_photos(app: App) -> Vec<u64> {
@@ -40,14 +34,6 @@ pub fn App.strip_photos(app: App) -> Vec<u64> {
     let (first, end) = app.shell.strip.visible()
     let last = std.num.min(end, app.browse.photos.len())
     [app.browse.photos[i] for i in first..std.num.max(first, last)]
-}
-
-/// Takes over what a grid of `Browse.photos` has selected.
-pub fn Browse.take_selection(mut b: Browse, grid: bloodyui.PhotoGridState) {
-    b.selected = Set.new()
-    for i in grid.selected() { if i < b.photos.len() { let _ = b.selected.insert(b.photos[i]) } }
-    if grid.active is .Some(i) && i < b.photos.len() { b.active = b.photos[i] }
-    b.anchor = b.active
 }
 
 pub fn draw_filmstrip(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

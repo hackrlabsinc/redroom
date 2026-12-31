@@ -11,12 +11,17 @@ pub struct Browse {
     pub location: LocationFilter = .All
     /// The photos in the grid and the filmstrip, in order.
     pub photos: Vec<u64> = []
-    /// Always has `active`, unless there are no photos.
+    /// Always has `active`, unless there are no photos. Call `note_selection` after changing it.
     pub selected: Set<u64> = Set.new()
     /// The photo that panels and the large views show, or 0.
     pub active: u64 = 0
     /// Where a range of a Shift-click starts.
     pub anchor: u64 = 0
+    /// The selected photos in the order of `photos`.
+    priv chosen: Vec<u64> = []
+    /// Counts up when the photos or the selection may have changed, so that what depends on them can
+    /// stay as it is until then.
+    pub serial: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -36,9 +41,42 @@ pub fn Browse.index_of(b: Browse, photo: u64) -> Option<u64> {
 }
 
 /// The selected photos in the order of the grid.
-pub fn Browse.selection(b: Browse) -> Vec<u64> { [photo for photo in b.photos if b.selected.contains(photo)] }
+pub fn Browse.selection(b: Browse) -> Vec<u64> { b.chosen.clone() }
+
+pub fn Browse.selected_count(b: Browse) -> u64 { b.chosen.len() }
+
+/// Follows a change of `photos`, `selected` or `active`.
+pub fn Browse.note_selection(mut b: Browse) {
+    b.chosen = [photo for photo in b.photos if b.selected.contains(photo)]
+    b.serial += 1
+}
+
+/// Has a grid of `photos` show the selection, and scrolls to the active photo when it changed.
+/// `shown` is the `serial` that the grid shows.
+pub fn Browse.show_in(b: Browse, mut grid: bloodyui.PhotoGridState, mut shown: u64) {
+    if shown == b.serial { return }
+    shown = b.serial
+    let active = b.index_of(b.active)
+    let has_moved = grid.active != active
+    grid.select([i for i in 0..b.photos.len() if b.selected.contains(b.photos[i])], active)
+    if has_moved && active is .Some(index) { grid.scroll_to(index) }
+}
+
+/// Takes over what a grid of `photos` has selected.
+pub fn Browse.take_selection(mut b: Browse, grid: bloodyui.PhotoGridState) {
+    b.selected = Set.new()
+    for i in grid.selected() { if i < b.photos.len() { let _ = b.selected.insert(b.photos[i]) } }
+    b.active = if grid.active is .Some(i) && i < b.photos.len() { b.photos[i] } else { 0 }
+    b.anchor = b.active
+    b.note_selection()
+}
 
 pub fn Browse.select(mut b: Browse, photo: u64, how: SelectHow) {
+    b.change_selection(photo, how)
+    b.note_selection()
+}
+
+priv fn Browse.change_selection(mut b: Browse, photo: u64, how: SelectHow) {
     match how {
         .Only => { b.selected = Set.new(); let _ = b.selected.insert(photo); b.active = photo; b.anchor = photo }
         .Activate => {
@@ -54,7 +92,7 @@ pub fn Browse.select(mut b: Browse, photo: u64, how: SelectHow) {
             }
             if b.selected.len() == 1 { return }
             let _ = b.selected.remove(photo)
-            if b.active == photo { b.active = first_of(b.selection()) }
+            if b.active == photo { b.active = first_of([other for other in b.photos if b.selected.contains(other)]) }
         }
         .Range => {
             let to = b.index_of(photo) ?? return
@@ -69,29 +107,32 @@ pub fn Browse.select(mut b: Browse, photo: u64, how: SelectHow) {
 pub fn Browse.select_all(mut b: Browse) {
     for photo in b.photos { let _ = b.selected.insert(photo) }
     if b.active == 0 { b.active = first_of(b.photos) }
+    b.note_selection()
 }
 
 /// Selects those of `photos` that are in the filmstrip.
 pub fn Browse.show_only(mut b: Browse, photos: [u64]) {
-    let shown: Vec<u64> = [photo for photo in b.photos if photos.any({ other => other == photo })]
+    let wanted = set_of(photos)
+    let shown: Vec<u64> = [photo for photo in b.photos if wanted.contains(photo)]
     if shown.is_empty() { return }
-    b.selected = Set.new()
-    for photo in shown { let _ = b.selected.insert(photo) }
+    b.selected = set_of(shown)
     b.active = shown[0]
+    b.note_selection()
 }
 
 /// Leaves only the active photo selected.
 pub fn Browse.select_none(mut b: Browse) {
     b.selected = Set.new()
     if b.active != 0 { let _ = b.selected.insert(b.active) }
+    b.note_selection()
 }
 
 pub fn Browse.invert(mut b: Browse) {
     let others: Vec<u64> = [photo for photo in b.photos if !b.selected.contains(photo)]
     if others.is_empty() { return }
-    b.selected = Set.new()
-    for photo in others { let _ = b.selected.insert(photo) }
+    b.selected = set_of(others)
     b.active = others[0]
+    b.note_selection()
 }
 
 /// Moves `offset` photos from the active one. It stops at either end.
@@ -106,12 +147,16 @@ pub fn Browse.step(mut b: Browse, offset: i64, extends: bool) {
 /// Lists the photos again after the source, the filter or the catalog changed. The active photo
 /// stays, or else the one that takes its place.
 pub fn Browse.refresh(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock } {
+    b.list_photos(c)
+    b.note_selection()
+}
+
+priv fn Browse.list_photos(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock } {
     let was_at = b.index_of(b.active) ?? 0
     let everything = catalog.Filter {}
     b.photos = if b.is_filtering { c.find(b.source, b.filter, b.sort, b.collapses_stacks) } else { c.find(b.source, everything, b.sort, b.collapses_stacks) }
     if b.location != .All { b.photos = [photo for photo in b.photos if b.location.passes(c, photo)] }
-    let shown: Set<u64> = Set.new()
-    for photo in b.photos { let _ = shown.insert(photo) }
+    let shown = set_of(b.photos)
     let kept: Set<u64> = Set.new()
     for photo in b.selected.items_view() { if shown.contains(photo) { let _ = kept.insert(photo) } }
     b.selected = move kept
@@ -120,6 +165,12 @@ pub fn Browse.refresh(mut b: Browse, c: catalog.Catalog) needs { std.sys.Clock }
     // Shift extends the selection from the anchor, so it has to be in the list.
     if !shown.contains(b.anchor) { b.anchor = b.active }
     let _ = b.selected.insert(b.active)
+}
+
+fn set_of(photos: [u64]) -> Set<u64> {
+    let set: Set<u64> = Set.with_capacity(photos.len())
+    for photo in photos { let _ = set.insert(photo) }
+    set
 }
 
 priv fn first_of(photos: [u64]) -> u64 { if photos.len() == 0 { 0 } else { photos[0] } }

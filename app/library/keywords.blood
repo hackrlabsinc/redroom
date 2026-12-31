@@ -57,8 +57,7 @@ pub fn matching_keywords(c: catalog.Catalog, text: str, most: u64) -> Vec<u64> {
 }
 
 /// Up to nine keywords that photos taken around the same time have, then those used the most.
-pub fn suggested_keywords(c: catalog.Catalog, photos: [u64]) -> Vec<u64> {
-    let known = keyword_counts(c, photos)
+pub fn suggested_keywords(c: catalog.Catalog, photos: [u64], known: Map<u64, u64>) -> Vec<u64> {
     let scores: Vec<(u64, u64)> = []
     let nearby: Map<u64, u64> = Map.new()
     if photos.len() > 0 && c.photo(photos[0]) is .Some(active) {

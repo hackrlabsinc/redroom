@@ -180,6 +180,7 @@ priv fn App.load_map(mut app: App) {
 pub fn App.prepare_map(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     app.load_map()
     app.map.device_scale = bloodyui.pixels_per_point(window)
+    app.prepare_facts()
     let frame = app.map.frame.get()
     if frame.w <= 0.0 { return }
     app.prepare_pins()

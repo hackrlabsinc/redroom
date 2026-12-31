@@ -30,6 +30,8 @@ pub struct ShellState {
     /// The photo fills the screen.
     pub is_full: bool = false
     pub strip: bloodyui.PhotoGridState = bloodyui.PhotoGridState {}
+    /// The `Browse.serial` that the strip shows.
+    strip_shows: u64 = 0
 }
 
 pub enum ShellMsg {

@@ -110,6 +110,13 @@ pub fn Catalog.photo(c: Catalog, id: u64) -> Option<view Photo> {
     c.photos.get_view(at)
 }
 
+/// Where the photos `ids` are in `photos`, without those that aren't in the catalog.
+pub fn Catalog.places_of(c: Catalog, ids: [u64]) -> Vec<u64> {
+    let places = Vec.with_capacity<u64>(ids.len())
+    for id in ids { if c.places.lookup(id) is .Some(at) { places.push(at) } }
+    places
+}
+
 pub fn Catalog.folder(c: Catalog, id: u64) -> Option<view Folder> {
     let .Some(at) = c.folders.find_index { folder => folder.id == id } else { return .None }
     c.folders.get_view(at)
