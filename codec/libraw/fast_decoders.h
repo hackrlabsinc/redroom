@@ -899,6 +899,43 @@ bool LibRaw::fast_decoders::olympus() {
 
 // Samsung's newer cameras. Each row has blocks of 16 sites, which say how many bits their
 // differences have, and starts at a multiple of 16 bytes.
+struct samsung_row_t {
+    unsigned options, depth;
+    bool is_odd;
+    int scale = 0, guess_kind = 7;
+    unsigned lengths[3][2];
+
+    samsung_row_t(unsigned options, unsigned depth, size_t row) : options(options), depth(depth), is_odd(row & 1) {
+        for (auto &pair : lengths) pair[0] = pair[1] = row < 2 ? 7 : 4;
+    }
+
+    // Reads the start of the block at `x`: how many bits each four of its differences have.
+    bool start_block(fast::reader_t &reader, size_t x, int counts[4]) {
+        reader.fill();
+        if (!(options & 4) && x % 64 == 0) {
+            const int change = reader.take(2);
+            if (change == 3) scale = reader.take(12);
+            else scale += change == 1 ? -2 : change == 2 ? 2 : 0;
+        }
+        if (options & 2) guess_kind = reader.take(1) ? 3 : 7;
+        else if (!reader.take(1)) guess_kind = reader.take(3);
+
+        std::fill_n(counts, 4, 0);
+        if (!(options & 1) && reader.take(1)) return true;
+        int changes[4];
+        for (int i = 0; i < 4; i++) changes[i] = reader.take(2);
+        reader.fill();
+        for (int i = 0; i < 4; i++) {
+            unsigned *own = lengths[is_odd ? i >> 1 : ((i >> 1) + 2) % 3];
+            counts[i] = changes[i] == 3 ? reader.take(4) : (int)own[0] + (changes[i] == 1) - (changes[i] == 2);
+            own[0] = own[1];
+            own[1] = counts[i];
+            if (counts[i] < 0 || counts[i] > (int)depth + 1) return false;
+        }
+        return true;
+    }
+};
+
 bool LibRaw::fast_decoders::samsung3() {
     const size_t width = sizes.raw_width, height = sizes.raw_height;
     fast::bytes_t bytes;
@@ -919,65 +956,71 @@ bool LibRaw::fast_decoders::samsung3() {
     const ushort start = rest.take(14);
     const int highest = (1 << depth) - 1;
 
-    size_t at = 16;
+    // Skips over the differences to find where each row starts.
+    std::vector<uint64_t> starts(height);
+    fast::reader_t reader(bytes, 128);
     for (size_t row = 0; row < height; row++) {
-        fast::reader_t reader(bytes, at * 8);
-        ushort *line = out + row * width;
-        const int parity = row & 1;
-        int guess_kind = 7, scale = 0;
-        unsigned lengths[3][2];
-        for (auto &pair : lengths) pair[0] = pair[1] = row < 2 ? 7 : 4;
+        starts[row] = reader.bit();
+        samsung_row_t state(options, depth, row);
         for (size_t x = 0; x < width; x += 16) {
-            reader.fill();
-            if (!(options & 4) && x % 64 == 0) {
-                const int change = reader.take(2);
-                if (change == 3) scale = reader.take(12);
-                else scale += change == 1 ? -2 : change == 2 ? 2 : 0;
-            }
-            if (options & 2) guess_kind = reader.take(1) ? 3 : 7;
-            else if (!reader.take(1)) guess_kind = reader.take(3);
+            int counts[4];
+            if (!state.start_block(reader, x, counts)) return false;
+            reader.move_to(reader.bit() + 4 * (counts[0] + counts[1] + counts[2] + counts[3]));
+        }
+        if (reader.is_past_end()) return false;
+        reader.move_to((reader.bit() + 127) / 128 * 128);
+    }
 
-            ushort guesses[16];
-            if (guess_kind == 7) {
-                for (int i = 0; i < 16; i++) guesses[i] = x ? line[(ptrdiff_t)x + i % 2 - 2] : start;
-            } else {
-                static const int offsets[7] = {-4, -2, -2, 0, 0, 2, 4};
-                const bool is_mean = guess_kind == 2 || guess_kind == 4;
-                if (row < 2) return false;
-                for (int i = 0; i < 16; i++) {
-                    // Greens are in the row above, and the other colors two rows up.
-                    const bool is_far = (parity + i) & 1;
-                    const ptrdiff_t from = (ptrdiff_t)x + i + offsets[guess_kind] + (is_far ? 0 : 1 - 2 * (i & 1)) - (ptrdiff_t)width * (is_far ? 2 : 1);
-                    if ((ptrdiff_t)(row * width) + from < 0) return false;
-                    guesses[i] = is_mean ? (line[from] + line[from + 2] + 1) >> 1 : line[from];
-                }
-            }
-
-            int counts[4] = {0, 0, 0, 0};
-            if ((options & 1) || !reader.take(1)) {
-                int changes[4];
-                for (int &change : changes) change = reader.take(2);
-                reader.fill();
-                for (int i = 0; i < 4; i++) {
-                    unsigned *own = lengths[parity ? i >> 1 : ((i >> 1) + 2) % 3];
-                    counts[i] = changes[i] == 3 ? reader.take(4) : (int)own[0] + (changes[i] == 1) - (changes[i] == 2);
-                    own[0] = own[1];
-                    own[1] = counts[i];
-                    if (counts[i] < 0 || counts[i] > (int)depth + 1) return false;
-                }
-            }
+    // Puts what to add to the guess in place of each site.
+    const size_t blocks = width / 16;
+    std::vector<uint8_t> guess_kinds(blocks * height);
+    bool is_broken = false;
+#pragma omp parallel for reduction(|| : is_broken)
+    for (int row = 0; row < (int)height; row++) {
+        fast::reader_t reader(bytes, starts[row]);
+        samsung_row_t state(options, depth, row);
+        ushort *line = out + row * width;
+        for (size_t block = 0; block < blocks; block++, line += 16) {
+            int counts[4];
+            is_broken = !state.start_block(reader, block * 16, counts) || is_broken;
+            guess_kinds[row * blocks + block] = (uint8_t)state.guess_kind;
             for (int i = 0; i < 16; i++) {
                 if (i % 2 == 0) reader.fill();
                 const int count = counts[i >> 2];
                 // The first bit is the sign.
                 const int bits = count ? (int32_t)((int64_t)reader.window >> (64 - count)) : 0;
                 reader.skip(count);
-                const int to = (i & 7) * 2 + (parity ? 1 - (i >> 3) : i >> 3);
-                line[x + to] = std::min(std::max(guesses[to] + bits * (scale * 2 + 1) + scale, 0), highest);
+                const int change = bits * (state.scale * 2 + 1) + state.scale;
+                is_broken = is_broken || change != (short)change;
+                line[(i & 7) * 2 + (state.is_odd ? 1 - (i >> 3) : i >> 3)] = (ushort)change;
             }
         }
-        if (reader.is_past_end()) return false;
-        at = (reader.bit() + 127) / 128 * 16;
+    }
+    if (is_broken) return false;
+
+    // Guesses need the blocks before and the rows above, so this is one thread.
+    for (size_t row = 0; row < height; row++) {
+        ushort *line = out + row * width;
+        for (size_t block = 0; block < blocks; block++, line += 16) {
+            const int kind = guess_kinds[row * blocks + block];
+            ushort guesses[16];
+            if (kind == 7) {
+                const ushort pair[2] = {block ? line[-2] : start, block ? line[-1] : start};
+                for (int i = 0; i < 16; i++) guesses[i] = pair[i & 1];
+            } else {
+                static const int offsets[7] = {-4, -2, -2, 0, 0, 2, 4};
+                const int shift = offsets[kind], mean = kind == 2 || kind == 4 ? 2 : 0;
+                if (row < 2 || (row == 2 && block == 0 && shift < 0)) return false;
+                // Greens are in the row above, one to the side, and the other colors two rows up.
+                const ushort *near = line - width + shift, *far = line - 2 * width + shift;
+                const ushort *even = row & 1 ? far : near + 1, *odd = row & 1 ? near : far + 1;
+                for (int i = 0; i < 16; i += 2) {
+                    guesses[i] = (even[i] + even[i + mean] + 1) >> 1;
+                    guesses[i + 1] = (odd[i] + odd[i + mean] + 1) >> 1;
+                }
+            }
+            for (int i = 0; i < 16; i++) line[i] = (ushort)std::min(std::max(guesses[i] + (short)line[i], 0), highest);
+        }
     }
     return true;
 }
