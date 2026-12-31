@@ -546,6 +546,18 @@ test "spots of an earlier render don't show in what a later one looks for" {
     }
 }
 
+test "a final render doesn't use noise from a draft" {
+    provide { std.tasks.PoolTasks } {
+        let noisy = Settings { noise: NoiseReduction { luminance: 70.0 } }
+        let of_draft = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        let smaller = RenderOptions { width: 137, height: 96 }
+        let _ = of_draft.render(noisy, smaller)
+        noisy.masks = [Mask { name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 1.0 } }], adjustments: LocalAdjustments { noise: -100.0 } }]
+        let _ = of_draft.render(noisy, RenderOptions { is_draft: true, ..smaller })
+        assert distance_to_new(mut of_draft, noisy, smaller) <= 1
+    }
+}
+
 test "a small repair is enough to look for things again" {
     provide { std.tasks.PoolTasks } {
         let d = Developer.new(Source { photo: chart(400, 300), is_raw: true })

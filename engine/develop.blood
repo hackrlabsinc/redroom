@@ -503,8 +503,10 @@ priv fn Developer.touch_up(mut d: Developer, s: Settings, o: RenderOptions, g: G
             blend_photo(mut photo, clean, l.noise, 1.0 / strongest)
         }
         if weakest < 0.0 && s.panels.detail && s.noise.removes_noise() {
+            // As good as the base, which a draft may have from a final render or the other way around.
+            let is_draft = if d.base.key is .Some(key) { key.is_draft } else { o.is_draft }
             let noisy = blank_photo(0, 0)
-            d.sample(s, o, g, area, mut noisy)
+            d.sample(s, RenderOptions { is_draft, ..o }, g, area, mut noisy)
             blend_photo(mut photo, noisy, d.locals.planes.noise, -0.01)
         }
     }
