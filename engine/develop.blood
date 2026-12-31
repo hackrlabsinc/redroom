@@ -602,8 +602,13 @@ priv fn Developer.fill_work(mut d: Developer, s: Settings, o: RenderOptions, fra
         std.mem.swap(mut d.work, mut d.sharp)
         if frame.is_encoded { decode_photo(mut d.sharp) }
         resize_photo(mut d.work, area.width, area.height)
-        let depth = d.depth_of(s, frame.geometry, o, area, depth_step(o.width, o.height))
-        lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
+        if o.is_draft && s.lens_blur.has_draft(o.width, o.height) {
+            let depth = d.depth_of(s, frame.geometry, o, area, draft_depth_step(o.width, o.height))
+            draft_lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
+        } else {
+            let depth = d.depth_of(s, frame.geometry, o, area, depth_step(o.width, o.height))
+            lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
+        }
     }
     if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, [], 1.0) }
 }

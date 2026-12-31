@@ -88,3 +88,27 @@ test "depth grows up the ground to the sky" {
         assert std.f32.abs(value_at(depth, 240, 200) - value_at(depth, 240, 260)) < 0.03
     }
 }
+
+/// Near in the left half, and far in the right one.
+priv fn half_depth(width: u64, height: u64, by: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows((width + by - 1) / by, (height + by - 1) / by) { _, mut out => for x in 0..out.len() { out[x] = if x * by * 2 < width { 0.2 } else { 0.9 } } }
+}
+
+test "a draft keeps what is in focus and looks like the final otherwise" {
+    provide { std.tasks.PoolTasks } {
+        for (width, height) in [(901u64, 603u64), (640, 41), (7, 600)] {
+            let photo = Photo { width, height, pixels: Vec.filled(width * height * 3, 0.0) }
+            for i in 0..width * height { for c in 0..3u64 { photo.pixels[i * 3 + c] = if (i % width / 23 + i / width / 19) % 2 == 0 { 0.1 } else { 0.6 } } }
+            let b = LensBlur { is_on: true, amount: 60.0, focus_near: 0.0, focus_far: 50.0 }
+            assert b.has_draft(width, height)
+            let area = Region { width, height }
+            let (last, draft) = (blank_photo(width, height), blank_photo(width, height))
+            lens_blur_in(photo, b, half_depth(width, height, depth_step(width, height)), width, height, area, false, mut last)
+            draft_lens_blur_in(photo, b, half_depth(width, height, draft_depth_step(width, height)), width, height, area, false, mut draft)
+            let sum: f32 = 0.0
+            for i in 0..photo.pixels.len() { sum += std.f32.abs(last.pixels[i] - draft.pixels[i]) }
+            assert sum / photo.pixels.len().to_f32() < 0.02
+            if width > 100 { for x in 0..width / 4 { for c in 0..3u64 { assert std.f32.abs(draft.pixels[x * 3 + c] - photo.pixels[x * 3 + c]) < 0.001 } } }
+        }
+    }
+}

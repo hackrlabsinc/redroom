@@ -13,6 +13,10 @@ priv const WORKING_RADIUS: f32 = 5.0
 priv const DEPTH_SIDE: u64 = 900
 /// Up to this radius, a pixel stays sharp.
 priv const SHARP_RADIUS: f32 = 1.0
+/// The least of the largest radius for a blur that drafts work out at half the size.
+priv const LEAST_DRAFT_RADIUS: f32 = 6.0
+/// Rows that a draft finishes together.
+priv const DRAFT_ROWS: u64 = 16
 /// How far from the focus the blur is at its largest. Less if the photo ends before that, so that
 /// the background of a deep subject also blurs, but not less than the second number.
 priv const FULL_BLUR_DEPTH: f32 = 0.55
@@ -74,22 +78,90 @@ pub fn lens_blur_in(
     photo: Photo, b: LensBlur, depth: Plane, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
 ) needs { std.tasks.Tasks } {
     if photo.width == 0 || photo.height == 0 { return }
-    let largest = if b.is_on { std.num.max(width, height).to_f32() * LARGEST_BLUR * clamp_unit(b.amount / 100.0) } else { 0.0 }
-    let columns = photo.width
+    let largest = b.largest_radius(width, height)
     if largest <= SHARP_RADIUS {
-        std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), columns * 3) { y, mut row =>
+        std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), photo.width * 3) { y, mut row =>
             let _ = std.slice.copy_from(mut row, photo_row(photo, y))
             if encodes { bend_row(mut row, false) }
         }
         return
     }
+    let blurs = blur_radii(photo, depth, depth_step(width, height), b, largest)
+    spread_layers(photo, b, blurs, largest, width, height, area, encodes, mut out)
+}
+
+priv fn LensBlur.largest_radius(b: LensBlur, width: u64, height: u64) -> f32 {
+    if b.is_on { std.num.max(width, height).to_f32() * LARGEST_BLUR * clamp_unit(b.amount / 100.0) } else { 0.0 }
+}
+
+/// Whether `draft_lens_blur_in` can take the place of `lens_blur_in`. At half the size, a small blur would be too coarse.
+pub fn LensBlur.has_draft(b: LensBlur, width: u64, height: u64) -> bool { b.largest_radius(width, height) >= LEAST_DRAFT_RADIUS }
+
+/// `depth_step` for `draft_lens_blur_in`: twice as coarse.
+pub fn draft_depth_step(width: u64, height: u64) -> u64 { depth_step(half_up(width), half_up(height)) * 4 }
+
+priv fn half_up(size: u64) -> u64 { (size + 1) / 2 }
+
+/// A quicker `lens_blur_in` for drafts, which blurs at half the size. What is in focus comes from `photo` itself and stays
+/// as sharp. `area` starts at even pixels.
+pub fn draft_lens_blur_in(
+    photo: Photo, b: LensBlur, depth: Plane, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
+) needs { std.tasks.Tasks } {
+    if photo.width == 0 || photo.height == 0 { return }
+    let small = shrink_photo(photo, 2)
+    let (small_width, small_height) = (half_up(width), half_up(height))
+    let largest = b.largest_radius(small_width, small_height)
+    let blurs = blur_radii(small, depth, depth_step(small_width, small_height) * 2, b, largest)
+    let blurred = blank_photo(small.width, small.height)
+    let small_area = Region { x: area.x / 2, y: area.y / 2, width: small.width, height: small.height }
+    spread_layers(small, b, blurs, largest, small_width, small_height, small_area, false, mut blurred)
+
+    // What isn't in focus stays in `blurred`, and `blurs` becomes how much is in focus.
+    let columns = small.width
+    let next = layer_radii(largest)[1]
+    fill_rows(mut blurs) { _, mut sizes => for size in mut sizes { size = std.f32.max(1.0 - std.f32.abs(size) / next, 0.0) } }
+    std.tasks.par_for_chunks_mut<f32>(mut blurred.pixels.view_of_mut(), columns * 3) { y, mut row =>
+        let own = photo_row(small, y)
+        let focus = row_of(blurs, y)
+        for x in 0..columns { for c in 0..3u64 { row[x * 3 + c] -= own[x * 3 + c] * focus[x] } }
+    }
+    let places = [between(x, 2, columns) for x in 0..photo.width]
+    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), photo.width * 3 * DRAFT_ROWS) { band, mut rows =>
+        let rest: Vec<f32> = Vec.filled(columns * 3, 0.0)
+        let focus: Vec<f32> = Vec.filled(columns, 0.0)
+        // Both for each pixel of the small photo.
+        let mixed: Vec<f32> = Vec.filled(columns * 4, 0.0)
+        for i in 0..rows.len() / (photo.width * 3) {
+            let y = band * DRAFT_ROWS + i
+            let vertical = between(y, 2, small.height)
+            mix_rows(mut rest, photo_row(blurred, vertical.first), photo_row(blurred, vertical.second), vertical.part)
+            mix_rows(mut focus, row_of(blurs, vertical.first), row_of(blurs, vertical.second), vertical.part)
+            for x in 0..columns { std.simd.f32x4.store_slice(std.simd.f32x4.from_array([rest[x * 3], rest[x * 3 + 1], rest[x * 3 + 2], focus[x]]), mut mixed, x * 4) }
+            let own = photo_row(photo, y)
+            let start = i * photo.width * 3
+            for x in 0..places.len() {
+                let place = places[x]
+                let left = std.simd.f32x4.load_slice(mixed, place.first * 4)
+                let right = std.simd.f32x4.load_slice(mixed, place.second * 4)
+                let color = std.simd.f32x4.to_array(left + (right - left) * std.simd.f32x4.splat(place.part))
+                for c in 0..3u64 { rows[start + x * 3 + c] = std.f32.max(color[c] + own[x * 3 + c] * color[3], 0.0) }
+            }
+        }
+        if encodes { bend_row(mut rows, false) }
+    }
+}
+
+/// Blurs each pixel of `photo` over the radius that `blurs` has for it, at most `largest`.
+priv fn spread_layers(
+    photo: Photo, b: LensBlur, blurs: Plane, largest: f32, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
+) needs { std.tasks.Tasks } {
+    let columns = photo.width
     let half_width = width.to_f32() * 0.5
     let half_height = height.to_f32() * 0.5
     let view = LensView {
         middle_x: half_width - area.x.to_f32(), middle_y: half_height - area.y.to_f32()
         half_diagonal: std.f32.sqrt(half_width * half_width + half_height * half_height)
     }
-    let blurs = blur_radii(photo, depth, depth_step(width, height), b, largest)
     let (nearest, farthest) = extremes(blurs)
     let boosts = highlight_boosts(photo, b.highlights, largest)
     let radii = layer_radii(largest)
