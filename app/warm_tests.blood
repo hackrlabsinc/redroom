@@ -27,5 +27,12 @@ test "thumbnails for later wait while something else happens, and each is tried 
         app.refresh()
         app.warm_thumbs(jobs)
         assert jobs.warm.try_recv() is .Err(_)
+        // An edit of photos that aren't in view.
+        let brighter = engine.Settings {}
+        brighter.tone.exposure = 1.0
+        app.catalog.set_settings(app.browse.photos[3], brighter, "Exposure")?
+        app.refresh()
+        app.warm_thumbs(jobs)
+        assert jobs.warm.try_recv() is .Ok(edited) && edited.len() == 1 && edited[0].settings is .Some(_)
     }
 }

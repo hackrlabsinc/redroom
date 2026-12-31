@@ -13,8 +13,9 @@ pub struct WarmState {
     serial: u64 = 0
     next: u64 = 0
     is_working: bool = false
-    /// Each photo gets one try, so that a file that can't be read costs nothing after that.
-    tried: Set<u64> = Set.new()
+    /// The revision of each photo that got a try. It gets only one, so that a file that can't be read
+    /// costs nothing after that.
+    tried: Map<u64, u64> = Map.new()
 }
 
 /// Whether the computer has nothing to do for the window.
@@ -35,7 +36,9 @@ fn App.warm_thumbs(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
         let id = app.browse.photos[app.warm.next]
         app.warm.next += 1
         let .Some(photo) = app.catalog.photo(id) else { continue }
-        if app.warm.tried.insert(id) { batch.push(app.thumbs.job_for(app.catalog, photo)) }
+        if app.warm.tried.get_view(id) is .Some(tried) && tried == photo.revision { continue }
+        app.warm.tried.insert(id, photo.revision)
+        batch.push(app.thumbs.job_for(app.catalog, photo))
     }
     if !batch.is_empty() { app.warm.is_working = jobs.warm.try_send(move batch) is .Ok(_) }
 }
