@@ -86,3 +86,19 @@ test "the defaults of settings never change" {
     assert std.json.decode<engine.Settings>(saved)? == engine.Settings {}
     assert std.json.encode(engine.Settings {}) == saved
 }
+
+test "undo forgets old edits of very many photos, but never the last one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-undo-limit")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        c.done.push(Operation { name: "Small", changes: [], made: 0 })
+        c.done.push(Operation { name: "Large", changes: Vec.filled(UNDO_CHANGES + 1, Change.CopyName { photo: 1, before: "", after: "a" }), made: 0 })
+        c.forget_old_operations()
+        assert c.done.len() == 1 && c.undo_name() == .Some("Large")
+        c.done.push(Operation { name: "Next", changes: [.CopyName { photo: 1, before: "a", after: "b" }], made: 0 })
+        c.forget_old_operations()
+        assert c.done.len() == 1 && c.undo_name() == .Some("Next")
+        c.close()
+    }
+}

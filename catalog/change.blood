@@ -4,6 +4,8 @@ namespace catalog
 
 /// How many operations can be undone.
 priv const UNDO_LIMIT: u64 = 200
+/// How many changes of photos all of them may have. One takes about 1 KB, and an edit makes two for each photo.
+const UNDO_CHANGES: u64 = 250_000
 
 /// What the grid's keys change.
 @derive(Copy, Eq)

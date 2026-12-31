@@ -7,7 +7,20 @@ fn Catalog.commit(mut c: Catalog, name: str, move changes: Vec<Change>) needs { 
     c.save(changes)?
     c.undone.clear()
     c.done.push(Operation { name: name.clone(), changes, made: std.sys.Clock.now() })
-    if c.done.len() > UNDO_LIMIT { c.done.drop_front(1) }
+    c.forget_old_operations()
+}
+
+/// Drops the oldest operations when there are too many, or when they take too much memory. The last
+/// one stays, whatever its size.
+fn Catalog.forget_old_operations(mut c: Catalog) {
+    let changes: u64 = 0
+    let kept: u64 = 0
+    while kept < std.num.min(c.done.len(), UNDO_LIMIT) {
+        changes += c.done[c.done.len() - 1 - kept].changes.len()
+        if kept > 0 && changes > UNDO_CHANGES { break }
+        kept += 1
+    }
+    if kept < c.done.len() { c.done.drop_front(c.done.len() - kept) }
 }
 
 /// Saves `changes` and shows them, for what undoing can't bring back, such as moved files.
