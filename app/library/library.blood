@@ -345,7 +345,7 @@ pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) need
             if app.shows_section("histogram") && !app.shell.right.is_collapsed { app.prepare_loupe(jobs) }
         }
         .Loupe | .Compare => app.prepare_loupe(jobs)
-        .Survey => app.thumbs.want(app.browse.selection())
+        .Survey => app.thumbs.want(app.surveyed())
     }
 }
 

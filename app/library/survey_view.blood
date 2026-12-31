@@ -8,8 +8,21 @@ priv const SURVEY_ROWS: bloodyui.Class = bloodyui.css("w-full h-full p-3 gap-2")
 priv const SURVEY_ROW: bloodyui.Class = bloodyui.css("w-full gap-2 justify-center")
 priv const SURVEY_TOOLS: bloodyui.Class = bloodyui.css("w-full p-1 items-start justify-end")
 
-pub fn draw_survey(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+/// More photos than this would be too small to see, and `Thumbs` couldn't hold their pictures next
+/// to those of the filmstrip.
+priv const SURVEY_MOST: u64 = MAX_THUMBS - 40
+
+/// The selected photos that Survey shows. Of too many, it's the part with the active photo.
+pub fn App.surveyed(app: App) -> Vec<u64> {
     let photos = app.browse.selection()
+    if photos.len() <= SURVEY_MOST { return photos }
+    let at = photos.find_index { photo => photo == app.browse.active } ?? 0
+    let first = at / SURVEY_MOST * SURVEY_MOST
+    photos[first..std.num.min(first + SURVEY_MOST, photos.len())].to_vec()
+}
+
+pub fn draw_survey(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
+    let photos = app.surveyed()
     let room = SURVEY_ROOM.frame(mut v, t)
     v.stack("survey", room) { mut v =>
         let rect = bloodyui.measured_rect(mut v)
