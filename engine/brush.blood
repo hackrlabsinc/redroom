@@ -16,11 +16,10 @@ priv struct BrushDrawing {
     used: u64 = 0
 }
 
-priv fn new_drawing(source_width: f32, source_height: f32) -> BrushDrawing {
+/// The width and height of a drawing for a source of that size.
+priv fn drawing_size(source_width: f32, source_height: f32) -> (u64, u64) {
     let scale = BRUSH_SIDE / std.f32.max(source_width, source_height)
-    let width = std.num.max(std.f32.round(source_width * scale).to_u64(), 1)
-    let height = std.num.max(std.f32.round(source_height * scale).to_u64(), 1)
-    BrushDrawing { strokes: [], plane: blank_plane(width, height) }
+    (std.num.max(std.f32.round(source_width * scale).to_u64(), 1), std.num.max(std.f32.round(source_height * scale).to_u64(), 1))
 }
 
 /// Whether adding to the drawing gives `strokes`.
@@ -94,30 +93,36 @@ priv fn draw_dab(mut plane: Plane, stroke: Stroke, radius: f32, flow: f32, x: f3
     let right = std.f32.clamp(cx + radius + 2.0, 0.0, last_x).to_u64()
     let top = std.f32.clamp(cy - radius - 1.0, 0.0, last_y).to_u64()
     let bottom = std.f32.clamp(cy + radius + 2.0, 0.0, last_y).to_u64()
-    let density = clamp_unit(stroke.density / 100.0)
+    let density = all8(clamp_unit(stroke.density / 100.0))
     let hard = radius * (1.0 - clamp_unit(stroke.feather / 100.0))
     let inner = std.f32.max(std.f32.min(hard, radius - 0.5), 0.0)
     let outer = std.f32.max(radius, inner + 1.0)
     let sees_colors = stroke.auto_mask && colors.width > 0
     let middle = if sees_colors { color_near(colors, x, y) } else { [0.0f32; 3] }
+    let width = plane.width
     for py in top..=bottom {
         let dy = py.to_f32() - cy
-        for px in left..=right {
-            let dx = px.to_f32() - cx
-            let square = dx * dx + dy * dy
-            if square >= outer * outer { continue }
-            let strength = if square <= inner * inner { 1.0 } else { 1.0 - ramp(inner, outer, std.f32.sqrt(square)) }
+        let row = plane.values.slice_mut(py * width, (py + 1) * width)
+        let px = left
+        while px <= right {
+            let count = std.num.min(right + 1 - px, LANES)
+            let dx = count8(px.to_f32()) - all8(cx)
+            // 0 outside of the brush, where nothing changes.
+            let strength = all8(1.0) - rise8(inner, outer, std.simd.f32x8.sqrt(dx * dx + all8(dy * dy)))
             if sees_colors {
-                let color = color_near(colors, (px.to_f32() + 0.5) / plane.width.to_f32(), (py.to_f32() + 0.5) / plane.height.to_f32())
-                strength *= 1.0 - ramp(0.035, 0.09, color_distance(color, middle))
+                let distances: [f32; 8] = [0.0; 8]
+                for i in 0..count {
+                    let color = color_near(colors, ((px + i).to_f32() + 0.5) / width.to_f32(), (py.to_f32() + 0.5) / plane.height.to_f32())
+                    distances[i] = color_distance(color, middle)
+                }
+                strength = strength * (all8(1.0) - rise8(0.035, 0.09, std.simd.f32x8.from_array(distances)))
             }
-            let at = py * plane.width + px
-            let value = plane.values[at]
-            if stroke.erases {
-                plane.values[at] = value - std.f32.max(value - (1.0 - density * strength), 0.0) * flow
-            } else {
-                plane.values[at] = value + std.f32.max(density * strength - value, 0.0) * flow
-            }
+            let value = load8(row, px, count)
+            let changed = if stroke.erases {
+                value - higher8(value - (all8(1.0) - density * strength), all8(0.0)) * all8(flow)
+            } else { value + higher8(density * strength - value, all8(0.0)) * all8(flow) }
+            store8(changed, mut row, px, count)
+            px += LANES
         }
     }
 }

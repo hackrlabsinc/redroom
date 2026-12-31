@@ -34,9 +34,14 @@ priv fn luminance_of(red: f32, green: f32, blue: f32) -> f32 { red * 0.2627 + gr
 /// Makes a plane by calling `f` with each row's number and its pixels.
 priv fn plane_by_rows(width: u64, height: u64, f: |u64, mut [f32]| -> () from {}) -> Plane needs { std.tasks.Tasks } {
     let result = blank_plane(width, height)
-    if width == 0 || height == 0 { return result }
-    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), width, f)
+    fill_rows(mut result, f)
     result
+}
+
+/// The same for a plane that already has its size.
+priv fn fill_rows(mut plane: Plane, f: |u64, mut [f32]| -> () from {}) needs { std.tasks.Tasks } {
+    if plane.width == 0 || plane.height == 0 { return }
+    std.tasks.par_for_chunks_mut<f32>(mut plane.values.slice_mut(0, plane.width * plane.height), plane.width, f)
 }
 
 /// `count` columns of `plane`, starting with `first`.

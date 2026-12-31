@@ -110,25 +110,24 @@ priv fn locate_row(grid: SourceGrid, y: u64, mut xs: [f32], mut ys: [f32]) {
 pub fn mask_plane(
     mask: Mask, g: Geometry, width: u64, height: u64, area: Region, look: Photo, mut cache: SelectionCache,
 ) -> Plane needs { std.tasks.Tasks } {
-    let result = blank_plane(area.width, area.height)
-    if area.width == 0 || area.height == 0 { return result }
+    if area.width == 0 || area.height == 0 || mask.parts.is_empty() {
+        return plane_by_rows(area.width, area.height) { _, mut out => for value in mut out { value = if mask.is_inverted { 1.0 } else { 0.0 } } }
+    }
     let grid = source_grid(g, width, height, area)
     // How large a pixel of the result is, as a fraction of the longer side of the source.
     let pixel = pixel_size(g, grid)
-    for i in 0..mask.parts.len() {
-        let part = mask.parts[i]
-        let covered = shape_plane(part.shape, g, grid, area, pixel, look, mut cache)
-        // The first part has nothing before it to take away from.
-        let op = if i == 0 { MaskOp.Add } else { part.op }
-        combine(mut result, covered, op, part.is_inverted)
+    // The first part has nothing before it to take away from, so its operation does not count.
+    let first = mask.parts[0]
+    let result = shape_plane(first.shape, g, grid, area, pixel, look, mut cache)
+    if first.is_inverted { invert(mut result) }
+    for part in mask.parts[1..] {
+        combine(mut result, shape_plane(part.shape, g, grid, area, pixel, look, mut cache), part.op, part.is_inverted)
     }
-    if mask.is_inverted {
-        std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), area.width) { _, mut row =>
-            for x in 0..row.len() { row[x] = 1.0 - row[x] }
-        }
-    }
+    if mask.is_inverted { invert(mut result) }
     result
 }
+
+priv fn invert(mut plane: Plane) needs { std.tasks.Tasks } { fill_rows(mut plane) { _, mut row => for value in mut row { value = 1.0 - value } } }
 
 priv fn pixel_size(g: Geometry, grid: SourceGrid) -> f32 {
     let longer = std.f32.max(g.source_width, g.source_height)
@@ -175,10 +174,8 @@ priv fn shape_plane(
             cache.find_subject()
             if cache.subject is .Some(plane) {
                 let covered = place_selection(plane, grid, area, pixel, look, true)
-                plane_by_rows(area.width, area.height) { y, mut out =>
-                    let row = row_of(covered, y)
-                    for x in 0..out.len() { out[x] = 1.0 - row[x] }
-                }
+                invert(mut covered)
+                covered
             } else { blank_plane(area.width, area.height) }
         }
         .Sky => {
@@ -305,7 +302,15 @@ priv fn sample_selection(selection: Plane, grid: SourceGrid, area: Region, by: u
         locate_row(grid, std.num.min(y * by + by / 2, area.height - 1), mut xs, mut ys)
         for x in 0..out.len() {
             let i = std.num.min(x * by + by / 2, area.width - 1)
-            out[x] = value_between(selection, xs[i], ys[i])
+            xs[x] = xs[i]
+            ys[x] = ys[i]
+        }
+        let x: u64 = 0
+        while x < out.len() {
+            let count = std.num.min(out.len() - x, LANES)
+            let around = Around8.new(selection.width, selection.height, load8(xs, x, count) * all8(selection.width.to_f32()), load8(ys, x, count) * all8(selection.height.to_f32()))
+            store8(around.read(selection.values, 1, 0), mut out, x, count)
+            x += LANES
         }
     }
 }
@@ -371,21 +376,21 @@ priv fn SelectionCache.keep_object(mut c: SelectionCache, sides: [f32; 4], move 
 /// Draws the strokes, or what is new in them, and returns the index of the drawing.
 priv fn SelectionCache.draw(mut c: SelectionCache, strokes: [Stroke], g: Geometry) -> u64 {
     c.uses += 1
-    let empty = new_drawing(g.source_width, g.source_height)
+    let (width, height) = drawing_size(g.source_width, g.source_height)
     let best: Option<u64> = .None
     let most: u64 = 0
     for i in 0..c.drawings.len() {
         let d = c.drawings[i]
-        let is_same_size = d.plane.width == empty.plane.width && d.plane.height == empty.plane.height
+        let is_same_size = d.plane.width == width && d.plane.height == height
         if is_same_size && !d.strokes.is_empty() && d.strokes.len() >= most && can_continue(d, strokes) { best = .Some(i); most = d.strokes.len() }
     }
     let index = if best is .Some(i) { i } else if c.drawings.len() < REMEMBERED {
-        c.drawings.push(move empty)
+        c.drawings.push(BrushDrawing { strokes: [], plane: blank_plane(width, height) })
         c.drawings.len() - 1
     } else {
         let oldest: u64 = 0
         for i in 0..c.drawings.len() { if c.drawings[i].used < c.drawings[oldest].used { oldest = i } }
-        c.drawings[oldest] = move empty
+        c.drawings[oldest] = BrushDrawing { strokes: [], plane: blank_plane(width, height) }
         oldest
     }
     continue_drawing(mut c.drawings[index], strokes, c.colors)

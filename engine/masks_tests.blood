@@ -98,6 +98,36 @@ test "a brush paints, erases, and stops at its density" {
     }
 }
 
+test "a dab has the shape that its size and feather give, up to the edges of the drawing" {
+    for (x, y) in [(0.5f32, 0.5f32), (0.0, 0.02), (0.995, 1.0)] {
+        for erases in [false, true] {
+            let plane = Plane { width: 61, height: 43, values: Vec.filled(61 * 43, 0.5) }
+            let stroke = Stroke { points: [], size: 0.0, feather: 60.0, density: 90.0, erases }
+            draw_dab(mut plane, stroke, 11.0, 0.7, x, y, no_look())
+            for row in 0..43u64 {
+                for column in 0..61u64 {
+                    let dx = column.to_f32() + 0.5 - x * 61.0
+                    let dy = row.to_f32() + 0.5 - y * 43.0
+                    let strength = 0.9 * (1.0 - ramp(4.4, 11.0, std.f32.sqrt(dx * dx + dy * dy)))
+                    let expected = if erases { 0.5 - std.f32.max(strength - 0.5, 0.0) * 0.7 } else { 0.5 + std.f32.max(strength - 0.5, 0.0) * 0.7 }
+                    assert std.f32.abs(row_of(plane, row)[column] - expected) < 0.0001
+                }
+            }
+        }
+    }
+}
+
+test "the first part can be inverted, and a mask without parts covers nothing" {
+    provide { std.tasks.PoolTasks } {
+        let shape = MaskShape.Linear { x0: 0.2, y0: 0.5, x1: 0.8, y1: 0.5 }
+        let plain = render_mask(mask_of([MaskPart { shape: shape.clone() }]))
+        let inverted = render_mask(mask_of([MaskPart { shape: move shape, op: .Subtract, is_inverted: true }]))
+        for i in 0..plain.values.len() { assert std.f32.abs(plain.values[i] + inverted.values[i] - 1.0) < 0.0001 }
+        assert render_mask(mask_of([])).values.all { value => value == 0.0 }
+        assert render_mask(Mask { is_inverted: true, ..mask_of([]) }).values.all { value => value == 1.0 }
+    }
+}
+
 test "a stroke that grows point by point looks like one drawn at once" {
     provide { std.tasks.PoolTasks } {
         let points = Vec.from_fn(20) { i => Dab { x: 0.1 + i.to_f32() * 0.04, y: 0.5 + 0.2 * std.f32.sin(i.to_f32() * 0.7) } }
