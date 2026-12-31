@@ -41,7 +41,7 @@ struct ExportTally {
     failures: Vec<ExportFailure> = []
 }
 
-priv const MAX_OPEN_PHOTOS: u64 = 3
+priv const MAX_OPEN_PHOTOS: u64 = 6
 /// Developing a photo takes about this many bytes for each of its pixels.
 priv const BYTES_PER_PIXEL: u64 = 80
 
