@@ -108,7 +108,7 @@ priv fn open_photo_limit(job: ExportJob) -> u64 needs { std.sys.Fs } {
 }
 
 /// In bytes. Assumes 8 GB where the system doesn't say.
-priv fn free_memory() -> u64 needs { std.sys.Fs } {
+pub fn free_memory() -> u64 needs { std.sys.Fs } {
     let unknown: u64 = 8_000_000_000
     let text = try { std.sys.Fs.read_text("/proc/meminfo")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return unknown }
     for line in text.lines() {

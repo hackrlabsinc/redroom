@@ -63,16 +63,3 @@ test "a tool waits until the large picture is of the open photo" {
         assert app.shows_open_photo()
     }
 }
-
-test "a render replaces the older one for the same view, of any photo" {
-    let waiting: Vec<DevelopJob> = []
-    add_job(mut waiting, render_job(1, .Fit, 1))
-    add_job(mut waiting, render_job(1, .Closeup, 2))
-    add_job(mut waiting, render_job(2, .Fit, 3))
-    assert waiting.len() == 2
-    assert waiting[1] is .Render(job) && job.photo == 2
-}
-
-priv fn render_job(photo: u64, slot: Slot, serial: u64) -> DevelopJob {
-    .Render(RenderJob { photo, path: "", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot, serial })
-}

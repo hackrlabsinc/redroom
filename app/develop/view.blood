@@ -54,7 +54,7 @@ pub struct ViewState {
     /// The pointer over the photo, from 0 to 1 across it.
     pub pointer: Option<(f32, f32)> = .None
     device_scale: f32 = 1.0
-    /// The most pixels that the whole photo takes on the screen.
+    /// The room for the whole photo, in pixels of the screen.
     fit_width: u64 = 1600
     fit_height: u64 = 1200
 }
@@ -178,12 +178,9 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     app.develop.view.device_scale = scale
     let work = app.develop.work
     let photo = work.photo
-    if app.develop.view.viewer.zoom == .Fit {
-        let rect = app.develop.view.viewer.screen_rect()
-        if rect.w >= 1.0 && rect.h >= 1.0 {
-            app.develop.view.fit_width = std.f32.ceil(rect.w * scale).to_u64()
-            app.develop.view.fit_height = std.f32.ceil(rect.h * scale).to_u64()
-        }
+    if viewer_room(app.develop.view.viewer, app.viewer_options().pad, scale) is .Some((w, h)) {
+        app.develop.view.fit_width = std.f32.ceil(w).to_u64()
+        app.develop.view.fit_height = std.f32.ceil(h).to_u64()
     }
     let path = app.catalog.photo_path(photo)
     let longest = app.longest_side(photo)
@@ -197,7 +194,11 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
     let tile = tile_options(app.previews.fit, photo, app.develop.view.viewer.visible_part(), app.develop.view.viewer.ratio(), whole)
     // The part in view goes first. While someone drags, nothing outside of it is worth the time.
     if tile is .Some(options) && has_after { app.previews.request(jobs, .Detail, photo, path, settings, options, longest) }
-    if tile is .None || !work.is_live || !has_after { app.previews.request(jobs, .Fit, photo, path, settings, whole, longest) }
+    if tile is .None || !work.is_live || !has_after {
+        app.previews.request(jobs, .Fit, photo, path, settings, whole, longest)
+    }
+    if app.develop.view.compare == .Reference && app.develop.view.reference_photo != 0 { app.look_only_at(jobs, [photo, app.develop.view.reference_photo]) }
+    else { app.look_ahead(jobs, photo, whole, app.develop.view.viewer.zoom != .Fit) }
     app.request_trial(jobs, path, longest)
     app.request_closeup(jobs, path, longest, whole)
     app.request_profiles(jobs, path, longest)
@@ -312,7 +313,7 @@ priv fn navigator_part(app: App, mut v: ui.View<Msg>, size: ui.Size) {
     }
 }
 
-priv fn App.longest_side(app: App, id: u64) -> u64 {
+fn App.longest_side(app: App, id: u64) -> u64 {
     if app.catalog.photo(id) is .Some(photo) { std.num.max(photo.metadata.width, photo.metadata.height) } else { 0 }
 }
 

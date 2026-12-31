@@ -50,6 +50,7 @@ test "a photo shows before its masks are found, and then with them" {
         defer Jobs.release(move jobs)
         scope {
             let develop = fork { run_develop(jobs) }
+            let opener = fork { run_opener(jobs) }
             let finds = fork { run_finds(jobs) }
             let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path: path.clone(), settings: settings.clone(), options, longest: 240, slot: .Fit, serial: 1 }))
             let shown: Vec<bool> = []
@@ -61,6 +62,7 @@ test "a photo shows before its masks are found, and then with them" {
             assert next_render(jobs, 2)
             Jobs.close(jobs)
             develop.join_ok()
+            opener.join_ok()
             finds.join_ok()
         }
     }

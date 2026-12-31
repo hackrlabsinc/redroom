@@ -1,0 +1,55 @@
+/// Opens the photos next to the one on the screen ahead of time, so that going there is instant.
+namespace redroom
+
+/// What the last request was made for.
+pub struct AheadState {
+    /// The photos on the screen.
+    shown: Vec<u64> = []
+    /// Where the photo was in the list, and how long that was.
+    index: u64 = 0
+    count: u64 = 0
+    /// 1 or -1: where the last step went.
+    direction: i64 = 1
+    /// `None` for a comparison.
+    options: Option<engine.RenderOptions> = .None
+    is_zoomed: bool = false
+}
+
+/// Asks for the neighbors of `photo`, which shows with `options`. Call it before each frame: it does
+/// something only after one of them changed.
+fn App.look_ahead(mut app: App, jobs: Jobs, photo: u64, options: engine.RenderOptions, is_zoomed: bool) needs { std.sys.Fs } {
+    if options.is_draft { return }
+    let last = app.ahead
+    let count = app.browse.photos.len()
+    if last.shown == [photo] && last.count == count && last.is_zoomed == is_zoomed && last.options == .Some(options) { return }
+    let index = app.browse.index_of(photo) ?? return
+    let direction: i64 = if index == last.index { last.direction } else if index > last.index { 1 } else { -1 }
+    app.ahead = AheadState { shown: [photo], index, count, direction, options: .Some(options), is_zoomed }
+
+    let near: Vec<NearPhoto> = []
+    for offset in [0i64, direction, -direction, 2 * direction] {
+        let at = index.to_i64() + offset
+        if at < 0 || at >= count.to_i64() { continue }
+        let id = app.browse.photos[at.to_u64()]
+        let (path, longest) = (app.catalog.photo_path(id), app.longest_side(id))
+        let picture = if offset == 0 { Option<RenderJob>.None } else { app.previews.look_ahead(id, path, app.settings_of(id), options, longest) }
+        near.push(NearPhoto { photo: id, path: move path, needs_full: is_zoomed && longest > PREVIEW_SIDE, picture: move picture })
+    }
+    let _ = jobs.develop.try_send(.Near(move near))
+}
+
+/// Has the photos of a comparison stay open, and no others.
+fn App.look_only_at(mut app: App, jobs: Jobs, photos: [u64]) {
+    if app.ahead.options is .None && app.ahead.shown == photos { return }
+    app.ahead = AheadState { shown: photos.to_vec(), index: app.ahead.index, direction: app.ahead.direction }
+    let near = [NearPhoto { photo, path: app.catalog.photo_path(photo), needs_full: false, picture: .None } for photo in photos]
+    let _ = jobs.develop.try_send(.Near(move near))
+}
+
+/// The size to render a whole photo in for `viewer`, in pixels of the screen, or `None` before the
+/// viewer was drawn. It is the same for every photo, so that a picture made ahead of time fits.
+fn viewer_room(viewer: bloodyui.ImageViewerState, pad: f32, scale: f32) -> Option<(f32, f32)> {
+    let size = viewer.space_now().size
+    let (w, h) = (size.w - 2.0 * pad, size.h - 2.0 * pad)
+    if w < 1.0 || h < 1.0 { .None } else { .Some((w * scale, h * scale)) }
+}

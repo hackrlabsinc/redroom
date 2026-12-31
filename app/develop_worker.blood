@@ -1,97 +1,293 @@
-/// The task that opens and renders the photo on the screen.
+/// The task that renders the photo on the screen. It keeps a few photos open.
 namespace redroom
 
-/// Opened photos to keep, so that going back to one is instant.
-priv const OPEN_PHOTOS: u64 = 3
+/// The photo on the screen, one on each side, and one more in the direction of travel.
+priv const OPEN_PHOTOS: u64 = 4
+/// The most memory for open photos, on a computer with enough. Most take 200 to 300 MB, and 45
+/// megapixels that are open in full take 800 MB. The photo on the screen stays open however large.
+priv const OPEN_BYTES: u64 = 1_200_000_000
+/// How long someone stays at a photo before it may take the last opener. While they go through photos
+/// faster than those open, the others are busy with some that they passed by.
+const STAY_NS: u64 = 200_000_000
 
-/// The longest side to open a photo with at first. Opening all of it takes longer, and only
-/// zooming in needs that.
-priv const PREVIEW_SIDE: u64 = 2560
-
-priv struct Opened {
-    photo: u64
-    /// Tells apart the times that the same photo was opened.
-    opening: u64
-    developer: engine.Developer
-    /// Away while `run_finds` has it.
-    finder: Option<vision.Finder>
-    /// The jobs that can only be done in full after that.
-    held: Vec<DevelopJob> = []
-    is_full: bool
+/// Which photos are open or about to be, and what to do with them.
+struct Desk {
+    /// The one that was used last is at the end.
+    open: Vec<Opened> = []
+    opening: Vec<Opening> = []
+    /// What was found for photos that are still on their way from the task that opened them.
+    found: Vec<(u64, vision.Search)> = []
+    waiting: Vec<DevelopJob> = []
+    near: Vec<NearPhoto> = []
+    /// The photo on the screen, and since when.
+    shown: u64 = 0
+    shown_since: u64 = 0
+    most_bytes: u64 = OPEN_BYTES
 }
+
+@derive(Copy)
+struct Opening { photo: u64, is_full: bool }
 
 /// Renders until the channel closes.
 pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
-    let open: Vec<Opened> = []
-    let waiting: Vec<DevelopJob> = []
+    let desk = Desk {}
     loop {
-        if waiting.is_empty() {
-            let first = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-            waiting.push(move first)
-        }
         // Look again before each job, so that renders of a photo that was passed by drop out.
-        while jobs.develop.try_recv() is .Ok(next) { add_job(mut waiting, move next) }
-        let job = waiting.remove(0) ?? { continue }
-        run_job(mut open, move job, jobs)
-        let ready: Vec<DevelopJob> = []
-        for opened in mut open { if opened.finder is .Some(_) { ready.append_move(std.mem.take(mut opened.held)) } }
-        if ready.is_empty() { continue }
-        // Jobs that came later may replace them.
-        let later_jobs = std.mem.replace(mut waiting, move ready)
-        for later in move later_jobs { add_job(mut waiting, move later) }
+        while jobs.develop.try_recv() is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()) }
+        while desk.next_to_open(std.perf.now_ns()) is .Some(job) {
+            desk.opening.push(Opening { photo: job.photo, is_full: job.is_full })
+            desk.most_bytes = std.num.min(OPEN_BYTES, (free_memory() + desk.open_bytes()) / 4)
+            let _ = jobs.opens.try_send(move job)
+        }
+        if desk.next_job() is .Some(job) {
+            desk.run(move job, jobs)
+            continue
+        }
+        if desk.holds_opener(std.perf.now_ns()) {
+            // Whatever arrives meanwhile is taken above.
+            if jobs.develop.recv_timeout(STAY_NS / 10) is .Ok(next) { desk.take(move next, jobs, std.perf.now_ns()) }
+            continue
+        }
+        let next = try { jobs.develop.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        desk.take(move next, jobs, std.perf.now_ns())
     }
 }
 
+fn Desk.take(mut d: Desk, move next: DevelopJob, jobs: Jobs, now: u64) needs { std.tasks.Tasks } {
+    if next is .Render(render) && render.slot == .Fit { d.show(render.photo, now) }
+    match move next {
+        .Arrived(arrival) => d.receive(move arrival, jobs)
+        .Found { opening, search } => d.take_found(opening, move search, jobs)
+        .Near(near) => {
+            if !near.is_empty() { d.show(near[0].photo, now) }
+            d.near = move near
+            d.drop_passed(jobs)
+        }
+        job => add_job(mut d.waiting, move job, jobs)
+    }
+}
+
+priv fn Desk.show(mut d: Desk, photo: u64, now: u64) {
+    if d.shown == photo { return }
+    d.shown = photo
+    d.shown_since = now
+}
+
+/// Whether a job waits only because someone may pass by its photo.
+fn Desk.holds_opener(d: Desk, now: u64) -> bool { d.opening.len() + 1 == OPENERS && now < d.shown_since + STAY_NS && !d.waiting.is_empty() }
+
 /// Adds `next`, in place of an older render for the same slot.
-fn add_job(mut waiting: Vec<DevelopJob>, move next: DevelopJob) {
+fn add_job(mut waiting: Vec<DevelopJob>, move next: DevelopJob, jobs: Jobs) {
     if next is .Render(new) {
         let slot = new.slot
-        waiting.retain { job => if job is .Render(old) { old.slot != slot } else { true } }
+        drop_renders(mut waiting, jobs) { old => old.slot == slot }
     }
     waiting.push(move next)
 }
 
-priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+/// Drops the renders that `is_old` picks. Their thumbnails still have to be made.
+priv fn drop_renders(mut waiting: Vec<DevelopJob>, jobs: Jobs, is_old: (RenderJob) -> bool) {
+    let i: u64 = 0
+    while i < waiting.len() {
+        if !(waiting[i] is .Render(render) && is_old(render)) { i += 1; continue }
+        let dropped = waiting.remove(i) ?? return
+        if move dropped is .Render(render) { pass_on_thumb(move render, jobs) }
+    }
+}
+
+/// Drops the renders of photos that aren't on the screen anymore. A comparison may show another one.
+priv fn Desk.drop_passed(mut d: Desk, jobs: Jobs) {
+    let shown = d.shown
+    drop_renders(mut d.waiting, jobs) { old => old.photo != shown && old.slot != .Before && old.slot != .BeforeDetail }
+}
+
+/// Has a thumbnail made from the file, since there won't be a picture for it.
+fn pass_on_thumb(move render: RenderJob, jobs: Jobs) {
+    if move render.thumb is .Some(thumb) { let _ = jobs.thumbs.try_send(move thumb) }
+}
+
+/// Where an open photo is that has enough pixels.
+priv fn Desk.find(d: Desk, photo: u64, is_full: bool) -> Option<u64> { d.open.find_index { opened => opened.photo == photo && (opened.is_full || !is_full) } }
+
+priv fn Desk.is_opening(d: Desk, photo: u64, is_full: bool) -> bool { d.opening.any { one => one.photo == photo && (one.is_full || !is_full) } }
+
+/// The photo of a job, and whether it needs all pixels.
+fn DevelopJob.needs(job: DevelopJob) -> (u64, bool) {
+    match job {
+        .Render(render) => (render.photo, needs_full(render.options))
+        .Ask { photo, .. } => (photo, false)
+        .Near(_) | .Arrived(_) | .Found { .. } => (0, false)
+    }
+}
+
+/// Takes out the first job whose photo is open. If nothing waits, it is the picture of a photo that may
+/// be next and is open already.
+fn Desk.next_job(mut d: Desk) -> Option<DevelopJob> {
+    for i in 0..d.waiting.len() {
+        let (photo, is_full) = d.waiting[i].needs()
+        if d.find(photo, is_full) is .Some(_) { return .Some(d.waiting.remove(i) ?? return .None) }
+    }
+    if !d.waiting.is_empty() { return .None }
+    for i in 0..d.near.len() {
+        if d.near[i].picture is .None || d.find(d.near[i].photo, false) is .None { continue }
+        if std.mem.replace(mut d.near[i].picture, .None) is .Some(render) { return .Some(.Render(render)) }
+    }
+    .None
+}
+
+/// The next file to open: for a job that waits, or else for a photo that may be next. Those come one
+/// at a time, and only while nothing on the screen waits.
+fn Desk.next_to_open(mut d: Desk, now: u64) -> Option<OpenJob> {
+    if d.opening.len() >= OPENERS || d.holds_opener(now) { return .None }
+    for i in 0..d.waiting.len() {
+        let (photo, is_full) = d.waiting[i].needs()
+        if d.find(photo, is_full) is .Some(_) || d.is_opening(photo, is_full) { continue }
+        if d.waiting[i] is .Ask { path, .. } { return .Some(OpenJob { photo, path: path.clone(), is_full, first: .None }) }
+        let job = d.waiting.remove(i) ?? return .None
+        let .Render(render) = move job else { return .None }
+        return .Some(OpenJob { photo, path: render.path.clone(), is_full, first: .Some(move render) })
+    }
+    if !d.waiting.is_empty() || !d.opening.is_empty() { return .None }
+    for i in 0..d.near.len() {
+        let (photo, is_full) = (d.near[i].photo, d.near[i].needs_full)
+        if d.find(photo, is_full) is .Some(_) { continue }
+        if i > 0 && !d.has_room() { return .None }
+        return .Some(OpenJob { photo, path: d.near[i].path.clone(), is_full, first: std.mem.replace(mut d.near[i].picture, .None) })
+    }
+    .None
+}
+
+/// Whether one more photo fits next to those that have to stay. It is probably as large as they are.
+priv fn Desk.has_room(d: Desk) -> bool {
+    let (total, largest): (u64, u64) = (0, 0)
+    for opened in d.open {
+        if d.near.find_index({ near => near.photo == opened.photo }) is .None { continue }
+        let bytes = opened.developer.bytes()
+        total += bytes
+        largest = std.num.max(largest, bytes)
+    }
+    total + largest <= d.most_bytes
+}
+
+/// Keeps a photo that a task opened, unless it was passed by.
+priv fn Desk.receive(mut d: Desk, move arrival: Arrival, jobs: Jobs) needs { std.tasks.Tasks } {
+    let Arrival { photo, is_full, opened } = move arrival
+    d.opening.retain { one => one.photo != photo || one.is_full != is_full }
+    let .Some(open) = move opened else {
+        d.near.retain { near => near.photo != photo }
+        drop_renders(mut d.waiting, jobs) { old => old.photo == photo }
+        d.waiting.retain { job => job.needs().0 != photo }
+        return
+    }
+    let is_wanted = photo == d.shown || d.near.any({ near => near.photo == photo }) || d.waiting.any({ job => job.needs().0 == photo })
+    if !is_wanted || d.find(photo, is_full) is .Some(_) { open.drop_held(jobs) } else {
+        // One with fewer pixels. What waits for its masks now waits for this one.
+        if d.open.find_index({ old => old.photo == photo }) is .Some(at) {
+            let old = try d.open.remove(at)
+            if move old is .Ok(fewer) { open.held.append_move(move fewer.held) }
+        }
+        if d.found.find_index({ one => one.0 == open.opening }) is .Some(at) {
+            if move d.take_found_at(at) is .Some(search) { open.finder = .Some(search.finish(mut open.developer)) }
+        }
+        d.open.push(move open)
+        d.resume_held(jobs)
+    }
+    if d.opening.is_empty() { d.found.clear() }
+    while (d.open.len() > OPEN_PHOTOS || d.open_bytes() > d.most_bytes) && d.close_one(jobs) {}
+}
+
+priv fn Desk.open_bytes(d: Desk) -> u64 {
+    let total: u64 = 0
+    for opened in d.open { total += opened.developer.bytes() }
+    total
+}
+
+/// Gives a photo its finder back, with what it found.
+priv fn Desk.take_found(mut d: Desk, opening: u64, move search: vision.Search, jobs: Jobs) needs { std.tasks.Tasks } {
+    if d.open.find_index({ opened => opened.opening == opening }) is .Some(at) {
+        d.open[at].finder = .Some(search.finish(mut d.open[at].developer))
+        d.resume_held(jobs)
+    } else if !d.opening.is_empty() { d.found.push((opening, move search)) }
+}
+
+priv fn Desk.take_found_at(mut d: Desk, at: u64) -> Option<vision.Search> {
+    let (_, search) = d.found.remove(at) ?? return .None
+    .Some(move search)
+}
+
+/// Has the jobs that waited for something to be found run again. Later ones may have replaced them.
+priv fn Desk.resume_held(mut d: Desk, jobs: Jobs) {
+    let ready: Vec<DevelopJob> = []
+    for opened in mut d.open { if opened.finder is .Some(_) { ready.append_move(std.mem.take(mut opened.held)) } }
+    if ready.is_empty() { return }
+    let later_jobs = std.mem.replace(mut d.waiting, move ready)
+    for later in move later_jobs { add_job(mut d.waiting, move later, jobs) }
+}
+
+/// Closes the photo that is the least likely to show again: the one that was used the longest ago, or
+/// else the last one of `near`, which then isn't opened again. The one on the screen and those that a
+/// job waits for stay. Returns whether it closed one.
+priv fn Desk.close_one(mut d: Desk, jobs: Jobs) -> bool {
+    let worst: u64 = 0
+    let worst_place: u64 = 0
+    for i in 0..d.open.len() {
+        let photo = d.open[i].photo
+        if d.waiting.any({ job => job.needs().0 == photo }) { continue }
+        let place = d.near.find_index({ near => near.photo == photo }) ?? d.near.len()
+        if place > worst_place { worst = i; worst_place = place }
+    }
+    if worst_place == 0 { return false }
+    if move (try d.open.remove(worst)).ok() is .Some(closed) { closed.drop_held(jobs) }
+    if worst_place < d.near.len() { let _ = try d.near.remove(worst_place) }
+    true
+}
+
+/// Runs a job whose photo is open.
+priv fn Desk.run(mut d: Desk, move job: DevelopJob, jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+    let (photo, is_full) = job.needs()
+    let at = d.find(photo, is_full) ?? return
+    let open = d.open.remove(at) ?? return
     match move job {
-        .Forget(photo) => open.retain { opened => opened.photo != photo }
-        .Render(render) => {
-            let longest = std.num.max(render.options.width, render.options.height)
-            let needs_full = longest > PREVIEW_SIDE
-            if !open_photo(mut open, render.photo, render.path, needs_full, jobs) { return }
-            let last = open.len() - 1
-            let size = shown_size(mut open[last].developer, render.settings, render.options)
-            let options = render.options
-            if options.area.width == 0 {
-                let (width, height) = fit_size(size, options.width, options.height)
-                options.width = width
-                options.height = height
-            }
-            let slot = render.slot
-            open[last].held.retain { held => if held is .Render(old) { old.slot != slot } else { true } }
-            let missing = open[last].find(render.settings, options, jobs)
-            let (settings, shown) = without_selections(render.settings, options, missing)
-            let picture = open[last].developer.render(settings, shown)
-            let (width, height) = full_size(size, open[last].developer.source.photo, render.longest)
-            let is_complete = missing.is_empty()
-            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot, serial: render.serial, is_complete, picture: move picture, width, height })
-            if !is_complete { open[last].held.push(.Render(move render)) }
-        }
+        .Render(render) => run_render(mut open, move render, jobs)
         .Ask { photo, path, settings, question } => {
-            if !open_photo(mut open, photo, path, false, jobs) { return }
-            let last = open.len() - 1
-            if question is .SubjectFocus {
+            let is_ready = if question is .SubjectFocus {
                 let (both, options) = vision.for_subject_focus(settings)
-                if !open[last].find(both, options, jobs).is_empty() {
-                    open[last].held.push(.Ask { photo, path: move path, settings: move settings, question })
-                    return
-                }
-            }
-            let answer = find_answer(mut open[last], settings, question)
-            let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
+                open.find(both, options, jobs).is_empty()
+            } else { true }
+            if is_ready {
+                let answer = find_answer(mut open, settings, question)
+                let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
+            } else { open.held.push(.Ask { photo, path: move path, settings: move settings, question }) }
         }
-        .Found { opening, search } => for i in 0..open.len() {
-            if open[i].opening == opening { open[i].finder = .Some(search.finish(mut open[i].developer)); return }
-        }
+        .Near(_) | .Arrived(_) | .Found { .. } => ()
+    }
+    d.open.push(move open)
+}
+
+fn run_render(mut open: Opened, move render: RenderJob, jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+    let size = shown_size(mut open.developer, render.settings, render.options)
+    let options = render.options
+    if options.area.width == 0 {
+        let (width, height) = fit_size(size, options.width, options.height)
+        options.width = width
+        options.height = height
+    }
+    let slot = render.slot
+    drop_renders(mut open.held, jobs) { held => held.slot == slot }
+    let missing = open.find(render.settings, options, jobs)
+    let (settings, shown) = without_selections(render.settings, options, missing)
+    let picture = open.developer.render(settings, shown)
+    let is_complete = missing.is_empty()
+    let (width, height) = full_size(size, open.developer.source.photo, render.longest)
+    let small: Option<image.Image> = if is_complete && render.thumb is .Some(_) { .Some(image.Image { w: picture.width.to_u32(), h: picture.height.to_u32(), pixels: picture.pixels.clone() }) } else { .None }
+    let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot, serial: render.serial, is_complete, picture: move picture, width, height })
+    if !is_complete {
+        open.held.push(.Render(move render))
+        return
+    }
+    if move render.thumb is .Some(thumb) {
+        thumb.made = move small
+        let _ = jobs.thumbs.try_send(move thumb)
     }
 }
 
@@ -105,6 +301,9 @@ priv fn Opened.find(mut opened: Opened, settings: engine.Settings, options: engi
     let _ = jobs.finds.try_send(.Find { opening: opened.opening, search: move search })
     missing
 }
+
+/// Gives up what waits for something to be found. The thumbnails still have to be made.
+priv fn Opened.drop_held(mut opened: Opened, jobs: Jobs) { drop_renders(mut opened.held, jobs) { _ => true } }
 
 /// The size of what a render shows, in pixels of the open photo.
 priv fn shown_size(mut developer: engine.Developer, settings: engine.Settings, options: engine.RenderOptions) -> (u64, u64) needs { std.tasks.Tasks } {
@@ -127,28 +326,4 @@ priv fn find_answer(mut open: Opened, settings: engine.Settings, question: Quest
         .SpotSource(index) => .Spot { index, spot: open.developer.find_source(settings, settings.spots[index]) }
         .SubjectFocus => .Focus(open.developer.subject_focus(settings))
     }
-}
-
-/// Moves `photo` to the end of `open`, opening it first if needed. Returns whether it is there.
-priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: bool, jobs: Jobs) -> bool needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
-    let held: Vec<DevelopJob> = []
-    for i in 0..open.len() {
-        if open[i].photo != photo { continue }
-        if open[i].is_full || !needs_full {
-            let found = open.remove(i) ?? { return false }
-            open.push(move found)
-            return true
-        }
-        held = std.mem.take(mut open[i].held)
-        let _ = try open.remove(i)
-        break
-    }
-    let source = try { codec.open(path, if needs_full { 0 } else { PREVIEW_SIDE })? } catch { e => {
-        let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
-        return false
-    } }
-    while open.len() >= OPEN_PHOTOS { let _ = try open.remove(0) }
-    let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
-    open.push(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), held, is_full: needs_full })
-    true
 }

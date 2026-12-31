@@ -1,0 +1,203 @@
+namespace redroom
+
+/// Long after everything that the tests do at 0.
+priv const NOW: u64 = 1_000_000_000
+
+priv fn render_job(photo: u64, slot: Slot, serial: u64, width: u64 = 100) -> DevelopJob {
+    .Render(RenderJob { photo, path: "$photo", settings: engine.Settings {}, options: engine.RenderOptions { width, height: 1 }, longest: 1, slot, serial })
+}
+
+/// An open photo that takes 12 bytes per pixel.
+priv fn open_one(photo: u64, pixels: u64 = 1, is_full: bool = false) -> Opened {
+    let source = engine.Source { photo: engine.Photo { width: pixels, height: 1, pixels: Vec.filled(pixels * 3, 0.0) } }
+    Opened { photo, developer: engine.Developer.new(move source), opening: photo, finder: .Some(vision.Finder.new()), is_full }
+}
+
+priv fn near_photos(photos: [u64]) -> DevelopJob {
+    .Near([NearPhoto { photo, path: "$photo", needs_full: false, picture: .None } for photo in photos])
+}
+
+priv fn arrive(mut d: Desk, jobs: Jobs, photo: u64) needs { std.tasks.Tasks } {
+    d.take(.Arrived(Arrival { photo, is_full: false, opened: .Some(open_one(photo)) }), jobs, 0)
+}
+
+/// The photos that the desk sends for, in order.
+priv fn sent_for(mut d: Desk) -> Vec<u64> {
+    let photos: Vec<u64> = []
+    while d.next_to_open(NOW) is .Some(job) {
+        d.opening.push(Opening { photo: job.photo, is_full: job.is_full })
+        photos.push(job.photo)
+    }
+    photos
+}
+
+test "a render replaces the older one for the same view, of any photo" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(render_job(1, .Fit, 1), jobs, 0)
+        d.take(render_job(1, .Closeup, 2), jobs, 0)
+        d.take(render_job(2, .Fit, 3), jobs, 0)
+        assert d.waiting.len() == 2
+        assert d.waiting[1] is .Render(job) && job.photo == 2
+        Jobs.release(move jobs)
+    }
+}
+
+test "neighbors open one at a time, and only while nothing on the screen waits" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(render_job(1, .Fit, 1), jobs, 0)
+        d.take(near_photos([1, 2, 3]), jobs, 0)
+        assert sent_for(mut d) == [1]
+        arrive(mut d, jobs, 1)
+        assert sent_for(mut d) == [2]
+        // Someone goes to a photo that isn't open. It doesn't wait for the other one.
+        d.take(render_job(9, .Fit, 2), jobs, 0)
+        d.take(near_photos([9, 10]), jobs, 0)
+        assert sent_for(mut d) == [9]
+        arrive(mut d, jobs, 2)
+        assert !d.open.any({ opened => opened.photo == 2 })
+        arrive(mut d, jobs, 9)
+        assert sent_for(mut d) == [10]
+        Jobs.release(move jobs)
+    }
+}
+
+test "a photo that opens already isn't opened twice, and its render waits for it" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1, 2]), jobs, 0)
+        arrive(mut d, jobs, 1)
+        assert sent_for(mut d) == [2]
+        d.take(render_job(2, .Fit, 1), jobs, 0)
+        assert sent_for(mut d).is_empty()
+        assert d.next_job() is .None
+        arrive(mut d, jobs, 2)
+        assert d.next_job() is .Some(.Render(job)) && job.photo == 2
+        Jobs.release(move jobs)
+    }
+}
+
+test "zooming in opens all of the photo" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1]), jobs, 0)
+        arrive(mut d, jobs, 1)
+        d.take(render_job(1, .Detail, 1, 6000), jobs, 0)
+        let job = d.next_to_open(NOW)
+        assert job is .Some(open) && open.is_full && open.photo == 1
+        d.take(.Arrived(Arrival { photo: 1, is_full: true, opened: .Some(open_one(1, 1, true)) }), jobs, 0)
+        assert d.open.len() == 1 && d.open[0].is_full
+        Jobs.release(move jobs)
+    }
+}
+
+test "photos that were passed by lose their renders, but not their thumbnails" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        let thumb = ThumbJob { photo: 1, revision: 7, path: "1", settings: .None, longest: 512, cache: "" }
+        d.take(.Render(RenderJob { photo: 1, path: "1", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot: .Fit, serial: 1, thumb: .Some(move thumb) }), jobs, 0)
+        d.take(render_job(5, .Before, 2), jobs, 0)
+        d.take(near_photos([2]), jobs, 0)
+        assert d.waiting.len() == 1 && d.waiting[0].needs().0 == 5
+        assert jobs.thumbs.try_recv() is .Ok(passed) && passed.revision == 7
+        Jobs.release(move jobs)
+    }
+}
+
+test "the photo farthest from the one on the screen closes first" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1, 2, 3, 4]), jobs, 0)
+        for photo in [1u64, 2, 3, 4] { arrive(mut d, jobs, photo) }
+        d.take(near_photos([2, 5, 1, 6]), jobs, 0)
+        arrive(mut d, jobs, 5)
+        let open = [opened.photo for opened in d.open]
+        assert open == [1, 2, 4, 5]
+        Jobs.release(move jobs)
+    }
+}
+
+test "large photos leave no room for neighbors" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1, 2]), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .Some(open_one(1, 60_000_000)) }), jobs, 0)
+        assert sent_for(mut d).is_empty()
+        // Another one that is on the screen opens anyway.
+        d.take(render_job(3, .Before, 1), jobs, 0)
+        assert sent_for(mut d) == [3]
+        Jobs.release(move jobs)
+    }
+}
+
+test "a file that can't be read isn't opened again and again" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(render_job(1, .Fit, 1), jobs, 0)
+        d.take(near_photos([1, 2]), jobs, 0)
+        assert sent_for(mut d) == [1]
+        d.take(render_job(1, .Closeup, 2), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .None }), jobs, 0)
+        assert d.waiting.is_empty()
+        assert sent_for(mut d) == [2]
+        d.take(.Arrived(Arrival { photo: 2, is_full: false, opened: .None }), jobs, 0)
+        assert sent_for(mut d).is_empty()
+        Jobs.release(move jobs)
+    }
+}
+
+test "the last opener waits for a photo that someone stays at" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        for photo in 1..=4u64 { d.take(render_job(photo, .Fit, photo), jobs, NOW); if photo < 3 { assert sent_for(mut d) == [photo] } }
+        assert d.holds_opener(NOW) && d.next_to_open(NOW) is .None
+        assert d.next_to_open(NOW + STAY_NS) is .Some(job) && job.photo == 4
+        Jobs.release(move jobs)
+    }
+}
+
+test "what waits for a mask runs again once that is found, also in a photo that just arrives" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let d = Desk {}
+        d.take(render_job(1, .Fit, 1), jobs, 0)
+        assert sent_for(mut d) == [1]
+        let open = open_one(1)
+        let .Some(finder) = std.mem.replace(mut open.finder, .None) else { return }
+        open.held.push(render_job(1, .Fit, 1))
+        // The search is faster than the first render.
+        let search = vision.Search.new(move finder, open.developer, .Sky)
+        d.take(.Found { opening: open.opening, search: move search }, jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .Some(move open) }), jobs, 0)
+        assert d.open[0].finder is .Some(_) && d.open[0].held.is_empty()
+        assert d.next_job() is .Some(.Render(job)) && job.photo == 1
+    }
+}
+
+test "the picture of a neighbor that is open already still gets made, once nothing waits" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1, 2]), jobs, 0)
+        arrive(mut d, jobs, 1)
+        arrive(mut d, jobs, 2)
+        let picture = RenderJob { photo: 2, path: "2", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot: .Ahead, serial: 5 }
+        d.take(.Near([NearPhoto { photo: 1, path: "1", needs_full: false, picture: .None }, NearPhoto { photo: 2, path: "2", needs_full: false, picture: .Some(move picture) }]), jobs, 0)
+        d.take(render_job(1, .Fit, 6), jobs, 0)
+        assert d.next_job() is .Some(.Render(first)) && first.serial == 6
+        assert d.next_job() is .Some(.Render(second)) && second.serial == 5
+        assert d.next_job() is .None
+        Jobs.release(move jobs)
+    }
+}

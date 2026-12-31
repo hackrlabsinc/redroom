@@ -59,13 +59,20 @@ priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs, busy: 
         let .Some(photo) = c.photo(id) else { continue }
         if t.is_current(id, photo.revision) { continue }
         if t.waiting >= MAX_WAITING { return }
-        let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some((try c.settings(id)).ok() ?? engine.Settings {}) } else { .None }
-        let job = ThumbJob { photo: id, revision: photo.revision, path: c.photo_path(id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
-        if jobs.thumbs.try_send(move job) is .Err(_) { return }
-        t.waiting += 1
-        let turn = t.turn
-        let _ = t.by_photo.update_or_insert(id, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
+        if jobs.thumbs.try_send(t.job_for(c, photo)) is .Err(_) { return }
+        t.mark_waiting(id)
     }
+}
+
+priv fn Thumbs.job_for(t: Thumbs, c: catalog.Catalog, photo: catalog.Photo) -> ThumbJob needs { std.sys.Fs } {
+    let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some((try c.settings(photo.id)).ok() ?? engine.Settings {}) } else { .None }
+    ThumbJob { photo: photo.id, revision: photo.revision, path: c.photo_path(photo.id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
+}
+
+priv fn Thumbs.mark_waiting(mut t: Thumbs, photo: u64) {
+    t.waiting += 1
+    let turn = t.turn
+    let _ = t.by_photo.update_or_insert(photo, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
 }
 
 priv fn Thumbs.request_files(mut t: Thumbs, jobs: Jobs) {
@@ -74,9 +81,7 @@ priv fn Thumbs.request_files(mut t: Thumbs, jobs: Jobs) {
         if t.waiting >= MAX_WAITING { return }
         let job = ThumbJob { photo: id, revision: 0, path: path.clone(), settings: .None, longest: THUMB_SIDE, cache: "${t.cache}/import" }
         if jobs.thumbs.try_send(move job) is .Err(_) { return }
-        t.waiting += 1
-        let turn = t.turn
-        let _ = t.by_photo.update_or_insert(id, { => Thumb { is_waiting: true, used: turn } }, { mut thumb => thumb.is_waiting = true })
+        t.mark_waiting(id)
     }
 }
 

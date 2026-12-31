@@ -9,6 +9,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
         receive(mut app, mut window, move done, jobs)
         has_changed = true
     }
+    let shown = app.shown()
     app.prepare_watch(jobs)
     app.prepare_sidecars(jobs)
     app.prepare_strip()
@@ -30,7 +31,17 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     app.prepare_merge(mut window, jobs)
     app.prepare_enhance(mut window, jobs)
     app.pages.sweep(mut window)
-    has_changed
+    has_changed || app.shown() != shown
+}
+
+/// What the large views and the filmstrip show. An input draws them before `before_frame` takes them
+/// to another photo, and with a picture that was kept no result follows that would draw them again.
+@derive(Copy, Eq)
+struct Shown { loupe: u64, other: u64, open: u64, in_strip: Option<u64>, picture: u64, picture_serial: u64 }
+
+fn App.shown(app: App) -> Shown {
+    let fit = app.previews.fit
+    Shown { loupe: app.library.loupe.photo, other: app.library.other.photo, open: app.develop.work.photo, in_strip: app.shell.strip.active, picture: fit.photo, picture_serial: fit.serial }
 }
 
 priv fn receive(mut app: App, mut window: ui.Window, move done: Done, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {

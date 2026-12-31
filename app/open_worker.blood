@@ -1,0 +1,51 @@
+/// The tasks that open photos, so that the one that renders never waits for a file.
+namespace redroom
+
+/// So that a photo on the screen doesn't wait for those that someone passed by.
+pub const OPENERS: u64 = 3
+
+/// The longest side to open a photo with at first. Opening all of it takes longer, and only
+/// zooming in needs that.
+const PREVIEW_SIDE: u64 = 2560
+
+/// An open photo.
+struct Opened {
+    photo: u64
+    /// Tells apart the times that the same photo was opened.
+    opening: u64
+    developer: engine.Developer
+    /// Away while `run_finds` has it.
+    finder: Option<vision.Finder>
+    /// The jobs that can only be done in full after that.
+    held: Vec<DevelopJob> = []
+    is_full: bool
+}
+
+/// What came of an `OpenJob`. `opened` is `None` if the file can't be read.
+pub struct Arrival { photo: u64, is_full: bool, opened: Option<Opened> }
+
+/// Whether a picture of this size needs all pixels of the photo.
+fn needs_full(o: engine.RenderOptions) -> bool { std.num.max(o.width, o.height) > PREVIEW_SIDE }
+
+/// Opens photos until the channel closes.
+pub fn run_opener(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let job = try { jobs.opens.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let OpenJob { photo, path, is_full, first } = move job
+        let opened: Option<Opened> = .None
+        if move open_photo(photo, path, is_full, jobs) is .Some(open) {
+            if move first is .Some(render) { run_render(mut open, move render, jobs) }
+            opened = .Some(move open)
+        } else if move first is .Some(render) { pass_on_thumb(move render, jobs) }
+        let _ = jobs.develop.try_send(.Arrived(Arrival { photo, is_full, opened: move opened }))
+    }
+}
+
+priv fn open_photo(photo: u64, path: str, is_full: bool, jobs: Jobs) -> Option<Opened> needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let source = try { codec.open(path, if is_full { 0 } else { PREVIEW_SIDE })? } catch { e => {
+        let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
+        return .None
+    } }
+    let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
+    .Some(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), is_full })
+}

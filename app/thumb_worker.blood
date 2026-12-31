@@ -4,7 +4,7 @@ namespace redroom
 pub fn run_thumbs(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let picture = (try load_thumb(job)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
+        let picture = (try load_thumb(mut job)).ok() ?? image.Image { w: 0, h: 0, pixels: [] }
         let image.Image { w, h, pixels } = move picture
         let _ = jobs.done.try_send(.Thumb { photo: job.photo, revision: job.revision, width: w.to_u64(), height: h.to_u64(), pixels: move pixels })
     }
@@ -15,10 +15,11 @@ fn thumb_path(cache: str, photo: u64, revision: u64, longest: u64) -> str {
     "$cache/${photo % 256}/$photo-$revision-$longest.jpg"
 }
 
-priv fn load_thumb(job: ThumbJob) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+priv fn load_thumb(mut job: ThumbJob) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
     let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
     if read_cached(path) is .Some(kept) { return kept }
-    let made = if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
+    let larger = std.mem.replace(mut job.made, .None)
+    let made = if move larger is .Some(picture) { smaller(move picture, job.longest) } else if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
     write_cached(path, made)
     move made
 }
@@ -39,6 +40,14 @@ priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
         std.sys.Fs.write(partial, bytes)?
         std.sys.Fs.rename(partial, path)?
     } catch { std.sys.IoError { .. } => return }
+}
+
+/// `picture` so that its longest side is `longest` or less.
+priv fn smaller(move picture: image.Image, longest: u64) -> image.Image {
+    let (width, height) = (picture.w.to_u64(), picture.h.to_u64())
+    if std.num.max(width, height) <= longest { return move picture }
+    let (w, h) = fit_size((width, height), longest, longest)
+    match try image.resize(picture, w.to_u32(), h.to_u32()) { .Ok(small) => move small, .Err(_) => move picture }
 }
 
 /// The preview in a file, or the photo itself if there is none that can be used.

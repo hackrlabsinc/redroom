@@ -1,0 +1,89 @@
+namespace redroom
+
+priv const SHOWN: engine.RenderOptions = engine.RenderOptions { width: 100, height: 100 }
+
+priv fn ask(mut p: Previews, jobs: Jobs, photo: u64, settings: engine.Settings) { p.request(jobs, .Fit, photo, "", settings, SHOWN, 6000) }
+
+/// Has the picture arrive that was asked for last.
+priv fn finish(mut p: Previews, photo: u64) {
+    p.fit = Preview { image: ui.ImageId { raw: photo.to_u32() }, photo, serial: p.serial, width: 100, height: 100 }
+    p.pixels = Vec.filled(4, photo.to_u8())
+    p.is_working = false
+}
+
+test "going back to a photo shows its picture without a render" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    ask(mut p, jobs, 1, settings)
+    finish(mut p, 1)
+    ask(mut p, jobs, 2, settings)
+    // Nothing of the photo before is left.
+    assert p.fit.photo == 0 && p.pixels.is_empty() && p.is_working
+    finish(mut p, 2)
+    let _ = jobs.develop.try_recv()
+    let _ = jobs.develop.try_recv()
+    ask(mut p, jobs, 1, settings)
+    assert p.fit.photo == 1 && p.fit.image.raw == 1 && p.pixels == [1, 1, 1, 1] && !p.is_working
+    assert jobs.develop.try_recv() is .Err(_)
+    Jobs.release(move jobs)
+}
+
+test "a kept picture with other settings doesn't show" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    ask(mut p, jobs, 1, settings)
+    finish(mut p, 1)
+    ask(mut p, jobs, 2, settings)
+    finish(mut p, 2)
+    let brighter = engine.Settings {}
+    brighter.tone.exposure = 1.0
+    ask(mut p, jobs, 1, brighter)
+    assert p.fit.photo == 0 && p.is_working
+    Jobs.release(move jobs)
+}
+
+test "a picture that wasn't finished isn't kept" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    ask(mut p, jobs, 1, settings)
+    finish(mut p, 1)
+    let brighter = engine.Settings {}
+    brighter.tone.exposure = 1.0
+    ask(mut p, jobs, 1, brighter)
+    ask(mut p, jobs, 2, settings)
+    assert p.kept.is_empty() && p.spare.len() == 1
+    Jobs.release(move jobs)
+}
+
+test "only a few pictures stay, and the images of the others are used again" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    for photo in 1..=10u64 {
+        ask(mut p, jobs, photo, settings)
+        finish(mut p, photo)
+    }
+    assert p.kept.len() == KEPT_PICTURES
+    assert p.kept.len() + p.spare.len() == 9
+    Jobs.release(move jobs)
+}
+
+test "a kept picture that comes back asks for a new frame" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-kept")?
+        defer std.r#test.TempDir.close(move dir)?
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: dir.join("previews")? } }
+        let settings = engine.Settings {}
+        for photo in [1u64, 2] { ask(mut app.previews, jobs, photo, settings); finish(mut app.previews, photo) }
+        let shown = app.shown()
+        ask(mut app.previews, jobs, 2, settings)
+        assert app.shown() == shown
+        ask(mut app.previews, jobs, 1, settings)
+        assert app.shown() != shown
+    }
+}

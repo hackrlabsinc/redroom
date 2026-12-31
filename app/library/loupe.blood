@@ -113,11 +113,13 @@ pub fn App.prepare_loupe(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
     if app.browse.active == 0 { return }
     app.read_loupe(app.browse.active, false)
     app.request_loupe(jobs, false)
+    if app.library.view == .Loupe { app.look_ahead(jobs, app.browse.active, app.loupe_render(), app.library.loupe.viewer.zoom != .Fit) }
     let wanted: Vec<u64> = [app.browse.active]
     if app.library.view == .Compare && app.library.candidate != 0 {
         wanted.push(app.library.candidate)
         app.read_loupe(app.library.candidate, true)
         app.request_loupe(jobs, true)
+        app.look_only_at(jobs, wanted)
     }
     app.thumbs.want(wanted)
 }
@@ -142,14 +144,13 @@ priv fn App.read_loupe(mut app: App, photo: u64, is_candidate: bool) needs { std
 priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) {
     let photo = if is_candidate { app.library.other.photo } else { app.library.loupe.photo }
     let settings = if is_candidate { app.library.other.settings.clone() } else { app.library.loupe.settings.clone() }
-    let (zoom, rect) = if is_candidate { (app.library.other.viewer.zoom, app.library.other.viewer.screen_rect()) } else { (app.library.loupe.viewer.zoom, app.library.loupe.viewer.screen_rect()) }
-    if zoom == .Fit && rect.w >= 1.0 && rect.h >= 1.0 {
-        // Both photos in Compare get the same room.
-        let side = std.f32.ceil(std.num.max(rect.w, rect.h) * app.library.device_scale / LOUPE_STEP) * LOUPE_STEP
-        app.library.loupe_side = side.to_u64()
+    // Both photos in Compare get the same room.
+    if viewer_room(app.library.loupe.viewer, LOUPE_PAD, app.library.device_scale) is .Some((w, h)) {
+        app.library.loupe_width = (std.f32.ceil(w / LOUPE_STEP) * LOUPE_STEP).to_u64()
+        app.library.loupe_height = (std.f32.ceil(h / LOUPE_STEP) * LOUPE_STEP).to_u64()
     }
-    let whole = engine.RenderOptions { width: app.library.loupe_side, height: app.library.loupe_side }
-    let longest = if app.catalog.photo(photo) is .Some(found) { std.num.max(found.metadata.width, found.metadata.height) } else { 0 }
+    let whole = app.loupe_render()
+    let longest = app.longest_side(photo)
     let path = app.catalog.photo_path(photo)
     let (part, ratio, fit) = if is_candidate { (app.library.other.viewer.visible_part(), app.library.other.viewer.ratio(), app.previews.before) } else { (app.library.loupe.viewer.visible_part(), app.library.loupe.viewer.ratio(), app.previews.fit) }
     app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, longest)
@@ -157,6 +158,9 @@ priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) {
         app.previews.request(jobs, if is_candidate { .BeforeDetail } else { .Detail }, photo, path, settings, tile, longest)
     }
 }
+
+/// How to render a whole photo for the loupe.
+priv fn App.loupe_render(app: App) -> engine.RenderOptions { engine.RenderOptions { width: app.library.loupe_width, height: app.library.loupe_height } }
 
 /// Pictures come in steps of this size, so that dragging a panel doesn't render each time.
 priv const LOUPE_STEP: f32 = 128.0

@@ -61,6 +61,7 @@ pub struct App {
     pub facts: SelectionFacts = SelectionFacts {}
     pub thumbs: Thumbs
     pub previews: Previews = Previews {}
+    pub ahead: AheadState = AheadState {}
     pub pages: PagePreviews = PagePreviews {}
     /// Physical pixels per point of the window.
     pub scale: f32 = 1.0

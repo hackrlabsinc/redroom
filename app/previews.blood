@@ -38,39 +38,127 @@ pub struct Previews {
     /// The jobs that were sent last, by slot.
     sent: Map<Slot, Sent> = Map.new()
     serial: u64 = 0
+    /// Fitted pictures of photos that were on the screen or may be next. The last one is the newest.
+    kept: Vec<Kept> = []
+    /// The pictures of such photos that are on their way.
+    ahead: Vec<Sent> = []
+    /// Images that no picture uses anymore, for the next ones.
+    spare: Vec<ui.ImageId> = []
 }
+
+/// As large as the screen, each takes 4 bytes per pixel here and on the graphics card.
+priv const KEPT_PICTURES: u64 = 4
 
 priv struct Sent { photo: u64, options: engine.RenderOptions, settings: engine.Settings, serial: u64 }
 
+/// A fitted picture with what the panels show of it, and what it was made from.
+priv struct Kept { of: Sent, preview: Preview, pixels: Vec<u8>, histogram: engine.Histogram, bins: bloodyui.HistogramBins }
+
+priv fn Sent.is_for(s: Sent, photo: u64, settings: engine.Settings, options: engine.RenderOptions) -> bool {
+    s.photo == photo && s.options == options && s.settings == settings
+}
+
 pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
-    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} } }
+    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} }, .Ahead => Preview {} }
 }
 
 priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
     match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview, .Closeup => p.closeup = preview
         .Profile(index) => { while p.profiles.len() <= index { p.profiles.push(Preview {}) }; p.profiles[index] = preview }
+        .Ahead => ()
     }
 }
 
-/// Asks for a render, unless the last one for the slot was the same.
-pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions, longest: u64) {
-    if p.sent.get_view(slot) is .Some(sent) && sent.photo == photo && sent.options == options && sent.settings == settings { return }
-    p.serial += 1
-    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, longest, slot, serial: p.serial }
-    if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
+/// Whether a slot already shows this or waits for it.
+pub fn Previews.has_asked(p: Previews, slot: Slot, photo: u64, settings: engine.Settings, options: engine.RenderOptions) -> bool {
+    p.sent.get_view(slot) is .Some(sent) && sent.is_for(photo, settings, options)
+}
+
+/// Asks for a render, unless the last one for the slot was the same. The picture is good for `thumb`
+/// too, if there is one.
+pub fn Previews.request(
+    mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions, longest: u64
+    move thumb: Option<ThumbJob> = .None,
+) {
+    if p.has_asked(slot, photo, settings, options) { return }
     if slot == .Fit {
-        p.is_working = true
-        if photo != p.fit.photo {
-            // The tones of the photo before say nothing about this one.
-            p.histogram = engine.Histogram {}
-            p.bins = bloodyui.HistogramBins {}
-        }
+        if photo != p.fit.photo { p.put_away() }
+        if p.bring_back(photo, settings, options) { return }
     }
+    p.serial += 1
+    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, longest, slot, serial: p.serial, thumb: move thumb }
+    if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
+    if slot == .Fit { p.is_working = true }
     p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
+}
+
+/// Keeps the fitted picture for later, before another photo takes its place. What the panels show of
+/// it says nothing about the other photo.
+priv fn Previews.put_away(mut p: Previews) {
+    p.error = ""
+    let shown = std.mem.replace(mut p.fit, Preview {})
+    let pixels = std.mem.replace(mut p.pixels, [])
+    let histogram = std.mem.replace(mut p.histogram, engine.Histogram {})
+    let bins = std.mem.replace(mut p.bins, bloodyui.HistogramBins {})
+    let of = p.sent.remove(.Fit)
+    // It may lack what is still being looked for.
+    let is_complete = !p.is_working
+    if shown.image.is_none() { return }
+    if move of is .Some(sent) && sent.serial == shown.serial && is_complete {
+        p.keep(Kept { of: move sent, preview: shown, pixels: move pixels, histogram: move histogram, bins: move bins })
+    } else { p.spare.push(shown.image) }
+}
+
+priv fn Previews.keep(mut p: Previews, move picture: Kept) {
+    let photo = picture.of.photo
+    p.drop_kept { old => old.of.photo == photo }
+    p.kept.push(move picture)
+    while p.kept.len() > KEPT_PICTURES { p.drop_kept_at(0) }
+}
+
+priv fn Previews.drop_kept(mut p: Previews, is_old: (Kept) -> bool) {
+    let i: u64 = 0
+    while i < p.kept.len() {
+        if !is_old(p.kept[i]) { i += 1; continue }
+        p.drop_kept_at(i)
+    }
+}
+
+priv fn Previews.drop_kept_at(mut p: Previews, at: u64) {
+    let old = p.kept.remove(at) ?? return
+    p.spare.push(old.preview.image)
+}
+
+/// Shows a picture that was kept, if there is one with these settings and options.
+priv fn Previews.bring_back(mut p: Previews, photo: u64, settings: engine.Settings, options: engine.RenderOptions) -> bool {
+    let at = p.kept.find_index({ picture => picture.of.is_for(photo, settings, options) }) ?? return false
+    let found = p.kept.remove(at) ?? return false
+    let Kept { of, preview, pixels, histogram, bins } = move found
+    if !p.fit.image.is_none() { p.spare.push(p.fit.image) }
+    // Results that are still on their way are older.
+    p.serial += 1
+    p.fit = Preview { serial: p.serial, ..preview }
+    p.pixels = move pixels
+    p.histogram = move histogram
+    p.bins = move bins
+    p.is_working = false
+    p.sent.insert(.Fit, Sent { serial: p.serial, ..of })
+    true
+}
+
+/// The job for a picture of a photo that may be next, or `None` if there is one already.
+pub fn Previews.look_ahead(mut p: Previews, photo: u64, path: str, move settings: engine.Settings, options: engine.RenderOptions, longest: u64) -> Option<RenderJob> {
+    if p.kept.any({ picture => picture.of.is_for(photo, settings, options) }) { return .None }
+    p.serial += 1
+    p.ahead.retain { sent => sent.photo != photo }
+    while p.ahead.len() >= KEPT_PICTURES { let _ = try p.ahead.remove(0) }
+    p.ahead.push(Sent { photo, options, settings: settings.clone(), serial: p.serial })
+    .Some(RenderJob { photo, path: path.clone(), settings: move settings, options, longest, slot: .Ahead, serial: p.serial })
 }
 
 /// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.
 pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, is_complete: bool, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
+    if slot == .Ahead { return is_complete && p.receive_ahead(mut window, serial, move picture, full) }
     let old = p.get(slot)
     if serial < old.serial { return false }
     let .Some(sent) = p.sent.get_view(slot) else { return false }
@@ -83,7 +171,8 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     let whole = engine.Region { width: picture.width, height: picture.height }
     let (width, height) = if has_area { (sent.options.width, sent.options.height) } else { (picture.width, picture.height) }
     let area = if has_area { sent.options.area } else { whole }
-    let image = window.replace_image(old.image, picture.pixels.view_of(), picture.width, picture.height)
+    let used = if old.image.is_none() { p.spare.pop() ?? old.image } else { old.image }
+    let image = window.replace_image(used, picture.pixels.view_of(), picture.width, picture.height)
     p.set(slot, Preview { image, photo, serial, width, height, full_width: full.0, full_height: full.1, area, geometry: picture.geometry })
     if slot == .Fit {
         p.error = ""
@@ -95,8 +184,23 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     true
 }
 
-/// Has the next requests render again, after the file or something outside the settings changed.
-pub fn Previews.forget(mut p: Previews) { p.sent.clear() }
+/// Keeps a picture of a photo that may be next. It shows right away if someone went there meanwhile.
+priv fn Previews.receive_ahead(mut p: Previews, mut window: ui.Window, serial: u64, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
+    let at = p.ahead.find_index({ sent => sent.serial == serial }) ?? return false
+    let of = p.ahead.remove(at) ?? return false
+    if p.has_asked(.Fit, of.photo, of.settings, of.options) {
+        if !p.is_working { return false }
+        let asked = if p.sent.get_view(.Fit) is .Some(sent) { sent.serial } else { return false }
+        return p.receive(mut window, of.photo, .Fit, asked, true, move picture, full)
+    }
+    let image = window.replace_image(p.spare.pop() ?? ui.ImageId.none(), picture.pixels.view_of(), picture.width, picture.height)
+    let engine.Rendered { width, height, pixels, histogram, geometry } = move picture
+    let bins = bloodyui.HistogramBins.of(histogram.red, histogram.green, histogram.blue, [])
+    let area = engine.Region { width, height }
+    let preview = Preview { image, photo: of.photo, serial, width, height, full_width: full.0, full_height: full.1, area, geometry }
+    p.keep(Kept { of: move of, preview, pixels: move pixels, histogram: move histogram, bins: move bins })
+    false
+}
 
 /// The color of the fitted picture at `(x, y)`, with everything from 0 to 1.
 pub fn Previews.color_at(p: Previews, x: f32, y: f32) -> Option<[f32; 3]> {
