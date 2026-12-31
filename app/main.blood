@@ -12,8 +12,17 @@ pub struct Options {
     pub script: str = ""
     /// Photos and folders to import.
     pub paths: Vec<str> = []
+    /// The size of the window, in points.
     pub width: f32 = WIDTH
     pub height: f32 = HEIGHT
+}
+
+/// Reads a size such as `1920x1080`.
+priv fn parse_size(text: str) -> Option<(f32, f32)> {
+    let parts = text.split("x")
+    if parts.len() != 2 { return .None }
+    let (width, height) = (std.num.parse_u64(parts[0]) ?? return .None, std.num.parse_u64(parts[1]) ?? return .None)
+    if width < 100 || height < 100 || width > 8192 || height > 8192 { .None } else { .Some((width.to_f32(), height.to_f32())) }
 }
 
 pub fn Options.from_args(args: [str]) -> Option<Options> {
@@ -30,6 +39,11 @@ pub fn Options.from_args(args: [str]) -> Option<Options> {
         match args[i] {
             "--catalog" => o.catalog = value.clone()
             "--script" => o.script = value.clone()
+            "--size" => {
+                let (width, height) = parse_size(value) ?? return .None
+                o.width = width
+                o.height = height
+            }
             _ => return .None
         }
         i += 2
@@ -118,4 +132,9 @@ fn run(options: Options) -> u8 needs {
 priv fn default_catalog() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
     "$home/Pictures/Redroom/Redroom.catalog"
+}
+
+test "the size of the window can be given" {
+    assert parse_size("1920x1080") == .Some((1920.0, 1080.0))
+    for bad in ["", "1920", "x1080", "0x0", "1920x1080x2", "99999x1080", "-5x200"] { assert parse_size(bad) is .None }
 }

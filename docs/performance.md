@@ -23,6 +23,6 @@ nix develop --command blood build --release redroom.main -o /tmp/redroom
 nix develop --command /tmp/redroom --catalog /tmp/test.catalog --script steps.txt
 ```
 
-`import FOLDER` fills a new catalog. `time STEP` prints how long another step takes until everything shows, `drag X Y X Y STEPS` does so for each move of a drag, and `frames COUNT` times drawing. The start of `app/script.blood` lists all steps.
+`import FOLDER` fills a new catalog. `time STEP` prints how long another step takes until everything shows, `drag X Y X Y STEPS` does so for each move of a drag, and `frames COUNT` times drawing. The start of `app/script.blood` lists all steps. `--size 1920x1080` makes the window as large as a 4K display, since there are two pixels per point.
 
 `blood test catalog/speed_tests.blood --tag slow --release --show-output` times a catalog with 50 000 photos.
