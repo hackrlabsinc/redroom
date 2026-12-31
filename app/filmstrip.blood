@@ -13,7 +13,10 @@ fn App.follow_strip(mut app: App, event: bloodyui.PhotoGridEvent) needs { std.sy
     let options = app.strip_options()
     let count = app.browse.photos.len()
     if !app.shell.strip.update(event, count, options) { return }
+    let open = app.browse.active
     app.browse.take_selection(app.shell.strip)
+    // The large views have nothing to show without a photo, so a click between the photos keeps it.
+    if app.browse.active == 0 && open != 0 { app.browse.select(open, .Only) }
 }
 
 /// Puts the selected photos where the pointer is in the open module.

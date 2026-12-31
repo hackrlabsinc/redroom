@@ -80,3 +80,21 @@ test "the selection stays in the order of the photos, and counts its changes" {
     b.select_none()
     assert b.selection() == [b.active]
 }
+
+test "a click between the photos of the filmstrip keeps the open photo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-strip")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("s.catalog")?)?, thumbs: Thumbs { cache: "" } }
+        app.browse.photos = [10, 20, 30]
+        app.browse.select(20, .Only)
+        app.browse.select(30, .Toggle)
+        app.browse.select(20, .Activate)
+        app.prepare_strip()
+        app.follow_strip(.Press { index: .None, x: 1.0, y: 1.0, mods: ui.Mods {} })?
+        assert app.browse.active == 20 && app.browse.selection() == [20]
+        app.prepare_strip()
+        assert app.shell.strip.active == .Some(1)
+        app.catalog.close()
+    }
+}
