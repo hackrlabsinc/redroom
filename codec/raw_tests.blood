@@ -1,6 +1,15 @@
 namespace codec
 
 priv const BAYER: [u8] = [0, 1, 1, 2]
+priv const XTRANS: [u8] = [
+    1, 2, 1, 1, 0, 1,
+    0, 1, 0, 2, 1, 2,
+    1, 2, 1, 1, 0, 1,
+    1, 0, 1, 1, 2, 1,
+    2, 1, 2, 0, 1, 0,
+    1, 0, 1, 1, 2, 1,
+]
+
 /// Gets brighter to the right and downward.
 priv fn ramp(x: u64, y: u64, width: u64, height: u64) -> f32 { (x + 2 * y).to_f32() / (width + 2 * height).to_f32() * 0.8 + 0.1 }
 
@@ -58,5 +67,12 @@ test "sites of any size unpack" {
             assert_opens_as_ramp(BAYER, 300, 200, bits)?
             assert_opens_as_ramp(BAYER, 302, 201, bits)?
         }
+    }
+}
+
+test "X-Trans photos have no seams or edges" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Native } {
+        // Around the sizes where another tile starts, and those that aren't a multiple of the pattern.
+        for (width, height) in [(512u64, 512u64), (518, 517), (1014, 519), (1015, 1021), (1031, 530)] { assert_opens_as_ramp(XTRANS, width, height, 14)? }
     }
 }

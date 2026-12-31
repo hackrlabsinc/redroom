@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xtrans.h"
 
 #if __has_include(<libraw/libraw.h>)
 #include <libraw/libraw.h>
@@ -258,6 +259,48 @@ void redroom_raw_processed_row(uint64_t handle, uint32_t row, float *out, size_t
     for (size_t x = 0; x < count / 3; x++) for (size_t c = 0; c < 3; c++) out[x * 3 + c] = (float)pixels[x][c] * (1.0f / 65535.0f);
 }
 
+// Starts to demosaic an X-Trans sensor. Colors come out balanced and scaled so that the largest of
+// `multipliers` reaches 1.0. Returns 0 for sensors that need LibRaw.
+uint64_t redroom_xtrans_open(uint64_t handle, const float *multipliers, size_t count) {
+    static const double xyz[3][3] = {{0.4124564, 0.3575761, 0.1804375}, {0.2126729, 0.7151522, 0.0721750}, {0.0193339, 0.1191920, 0.9503041}};
+    static const float white[3] = {0.95047f, 1.0f, 1.08883f};
+    libraw_data_t *raw = (libraw_data_t *)(uintptr_t)handle;
+    const libraw_image_sizes_t *sizes = &raw->sizes;
+    const libraw_colordata_t *color = &raw->color;
+    if (count < 3 || raw->idata.filters != LIBRAW_XTRANS || kind_of(raw) != KIND_MOSAIC || !raw->rawdata.raw_image) return 0;
+    if (sizes->left_margin + sizes->width > sizes->raw_width || sizes->top_margin + sizes->height > sizes->raw_height) return 0;
+    // Black that differs within the pattern.
+    unsigned tile = color->cblack[4] * color->cblack[5], shared = tile ? color->cblack[6] : 0;
+    for (unsigned i = 0; i < tile; i++) if (color->cblack[6 + i] != shared) return 0;
+
+    size_t pitch = sizes->raw_pitch / sizeof(uint16_t);
+    crop_t crop = visible_crop(raw);
+    xtrans_photo_t photo = {
+        .sites = raw->rawdata.raw_image + sizes->top_margin * pitch + sizes->left_margin,
+        .pitch = pitch,
+        .width = sizes->width,
+        .height = sizes->height,
+        .crop_top = (int)crop.top,
+        .crop_left = (int)crop.left,
+    };
+    for (int i = 0; i < PATTERN * PATTERN; i++) photo.pattern[i] = (uint8_t)raw->idata.xtrans[i / PATTERN][i % PATTERN];
+    unsigned least = color->cblack[3];
+    float largest = 0;
+    for (int c = 0; c < 3; c++) {
+        least = color->cblack[c] < least ? color->cblack[c] : least;
+        largest = multipliers[c] > largest ? multipliers[c] : largest;
+        photo.black[c] = (int)(color->black + color->cblack[c] + shared);
+    }
+    unsigned range = color->maximum - (color->black + least + shared);
+    if (color->linear_max[0] && color->linear_max[0] < color->maximum) range = color->linear_max[0] - color->black;
+    if ((int)range <= 0 || largest <= 0.00001f) return 0;
+    for (int c = 0; c < 3; c++) {
+        photo.scale[c] = multipliers[c] / largest * 65535.f / (float)range;
+        for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) photo.camera_to_xyz[i][c] += (float)(xyz[i][k] * color->rgb_cam[k][c] / white[i]);
+    }
+    return xtrans_open(&photo);
+}
+
 // Demosaics with LibRaw, for sensors that Blood has no code for. Pixels stay in the colors of the
 // camera if it has three, balanced and scaled so that the largest of `multipliers` reaches 1.0, or
 // become linear sRGB. Writes the size, which LibRaw may change. Returns 1 for camera colors, 2 for
@@ -338,6 +381,7 @@ void redroom_raw_info(uint64_t handle, redroom_raw_info_t *out) {}
 uint64_t redroom_raw_text(uint64_t handle, uint32_t which, uint8_t *out, size_t capacity) { return 0; }
 void redroom_raw_row(uint64_t handle, uint32_t row, float *out, size_t count) {}
 void redroom_raw_processed_row(uint64_t handle, uint32_t row, float *out, size_t count) {}
+uint64_t redroom_xtrans_open(uint64_t handle, const float *multipliers, size_t count) { return 0; }
 int32_t redroom_raw_process(uint64_t handle, const float *multipliers, size_t count, uint32_t half, uint32_t *width, uint32_t *height) { return -1; }
 uint64_t redroom_raw_preview(uint64_t handle, uint32_t longest, uint32_t *width, uint32_t *height) { return 0; }
 void redroom_raw_preview_copy(uint64_t handle, uint8_t *out, size_t length) {}

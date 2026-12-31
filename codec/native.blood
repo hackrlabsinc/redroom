@@ -14,6 +14,15 @@ pub shareable extern service Native {
     priv fn raw_preview(handle: u64, longest: u32, mut width: u32, mut height: u32) -> u64 = "redroom_raw_preview"
     priv fn raw_preview_copy(handle: u64, mut out: [u8]) = "redroom_raw_preview_copy"
 
+    priv fn xtrans_open(raw: u64, multipliers: [f32]) -> u64 = "redroom_xtrans_open"
+    priv fn xtrans_close(handle: u64) = "redroom_xtrans_close"
+    priv fn xtrans_bands(handle: u64) -> u32 = "redroom_xtrans_bands"
+    priv fn xtrans_tiles(handle: u64) -> u32 = "redroom_xtrans_tiles"
+    priv fn xtrans_balance(handle: u64, band: u32) = "redroom_xtrans_balance"
+    priv fn xtrans_limit(handle: u64, band: u32) = "redroom_xtrans_limit"
+    priv fn xtrans_tile(handle: u64, tile: u32) = "redroom_xtrans_tile"
+    priv fn xtrans_row(handle: u64, row: u32, mut out: [f32]) = "redroom_xtrans_row"
+
     priv fn blob_length(blob: u64) -> u64 = "redroom_blob_length"
     priv fn blob_take(blob: u64, mut out: [u8]) = "redroom_blob_take"
     priv fn pack(data: [u8], level: u32, is_last: u32) -> u64 = "redroom_pack"

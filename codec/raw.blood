@@ -167,17 +167,24 @@ priv fn open_raw(path: str, longest: u64) -> engine.Source needs { Native, std.s
     } else if info.kind == KIND_LINEAR {
         read_linear(handle, info, color.gains)
     } else {
-        let half = longest > 0 && std.num.max(info.width, info.height).to_u64() >= longest * 2
         let largest = std.f32.max(color.gains[0], std.f32.max(color.gains[1], color.gains[2]))
         let multipliers = [color.gains[0], color.gains[1], color.gains[2], color.gains[1]]
-        let width: u32 = 0
-        let height: u32 = 0
-        let result = Native.raw_process(handle, multipliers, if half { 1 } else { 0 }, mut width, mut height)
-        if result < 0 { fail .Damaged { path: path.clone() } }
-        let photo = read_processed(handle, width.to_u64(), height.to_u64())
-        if result == 2 {
-            finish_colors(mut photo, space_to_photo(.Srgb), 1.0, [1.0; 3])
-            return engine.Source { photo: turned(move photo, orientation_of_flip(info.flip)), is_raw: true, as_shot: color.white }
+        let xtrans = Native.xtrans_open(handle, multipliers)
+        let photo = if xtrans != 0 {
+            defer Native.xtrans_close(xtrans)
+            demosaic_xtrans(xtrans, info)
+        } else {
+            let half = longest > 0 && std.num.max(info.width, info.height).to_u64() >= longest * 2
+            let width: u32 = 0
+            let height: u32 = 0
+            let result = Native.raw_process(handle, multipliers, if half { 1 } else { 0 }, mut width, mut height)
+            if result < 0 { fail .Damaged { path: path.clone() } }
+            let photo = read_processed(handle, width.to_u64(), height.to_u64())
+            if result == 2 {
+                finish_colors(mut photo, space_to_photo(.Srgb), 1.0, [1.0; 3])
+                return engine.Source { photo: turned(move photo, orientation_of_flip(info.flip)), is_raw: true, as_shot: color.white }
+            }
+            move photo
         }
         gain *= largest
         color.gains = [color.gains[0] / largest, color.gains[1] / largest, color.gains[2] / largest]
@@ -206,6 +213,19 @@ priv fn develop_mosaic(handle: u64, info: RawInfo, color: CameraColor, longest: 
     mosaic.measure_chroma()
     let size = bin_size(info, longest)
     if size > 1 { mosaic.bin(size) } else { mosaic.demosaic() }
+}
+
+/// Demosaics an X-Trans sensor in C, on the threads of `std.tasks`.
+priv fn demosaic_xtrans(handle: u64, info: RawInfo) -> engine.Photo needs { Native, std.tasks.Tasks } {
+    let bands: Vec<u32> = [band for band in 0..Native.xtrans_bands(handle)]
+    std.tasks.par_map(bands) { band => Native.xtrans_balance(handle, band) }
+    std.tasks.par_map(bands) { band => Native.xtrans_limit(handle, band) }
+    std.tasks.par_map_dynamic([tile for tile in 0..Native.xtrans_tiles(handle)], 1) { tile => Native.xtrans_tile(handle, tile) }
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { row, mut out => Native.xtrans_row(handle, row.to_u32(), mut out) }
+    engine.Photo { width, height, pixels: move pixels }
 }
 
 /// Reads a file that has every color at each pixel, and balances it.
