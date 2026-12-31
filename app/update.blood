@@ -39,9 +39,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         }
         .PasteSettings => if app.copied is .Some(copied) { app.catalog.apply_settings(app.targets(), copied, app.copied_parts, "Paste settings")?; app.refresh() }
         .ResetSettings => {
-            let changes: Vec<(u64, engine.Settings)> = []
-            for id in app.targets() { if app.catalog.photo(id) is .Some(photo) { changes.push((id, engine.Settings.initial(photo.is_raw))) } }
-            app.catalog.set_settings_of(changes, "Reset")?
+            app.catalog.edit_settings(app.targets(), "Reset") { is_raw, mut settings => settings = engine.Settings.initial(is_raw) }?
         }
         .MakeVirtualCopy => {
             let last: u64 = 0

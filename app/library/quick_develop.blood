@@ -55,7 +55,7 @@ pub fn App.update_quick(mut app: App, msg: QuickMsg) needs { std.sys.Clock, std.
         }
         .White(mode) => {
             let is_for_all = place_of(OTHER_WHITES, mode) != 0 || mode == .AsShot
-            app.catalog.edit_settings(app.targets(), "White balance: ${white_title(mode)}") { photo, mut settings => if photo.is_raw || is_for_all { settings.white.mode = mode } }?
+            app.catalog.edit_settings(app.targets(), "White balance: ${white_title(mode)}") { is_raw, mut settings => if is_raw || is_for_all { settings.white.mode = mode } }?
         }
         .Preset(id) => {
             let .Some(preset) = app.catalog.preset(id) else { return }

@@ -119,7 +119,7 @@ priv fn read_number(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.F
 
 /// `json` without the fields that are the same in `defaults`, which must have the same fields in the
 /// same order. Decoding puts them back.
-priv fn compact_json(json: str, defaults: str) -> str {
+fn compact_json(json: str, defaults: str) -> str {
     let out: str = "{"
     try {
         let fields = std.json.Cursor.new(json)

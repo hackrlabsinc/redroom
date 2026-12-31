@@ -12,3 +12,45 @@ test "damaged settings are an error, not the defaults" {
         c.close()
     }
 }
+
+test "saved settings come back the same" {
+    let all: Vec<engine.Settings> = [engine.Settings {}, engine.Settings.initial(true), engine.Settings { tone: engine.Tone { exposure: -1.25 }, crop: engine.Crop { left: 0.1, angle: 2.5 }, is_monochrome: true }]
+    for preset in built_in_presets() { all.push(preset.settings.clone()) }
+    for settings in all { assert std.json.decode<engine.Settings>(settings_json(settings))? == settings }
+    assert settings_json(engine.Settings {}) == "{}"
+}
+
+test "an edit of many photos starts from the settings of each" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-many")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        let ids = c.add_photos([NewFile { path: "/photos/$n.${if n % 2 == 0 { "cr3" } else { "jpg" }}", size_bytes: 3 + n } for n in 0..6u64])?
+        c.set_settings(ids[0], engine.Settings { tone: engine.Tone { exposure: 1.0, contrast: 7.0 } }, "Exposure")?
+        // Saved in full, as older versions did.
+        let older = engine.Settings { tone: engine.Tone { exposure: 3.0 } }
+        c.write("UPDATE settings SET settings = ? WHERE photo = ?", [.text(std.json.encode(older)), integer(ids[0])])?
+
+        c.edit_settings(ids, "Brighter") { _, mut settings => settings.tone.exposure += 1.0 }?
+        assert c.settings(ids[0])? == engine.Settings { tone: engine.Tone { exposure: 4.0 } }
+        for id in ids[1..6] {
+            let initial = engine.Settings.initial(photo_of(c, id).is_raw)
+            assert c.settings(id)? == engine.Settings { tone: engine.Tone { exposure: 1.0 }, ..initial.clone() }
+            let steps = c.history(id)?
+            assert steps.len() == 2 && steps[0].settings == initial && steps[1].settings == c.settings(id)?
+        }
+
+        let synced = engine.Settings { tone: engine.Tone { exposure: 2.0 }, is_monochrome: true }
+        c.sync_settings(ids[1], synced, ids[2..6], SettingsParts { exposure: true, ..SettingsParts.none() }, "Sync")?
+        assert c.settings(ids[1])? == synced
+        for id in ids[2..6] { assert c.settings(id)?.tone.exposure == 2.0 && !c.settings(id)?.is_monochrome }
+
+        let steps = c.history(ids[3])?.len()
+        c.edit_settings(ids[2..6], "Nothing") { _, _ => {} }?
+        assert c.history(ids[3])?.len() == steps && c.undo_name() == .Some("Sync")
+        let _ = c.undo()?
+        let _ = c.undo()?
+        assert c.settings(ids[0])? == older && !photo_of(c, ids[3]).is_edited
+        c.close()
+    }
+}

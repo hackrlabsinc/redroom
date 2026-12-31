@@ -10,11 +10,15 @@ priv const FIRST_STEP: str = "Import"
 
 priv fn decode_settings(json: str) -> engine.Settings { std.json.decode<engine.Settings>(json) ?? engine.Settings {} }
 
+/// Settings the way the catalog saves them: without the parts that are the same as in
+/// `engine.Settings {}`. Decoding puts those back, so their defaults have to stay what they are.
+fn settings_json(settings: engine.Settings) -> str { compact_json(std.json.encode(settings), std.json.encode(engine.Settings {})) }
+
 fn SavedSettings.new(settings: engine.Settings, is_raw: bool) -> SavedSettings {
     let is_edited = settings != engine.Settings.initial(is_raw)
     let crop = settings.crop
     SavedSettings {
-        json: if is_edited { std.json.encode(settings) } else { "" }
+        json: if is_edited { settings_json(settings) } else { "" }
         is_edited
         is_cropped: crop.left != 0.0 || crop.top != 0.0 || crop.right != 1.0 || crop.bottom != 1.0 || crop.angle != 0.0
     }
@@ -33,46 +37,67 @@ fn Catalog.saved_settings(c: Catalog, photo: Photo) -> SavedSettings needs { std
     SavedSettings { json: if rows.is_empty() { "" } else { text_at(rows[0], 0) }, is_edited: photo.is_edited, is_cropped: photo.is_cropped }
 }
 
-/// The JSON of the settings of each photo, or empty for those that a new photo gets.
-priv fn Catalog.saved_settings_of(c: Catalog, ids: [u64]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    c.query_each("SELECT settings FROM settings WHERE photo = ?", ids)?
-}
-
 /// Saves the settings of a photo and adds a step to its history, such as "Exposure". While one name
 /// follows itself within a few seconds, it stays one step and one thing to undo.
 pub fn Catalog.set_settings(mut c: Catalog, id: u64, settings: engine.Settings, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    c.set_settings_of([(id, settings.clone())], step_name)?
+    c.edit_settings([id], step_name) { _, mut now => now = settings.clone() }?
 }
 
-/// `set_settings` for many photos at once, to undo together.
-pub fn Catalog.set_settings_of(mut c: Catalog, edits: [(u64, engine.Settings)], step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let ids = [edit.0 for edit in edits]
-    let saved = c.saved_settings_of(ids)?
-    let has_history = c.have_history(ids)?
+/// Changes the settings of many photos, each from the ones that it has, to undo together. `edit`
+/// also gets whether the photo is a raw file.
+pub fn Catalog.edit_settings(mut c: Catalog, ids: [u64], step_name: str, edit: |bool, mut engine.Settings| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let changes: Vec<Change> = []
-    for i in 0..ids.len() { c.push_edit(mut changes, ids[i], edits[i].1, step_name, saved[i], has_history[i])? }
-    c.commit_edits(move changes, step_name)?
-}
-
-/// Changes the settings of many photos, each from the ones that it has.
-pub fn Catalog.edit_settings(mut c: Catalog, ids: [u64], step_name: str, edit: |Photo, mut engine.Settings| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let saved = c.saved_settings_of(ids)?
-    let has_history = c.have_history(ids)?
-    let changes: Vec<Change> = []
-    for i in 0..ids.len() {
-        let photo = c.photo(ids[i]) ?? fail .NotFound { id: ids[i] }
-        let settings = if saved[i].is_empty() { engine.Settings.initial(photo.is_raw) } else {
-            std.json.decode<engine.Settings>(saved[i]) ?? fail .Damaged { path: c.path.clone() }
-        }
-        edit(photo, mut settings)
-        c.push_edit(mut changes, ids[i], settings, step_name, saved[i], has_history[i])?
-    }
+    c.push_edits(mut changes, ids, step_name, edit)?
     c.commit_edits(move changes, step_name)?
 }
 
 /// Takes `parts` of `from` over to many photos, for pasting, syncing and presets.
 pub fn Catalog.apply_settings(mut c: Catalog, ids: [u64], from: engine.Settings, parts: SettingsParts, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     c.edit_settings(ids, step_name) { _, mut settings => settings = parts.apply(from, settings) }?
+}
+
+/// Saves the settings of a photo, and takes `parts` of them over to `others`.
+pub fn Catalog.sync_settings(mut c: Catalog, id: u64, settings: engine.Settings, others: [u64], parts: SettingsParts, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let changes: Vec<Change> = []
+    c.push_edits(mut changes, others, step_name) { _, mut now => now = parts.apply(settings, now) }?
+    c.push_edits(mut changes, [id], step_name) { _, mut now => now = settings.clone() }?
+    c.commit_edits(move changes, step_name)?
+}
+
+/// What an edit makes of settings, as JSON for `StepRow` and `SavedSettings`.
+priv struct Edited { before: str, after: str, saved: SavedSettings, has_changed: bool }
+
+/// How many `Edited` to remember.
+priv const EDITED_LIMIT: u64 = 1000
+
+/// Adds the changes for an edit of photos, and none for those that already have such settings. Many
+/// photos often start with the same settings, so each of those is only worked out once.
+priv fn Catalog.push_edits(mut c: Catalog, mut changes: Vec<Change>, ids: [u64], step_name: str, edit: |bool, mut engine.Settings| -> ()) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let saved = c.query_each("SELECT settings FROM settings WHERE photo = ?", ids)?
+    let history = c.query_each("SELECT 'yes' FROM history WHERE photo = ? LIMIT 1", ids)?
+    let known = Map.new<(bool, str), Edited>()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let photo = c.photo(id) ?? fail .NotFound { id }
+        let (is_raw, added_at) = (photo.is_raw, photo.added)
+        let before = SavedSettings { json: saved[i].clone(), is_edited: photo.is_edited, is_cropped: photo.is_cropped }
+        let key = (is_raw, saved[i].clone())
+        if !known.contains(key) {
+            if known.len() == EDITED_LIMIT { known.clear() }
+            let old = if saved[i].is_empty() { engine.Settings.initial(is_raw) } else {
+                // Defaults in place of what someone did would get saved over it.
+                std.json.decode<engine.Settings>(saved[i]) ?? fail .Damaged { path: c.path.clone() }
+            }
+            let new = old.clone()
+            edit(is_raw, mut new)
+            known.insert(key.clone(), Edited { before: settings_json(old), after: settings_json(new), saved: SavedSettings.new(new, is_raw), has_changed: old != new })
+        }
+        let edited = known.lookup(key) ?? continue
+        if !edited.has_changed { continue }
+        if history[i].is_empty() { changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: FIRST_STEP, made: added_at, settings: edited.before.clone() }))) }
+        changes.push(.Settings { photo: id, before, after: edited.saved.clone() })
+        changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: step_name.clone(), made: now(), settings: edited.after.clone() })))
+    }
 }
 
 priv fn Catalog.commit_edits(mut c: Catalog, move changes: Vec<Change>, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
@@ -82,28 +107,6 @@ priv fn Catalog.commit_edits(mut c: Catalog, move changes: Vec<Change>, step_nam
     } else {
         c.commit(step_name, move changes)?
     }
-}
-
-priv fn Catalog.have_history(c: Catalog, ids: [u64]) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
-    [!row.is_empty() for row in c.query_each("SELECT 'yes' FROM history WHERE photo = ? LIMIT 1", ids)?]
-}
-
-/// Adds the changes for new `settings` of one photo, or none if they are the ones it has. `saved` is
-/// the JSON of those.
-priv fn Catalog.push_edit(mut c: Catalog, mut changes: Vec<Change>, id: u64, settings: engine.Settings, step_name: str, saved: str, has_history: bool) needs { std.sys.Clock } fails { Error } {
-    let photo = c.photo(id) ?? fail .NotFound { id }
-    let is_raw = photo.is_raw
-    let added_at = photo.added
-    let before = SavedSettings { json: saved.clone(), is_edited: photo.is_edited, is_cropped: photo.is_cropped }
-    let after = SavedSettings.new(settings, is_raw)
-    if before.json == after.json { return }
-    if !has_history {
-        let first = if saved.is_empty() { std.json.encode(engine.Settings.initial(is_raw)) } else { saved.clone() }
-        changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: FIRST_STEP, made: added_at, settings: first })))
-    }
-    let step = if after.json.is_empty() { std.json.encode(settings) } else { after.json.clone() }
-    changes.push(.Settings { photo: id, before, after })
-    changes.push(.Step(added(StepRow { id: c.new_id(), photo: id, name: step_name.clone(), made: now(), settings: step })))
 }
 
 /// Whether `changes` go on with what the last operation did.
@@ -179,7 +182,7 @@ pub fn Catalog.snapshots(c: Catalog, photo: u64) -> Vec<Snapshot> needs { std.sy
 
 /// Remembers the settings that the photo has now.
 pub fn Catalog.add_snapshot(mut c: Catalog, photo: u64, name: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let settings = std.json.encode(c.settings(photo)?)
+    let settings = settings_json(c.settings(photo)?)
     let id = c.new_id()
     c.commit("Add snapshot", [.Snapshot(added(StepRow { id, photo, name: name.clone(), made: now(), settings }))])?
     id

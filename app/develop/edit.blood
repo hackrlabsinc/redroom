@@ -52,9 +52,8 @@ pub fn App.save_develop(mut app: App) needs { std.sys.Clock, std.sys.Fs } fails 
     let .Some(step) = app.develop.work.finish() else { return }
     let id = app.develop.work.photo
     let settings = app.develop.work.now.clone()
-    let synced = if app.develop.prefs.is_auto_sync { [other for other in app.browse.selection() if other != id] } else { [] }
-    synced.push(id)
-    app.catalog.edit_settings(synced, step.name) { photo, mut now => now = if photo.id == id { settings.clone() } else { step.parts.apply(settings, now) } }?
+    let others = if app.develop.prefs.is_auto_sync { [other for other in app.browse.selection() if other != id] } else { [] }
+    app.catalog.sync_settings(id, settings, others, step.parts, step.name)?
     if app.catalog.photo(id) is .Some(photo) { app.develop.work.revision = photo.revision }
 }
 
