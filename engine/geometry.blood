@@ -48,6 +48,12 @@ pub fn Geometry.lens_radius(g: Geometry) -> f32 { std.f32.min(g.source_width, g.
 
 pub fn Geometry.is_distorted(g: Geometry) -> bool { g.distortion != [0.0; 4] }
 
+/// Whether each row of the result shows a single row of the source.
+fn Geometry.keeps_rows(g: Geometry) -> bool {
+    let m = g.to_photo
+    !g.is_distorted() && m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0
+}
+
 /// From the corrected photo to the source, both centered.
 @inline
 pub fn Geometry.distort(g: Geometry, x: f32, y: f32) -> (f32, f32) {

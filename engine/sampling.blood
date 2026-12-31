@@ -262,6 +262,88 @@ priv fn Sampling.vignetting8(s: Sampling, x: simd<f32, 8>, y: simd<f32, 8>) -> s
     mix8(std.simd.f32x8.from_array(low), std.simd.f32x8.from_array(high), part)
 }
 
+/// Rows of a level, added up with the weights for one row of the result. If a geometry keeps rows, all pixels in one read
+/// this instead of adding up the same rows again.
+priv struct SummedRow {
+    pixels: Vec<f32> = []
+    /// The column of the level that `pixels` starts with. The first and the last pixel of a row count for those outside.
+    first: i64 = 0
+}
+
+/// Adds up the rows that the windows of the three channels read, from column `first` up to `end`.
+priv fn Sampling.sum_rows(s: Sampling, level: Photo, windows: [Window; 3], first: i64, end: i64, mut sum: SummedRow) {
+    let length = (end - first).to_u64() * 3
+    sum.first = first
+    // One number more, for reading four at once.
+    if sum.pixels.len() != length + 1 { sum.pixels = Vec.filled(length + 1, 0.0) }
+    for i in 0..sum.pixels.len() { sum.pixels[i] = 0.0 }
+    let width = level.width.to_i64()
+    let left = std.num.clamp(first, 0, width - 1)
+    let right = std.num.clamp(end, left + 1, width)
+    let start = (left - first).to_u64() * 3
+    let stop = (right - first).to_u64() * 3
+    let top = std.num.min(windows[0].y, std.num.min(windows[1].y, windows[2].y))
+    let bottom = std.num.max(windows[0].y, std.num.max(windows[1].y, windows[2].y)) + TAPS.to_i64()
+    for y in top..bottom {
+        let weights: [f32; 3] = [0.0; 3]
+        for c in 0..3u64 {
+            let tap = y - windows[c].y
+            if tap >= 0 && tap < TAPS.to_i64() { weights[c] = s.down_for(windows[c], 0)[tap.to_u64()] }
+        }
+        if weights == [0.0; 3] { continue }
+        let row = photo_row(level, std.num.clamp(y, 0, level.height.to_i64() - 1).to_u64())[left.to_u64() * 3..right.to_u64() * 3]
+        add_weighted_colors(mut sum.pixels[start..stop], row, weights)
+    }
+    for i in 0..start { sum.pixels[i] = sum.pixels[start + i % 3] }
+    for i in stop..length { sum.pixels[i] = sum.pixels[stop - 3 + i % 3] }
+}
+
+/// Adds the colors of `row`, with a weight for each channel.
+priv fn add_weighted_colors(mut to: [f32], row: [f32], weights: [f32; 3]) {
+    let r = all8(weights[0])
+    let g = all8(weights[1])
+    let b = all8(weights[2])
+    let eights = [weave(r, g, b), weave(b, r, g), weave(g, b, r)]
+    let i: u64 = 0
+    while i + 24 <= to.len() {
+        for k in 0..3u64 {
+            let at = i + k * 8
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, at), eights[k], std.simd.f32x8.load_slice(to, at)), mut to, at)
+        }
+        i += 24
+    }
+    while i < to.len() { to[i] = std.f32.fma(row[i], weights[i % 3], to[i]); i += 1 }
+}
+
+/// The weighted mean of the pixels of `sum` in a window.
+@inline(always) @overflow(wrap)
+priv fn Sampling.read_across(s: Sampling, sum: SummedRow, w: Window) -> [f32; 4] {
+    let across = s.across_for(w, 0)
+    let start = (w.x - sum.first).to_u64() * 3
+    let pixels = sum.pixels.view_of()[start..start + TAPS * 3 + 1]
+    let total = std.simd.f32x4.splat(0.0)
+    for tap in s.spare..TAPS - s.spare {
+        total = std.simd.f32x4.fma(std.simd.f32x4.load_slice(pixels, tap * 3), std.simd.f32x4.splat(across[tap * 3]), total)
+    }
+    std.simd.f32x4.to_array(total)
+}
+
+/// `read_block` for a geometry that keeps rows.
+@inline(always)
+priv fn Sampling.read_summed(s: Sampling, sum: SummedRow, level: Photo, x: Colors8, y: Colors8, count: u64, shifts_color: bool) -> Colors8 {
+    let green = windows8(level, x.g, y.g)
+    let red = if shifts_color { windows8(level, x.r, y.r) } else { green }
+    let blue = if shifts_color { windows8(level, x.b, y.b) } else { green }
+    let out: [f32; 24] = [0.0; 24]
+    for i in 0..count {
+        let c = s.read_across(sum, green[i])
+        out[i * 3] = if shifts_color { s.read_across(sum, red[i])[0] } else { c[0] }
+        out[i * 3 + 1] = c[1]
+        out[i * 3 + 2] = if shifts_color { s.read_across(sum, blue[i])[2] } else { c[2] }
+    }
+    load_colors(out, 0, LANES)
+}
+
 /// Fills `out` with `area` of a result of `width` by `height` pixels, from a level of the pyramid.
 pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height: u64, area: Region, mut out: Photo) needs { std.tasks.Tasks } {
     resize_photo(mut out, area.width, area.height)
@@ -271,8 +353,28 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
     let to_level_y = half / g.source_height * level_scale(g.source_height, level.height)
     let middle_x = all8(0.5 * level_scale(g.source_width, level.width))
     let middle_y = all8(0.5 * level_scale(g.source_height, level.height))
+    let sums_rows = !s.is_draft && g.keeps_rows()
     std.tasks.par_for_chunks_mut(mut out.pixels.view_of_mut(), area.width * 3) { row, mut pixels =>
         let v = all8(((row + area.y).to_f32() + 0.5) / height.to_f32())
+        let sum = SummedRow {}
+        if sums_rows {
+            // The ends of the row, for all channels: no window lies outside of theirs.
+            let ends = std.simd.f32x8.from_array([0.5, area.width.to_f32() - 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]) + all8(area.x.to_f32())
+            let (x, y) = g.to_centered8(ends * all8(1.0 / width.to_f32()), v)
+            let windows: [Window; 3] = [Window { x: 0, y: 0, across: 0, down: 0 }; 3]
+            let first = level.width.to_i64()
+            let end: i64 = 0
+            let scales: [f32; 3] = [s.colors.red, 1.0, s.colors.blue]
+            for c in 0..3u64 {
+                let scale = all8(scales[c])
+                let found = windows8(level, middle_x + x * all8(to_level_x) * scale, middle_y + y * all8(to_level_y) * scale)
+                windows[c] = found[0]
+                first = std.num.min(first, std.num.min(found[0].x, found[1].x))
+                end = std.num.max(end, std.num.max(found[0].x, found[1].x) + TAPS.to_i64())
+            }
+            // One more on each side, for how places round.
+            s.sum_rows(level, windows, first - 1, end + 1, mut sum)
+        }
         let i: u64 = 0
         while i < area.width {
             let count = std.num.min(area.width - i, LANES)
@@ -291,7 +393,11 @@ pub fn Sampling.fill(s: Sampling, level: Photo, g: Geometry, width: u64, height:
             } else {
                 let places = Colors8 { r: middle_x + from_x * red, g: middle_x + from_x, b: middle_x + from_x * blue }
                 let heights = Colors8 { r: middle_y + from_y * red, g: middle_y + from_y, b: middle_y + from_y * blue }
-                s.read_block(level, places, heights, count, shifts_color)
+                if sums_rows {
+                    s.read_summed(sum, level, places, heights, count, shifts_color)
+                } else {
+                    s.read_block(level, places, heights, count, shifts_color)
+                }
             }
             if s.recovers_highlights { c = recover_highlights8(c) }
             if !s.vignetting.is_empty() { c = c.scaled(s.vignetting8(x, y)) }

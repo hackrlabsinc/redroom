@@ -45,3 +45,32 @@ test "a profile takes the vignette out" {
         assert std.i64.abs(r.pixels[(2 * 90 + 2) * 4].to_i64() - r.pixels[(30 * 90 + 45) * 4].to_i64()) <= 1
     }
 }
+
+test "rows that are added up once give the same photo as pixels on their own" {
+    provide { std.tasks.PoolTasks } {
+        let source = Source { photo: chart(61, 43), is_raw: true }
+        let sizes: [(u64, u64); 4] = [(61, 43), (40, 29), (9, 3), (1, 1)]
+        let red_scales: [f32; 2] = [1.0, 1.02]
+        for (width, height) in sizes {
+            for red in red_scales {
+                for is_mirrored in [false, true] {
+                    let g = Geometry.new(61, 43, Settings {}, .None, IDENTITY, false)
+                    if is_mirrored { g.to_photo[0] = -g.to_photo[0]; g.to_photo[2] = -g.to_photo[2] }
+                    assert g.keeps_rows()
+                    // Too little of a turn to move anything.
+                    let turned = g
+                    turned.to_photo[1] = 0.000000001
+                    assert !turned.keeps_rows()
+                    let colors = ColorScales { red, blue: 2.0 - red }
+                    let s = Sampling.new(61.0 / width.to_f32(), false, Settings {}, source, g, colors)
+                    let area = Region { x: width / 3, y: height / 3, width: width - width / 3, height: height - height / 3 }
+                    let summed = blank_photo(0, 0)
+                    let single = blank_photo(0, 0)
+                    s.fill(source.photo, g, width, height, area, mut summed)
+                    s.fill(source.photo, turned, width, height, area, mut single)
+                    for i in 0..single.pixels.len() { assert std.f32.abs(summed.pixels[i] - single.pixels[i]) < 0.00001 }
+                }
+            }
+        }
+    }
+}
