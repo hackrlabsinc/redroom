@@ -399,11 +399,13 @@ priv fn Developer.find_locals(
     let l = d.locals
     let is_same = l.base == d.base.revision && l.look == look_revision && l.masks == s.masks
     if !is_same {
-        let planes = LocalPlanes { width: area.width, height: area.height }
+        let old = std.mem.replace(mut d.locals, Locals { revision: d.locals.revision })
+        let planes = LocalPlanes { width: area.width, height: area.height, spare: old.planes.into_spare(area.width * area.height) }
         for mask in s.masks {
             if mask.is_hidden { continue }
             if d.plane_index(mask) is .Some(index) { planes.add(mask, d.planes[index].plane) }
         }
+        planes.spare = []
         d.locals = Locals { masks: s.masks.clone(), base: d.base.revision, look: look_revision, planes: move planes, revision: d.locals.revision + 1 }
     }
     d.locals.is_active = true
@@ -438,37 +440,43 @@ priv fn Developer.find_plane(mut d: Developer, s: Settings, mask: Mask, g: Geome
 pub fn LocalPlanes.add(mut l: LocalPlanes, mask: Mask, plane: Plane) needs { std.tasks.Tasks } {
     let share = mask.amount / 100.0
     let a = mask.adjustments
-    add_scaled(mut l.temperature, plane, a.temperature * share)
-    add_scaled(mut l.tint, plane, a.tint * share)
-    add_scaled(mut l.exposure, plane, a.exposure * share)
-    add_scaled(mut l.contrast, plane, a.contrast * share)
-    add_scaled(mut l.highlights, plane, a.highlights * share)
-    add_scaled(mut l.shadows, plane, a.shadows * share)
-    add_scaled(mut l.whites, plane, a.whites * share)
-    add_scaled(mut l.blacks, plane, a.blacks * share)
-    add_scaled(mut l.texture, plane, a.texture * share)
-    add_scaled(mut l.clarity, plane, a.clarity * share)
-    add_scaled(mut l.dehaze, plane, a.dehaze * share)
-    add_scaled(mut l.hue, plane, a.hue * share)
-    add_scaled(mut l.saturation, plane, a.saturation * share)
-    add_scaled(mut l.sharpness, plane, a.sharpness * share)
-    add_scaled(mut l.noise, plane, a.noise * share)
-    add_scaled(mut l.moire, plane, a.moire * share)
-    add_scaled(mut l.defringe, plane, a.defringe * share)
-    add_scaled(mut l.grain, plane, a.grain * share)
+    add_scaled(mut l.temperature, mut l.spare, plane, a.temperature * share)
+    add_scaled(mut l.tint, mut l.spare, plane, a.tint * share)
+    add_scaled(mut l.exposure, mut l.spare, plane, a.exposure * share)
+    add_scaled(mut l.contrast, mut l.spare, plane, a.contrast * share)
+    add_scaled(mut l.highlights, mut l.spare, plane, a.highlights * share)
+    add_scaled(mut l.shadows, mut l.spare, plane, a.shadows * share)
+    add_scaled(mut l.whites, mut l.spare, plane, a.whites * share)
+    add_scaled(mut l.blacks, mut l.spare, plane, a.blacks * share)
+    add_scaled(mut l.texture, mut l.spare, plane, a.texture * share)
+    add_scaled(mut l.clarity, mut l.spare, plane, a.clarity * share)
+    add_scaled(mut l.dehaze, mut l.spare, plane, a.dehaze * share)
+    add_scaled(mut l.hue, mut l.spare, plane, a.hue * share)
+    add_scaled(mut l.saturation, mut l.spare, plane, a.saturation * share)
+    add_scaled(mut l.sharpness, mut l.spare, plane, a.sharpness * share)
+    add_scaled(mut l.noise, mut l.spare, plane, a.noise * share)
+    add_scaled(mut l.moire, mut l.spare, plane, a.moire * share)
+    add_scaled(mut l.defringe, mut l.spare, plane, a.defringe * share)
+    add_scaled(mut l.grain, mut l.spare, plane, a.grain * share)
     if a.color_strength != 0.0 {
         let (red, yellow) = hue_direction(a.color_hue)
+        add_scaled(mut l.color_a, mut l.spare, plane, red * a.color_strength * share)
+        add_scaled(mut l.color_b, mut l.spare, plane, yellow * a.color_strength * share)
         // Even a direction without red needs its plane, because the two go together.
         if l.color_a.is_empty() { l.color_a = Vec.filled(plane.values.len(), 0.0) }
         if l.color_b.is_empty() { l.color_b = Vec.filled(plane.values.len(), 0.0) }
-        add_scaled(mut l.color_a, plane, red * a.color_strength * share)
-        add_scaled(mut l.color_b, plane, yellow * a.color_strength * share)
     }
 }
 
-priv fn add_scaled(mut sums: Vec<f32>, plane: Plane, by: f32) needs { std.tasks.Tasks } {
+/// Adds `plane * by` to `sums`, which may be empty.
+priv fn add_scaled(mut sums: Vec<f32>, mut spare: Vec<Vec<f32>>, plane: Plane, by: f32) needs { std.tasks.Tasks } {
     if by == 0.0 || plane.width == 0 { return }
-    if sums.is_empty() { sums = Vec.filled(plane.values.len(), 0.0) }
+    if sums.is_empty() {
+        // Reading memory that nobody wrote yet and then writing it is slow, so this doesn't add to zeros.
+        sums = (try spare.pop()).ok() ?? Vec.filled(plane.values.len(), 0.0)
+        std.tasks.par_for_chunks_mut(mut sums.view_of_mut(), plane.width) { y, mut out => set_scaled(mut out, row_of(plane, y), by) }
+        return
+    }
     std.tasks.par_for_chunks_mut(mut sums.view_of_mut(), plane.width) { y, mut out =>
         let row = row_of(plane, y)
         for x in 0..out.len() { out[x] += row[x] * by }

@@ -27,6 +27,19 @@ pub struct LocalPlanes {
     /// The color that masks lay over the photo: `strength` times the direction of its hue.
     pub color_a: Vec<f32> = []
     pub color_b: Vec<f32> = []
+    /// Planes of an earlier render, whose memory `add` uses again.
+    spare: Vec<Vec<f32>> = []
+}
+
+/// All planes with `count` numbers, for their memory.
+fn LocalPlanes.into_spare(move l: LocalPlanes, count: u64) -> Vec<Vec<f32>> {
+    let result: Vec<Vec<f32>> = []
+    let planes: Vec<Vec<f32>> = [
+        move l.temperature, move l.tint, move l.exposure, move l.contrast, move l.highlights, move l.shadows, move l.whites, move l.blacks, move l.texture, move l.clarity
+        move l.dehaze, move l.hue, move l.saturation, move l.sharpness, move l.noise, move l.moire, move l.defringe, move l.grain, move l.color_a, move l.color_b
+    ]
+    for plane in move planes { if plane.len() == count { result.push(move plane) } }
+    result
 }
 
 /// The number at `index`, or 0 for a plane that no mask uses.
