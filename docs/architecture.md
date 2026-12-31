@@ -21,6 +21,12 @@ A package only uses the ones above it.
 
 Steps 1 and 2 run on background tasks. The window's `on` sends a job through a channel, and the function that `bloodyui.run_with` calls before each frame collects the results. A newer job for the same purpose replaces an older one that hasn't started.
 
+Files open on tasks of their own (`run_opener`), so that the task that renders (`run_develop`) never waits for one. When nothing on the screen waits, they also open the photos next to it, and the window keeps their pictures (`Previews.kept`), so that going there needs no render. Up to 4 photos stay open, in at most 1.2 GB or a quarter of the free memory.
+
+Thumbnails are kept next to the catalog. Those in view come first. While nothing else happens, `run_warm` makes the missing ones of the list.
+
+`run_wake` passes the results on to the window and wakes it. An input draws the view before `before_frame` runs, so a change that `before_frame` makes by itself has to be part of `Shown`, or it stays off the screen until something else changes.
+
 `Developer.wanted_selections` says what a render needs to find in the photo, such as its sky. `vision.supply` finds that before the render and hands it over with `Developer.supply`. The engine finds the rest by itself, with simpler methods. For the photo on the screen, another task finds it (`run_finds`), so that the sliders keep working: the photo first shows without those masks, and again with them. The masking tool opens the models ahead, and they close after about two minutes without use. Each photo keeps what was found until its spots change.
 
 Positions of masks, spots and guides go from 0 to 1 across the source, so they stay on the same part of the photo when the crop or transform changes. Sizes are fractions of the longer side of the source.
