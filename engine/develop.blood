@@ -538,11 +538,12 @@ priv fn Developer.finish_colors(
         } else { sharpen(mut d.work, amounts, .None, scale) }
     }
     if s.blurs_by_depth() {
-        if is_encoded { decode_photo(mut d.work) }
-        let depth = d.depth_of(s, g, o, area)
-        lens_blur_in(mut d.work, s.lens_blur, depth, o.width, o.height, area)
-        if is_encoded { encode_photo(mut d.work) }
-    }
+        std.mem.swap(mut d.work, mut d.sharp)
+        if is_encoded { decode_photo(mut d.sharp) }
+        resize_photo(mut d.work, area.width, area.height)
+        let depth = d.depth_of(s, g, o, area, depth_step(area.width, area.height))
+        lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, is_encoded, mut d.work)
+    } else { d.sharp = blank_photo(0, 0) }
     if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, .None, 1.0) }
     is_encoded
 }
@@ -571,34 +572,42 @@ priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move
     d.scene = Scene { key: .Some(move key), photo: move photo }
 }
 
-priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, true) }
+priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row => bend_row(mut row, true) }
+}
 
-priv fn encode_photo(mut photo: Photo) needs { std.tasks.Tasks } { bend_photo(mut photo, false) }
-
-priv fn bend_photo(mut photo: Photo, decodes: bool) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
-        let i: u64 = 0
-        while i < row.len() {
-            let count = std.num.min(row.len() - i, LANES)
-            let x = load8(row, i, count)
-            store8(if decodes { decode_srgb8(x) } else { encode_srgb8(x) }, mut row, i, count)
-            i += LANES
-        }
+/// Decodes numbers for a screen to linear ones, or encodes them.
+priv fn bend_row(mut row: [f32], decodes: bool) {
+    let i: u64 = 0
+    while i < row.len() {
+        let count = std.num.min(row.len() - i, LANES)
+        let x = load8(row, i, count)
+        store8(if decodes { decode_srgb8(x) } else { encode_srgb8(x) }, mut row, i, count)
+        i += LANES
     }
 }
 
-/// How far away each pixel of `area` is, found once for the whole source.
-fn Developer.depth_of(mut d: Developer, s: Settings, g: Geometry, o: RenderOptions, area: Region) -> Plane needs { std.tasks.Tasks } {
+/// How far away each square of `by` pixels of `area` is, found once for the whole source.
+fn Developer.depth_of(mut d: Developer, s: Settings, g: Geometry, o: RenderOptions, area: Region, by: u64) -> Plane needs { std.tasks.Tasks } {
     d.prepare_selections(s)
     d.selections.find_depth()
     let nothing = blank_plane(1, 1)
     let depth = if d.selections.depth is .Some(known) { known } else { nothing }
-    plane_by_rows(area.width, area.height) { row, mut out =>
-        let y = ((row + area.y).to_f32() + 0.5) / o.height.to_f32()
-        for x in 0..out.len() {
-            let (sx, sy) = g.to_source(((x + area.x).to_f32() + 0.5) / o.width.to_f32(), y)
-            out[x] = bilinear(depth, sx, sy)
+    plane_by_rows((area.width + by - 1) / by, (area.height + by - 1) / by) { cell, mut out =>
+        let bottom = std.num.min((cell + 1) * by, area.height)
+        let sums: Vec<f32> = Vec.filled(area.width, 0.0)
+        for row in cell * by..bottom {
+            let y = all8(((row + area.y).to_f32() + 0.5) / o.height.to_f32())
+            let i: u64 = 0
+            while i < area.width {
+                let count = std.num.min(area.width - i, LANES)
+                let (sx, sy) = g.to_source8(count8((i + area.x).to_f32() + 0.5) * all8(1.0 / o.width.to_f32()), y)
+                let around = Around8.new(depth.width, depth.height, sx * all8(depth.width.to_f32()), sy * all8(depth.height.to_f32()))
+                store8(load8(sums, i, count) + around.read(depth.values, 1, 0), mut sums, i, count)
+                i += LANES
+            }
         }
+        average_cells(mut out, sums, by, bottom - cell * by)
     }
 }
 

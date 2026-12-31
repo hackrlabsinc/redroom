@@ -67,11 +67,12 @@ test "a blurred area shows the same as that part of the whole" {
         let part = part_of(whole, area.x, area.y, area.width, area.height)
         let settings = LensBlur { bokeh: .CatEye, ..strong_blur() }
         lens_blur(mut whole, settings, even_depth(1.0))
-        lens_blur_in(mut part, settings, Plane { width: 128, height: 96, values: Vec.filled(128 * 96, 1.0) }, 320, 200, area)
+        let blurred = blank_photo(128, 96)
+        lens_blur_in(part, settings, Plane { width: 128, height: 96, values: Vec.filled(128 * 96, 1.0) }, 320, 200, area, false, mut blurred)
         let reach = lens_blur_reach(320)
         for y in reach..96 - reach {
             for x in reach..128 - reach {
-                assert std.f32.abs(part.pixels[(y * 128 + x) * 3] - whole.pixels[((y + 48) * 320 + x + 96) * 3]) < 0.01
+                assert std.f32.abs(blurred.pixels[(y * 128 + x) * 3] - whole.pixels[((y + 48) * 320 + x + 96) * 3]) < 0.01
             }
         }
     }

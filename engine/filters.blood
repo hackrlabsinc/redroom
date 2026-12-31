@@ -47,9 +47,15 @@ priv fn columns_of(plane: Plane, first: u64, count: u64) -> Plane needs { std.ta
 }
 
 priv fn luminance_plane(photo: Photo) -> Plane needs { std.tasks.Tasks } {
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
-        for x in 0..out.len() { out[x] = luminance_of(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]) }
+    plane_by_rows(photo.width, photo.height) { y, mut out => write_luminance(mut out, photo_row(photo, y)) }
+}
+
+priv fn write_luminance(mut out: [f32], row: [f32]) {
+    let x: u64 = 0
+    while x < out.len() {
+        let count = std.num.min(out.len() - x, LANES)
+        store8(load_colors(row, x, count).luminance(), mut out, x, count)
+        x += LANES
     }
 }
 
@@ -134,34 +140,18 @@ priv fn blur_into(plane: Plane, kernel: Kernel, mut result: Plane) needs { std.t
 
 /// The mean of the square of pixels up to `radius` away. It takes as long for any radius.
 priv fn box_blur(plane: Plane, radius: u64) -> Plane needs { std.tasks.Tasks } {
-    if radius == 0 { return Plane { width: plane.width, height: plane.height, values: plane.values.clone() } }
     let width = plane.width
-    let span = (radius * 2 + 1).to_f32()
-    let last = width.to_i64() - 1
-    let reach = radius.to_i64()
-    let across = plane_by_rows(width, plane.height) { y, mut out =>
-        let row = row_of(plane, y)
-        let sum: f32 = 0.0
-        for i in -reach..=reach { sum += row[std.num.clamp(i, 0, last).to_u64()] }
-        for x in 0..width {
-            out[x] = sum / span
-            sum += row[std.num.min(x + radius + 1, width - 1)] - row[if x > radius { x - radius } else { 0 }]
-        }
-    }
     let result = blank_plane(width, plane.height)
-    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), width * BAND_ROWS) { band, mut rows =>
-        let top = (band * BAND_ROWS).to_i64()
-        let sums: Vec<f32> = Vec.filled(width, 0.0)
-        for i in top - reach..=top + reach {
-            let row = row_near(across, i)
-            for x in 0..width { sums[x] += row[x] }
-        }
+    let band = band_for(radius)
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), std.num.max(width * band, 1)) { index, mut rows =>
+        let means = BoxRows.new(1, width, plane.height, radius, index * band)
         for i in 0..rows.len() / width {
-            let y = top + i.to_i64()
-            set_scaled(mut rows[i * width..(i + 1) * width], sums, 1.0 / span)
-            let next = row_near(across, y + reach + 1)
-            let previous = row_near(across, y - reach)
-            for x in 0..width { sums[x] += next[x] - previous[x] }
+            let y = index * band + i
+            while means.is_short_of(y) {
+                let row = row_of(plane, means.next)
+                let _ = std.slice.copy_from(mut means.place(), row)
+            }
+            means.average(y, mut rows[i * width..(i + 1) * width])
         }
     }
     result
@@ -169,18 +159,21 @@ priv fn box_blur(plane: Plane, radius: u64) -> Plane needs { std.tasks.Tasks } {
 
 /// `plane` with each square of `by` pixels averaged into one.
 priv fn shrink(plane: Plane, by: u64) -> Plane needs { std.tasks.Tasks } {
-    let width = (plane.width + by - 1) / by
-    let height = (plane.height + by - 1) / by
-    plane_by_rows(width, height) { y, mut out =>
+    plane_by_rows((plane.width + by - 1) / by, (plane.height + by - 1) / by) { y, mut out =>
         let bottom = std.num.min((y + 1) * by, plane.height)
         let sums = row_of(plane, y * by).to_vec()
         for from in y * by + 1..bottom { add_row(mut sums, row_of(plane, from)) }
-        for x in 0..width {
-            let cell = sums[x * by..std.num.min((x + 1) * by, plane.width)]
-            let sum: f32 = 0.0
-            for value in cell { sum += value }
-            out[x] = sum / ((bottom - y * by) * cell.len()).to_f32()
-        }
+        average_cells(mut out, sums, by, bottom - y * by)
+    }
+}
+
+/// Averages each `by` numbers of `sums`, which add up `rows` rows.
+priv fn average_cells(mut out: [f32], sums: [f32], by: u64, rows: u64) {
+    for x in 0..out.len() {
+        let cell = sums[x * by..std.num.min((x + 1) * by, sums.len())]
+        let sum: f32 = 0.0
+        for value in cell { sum += value }
+        out[x] = sum / (rows * cell.len()).to_f32()
     }
 }
 
@@ -199,20 +192,25 @@ priv fn between(at: u64, by: u64, count: u64) -> Between {
 priv fn fill_line(mut out: [f32], from: f32, change: f32) { for i in 0..out.len() { out[i] = from + change * i.to_f32() } }
 
 /// Writes row `y` of `small`, enlarged smoothly by `by`, to `out`.
-priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) {
+priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) { enlarge_part(small, 0, 1, by, y, mut out) }
+
+/// The same for a plane whose rows have `parts` planes, one after the other. This is the one at
+/// `index`.
+priv fn enlarge_part(small: Plane, index: u64, parts: u64, by: u64, y: u64, mut out: [f32]) {
     let step = 1.0 / by.to_f32()
+    let width = small.width / parts
     let vertical = between(y, by, small.height)
-    let above = row_of(small, vertical.first)
-    let below = row_of(small, vertical.second)
+    let above = row_of(small, vertical.first)[index * width..(index + 1) * width]
+    let below = row_of(small, vertical.second)[index * width..(index + 1) * width]
     let part = vertical.part
     // Before the middle of the first small pixel and after that of the last one, there is only one.
     let left = mix(above[0], below[0], part)
     let start = by / 2
     for x in 0..std.num.min(start, out.len()) { out[x] = left }
     let first_share = (start.to_f32() + 0.5) * step - 0.5
-    for next in 1..=small.width {
+    for next in 1..=width {
         if start >= out.len() { return }
-        let column = std.num.min(next, small.width - 1)
+        let column = std.num.min(next, width - 1)
         let right = mix(above[column], below[column], part)
         let change = (right - left) * step
         let from = left + (right - left) * first_share
@@ -220,82 +218,6 @@ priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) {
         fill_line(mut out[start..end], from, change)
         left = right
         start += by
-    }
-}
-
-/// Values as a weighted sum of a photo's channels, for a coarse grid of places.
-priv struct ColorFit { slopes: [Plane; 3], offset: Plane }
-
-/// Like `fit_to_guide`, but also sees edges between colors with the same light. `guide` has the
-/// size of `values`.
-priv fn fit_to_colors(values: Plane, guide: Photo, radius: u64, flatness: f32) -> ColorFit needs { std.tasks.Tasks } {
-    let mean = [box_blur(channel_plane(guide, 0), radius), box_blur(channel_plane(guide, 1), radius), box_blur(channel_plane(guide, 2), radius)]
-    let mean_value = box_blur(values, radius)
-    let shared = [box_blur(weighted_channel(values, guide, 0), radius), box_blur(weighted_channel(values, guide, 1), radius), box_blur(weighted_channel(values, guide, 2), radius)]
-    let squares = [
-        box_blur(channel_product(guide, 0, 0), radius), box_blur(channel_product(guide, 0, 1), radius), box_blur(channel_product(guide, 0, 2), radius),
-        box_blur(channel_product(guide, 1, 1), radius), box_blur(channel_product(guide, 1, 2), radius), box_blur(channel_product(guide, 2, 2), radius),
-    ]
-    // The three slopes of each place, one after the other.
-    let slopes: Vec<f32> = Vec.filled(values.width * values.height * 3, 0.0)
-    std.tasks.par_for_chunks_mut<f32>(mut slopes.view_of_mut(), std.num.max(values.width * 3, 1)) { y, mut out =>
-        for x in 0..values.width {
-            let i = y * values.width + x
-            let m = [mean[0].values[i], mean[1].values[i], mean[2].values[i]]
-            let spread = [
-                squares[0].values[i] - m[0] * m[0] + flatness, squares[1].values[i] - m[0] * m[1], squares[2].values[i] - m[0] * m[2],
-                squares[3].values[i] - m[1] * m[1] + flatness, squares[4].values[i] - m[1] * m[2], squares[5].values[i] - m[2] * m[2] + flatness,
-            ]
-            let v = mean_value.values[i]
-            let solved = solve_symmetric(spread, [shared[0].values[i] - m[0] * v, shared[1].values[i] - m[1] * v, shared[2].values[i] - m[2] * v])
-            for c in 0..3u64 { out[x * 3 + c] = solved[c] }
-        }
-    }
-    let packed = Photo { width: values.width, height: values.height, pixels: move slopes }
-    let offset = plane_by_rows(values.width, values.height) { y, mut out =>
-        let row = photo_row(packed, y)
-        for x in 0..out.len() {
-            let i = y * out.len() + x
-            out[x] = mean_value.values[i] - row[x * 3] * mean[0].values[i] - row[x * 3 + 1] * mean[1].values[i] - row[x * 3 + 2] * mean[2].values[i]
-        }
-    }
-    ColorFit {
-        slopes: [box_blur(channel_plane(packed, 0), radius), box_blur(channel_plane(packed, 1), radius), box_blur(channel_plane(packed, 2), radius)]
-        offset: box_blur(offset, radius)
-    }
-}
-
-/// Solves a system whose matrix is `[[m0, m1, m2], [m1, m3, m4], [m2, m4, m5]]`.
-priv fn solve_symmetric(m: [f32; 6], v: [f32; 3]) -> [f32; 3] {
-    let c0 = m[3] * m[5] - m[4] * m[4]
-    let c1 = m[2] * m[4] - m[1] * m[5]
-    let c2 = m[1] * m[4] - m[2] * m[3]
-    let scale = 1.0 / (m[0] * c0 + m[1] * c1 + m[2] * c2)
-    let c3 = m[0] * m[5] - m[2] * m[2]
-    let c4 = m[1] * m[2] - m[0] * m[4]
-    let c5 = m[0] * m[3] - m[1] * m[1]
-    [(c0 * v[0] + c1 * v[1] + c2 * v[2]) * scale, (c1 * v[0] + c3 * v[1] + c4 * v[2]) * scale, (c2 * v[0] + c4 * v[1] + c5 * v[2]) * scale]
-}
-
-priv fn channel_plane(photo: Photo, channel: u64) -> Plane needs { std.tasks.Tasks } {
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
-        for x in 0..out.len() { out[x] = row[x * 3 + channel] }
-    }
-}
-
-priv fn channel_product(photo: Photo, a: u64, b: u64) -> Plane needs { std.tasks.Tasks } {
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
-        for x in 0..out.len() { out[x] = row[x * 3 + a] * row[x * 3 + b] }
-    }
-}
-
-priv fn weighted_channel(values: Plane, photo: Photo, channel: u64) -> Plane needs { std.tasks.Tasks } {
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
-        let weights = row_of(values, y)
-        for x in 0..out.len() { out[x] = row[x * 3 + channel] * weights[x] }
     }
 }
 

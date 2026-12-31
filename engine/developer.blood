@@ -121,6 +121,8 @@ pub struct Developer {
     scene: Scene = Scene {}
     /// The photo that a render works on. It stays for its memory.
     work: Photo = Photo { width: 0, height: 0, pixels: [] }
+    /// The same before the lens blur, while that is on.
+    sharp: Photo = Photo { width: 0, height: 0, pixels: [] }
 }
 
 pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source, selections: SelectionCache.new() } }

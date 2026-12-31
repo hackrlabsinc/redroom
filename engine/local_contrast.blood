@@ -64,7 +64,7 @@ priv fn SmoothRows.next(mut rows: SmoothRows, s: Option<SmoothLight>, light: Pla
         enlarge_row(fit.offset, known.by, y, mut rows.lines[width..width * 2])
     } else {
         let values: Option<view Plane> = if known.values is .Some(plane) { .Some(plane) } else { .None }
-        FitRows.write_row(mut rows.fit, y, light, values, mut rows.lines)
+        rows.fit.write_row(y, light, values, mut rows.lines)
     }
     let lights = row_of(light, y)
     let x: u64 = 0

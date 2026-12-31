@@ -151,11 +151,9 @@ priv fn enlarge_to(plane: Plane, width: u64, height: u64) -> Plane needs { std.t
 priv fn apply_colors(fit: ColorFit, guide: Photo) -> Plane needs { std.tasks.Tasks } {
     plane_by_rows(guide.width, guide.height) { y, mut out =>
         let row = photo_row(guide, y)
-        let start = y * out.len()
-        for x in 0..out.len() {
-            let i = start + x
-            out[x] = fit.slopes[0].values[i] * row[x * 3] + fit.slopes[1].values[i] * row[x * 3 + 1] + fit.slopes[2].values[i] * row[x * 3 + 2] + fit.offset.values[i]
-        }
+        let lines = row_of(fit.lines, y)
+        let width = out.len()
+        for x in 0..width { out[x] = lines[x] * row[x * 3] + lines[width + x] * row[x * 3 + 1] + lines[width * 2 + x] * row[x * 3 + 2] + lines[width * 3 + x] }
     }
 }
 

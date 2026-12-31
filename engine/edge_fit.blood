@@ -10,7 +10,7 @@ priv struct EdgeFit { slope: Plane, offset: Plane }
 
 /// The means of squares of pixels up to `radius` away, for rows from top to bottom. A row has
 /// several planes, one after the other.
-priv struct BoxRows {
+struct BoxRows {
     planes: u64
     width: u64
     height: u64
@@ -26,7 +26,7 @@ priv struct BoxRows {
 }
 
 /// `first` is the first row to ask for.
-priv fn BoxRows.new(planes: u64, width: u64, height: u64, radius: u64, first: u64) -> BoxRows {
+fn BoxRows.new(planes: u64, width: u64, height: u64, radius: u64, first: u64) -> BoxRows {
     BoxRows {
         planes, width, height, radius, next: first.saturating_sub(radius)
         rows: Vec.filled((radius * 2 + 2) * planes * width, 0.0), sums: Vec.filled(planes * (width + radius * 2 + 1), 0.0)
@@ -35,11 +35,11 @@ priv fn BoxRows.new(planes: u64, width: u64, height: u64, radius: u64, first: u6
 
 /// Whether the means of row `y` need another row.
 @inline
-priv fn BoxRows.is_short_of(b: BoxRows, y: u64) -> bool { b.next <= std.num.min(y + b.radius, b.height - 1) }
+fn BoxRows.is_short_of(b: BoxRows, y: u64) -> bool { b.next <= std.num.min(y + b.radius, b.height - 1) }
 
 /// The place for the next row.
 @inline
-priv fn BoxRows.place(mut b: BoxRows) -> [f32] {
+fn BoxRows.place(mut b: BoxRows) -> [f32] {
     let length = b.planes * b.width
     let start = b.next % (b.radius * 2 + 2) * length
     b.next += 1
@@ -48,12 +48,12 @@ priv fn BoxRows.place(mut b: BoxRows) -> [f32] {
 
 /// Where row `y` starts in `rows`, or the nearest one if `y` is outside the photo.
 @inline
-priv fn BoxRows.start_of(b: BoxRows, y: i64) -> u64 {
+fn BoxRows.start_of(b: BoxRows, y: i64) -> u64 {
     std.num.clamp(y, 0, b.height.to_i64() - 1).to_u64() % (b.radius * 2 + 2) * b.planes * b.width
 }
 
 /// Writes the means of row `y`, which comes after the one before.
-priv fn BoxRows.average(mut b: BoxRows, y: u64, mut out: [f32]) {
+fn BoxRows.average(mut b: BoxRows, y: u64, mut out: [f32]) {
     let width = b.width
     let reach = b.radius.to_i64()
     let at = y.to_i64()
@@ -140,7 +140,7 @@ priv fn running8(x: simd<f32, 8>) -> [f32; 8] {
 }
 
 /// The rows of a guided filter with one guide, from top to bottom.
-priv struct FitRows {
+struct FitRows {
     /// The guide, its square, and for `fit_to_guide` the values and those times the guide.
     means: BoxRows
     lines: BoxRows
@@ -229,4 +229,104 @@ priv fn fit_plane(guide: Plane, values: Option<view Plane>, radius: u64, flatnes
 
 /// Rows for one task. It also reads up to twice the radius above and below them, so more rows
 /// waste less.
-priv fn band_for(radius: u64) -> u64 { std.num.max(BAND_ROWS, radius * 6) }
+priv fn band_for(radius: u64) -> u64 { std.num.max(BAND_ROWS, radius * 3) }
+
+/// Values as a weighted sum of a photo's channels, for a coarse grid of places. A row has the
+/// three slopes and then the offset, each as one plane.
+struct ColorFit { lines: Plane }
+
+/// How many products of a value and a color `fit_to_colors` averages.
+priv const COLOR_PRODUCTS: u64 = 13
+
+/// Like `fit_to_guide`, but also sees edges between colors with the same light. `guide` has the
+/// size of `values`.
+priv fn fit_to_colors(values: Plane, guide: Photo, radius: u64, flatness: f32) -> ColorFit needs { std.tasks.Tasks } {
+    let width = values.width
+    let height = values.height
+    let result = blank_plane(width * 4, height)
+    let band = band_for(radius)
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), std.num.max(width * 4 * band, 1)) { index, mut rows =>
+        let top = index * band
+        let means = BoxRows.new(COLOR_PRODUCTS, width, height, radius, top.saturating_sub(radius))
+        let lines = BoxRows.new(4, width, height, radius, top)
+        let mean: Vec<f32> = Vec.filled(COLOR_PRODUCTS * width, 0.0)
+        for i in 0..rows.len() / (width * 4) {
+            while lines.is_short_of(top + i) {
+                let line = lines.next
+                while means.is_short_of(line) {
+                    let row = means.next
+                    write_color_products(mut means.place(), row_of(values, row), photo_row(guide, row))
+                }
+                means.average(line, mut mean)
+                write_color_lines(mut lines.place(), mean, flatness)
+            }
+            lines.average(top + i, mut rows[i * width * 4..(i + 1) * width * 4])
+        }
+    }
+    ColorFit { lines: move result }
+}
+
+/// The value, the channels, those times the value, and the products of two channels.
+priv fn write_color_products(mut out: [f32], values: [f32], guide: [f32]) {
+    let width = values.len()
+    let x: u64 = 0
+    while x < width {
+        let count = std.num.min(width - x, LANES)
+        let v = load8(values, x, count)
+        let c = load_colors(guide, x, count)
+        let products = [v, c.r, c.g, c.b, c.r * v, c.g * v, c.b * v, c.r * c.r, c.r * c.g, c.r * c.b, c.g * c.g, c.g * c.b, c.b * c.b]
+        for i in 0..COLOR_PRODUCTS { store8(products[i], mut out, i * width + x, count) }
+        x += LANES
+    }
+}
+
+priv fn write_color_lines(mut out: [f32], mean: [f32], flatness: f32) {
+    let width = out.len() / 4
+    let more = all8(flatness)
+    let x: u64 = 0
+    while x < width {
+        let count = std.num.min(width - x, LANES)
+        let v = load8(mean, x, count)
+        let r = load8(mean, width + x, count)
+        let g = load8(mean, width * 2 + x, count)
+        let b = load8(mean, width * 3 + x, count)
+        let spread = [
+            load8(mean, width * 7 + x, count) - r * r + more, load8(mean, width * 8 + x, count) - r * g, load8(mean, width * 9 + x, count) - r * b,
+            load8(mean, width * 10 + x, count) - g * g + more, load8(mean, width * 11 + x, count) - g * b, load8(mean, width * 12 + x, count) - b * b + more,
+        ]
+        let slopes = solve_symmetric(spread, [load8(mean, width * 4 + x, count) - r * v, load8(mean, width * 5 + x, count) - g * v, load8(mean, width * 6 + x, count) - b * v])
+        for i in 0..3u64 { store8(slopes[i], mut out, i * width + x, count) }
+        store8(v - slopes[0] * r - slopes[1] * g - slopes[2] * b, mut out, width * 3 + x, count)
+        x += LANES
+    }
+}
+
+/// Solves a system whose matrix is `[[m0, m1, m2], [m1, m3, m4], [m2, m4, m5]]`.
+priv fn solve_symmetric(m: [simd<f32, 8>; 6], v: [simd<f32, 8>; 3]) -> [simd<f32, 8>; 3] {
+    let c0 = m[3] * m[5] - m[4] * m[4]
+    let c1 = m[2] * m[4] - m[1] * m[5]
+    let c2 = m[1] * m[4] - m[2] * m[3]
+    let scale = all8(1.0) / (m[0] * c0 + m[1] * c1 + m[2] * c2)
+    let c3 = m[0] * m[5] - m[2] * m[2]
+    let c4 = m[1] * m[2] - m[0] * m[4]
+    let c5 = m[0] * m[3] - m[1] * m[1]
+    [(c0 * v[0] + c1 * v[1] + c2 * v[2]) * scale, (c1 * v[0] + c3 * v[1] + c4 * v[2]) * scale, (c2 * v[0] + c4 * v[1] + c5 * v[2]) * scale]
+}
+
+/// Writes row `y` of the values that belong to `row` of a photo, which is linear and `by` times
+/// larger than the guide. The guide had the square roots.
+fn ColorFit.write_row(fit: ColorFit, row: [f32], by: u64, y: u64, mut out: [f32]) {
+    let width = out.len()
+    let lines: Vec<f32> = Vec.filled(width * 4, 0.0)
+    for i in 0..4u64 { enlarge_part(fit.lines, i, 4, by, y, mut lines[i * width..(i + 1) * width]) }
+    let x: u64 = 0
+    while x < width {
+        let count = std.num.min(width - x, LANES)
+        let c = load_colors(row, x, count).clamped(0.0, 4.0)
+        let red = load8(lines, x, count) * std.simd.f32x8.sqrt(c.r)
+        let green = load8(lines, width + x, count) * std.simd.f32x8.sqrt(c.g)
+        let blue = load8(lines, width * 2 + x, count) * std.simd.f32x8.sqrt(c.b)
+        store8(load8(lines, width * 3 + x, count) + red + green + blue, mut out, x, count)
+        x += LANES
+    }
+}
