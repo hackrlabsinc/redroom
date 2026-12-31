@@ -83,7 +83,11 @@ pub fn Previews.request(
     if p.has_asked(slot, photo, settings, options) { return }
     if slot == .Fit {
         if photo != p.fit.photo { p.put_away() }
-        if p.bring_back(photo, settings, options) { return }
+        if p.bring_back(photo, settings, options) {
+            // The picture is there, but its pixels stay here.
+            if move thumb is .Some(job) { let _ = jobs.thumbs.try_send(move job) }
+            return
+        }
     }
     p.serial += 1
     let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, file, slot, serial: p.serial, thumb: move thumb }

@@ -87,3 +87,15 @@ test "a kept picture that comes back asks for a new frame" {
         assert app.shown() != shown
     }
 }
+
+test "a thumbnail isn't lost when the large picture is there already" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    for photo in [1u64, 2] { ask(mut p, jobs, photo, settings); finish(mut p, photo) }
+    let thumb = ThumbJob { photo: 1, revision: 7, path: "1", settings: .None, longest: 512, cache: "" }
+    p.request(jobs, .Fit, 1, "", settings, SHOWN, FileSize {}, .Some(move thumb))
+    assert p.fit.photo == 1
+    assert jobs.thumbs.try_recv() is .Ok(passed) && passed.revision == 7
+    Jobs.release(move jobs)
+}
