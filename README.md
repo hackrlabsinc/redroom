@@ -1,3 +1,5 @@
+<img src="docs/images/logo.svg" width="90" alt="">
+
 # Redroom
 
 A free and open-source photo library and raw developer for Linux.

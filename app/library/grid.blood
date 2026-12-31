@@ -54,6 +54,7 @@ pub fn draw_grid(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 priv fn draw_empty(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let empty = EMPTY.frame(mut v, t)
     v.col("empty", empty) { mut v =>
+        draw_logo(mut v, "logo", 6.0, t.brand)
         if app.browse.is_filtering && app.browse.filter != (catalog.Filter {}) {
             bloodyui.text(mut v, t, "text", "No photos match the filter", EMPTY_TEXT)
             bloodyui.button(mut v, t, "clear", "Clear filter", bloodyui.ButtonOptions { variant: .Outline, size: .Small }, .Library(.ClearFilter))
