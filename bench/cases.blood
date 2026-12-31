@@ -4,16 +4,16 @@ namespace bench
 @derive(Copy, Eq, Show)
 enum Change {
     Exposure, Shadows, White, Clarity, Texture, Dehaze, Curve, Mixer, Grading, Sharpening, Noise, Lens, Angle, Upright, Vignette, Grain
-    LensBlur, Gradient, Brush, Heal, Everything
+    LensBlur, CatEye, Gradient, Brush, Heal, Everything
 }
 
 struct Case { name: str, change: Change }
 
 fn cases() -> Vec<Case> {
-    let all: [(str, Change); 21] = [
+    let all: [(str, Change); 22] = [
         ("exposure", .Exposure), ("shadows", .Shadows), ("white", .White), ("clarity", .Clarity), ("texture", .Texture), ("dehaze", .Dehaze)
         ("curve", .Curve), ("mixer", .Mixer), ("grading", .Grading), ("sharpening", .Sharpening), ("noise", .Noise), ("lens", .Lens), ("angle", .Angle)
-        ("perspective", .Upright), ("vignette", .Vignette), ("grain", .Grain), ("lens blur", .LensBlur), ("gradient", .Gradient), ("brush", .Brush)
+        ("perspective", .Upright), ("vignette", .Vignette), ("grain", .Grain), ("lens blur", .LensBlur), ("cat eye", .CatEye), ("gradient", .Gradient), ("brush", .Brush)
         ("heal", .Heal), ("exposure after many edits", .Everything)
     ]
     [Case { name: name.clone(), change } for (name, change) in all]
@@ -40,6 +40,7 @@ fn Case.at(c: Case, base: engine.Settings, share: f32) -> engine.Settings {
         .Vignette => s.effects.vignette = -share * 40.0
         .Grain => s.effects.grain = 5.0 + share * 40.0
         .LensBlur => { s.lens_blur.is_on = true; s.lens_blur.amount = 30.0 + share * 40.0 }
+        .CatEye => { s.lens_blur.is_on = true; s.lens_blur.amount = 30.0 + share * 40.0; s.lens_blur.bokeh = .CatEye }
         .Gradient => s.masks = [gradient(share)]
         .Brush => s.masks = [painted(share)]
         .Heal => s.spots = [spot(0.3 + share * 0.05)]
