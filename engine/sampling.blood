@@ -67,6 +67,8 @@ pub fn Sampling.new(ratio: f32, is_draft: bool, s: Settings, source: Source, g: 
             for _ in 0..3u64 { across.push(weight) }
         }
     }
+    // `wide_across` reads further than the last taps.
+    for _ in 0..PADDED * 3 { across.push(0.0) }
     let model = source.lens ?? LensModel {}
     let half_x = g.source_width / g.longer_side()
     let half_y = g.source_height / g.longer_side()
@@ -133,11 +135,11 @@ priv fn Sampling.across_for(s: Sampling, w: Window, shift: i64) -> [f32] {
 @inline(always)
 priv fn Sampling.down_for(s: Sampling, w: Window, shift: i64) -> [f32] {
     let at = ((w.down * PADDED + MOST_SHIFT).to_i64() - shift).to_u64()
-    s.down.view_of()[at..at + TAPS]
+    s.down.view_of()[at..at + TAPS + MOST_SHIFT]
 }
 
 /// The weighted mean of the pixels in a window.
-@inline
+@inline(always) @overflow(wrap)
 priv fn Sampling.read(s: Sampling, photo: Photo, w: Window) -> [f32; 3] {
     let across = s.across_for(w, 0)
     let down = s.down_for(w, 0)
@@ -145,9 +147,11 @@ priv fn Sampling.read(s: Sampling, photo: Photo, w: Window) -> [f32; 3] {
     let sum0 = all8(0.0)
     let sum1 = sum0
     let sum2 = sum0
-    let at = (w.y.to_u64() * photo.width + w.x.to_u64()) * 3
+    let stride = photo.width * 3
+    let at = w.y.to_u64() * stride + w.x.to_u64() * 3
+    let rows = photo.pixels.view_of()[at..at + (TAPS - 1) * stride + 24]
     for tap in s.spare..TAPS - s.spare {
-        let row = photo.pixels.view_of()[at + tap * photo.width * 3..at + tap * photo.width * 3 + 24]
+        let row = rows[tap * stride..tap * stride + 24]
         let weight = all8(down[tap])
         sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), weight, sum0)
         sum1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 8), weight, sum1)
@@ -160,15 +164,8 @@ priv fn Sampling.read(s: Sampling, photo: Photo, w: Window) -> [f32; 3] {
 
 /// Adds up the channels of eight pixels.
 @inline(always)
-priv fn sum_channels(first: simd<f32, 8>, second: simd<f32, 8>, third: simd<f32, 8>) -> [f32; 3] {
-    let a = std.simd.f32x8.to_array(first)
-    let b = std.simd.f32x8.to_array(second)
-    let c = std.simd.f32x8.to_array(third)
-    [
-        a[0] + a[3] + a[6] + b[1] + b[4] + b[7] + c[2] + c[5],
-        a[1] + a[4] + a[7] + b[2] + b[5] + c[0] + c[3] + c[6],
-        a[2] + a[5] + b[0] + b[3] + b[6] + c[1] + c[4] + c[7],
-    ]
+priv fn sum_channels(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> [f32; 3] {
+    [std.simd.f32x8.reduce_add(weave(a, b, c)), std.simd.f32x8.reduce_add(weave(c, a, b)), std.simd.f32x8.reduce_add(weave(b, c, a))]
 }
 
 /// Every third number from `a`, `b` and `c` in turn.
@@ -179,43 +176,58 @@ priv fn weave(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8>
     std.simd.f32x8.select(is_first, a, std.simd.f32x8.select(is_second, b, c))
 }
 
+/// The weights of 32 numbers in a row that starts `skipped` pixels into a window which is `shift` before `w`. Those after its
+/// taps are padding, or the first tap of the next phase, which is 0 if any are skipped.
+@inline(always) @overflow(wrap)
+priv fn Sampling.wide_across(s: Sampling, w: Window, shift: u64, skipped: u64) -> [f32] {
+    let at = (w.across * PADDED + MOST_SHIFT - shift + skipped) * 3
+    s.across.view_of()[at..at + 32]
+}
+
 /// Red, green and blue from windows that are close together, in one go: each channel of a pixel
 /// gets its own weights.
-@inline
+@inline @overflow(wrap)
 priv fn Sampling.read_shifted(s: Sampling, photo: Photo, red: Window, green: Window, blue: Window) -> [f32; 3] {
-    let spare = std.num.min(s.spare, MOST_SHIFT).to_i64()
-    let red_x = red.x - green.x
-    let red_y = red.y - green.y
-    let blue_x = blue.x - green.x
-    let blue_y = blue.y - green.y
-    let lowest = std.num.min(std.num.min(red_x, red_y), std.num.min(blue_x, blue_y))
-    let highest = std.num.max(std.num.max(red_x, red_y), std.num.max(blue_x, blue_y))
-    if lowest < -spare || highest > spare || !green.is_inside(photo) {
-        return [s.read(photo, red)[0], s.read(photo, green)[1], s.read(photo, blue)[2]]
-    }
+    let x = std.num.min(red.x, std.num.min(green.x, blue.x))
+    let y = std.num.min(red.y, std.num.min(green.y, blue.y))
+    let shift_x = std.num.max(red.x, std.num.max(green.x, blue.x)) - x
+    let shift_y = std.num.max(red.y, std.num.max(green.y, blue.y)) - y
+    let most = MOST_SHIFT.to_i64()
+    // 32 numbers are not quite 11 pixels.
+    let is_inside = x >= 0 && y >= 0 && x + 11 <= photo.width.to_i64() && y + 8 + most <= photo.height.to_i64()
+    if shift_x > most || shift_y > most || !is_inside { return [s.read(photo, red)[0], s.read(photo, green)[1], s.read(photo, blue)[2]] }
+
+    let skipped = s.spare
+    let count = TAPS - skipped * 2 + shift_y.to_u64()
+    let stride = photo.width * 3
+    let at = (y.to_u64() + skipped) * stride + (x.to_u64() + skipped) * 3
+    let rows = photo.pixels.view_of()[at..at + (count - 1) * stride + 32]
+    let red_down = s.down_for(red, red.y - y)
+    let green_down = s.down_for(green, green.y - y)
+    let blue_down = s.down_for(blue, blue.y - y)
     let sum0 = all8(0.0)
     let sum1 = sum0
     let sum2 = sum0
-    let at = (green.y.to_u64() * photo.width + green.x.to_u64()) * 3
-    let red_down = s.down_for(red, red_y)
-    let green_down = s.down_for(green, 0)
-    let blue_down = s.down_for(blue, blue_y)
-    let first = (s.spare.to_i64() + std.num.min(lowest, 0)).to_u64()
-    let last = (8 - s.spare.to_i64() + std.num.max(highest, 0)).to_u64()
-    for tap in first..last {
-        let row = photo.pixels.view_of()[at + tap * photo.width * 3..at + tap * photo.width * 3 + 24]
-        let r = all8(red_down[tap])
-        let g = all8(green_down[tap])
-        let b = all8(blue_down[tap])
-        sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), weave(r, g, b), sum0)
+    let sum3 = sum0
+    for tap in 0..count {
+        let row = rows[tap * stride..tap * stride + 32]
+        let r = all8(red_down[skipped + tap])
+        let g = all8(green_down[skipped + tap])
+        let b = all8(blue_down[skipped + tap])
+        let first = weave(r, g, b)
+        sum0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 0), first, sum0)
         sum1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 8), weave(b, r, g), sum1)
         sum2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 16), weave(g, b, r), sum2)
+        sum3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, 24), first, sum3)
     }
-    let r = s.across_for(red, red_x)
-    let g = s.across_for(green, 0)
-    let b = s.across_for(blue, blue_x)
+    let r = s.wide_across(red, (red.x - x).to_u64(), skipped)
+    let g = s.wide_across(green, (green.x - x).to_u64(), skipped)
+    let b = s.wide_across(blue, (blue.x - x).to_u64(), skipped)
+    // The last eight start with red again, as the first do.
+    let ends = std.simd.f32x8.fma(sum3, weave(std.simd.f32x8.load_slice(r, 24), std.simd.f32x8.load_slice(g, 24), std.simd.f32x8.load_slice(b, 24)),
+        sum0 * weave(std.simd.f32x8.load_slice(r, 0), std.simd.f32x8.load_slice(g, 0), std.simd.f32x8.load_slice(b, 0)))
     sum_channels(
-        sum0 * weave(std.simd.f32x8.load_slice(r, 0), std.simd.f32x8.load_slice(g, 0), std.simd.f32x8.load_slice(b, 0)),
+        ends,
         sum1 * weave(std.simd.f32x8.load_slice(b, 8), std.simd.f32x8.load_slice(r, 8), std.simd.f32x8.load_slice(g, 8)),
         sum2 * weave(std.simd.f32x8.load_slice(g, 16), std.simd.f32x8.load_slice(b, 16), std.simd.f32x8.load_slice(r, 16)),
     )
