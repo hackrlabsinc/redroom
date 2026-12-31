@@ -39,7 +39,7 @@ pub struct Catalog {
     /// The smart collections, for `count_smart_collections`.
     priv smart: Vec<SmartMembers> = []
     /// The day that `smart` is of, or none if it has to start over.
-    priv smart_day: Option<i64> = .None
+    priv smart_day: Option<Today> = .None
     /// Where the photos are that changed since `smart` was worked out.
     priv smart_changes: Set<u64> = Set.new<u64>()
     /// Photos by `duplicate_key`.

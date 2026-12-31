@@ -4,10 +4,10 @@ namespace catalog
 
 /// What rules and filters need to know apart from the photo: today by the clock on the wall, as a
 /// day counted from 1970-01-01, and how many seconds that clock is ahead of UTC.
-@derive(Copy)
-struct Today { day: i64, offset: i64 }
+@derive(Copy, Eq)
+pub struct Today { priv day: i64, priv offset: i64 }
 
-fn today() -> Today needs { std.sys.Clock } {
+pub fn today() -> Today needs { std.sys.Clock } {
     let local = local_now()
     Today { day: local.div_floor(DAY), offset: local - now() }
 }

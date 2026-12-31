@@ -1,0 +1,25 @@
+namespace redroom
+
+test "collections of the last days are listed and counted again after midnight" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-midnight")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.seconds(10 * 86400 - 60))
+            let c = catalog.Catalog.open(dir.join("m.catalog")?)?
+            let _ = c.add_photos([catalog.NewFile { path: "/p/$day.jpg", size_bytes: 1, metadata: codec.Metadata { captured: day * 86400 } } for day in 5..10i64])?
+            let recent = c.add_collection("Recent", 0, .Smart, catalog.RuleSet { rules: [catalog.Rule { field: .Captured, op: .InLastDays, value: "2" }] })?
+            let app = App { catalog: move c, thumbs: Thumbs { cache: "" } }
+            app.show_source(.Collection(recent))
+            app.follow_catalog()
+            assert app.browse.photos.len() == 2 && app.library.counts.collections.get(recent)? == 2
+            std.sys.Clock.Test.advance(std.time.seconds(120))
+            app.follow_catalog()
+            assert app.browse.photos.len() == 1 && app.library.counts.collections.get(recent)? == 1
+            let serial = app.browse.serial
+            app.follow_catalog()
+            assert app.browse.serial == serial
+            app.catalog.close()
+        }
+    }
+}

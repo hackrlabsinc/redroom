@@ -10,8 +10,8 @@ priv const FEW: u64 = 8
 /// How many photos each smart collection has, by id.
 pub fn Catalog.count_smart_collections(mut c: Catalog) -> Map<u64, u64> needs { std.sys.Clock } {
     let now = today()
-    if c.smart_day != .Some(now.day) || c.smart_changes.len() * FEW > c.photos.len() { c.find_smart_members(now) } else { c.check_changed_photos(now) }
-    c.smart_day = .Some(now.day)
+    if c.smart_day != .Some(now) || c.smart_changes.len() * FEW > c.photos.len() { c.find_smart_members(now) } else { c.check_changed_photos(now) }
+    c.smart_day = .Some(now)
     c.smart_changes.clear()
     let counts = Map.new<u64, u64>()
     for one in c.smart { counts.insert(one.id, one.count) }

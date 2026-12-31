@@ -58,8 +58,8 @@ pub struct LibraryState {
     /// What the two trees show.
     folder_items: Vec<bloodyui.TreeItem> = []
     collection_items: Vec<bloodyui.TreeItem> = []
-    /// The `Catalog.serial` that `counts` and the trees are of.
-    priv counted: Option<u64> = .None
+    /// The `Catalog.serial` and the day that `counts` and the trees are of.
+    counted: Option<(u64, catalog.Today)> = .None
     pub sliders: bloodyui.SliderRowState = bloodyui.SliderRowState {}
     pub draft: Option<FieldDraft> = .None
     pub typed_keywords: str = ""
@@ -334,7 +334,7 @@ fn keep_facets(filter: catalog.Filter, facets: [catalog.Facet]) -> catalog.Filte
 /// Runs before each frame while the module is open: asks for pictures and uploads them.
 pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     app.load_library()
-    if app.library.counted != .Some(app.catalog.serial) { app.count_sources() }
+    app.follow_catalog()
     app.follow_source()
     app.prepare_facts()
     app.library.device_scale = bloodyui.pixels_per_point(window)

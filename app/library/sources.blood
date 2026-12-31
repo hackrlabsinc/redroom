@@ -215,7 +215,19 @@ fn App.sync_open_folder(mut app: App, tells_unchanged: bool, mut cmds: ui.Cmds<M
     } else if !changes.missing.is_empty() { app.tell(.Warning, "${changes.missing.len()} photos are missing", mut cmds) }
 }
 
-/// Counts again after the catalog changed.
+/// Counts again if the catalog changed. A new day also changes who is in collections with rules
+/// about the last days, so the photos are listed again, too.
+fn App.follow_catalog(mut app: App) needs { std.sys.Clock } {
+    let today = catalog.today()
+    if app.library.counted == .Some((app.catalog.serial, today)) { return }
+    if app.library.counted is .Some(old) && old.1 != today {
+        app.refresh()
+        app.count_facets()
+    }
+    app.count_sources()
+    app.library.counted = .Some((app.catalog.serial, today))
+}
+
 pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
     let counts = SourceCounts {}
     for photo in app.catalog.photos {
@@ -231,7 +243,6 @@ pub fn App.count_sources(mut app: App) needs { std.sys.Clock } {
     app.library.counts = move counts
     app.library.folder_items = folder_items(app.catalog.folders)
     app.library.collection_items = collection_items(app.catalog.collections, app.library.counts.collections)
-    app.library.counted = .Some(app.catalog.serial)
 }
 
 /// What the selected photos that someone drags would go into.
