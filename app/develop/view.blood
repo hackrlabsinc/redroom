@@ -399,7 +399,7 @@ priv fn view_tag(mut v: ui.View<Msg>, t: bloodyui.Theme, label: str) {
 priv fn photo_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, is_before: bool) {
     let p = app.previews
     let is_zoomed = app.develop.view.viewer.zoom != .Fit
-    let before = viewer_images(p.before, p.before_detail, is_zoomed)
+    let before = if p.before.photo == app.develop.work.photo { viewer_images(p.before, p.before_detail, is_zoomed) } else { [] }
     let options = app.viewer_options()
     let images = app.loupe_images(app.develop.work.photo, options.picture, if is_before { p.before } else { p.fit }, if is_before { p.before_detail } else { p.detail }, is_zoomed)
     bloodyui.image_viewer(mut v, t, key, images, options, app.develop.view.viewer, { mut v, move space =>
@@ -414,7 +414,8 @@ priv fn photo_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, i
 
 priv fn reference_view(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.develop.view.reference_photo == 0 { return view_note(mut v, t, "Pick a photo and choose Set as reference") }
-    let images = viewer_images(app.previews.before, Preview {}, false)
+    let is_there = app.previews.before.photo == app.develop.view.reference_photo
+    let images = if is_there { viewer_images(app.previews.before, Preview {}, false) } else { [] }
     bloodyui.image_viewer(mut v, t, "reference", images, app.reference_options(), app.develop.view.reference, { mut v, move _space => view_tag(mut v, t, "Reference") }, { event =>
         .Develop(.View(.Reference(event)))
     })
