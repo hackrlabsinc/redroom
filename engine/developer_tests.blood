@@ -581,6 +581,7 @@ test "a part looks like the whole wherever the smaller planes of the filters sta
         masked.masks = [Mask { name: "", parts: [MaskPart { shape: .Radial { x: 0.5, y: 0.5, radius_x: 0.05, radius_y: 0.05, angle: 0.0, feather: 0.0 } }], adjustments: LocalAdjustments { exposure: 3.0 } }]
         let cases: [Settings] = [
             move masked, Settings { noise: NoiseReduction { color: 60.0 } }, Settings { presence: Presence { dehaze: 90.0 } }, Settings { presence: Presence { clarity: 80.0 } },
+            Settings { lens_blur: LensBlur { is_on: true, amount: 90.0, focus_near: 20.0, focus_far: 30.0, bokeh: .CatEye } },
         ]
         let o = RenderOptions { width: 640, height: 440 }
         for s in cases {

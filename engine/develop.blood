@@ -151,7 +151,7 @@ priv fn filter_area(s: Settings, o: RenderOptions, scale: f32) -> Region {
     let step = common_multiple(NOISE_STEP, local_contrast_step(has_clarity, has_dehaze, scale))
     if s.blurs_by_depth() {
         reach += lens_blur_reach(std.num.max(o.width, o.height))
-        step = common_multiple(step, depth_step(o.width, o.height))
+        step = common_multiple(step, lens_blur_step(s.lens_blur, o.width, o.height))
     }
     // Steps of 32, so that a small change of a radius doesn't repeat the first steps.
     o.shown_area().grown((reach + 8 + 31) / 32 * 32, o.width, o.height).aligned(step)
