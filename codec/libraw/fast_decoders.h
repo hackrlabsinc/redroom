@@ -79,7 +79,13 @@ struct reader_t {
     int left = 0;
     bool is_over = false;
 
-    reader_t(const bytes_t &from, uint64_t bit) : bytes(from.data.get()), size(from.size), at(std::min<size_t>(bit >> 3, from.size)) {
+    reader_t(const bytes_t &from, uint64_t bit) : bytes(from.data.get()), size(from.size) { move_to(bit); }
+
+    void move_to(uint64_t bit) {
+        is_over |= bit > (uint64_t)size * 8;
+        at = std::min<size_t>(bit >> 3, size);
+        window = 0;
+        left = 0;
         fill();
         skip(bit & 7);
     }
@@ -774,73 +780,121 @@ bool LibRaw::fast_decoders::panasonic() {
     return true;
 }
 
-// Olympus and OM System. The length of each code depends on the ones before, so this is one thread.
+// Olympus and OM System. The length of each code depends on the ones before, so one thread finds the
+// codes. They say how far each site is from a guess, which two threads then work out.
 bool LibRaw::fast_decoders::olympus() {
     const auto &tags = raw.imgdata.makernotes.olympus;
     const int low_bits = tags.tagX640, middle_bits = tags.tagX643, zeros_most = std::max<int>(1, tags.tagX652);
-    const int near = 1 << tags.tagX641, start = tags.tagX642, carry_shift = tags.tagX644, small = 1 << (tags.tagX645 & 0x1f);
-    if (low_bits < 0 || middle_bits < 0 || low_bits + middle_bits > 8 || zeros_most > 24 || carry_shift < 0 || tags.tagX651 > 15) return false;
+    const int start = tags.tagX642, carry_shift = tags.tagX644, small = 1 << (tags.tagX645 & 0x1f), length_most = tags.tagX651;
+    if (low_bits < 0 || middle_bits < 0 || low_bits + middle_bits > 8 || zeros_most > 24 || carry_shift < 0 || carry_shift > 15 || length_most > 15) return false;
     const int header = tags.tagX653;
-    if (header < 1 || header > 8) return false;
+    if (header < 1 || header > 8 || tags.tagX641 > 16 || start << low_bits > 0xffff) return false;
     fast::bytes_t bytes;
     if (!read(data.data_offset, bytes)) return false;
     // A one after zeros, and then two empty bytes.
     for (int i = 0; i < header + 2; i++) if (bytes.data.get()[i] != (i == header - 1)) return false;
 
-    struct last_t { int code, small_count, carry, left; };
+    // For how many bits the last code had, and whether those before it were small for a while.
+    int lengths[2][17];
+    for (int bits = 0; bits <= 16; bits++) {
+        lengths[0][bits] = std::min<int>(tags.tagX649 + std::max<int>(bits - (int)tags.tagX650, -1) + 1, length_most);
+        lengths[1][bits] = std::min<int>(tags.tagX647 + std::max<int>(bits - (int)tags.tagX648, -1) + 1, length_most);
+    }
+    const int first_length = std::min<int>(tags.tagX649, length_most), calm_count = tags.tagX646;
+    const int head_bits = 1 + middle_bits + low_bits;
     const size_t width = sizes.raw_width, height = sizes.raw_height;
+
+    // Everything goes on from the last site with the same color.
+    struct last_t { int code, small_count, carry; };
+    // Puts what to add to the guess in place of each site. Gives up on differences that don't fit.
     fast::reader_t reader(bytes, (header + 2) * 8);
-    last_t lasts[2] = {};
+    bool fits = true;
+    auto find_change = [&](last_t &last, int length) __attribute__((always_inline)) {
+        reader.fill();
+        uint64_t window = reader.window;
+        const int head = (int)(window >> (64 - head_bits));
+        window <<= head_bits;
+        int high = __builtin_clzll(window | 1);
+        if (high < zeros_most) {
+            last.code = high << length | (int)(window << high << 1 >> 1 >> (63 - length));
+            reader.skip(head_bits + high + 1 + length);
+        } else {
+            reader.skip(head_bits + zeros_most);
+            high = length == 15 ? 0 : reader.take(15 - length);
+            reader.skip(1);
+            reader.fill();
+            last.code = high << length | (length ? reader.take(length) : 0);
+        }
+        const int sign = -(head >> (middle_bits + low_bits)), middle = head >> low_bits & ((1 << middle_bits) - 1);
+        int change = last.code ^ sign, carried = 0;
+        if (middle_bits) {
+            const int shift = middle_bits == 1 ? 1 : 2;
+            const int carry = last.carry;
+            change = middle + (carry + change) * (1 << shift);
+            carried = shift == 1 ? carry + (change >> 1) : ((change >> 1) & ~1) + carry + (change >> 2);
+        }
+        carried = carry_shift == 15 ? 0 : carried >> carry_shift;
+        last.carry = (short)carried;
+        const int all = change * (1 << low_bits) + (head & ((1 << low_bits) - 1));
+        fits &= all == (short)all && carried == last.carry;
+        return (ushort)all;
+    };
+    auto find_next = [&](last_t &last) __attribute__((always_inline)) {
+        last.small_count = small >= last.code ? last.small_count + 1 : 0;
+        const int code = last.code & 0xffff;
+        return find_change(last, lengths[last.small_count >= calm_count][code ? 32 - __builtin_clz(code) : 0]);
+    };
     for (size_t row = 0; row < height; row++) {
         ushort *line = out + row * width;
-        const ushort *above = row < 2 ? nullptr : line - 2 * width;
-        for (size_t x = 0; x < width; x++) {
-            // Everything goes on from the last site with the same color.
-            last_t &last = lasts[x & 1];
-            const bool is_first = x < 2;
-            last.small_count = !is_first && small >= last.code ? last.small_count + 1 : 0;
-            int length = tags.tagX649;
-            if (!is_first) {
-                const bool is_calm = last.small_count >= tags.tagX646;
-                const int code = last.code & 0xffff, code_bits = code ? 32 - __builtin_clz(code) : 0;
-                length = (is_calm ? tags.tagX647 : tags.tagX649) + std::max<int>(code_bits - (int)(is_calm ? tags.tagX648 : tags.tagX650), -1) + 1;
-            }
-            length = std::min<int>(length, tags.tagX651);
-            if (length < 0) return false;
-
-            reader.fill();
-            const int sign = -(int)reader.take(1);
-            const int middle = middle_bits ? reader.take(middle_bits) : 0;
-            const int low = low_bits ? reader.take(low_bits) : 0;
-            int high = __builtin_clzll(reader.window | 1);
-            if (high < zeros_most) reader.skip(high + 1);
-            else {
-                reader.skip(zeros_most);
-                high = length == 15 ? 0 : reader.take(15 - length);
-                reader.skip(1);
-                reader.fill();
-            }
-            last.code = high << length | (length ? reader.take(length) : 0);
-            int change = last.code ^ sign, carried = 0;
-            if (middle_bits) {
-                const int carry = is_first ? 0 : last.carry;
-                const int shift = middle_bits == 1 ? 1 : 2;
-                change = middle + (carry + change) * (1 << shift);
-                carried = shift == 1 ? carry + (change >> 1) : ((change >> 1) & ~1) + carry + (change >> 2);
-            }
-            last.carry = carry_shift == 15 ? 0 : carried >> carry_shift;
-
-            const int left = is_first ? start : last.left, up = above ? above[x] >> low_bits : start;
-            const int corner = above && !is_first ? above[x - 2] >> low_bits : start;
-            const int least = std::min(left, up), most = std::max(left, up);
-            const bool is_flat = std::abs(up - corner) <= near && std::abs(left - corner) <= near;
-            const int slope = is_flat ? (up + left) >> 1 : up + left - corner;
-            last.left = change + (corner >= most ? least : corner <= least ? most : slope);
-            line[x] = (ushort)(low + (last.left << low_bits));
+        last_t even = {}, odd = {};
+        line[0] = find_change(even, first_length);
+        if (width > 1) line[1] = find_change(odd, first_length);
+        size_t x = 2;
+        for (; x + 2 <= width; x += 2) {
+            line[x] = find_next(even);
+            line[x + 1] = find_next(odd);
         }
-        if (reader.is_over) return false;
+        if (x < width) line[x] = find_next(even);
+        if (reader.is_over || !fits) return false;
     }
-    return !reader.is_past_end();
+    if (reader.is_past_end()) return false;
+
+    // Guesses need the site to the left and those two rows above, so even and odd rows are apart.
+    const int near = 1 << tags.tagX641;
+    // Without branches, since those would go either way half of the time.
+    const auto guess = [near](int left, int up, int corner) {
+        const int least = std::min(left, up), most = std::max(left, up);
+        const int slope = up + left - corner, limited = std::min(std::max(slope, least), most);
+        const int is_flat = (std::abs(up - corner) <= near) & (std::abs(left - corner) <= near) & (slope > least) & (slope < most);
+        return limited + ((((up + left) >> 1) - limited) & -is_flat);
+    };
+    bool is_broken = false;
+#pragma omp parallel for num_threads(2) reduction(|| : is_broken)
+    for (int first = 0; first < 2; first++) {
+        const std::vector<ushort> none(width, (ushort)(start << low_bits));
+        for (size_t row = first; row < height && !is_broken; row += 2) {
+            ushort *line = out + row * width;
+            const ushort *above = row < 2 ? none.data() : line - 2 * width;
+            int left_even = start, left_odd = start, corner_even = start, corner_odd = start;
+            for (size_t x = 0; x < width; x += 2) {
+                const int up_even = above[x] >> low_bits, site_even = (short)line[x] + guess(left_even, up_even, corner_even) * (1 << low_bits);
+                left_even = site_even >> low_bits;
+                corner_even = up_even;
+                line[x] = (ushort)site_even;
+                if (x + 1 == width) break;
+                const int up_odd = above[x + 1] >> low_bits, site_odd = (short)line[x + 1] + guess(left_odd, up_odd, corner_odd) * (1 << low_bits);
+                left_odd = site_odd >> low_bits;
+                corner_odd = up_odd;
+                line[x + 1] = (ushort)site_odd;
+                // Damaged files may drift far away.
+                if (std::max(std::abs(left_even), std::abs(left_odd)) > 1 << 20) {
+                    is_broken = true;
+                    break;
+                }
+            }
+        }
+    }
+    return !is_broken;
 }
 
 // Samsung's newer cameras. Each row has blocks of 16 sites, which say how many bits their
