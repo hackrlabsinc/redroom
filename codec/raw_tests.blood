@@ -76,3 +76,24 @@ test "X-Trans photos have no seams or edges" {
         for (width, height) in [(512u64, 512u64), (518, 517), (1014, 519), (1015, 1021), (1031, 530)] { assert_opens_as_ramp(XTRANS, width, height, 14)? }
     }
 }
+
+test "half-size photos are the same from the quick steps, at edges and next to clipped sites" {
+    provide { std.tasks.PoolTasks } {
+        for (width, height) in [(2u64, 2u64), (4, 6), (5, 7), (6, 4), (64, 40), (67, 43)] {
+            for shift in 0..4u64 {
+                let pattern: [u8; 36] = [0; 36]
+                for y in 0..6u64 { for x in 0..6u64 { pattern[y * 6 + x] = ((x + shift % 2) % 2 + (y + shift / 2) % 2).to_u8() } }
+                let sites: Vec<f32> = []
+                // About one in 60 is clipped.
+                for i in 0..width * height { sites.push((i * 7919 % 1009).to_f32() / 994.0 - 0.01) }
+                let mosaic = Mosaic { width, height, sites: move sites, pattern, gains: [2.1, 1.0, 1.6], chroma: [0.02, 0.01, 0.03] }
+                assert mosaic.bayer_pairs() is .Some(_)
+                let photo = mosaic.bin(2)
+                for y in 0..height / 2 { for x in 0..width / 2 {
+                    let color = mosaic.around_pair(x * 2, y * 2)
+                    for c in 0..3u64 { assert photo.pixels[(y * photo.width + x) * 3 + c] == color[c] }
+                } }
+            }
+        }
+    }
+}

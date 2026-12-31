@@ -115,7 +115,12 @@ fn Mosaic.bin(m: Mosaic, size: u64) -> engine.Photo needs { std.tasks.Tasks } {
     let width = m.width / size
     let height = m.height / size
     let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    let pairs: Option<BayerPairs> = if size == 2 { m.bayer_pairs() } else { .None }
     std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { row, mut out =>
+        if pairs is .Some(pairs) {
+            m.bin_pairs(pairs, row, mut out)
+            return
+        }
         for column in 0..width {
             let color = if size == 2 { m.around_pair(column * 2, row * 2) } else { m.block_mean(column * size, row * size, size) }
             for c in 0..3u64 { out[column * 3 + c] = color[c] }
@@ -138,9 +143,80 @@ priv fn Mosaic.block_mean(m: Mosaic, left: u64, top: u64, size: u64) -> [f32; 3]
     sums
 }
 
+/// Where red and blue are in each block of 2 by 2 sites, across and down.
+@derive(Copy)
+struct BayerPairs { red: (u64, u64), blue: (u64, u64) }
+
+/// `None` for sensors with another pattern.
+fn Mosaic.bayer_pairs(m: Mosaic) -> Option<BayerPairs> {
+    for y in 0..6u64 { for x in 0..6u64 { if m.color(x, y) != m.color(x % 2, y % 2) { return .None } } }
+    for y in 0..2u64 { for x in 0..2u64 {
+        if m.color(x, y) == 0 && m.color(1 - x, 1 - y) == 2 && m.color(1 - x, y) == 1 && m.color(x, 1 - y) == 1 {
+            return .Some(BayerPairs { red: (x, y), blue: (1 - x, 1 - y) })
+        }
+    } }
+    .None
+}
+
+/// A row of pixels from `around_pair`. Those with all sites inside the photo take the same steps, so
+/// they are quick, and the few that see a clipped site are done again.
+priv fn Mosaic.bin_pairs(m: Mosaic, pairs: BayerPairs, row: u64, mut out: [f32]) {
+    let width = m.width
+    let top = row * 2
+    let count = out.len() / 3
+    let end = if top >= 1 && top + 2 < m.height { (width - 1) / 2 } else { 0 }
+    for column in 0..count {
+        if column >= 1 && column < end { continue }
+        let color = m.around_pair(column * 2, top)
+        for c in 0..3u64 { out[column * 3 + c] = color[c] }
+    }
+    if end <= 1 { return }
+    m.bin_corners(pairs.red, 0, top, end, mut out)
+    m.bin_corners(pairs.blue, 2, top, end, mut out)
+    let left = if pairs.red.1 == 0 { 1 - pairs.red.0 } else { pairs.red.0 }
+    let upper = m.sites.view_of()[top * width..(top + 1) * width]
+    let lower = m.sites.view_of()[(top + 1) * width..(top + 2) * width]
+    let gain = m.gains[1]
+    for column in 1..end {
+        out[column * 3 + 1] = (upper[column * 2 + left] * gain * 9.0 + lower[column * 2 + 1 - left] * gain * 9.0) / 18.0
+    }
+
+    let around = m.sites.view_of()[(top - 1) * width..(top + 3) * width]
+    if !has_clipped(around) { return }
+    for column in 1..end {
+        let is_near = false
+        for y in 0..4u64 { if has_clipped(around[y * width + column * 2 - 1..y * width + column * 2 + 3]) { is_near = true } }
+        if !is_near { continue }
+        let color = m.around_pair(column * 2, top)
+        for c in 0..3u64 { out[column * 3 + c] = color[c] }
+    }
+}
+
+priv fn has_clipped(sites: [f32]) -> bool {
+    let brightest: f32 = 0.0
+    for value in sites { brightest = std.f32.max(brightest, value) }
+    brightest >= CLIPPED
+}
+
+/// Red or blue for `bin_pairs`: the four sites of that color around the middle of each block. `place`
+/// is where the color is in a block.
+priv fn Mosaic.bin_corners(m: Mosaic, place: (u64, u64), color: u64, top: u64, end: u64, mut out: [f32]) {
+    let across: [f32; 2] = if place.0 == 0 { [3.0, 1.0] } else { [1.0, 3.0] }
+    let down: [f32; 2] = if place.1 == 0 { [3.0, 1.0] } else { [1.0, 3.0] }
+    let weights = [down[0] * across[0], down[0] * across[1], down[1] * across[0], down[1] * across[1]]
+    let first = (top - place.1) * m.width
+    let upper = m.sites.view_of()[first..first + m.width]
+    let lower = m.sites.view_of()[first + 2 * m.width..first + 3 * m.width]
+    let gain = m.gains[color]
+    for column in 1..end {
+        let at = column * 2 - place.0
+        out[column * 3 + color] = (upper[at] * gain * weights[0] + upper[at + 2] * gain * weights[1] + lower[at] * gain * weights[2] + lower[at + 2] * gain * weights[3]) / 16.0
+    }
+}
+
 /// The color in the middle of a block of 2 by 2 sites. Each color is weighed around that point,
 /// or red and blue would be apart and leave fringes on edges.
-priv fn Mosaic.around_pair(m: Mosaic, left: u64, top: u64) -> [f32; 3] {
+fn Mosaic.around_pair(m: Mosaic, left: u64, top: u64) -> [f32; 3] {
     let weights: [f32; 4] = [1.0, 3.0, 3.0, 1.0]
     let sums: [f32; 3] = [0.0; 3]
     let totals: [f32; 3] = [0.0; 3]
