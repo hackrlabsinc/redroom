@@ -15,7 +15,7 @@ priv fn ramp(x: u64, y: u64, width: u64, height: u64) -> f32 { (x + 2 * y).to_f3
 
 /// A raw file of a gray ramp, whose sites have `bits` each and no compression.
 priv fn mosaic_dng(pattern: [u8], width: u64, height: u64, bits: u32) -> Vec<u8> {
-    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    let out: Vec<u8> = []
     let highest = (1u32 << bits) - 1
     for y in 0..height {
         let waiting: u32 = 0
@@ -32,10 +32,18 @@ priv fn mosaic_dng(pattern: [u8], width: u64, height: u64, bits: u32) -> Vec<u8>
         }
         if count > 0 { out.push((waiting << (8 - count) & 255).to_u8()) }
     }
+    dng_of(out, 1, pattern, width, height, bits)
+}
+
+/// A raw file with these bytes for its sites.
+priv fn dng_of(sites: [u8], compression: u32, pattern: [u8], width: u64, height: u64, bits: u32) -> Vec<u8> {
+    let out: Vec<u8> = b"II*\0\0\0\0\0".to_vec()
+    out.push_bytes(sites)
+    let highest = (1u32 << bits) - 1
     let side: u32 = if pattern.len() == 36 { 6 } else { 2 }
     let length = out.len().to_u32() - 8
     let first = push_directory(mut out, [
-        long_field(254, [0]), long_field(256, [width.to_u32()]), long_field(257, [height.to_u32()]), short_field(258, [bits]), short_field(259, [1]),
+        long_field(254, [0]), long_field(256, [width.to_u32()]), long_field(257, [height.to_u32()]), short_field(258, [bits]), short_field(259, [compression]),
         short_field(262, [32803]), text_field(271, "Redroom"), text_field(272, "Test"), long_field(273, [8]), short_field(277, [1]), long_field(278, [height.to_u32()]),
         long_field(279, [length]), short_field(33421, [side, side]), bytes_field(33422, 1, pattern), bytes_field(50706, 1, [1, 4, 0, 0]),
         bytes_field(50707, 1, [1, 4, 0, 0]), text_field(50708, "Redroom Test"), long_field(50717, [highest]), matrix_field(50721, Matrix.identity()),
@@ -66,6 +74,25 @@ test "sites of any size unpack" {
         for bits in [10u32, 12, 14, 16] {
             assert_opens_as_ramp(BAYER, 300, 200, bits)?
             assert_opens_as_ramp(BAYER, 302, 201, bits)?
+        }
+    }
+}
+
+test "a lossless JPEG without any codes is damaged" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-codec")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("a.dng")?
+        // The frame, a table that has no code of any length, and the start of the scan.
+        let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xc3, 0, 11, 14, 0, 200, 1, 44, 1, 0, 0x11, 0, 0xff, 0xc4, 0, 19, 0]
+        for _ in 0..16u64 { jpeg.push(0) }
+        jpeg.push_bytes([0xff, 0xda, 0, 8, 1, 0, 0, 1, 0, 0])
+        for _ in 0..4000u64 { jpeg.push(0x55) }
+        std.sys.Fs.write(path, dng_of(jpeg, 7, BAYER, 300, 200, 14))?
+        // LibRaw may show what it can, but nothing reads outside of the table.
+        match try open(path, 0) {
+            .Ok(source) => { assert source.photo.width == 300 && source.photo.height == 200 },
+            .Err(why) => { assert why is .Damaged { .. } },
         }
     }
 }

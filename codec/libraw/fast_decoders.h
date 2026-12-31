@@ -470,7 +470,9 @@ bool LibRaw::fast_decoders::read(INT64 offset, fast::bytes_t &bytes) {
 bool LibRaw::fast_decoders::start_jpeg(fast::jpeg_t &jpeg) {
     jhead head;
     const bool is_jpeg = raw.ljpeg_start(&head, 0);
-    const bool is_known = is_jpeg && head.algo == 0xc3 && !head.sraw && head.restart == INT_MAX && head.psv >= 1 && head.psv <= 7 && head.clrs <= 4;
+    bool is_known = is_jpeg && head.algo == 0xc3 && !head.sraw && head.restart == INT_MAX && head.psv >= 1 && head.psv <= 7 && head.clrs <= 4;
+    // Damaged files may have tables without any codes.
+    for (int c = 0; is_known && c < head.clrs; c++) is_known = head.huff[c][0] > 0;
     if (is_known) {
         const bool is_old_dng = raw.imgdata.idata.dng_version && raw.imgdata.idata.dng_version < 0x1010000;
         jpeg = {head.wide, head.high, head.clrs, head.bits, head.psv, {}, is_old_dng ? fast::code_kind::OLD_DNG_JPEG : fast::code_kind::JPEG};
@@ -656,7 +658,8 @@ bool LibRaw::fast_decoders::tiles(bool is_sony) {
 bool LibRaw::fast_decoders::packed(size_t row_bytes, int unit, bool swaps_columns, const ushort *values) {
     const int bits = data.tiff_bps;
     const size_t width = sizes.raw_width, height = sizes.raw_height;
-    if (bits < 8 || bits > 16 || row_bytes % unit) return false;
+    // With an odd width, the last pair of columns would reach into the next row.
+    if (bits < 8 || bits > 16 || row_bytes % unit || (swaps_columns && width % 2)) return false;
     fast::bytes_t bytes;
     if (!read(data.data_offset, bytes) || bytes.size < row_bytes * height) return false;
 #pragma omp parallel
