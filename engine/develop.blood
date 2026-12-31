@@ -305,9 +305,9 @@ priv fn Developer.sample(mut d: Developer, s: Settings, o: RenderOptions, g: Geo
     // A draft reads fewer pixels, so it needs a level that is closer to the result.
     let index = d.level_for(std.num.max(d.source.photo.width, d.source.photo.height).to_f32() / (ratio * if o.is_draft { 1.41 } else { 1.0 }))
     d.build_levels(index)
+    let colors = d.color_scales_for(s, ratio)
     d.repair_level(index, s)
     let level_ratio = ratio * std.f32.exp2(-(index.to_f32()))
-    let colors = d.color_scales_for(s, ratio)
     Sampling.new(level_ratio, o.is_draft, s, d.source, g, colors).fill(d.level(index), g, o.width, o.height, area, mut out)
 }
 
@@ -320,7 +320,10 @@ priv fn Developer.color_scales_for(mut d: Developer, s: Settings, ratio: f32) ->
     let scales = ColorScales {}
     if d.source.lens is .Some(lens) { scales = ColorScales { red: lens.red_scale, blue: lens.blue_scale } }
     if scales.is_even() {
-        if d.color_scales is .None { d.color_scales = .Some(estimate_color_scales(d.source.photo)) }
+        if d.color_scales is .None {
+            if d.repairs.level == 0 { d.undo_repairs() }
+            d.color_scales = .Some(estimate_color_scales(d.source.photo))
+        }
         scales = d.color_scales ?? ColorScales {}
     }
     let corner = std.f32.hypot(d.source.photo.width.to_f32(), d.source.photo.height.to_f32()) * 0.5 / ratio

@@ -53,16 +53,11 @@ pub fn SelectionCache.prepare(mut c: SelectionCache, source: Photo) needs { std.
     c.version = version
 }
 
-/// A number that changes if any of about 4000 pixels does.
+/// A number that changes when any pixel does, so that small spots count too.
 @overflow(wrap)
 priv fn version_of(photo: Photo) -> u64 {
     let result: u64 = 0xcbf2_9ce4_8422_2325
-    let step = std.num.max(photo.pixels.len() / 4093, 1)
-    let i: u64 = 0
-    while i < photo.pixels.len() {
-        result = (result ^ std.f32.to_bits(photo.pixels[i]).to_u64()) * 0x100_0000_01b3
-        i += step
-    }
+    for value in photo.pixels { result = (result ^ std.f32.to_bits(value).to_u64()) * 0x100_0000_01b3 }
     result
 }
 

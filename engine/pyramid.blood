@@ -52,9 +52,11 @@ fn Developer.level_for(d: Developer, side: f32) -> u64 {
     index
 }
 
-/// Makes a level that is about `side` pixels long, for steps that look at the photo as a whole.
+/// Makes a level that is about `side` pixels long, for steps that look at the photo as a whole. It has no repairs, so what
+/// they find doesn't depend on the renders before.
 fn Developer.small_level(mut d: Developer, side: u64) -> u64 needs { std.tasks.Tasks } {
     let index = d.level_for(side.to_f32() * 0.7)
     d.build_levels(index)
+    if d.repairs.level == index { d.undo_repairs() }
     index
 }

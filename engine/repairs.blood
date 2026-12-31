@@ -111,6 +111,9 @@ fn changed_region(old: [Spot], new: [Spot], eyes: [RedEye], g: Geometry, width: 
             let reach_x = spot.size * 0.5 * g.longer_side() / g.source_width
             let reach_y = spot.size * 0.5 * g.longer_side() / g.source_height
             for p in spot.points {
+                // The edge of the photo goes on into what is outside of it, and filters read that.
+                let is_at_edge = std.f32.min(p.x, 1.0 - p.x) < reach_x * 1.1 || std.f32.min(p.y, 1.0 - p.y) < reach_y * 1.1
+                if g.has_outside && is_at_edge { return .None }
                 // Around the dab, since a warp can bend its square.
                 for i in 0..16u64 {
                     let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 8.0)

@@ -89,8 +89,6 @@ fn Developer.prepare_selections(mut d: Developer, s: Settings) needs { std.tasks
     let eyes: [RedEye] = if s.panels.spots { s.red_eyes.view_of() } else { [] }
     if d.selection_key is .Some(key) { if key.spots == spots.to_vec() && key.eyes == eyes.to_vec() { return } }
     let index = d.small_level(SELECTION_SIDE)
-    // The level may still have the repairs of a render.
-    if d.repairs.level == index { d.undo_repairs() }
     let level = d.level(index)
     let photo = Photo { width: level.width, height: level.height, pixels: level.pixels.clone() }
     retouch(mut photo, spots, eyes)

@@ -523,3 +523,36 @@ test "photos of any size go through every filter" {
         }
     }
 }
+
+/// How far `d`, which has rendered other settings, is from a developer that hasn't.
+priv fn distance_to_new(mut d: Developer, s: Settings, o: RenderOptions) -> i64 needs { std.tasks.Tasks } {
+    let fresh = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+    let expected = fresh.render(s, o).pixels
+    let found = d.render(s, o).pixels
+    let most: i64 = 0
+    for i in 0..found.len() { most = std.num.max(most, std.i64.abs(found[i].to_i64() - expected[i].to_i64())) }
+    most
+}
+
+test "spots of an earlier render don't show in what a later one looks for" {
+    provide { std.tasks.PoolTasks } {
+        let o = RenderOptions { width: 200, height: 140 }
+        let s = Settings { presence: Presence { dehaze: -90.0 }, tone: Tone { shadows: 60.0 }, white: White { mode: .Auto }, lens: LensCorrections { removes_chromatic_aberration: true } }
+        s.spots = [Spot { kind: .Clone, points: [Dab { x: 0.75, y: 0.8 }], size: 0.5, has_source: true, source_dx: -0.4, source_dy: -0.6 }]
+        let of_spots = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        let _ = of_spots.render(s, o)
+        s.spots = []
+        assert distance_to_new(mut of_spots, s, o) <= 1
+    }
+}
+
+test "a small repair is enough to look for things again" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: chart(400, 300), is_raw: true })
+        let s = Settings { spots: [Spot { kind: .Clone, points: [Dab { x: 0.503, y: 0.497 }], size: 0.004, has_source: true, source_dx: 0.3, source_dy: 0.2 }] }
+        d.prepare_selections(Settings {})
+        let before = d.selection_version()
+        d.prepare_selections(s)
+        assert d.selection_version() != before
+    }
+}
