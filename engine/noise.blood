@@ -10,6 +10,9 @@ priv const NOISE_BY_SIZE: [f32; 8] = [0.8, 0.29, 0.13, 0.066, 0.034, 0.018, 0.00
 /// Added before a square root, so that black doesn't make noise stronger.
 priv const DARK_OFFSET: f32 = 0.001
 
+/// Details of this many doublings of a pixel of the original, or more, aren't noise.
+priv const COARSEST_LEVEL: f32 = 5.0
+
 /// How strong noise is in details that are `level` doublings of a pixel of the original.
 priv fn noise_at(level: f32) -> f32 {
     let place = std.f32.clamp(level, 0.0, 6.999)
@@ -20,58 +23,110 @@ priv fn noise_at(level: f32) -> f32 {
 /// How many times smaller than the photo `reduce_noise` works out the colors.
 pub const NOISE_STEP: u64 = 2
 
+/// How many doublings one pixel is above one of the original, if it covers `1 / scale` of those.
+priv fn first_level(scale: f32) -> f32 { std.f32.max(-std.f32.log2(std.f32.max(scale, 0.01)), 0.0) }
+
 /// How many pixels of the result around an area `reduce_noise` reads.
-pub fn noise_reach(scale: f32) -> u64 { if scale > 0.7 { 96 } else if scale > 0.3 { 48 } else { 24 } }
+pub fn noise_reach(n: NoiseReduction, scale: f32) -> u64 {
+    // Colors have half the size.
+    if n.color > 0.0 { light_reach(scale) * 2 } else if n.luminance > 0.0 { light_reach(scale) } else { 0 }
+}
+
+priv fn light_reach(scale: f32) -> u64 {
+    // Each size of details takes twice as many pixels as the one before.
+    let sizes = std.f32.ceil(COARSEST_LEVEL - first_level(scale)).to_u64()
+    (5 << sizes) / 2
+}
 
 /// Removes noise from `photo`, which is linear. `scale` is how many pixels of `photo` one of the
 /// original covers: a smaller photo has less noise.
 pub fn reduce_noise(mut photo: Photo, n: NoiseReduction, scale: f32) needs { std.tasks.Tasks } {
     if photo.width == 0 || photo.height == 0 || (n.luminance <= 0.0 && n.color <= 0.0) { return }
-    let width = photo.width
-    // How many doublings one pixel here is above one of the original.
-    let start = std.f32.max(-std.f32.log2(std.f32.max(scale, 0.01)), 0.0)
-    let light = if n.luminance > 0.0 { without_faint(even_light(photo), 1, luminance_limits(n, start)) } else { blank_plane(0, 0) }
-    let color_noise = 0.1 * std.f32.pow(std.f32.clamp(n.color / 100.0, 0.0, 1.0), 1.2)
-    // The color at half the size, which is enough for it.
-    let colors = if n.color > 0.0 { without_faint(small_colors(photo), 2, color_limits(n, color_noise, start + 1.0)) } else { blank_plane(0, 0) }
-    let small_red = if n.color > 0.0 { columns_of(colors, 0, colors.width / 2) } else { blank_plane(0, 0) }
-    let small_blue = if n.color > 0.0 { columns_of(colors, colors.width / 2, colors.width / 2) } else { blank_plane(0, 0) }
-    let finest = color_noise * noise_at(start) * mix(6.0, 1.6, clamp_unit(n.color_detail / 100.0))
-    let finest_limit = all8(finest * finest)
+    let whole = Region { width: photo.width, height: photo.height }
+    let clean = CleanPlanes.new(photo, whole, n, scale)
+    clean.write(whole, mut photo, .None)
+}
 
+/// Writes `part` of `noisy` to `out`, without noise.
+fn reduce_noise_in(noisy: Photo, part: Region, n: NoiseReduction, scale: f32, mut out: Photo) needs { std.tasks.Tasks } {
+    let clean = CleanPlanes.new(noisy, part, n, scale)
+    clean.write(part, mut out, .Some(noisy))
+}
+
+/// What is left of a photo without its noise. Planes that noise reduction doesn't change are empty.
+priv struct CleanPlanes {
+    width: u64
+    /// As `sift_details` leaves it, for the part of the photo in `lit`.
+    light: Plane
+    lit: Region
+    /// How far red and then blue are above the luminance, at half the size, which is enough for colors.
+    colors: Plane
+    /// The square of how strong the noise in the finest colors is.
+    finest_limit: f32
+}
+
+/// What `write` needs for `part` of `photo`.
+priv fn CleanPlanes.new(photo: Photo, part: Region, n: NoiseReduction, scale: f32) -> CleanPlanes needs { std.tasks.Tasks } {
+    let start = first_level(scale)
+    let color_noise = 0.1 * std.f32.pow(std.f32.clamp(n.color / 100.0, 0.0, 1.0), 1.2)
+    let finest = color_noise * noise_at(start) * mix(6.0, 1.6, clamp_unit(n.color_detail / 100.0))
+    let lit = part.grown(light_reach(scale), photo.width, photo.height)
+    let result = CleanPlanes { width: photo.width, lit, light: blank_plane(0, 0), colors: blank_plane(0, 0), finest_limit: finest * finest }
+    if n.luminance > 0.0 { result.light = sift_details(even_light(photo, lit), 1, luminance_limits(n, start)) }
+    if n.color > 0.0 { result.colors = without_faint(small_colors(photo), 2, color_limits(n, color_noise, start + 1.0)) }
+    result
+}
+
+/// Writes `part` over `photo`, which has the noise, or gets it from `noisy` first.
+priv fn CleanPlanes.write(c: CleanPlanes, part: Region, mut photo: Photo, noisy: Option<view Photo>) needs { std.tasks.Tasks } {
+    let width = photo.width
     std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
-        let reds: Vec<f32> = Vec.filled(width, 0.0)
-        let blues: Vec<f32> = Vec.filled(width, 0.0)
+        let reds: Vec<f32> = Vec.filled(c.width, 0.0)
+        let blues: Vec<f32> = Vec.filled(c.width, 0.0)
         for i in 0..rows.len() / (width * 3) {
-            let y = band * BAND_ROWS + i
-            let lights: [f32] = if n.luminance > 0.0 { row_of(light, y) } else { [] }
-            if n.color > 0.0 {
-                enlarge_row(small_red, 2, y, mut reds)
-                enlarge_row(small_blue, 2, y, mut blues)
-            }
-            let x: u64 = 0
-            while x < width {
-                let count = std.num.min(width - x, LANES)
-                let c = even_out8(load_colors(rows, i * width + x, count))
-                let level = c.luminance()
-                // How far the two are above the luminance.
-                let red = c.r - level
-                let blue = c.b - level
-                if n.color > 0.0 {
-                    let smooth_red = load8(reds, x, count)
-                    let smooth_blue = load8(blues, x, count)
-                    let fine_red = red - smooth_red
-                    let fine_blue = blue - smooth_blue
-                    let kept = kept_share8(fine_red * fine_red + fine_blue * fine_blue, finest_limit, 0.0000001)
-                    red = smooth_red + fine_red * kept
-                    blue = smooth_blue + fine_blue * kept
-                }
-                if n.luminance > 0.0 { level = load8(lights, x, count) }
-                let green = (red * all8(0.2627) + blue * all8(0.0593)) / all8(0.678)
-                store_colors(Colors8 { r: undo_even_out8(level + red), g: undo_even_out8(level - green), b: undo_even_out8(level + blue) }, mut rows, i * width + x, count)
-                x += LANES
-            }
+            let y = part.y + band * BAND_ROWS + i
+            if noisy is .Some(from) { let _ = std.slice.copy_from(mut rows[i * width * 3..(i + 1) * width * 3], photo_row(from, y)[part.x * 3..(part.x + width) * 3]) }
+            c.write_row(part.x, y, mut reds, mut blues, mut rows[i * width * 3..(i + 1) * width * 3])
         }
+    }
+}
+
+/// Takes the noise out of `row`, a part of row `y`. `reds` and `blues` have room for a whole row.
+priv fn CleanPlanes.write_row(clean: CleanPlanes, left: u64, y: u64, mut reds: [f32], mut blues: [f32], mut row: [f32]) {
+    let width = row.len() / 3
+    let has_color = clean.colors.width > 0
+    // What is coarse, and the details that stay.
+    let lights: ([f32], [f32]) = if clean.light.width > 0 {
+        let from = left - clean.lit.x
+        let lit = row_of(clean.light, y - clean.lit.y)
+        (lit[from..from + width], lit[clean.lit.width + from..clean.lit.width + from + width])
+    } else { ([], []) }
+    if has_color {
+        enlarge_part(clean.colors, 0, 2, 2, y, mut reds)
+        enlarge_part(clean.colors, 1, 2, 2, y, mut blues)
+    }
+    let finest_limit = all8(clean.finest_limit)
+    let x: u64 = 0
+    while x < width {
+        let count = std.num.min(width - x, LANES)
+        let c = even_out8(load_colors(row, x, count))
+        let level = c.luminance()
+        // How far the two are above the luminance.
+        let red = c.r - level
+        let blue = c.b - level
+        if has_color {
+            let smooth_red = load8(reds, left + x, count)
+            let smooth_blue = load8(blues, left + x, count)
+            let fine_red = red - smooth_red
+            let fine_blue = blue - smooth_blue
+            let kept = kept_share8(fine_red * fine_red + fine_blue * fine_blue, finest_limit, 0.0000001)
+            red = smooth_red + fine_red * kept
+            blue = smooth_blue + fine_blue * kept
+        }
+        if !lights.0.is_empty() { level = load8(lights.0, x, count) + load8(lights.1, x, count) }
+        let green = (red * all8(0.2627) + blue * all8(0.0593)) / all8(0.678)
+        store_colors(Colors8 { r: undo_even_out8(level + red), g: undo_even_out8(level - green), b: undo_even_out8(level + blue) }, mut row, x, count)
+        x += LANES
     }
 }
 
@@ -96,11 +151,11 @@ priv fn kept_share8(energy: simd<f32, 8>, limit: simd<f32, 8>, tiny: f32) -> sim
     higher8(energy - limit, all8(0.0)) / (energy + all8(tiny))
 }
 
-/// The luminance of `photo` for `without_faint`.
-priv fn even_light(photo: Photo) -> Plane needs { std.tasks.Tasks } {
-    let width = photo.width
-    plane_by_rows(width * 2, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
+/// The luminance of `part` of `photo` for `sift_details`.
+priv fn even_light(photo: Photo, part: Region) -> Plane needs { std.tasks.Tasks } {
+    let width = part.width
+    plane_by_rows(width * 2, part.height) { y, mut out =>
+        let row = photo_row(photo, part.y + y)[part.x * 3..(part.x + width) * 3]
         let x: u64 = 0
         while x < width {
             let count = std.num.min(width - x, LANES)
@@ -144,7 +199,7 @@ priv fn luminance_limits(n: NoiseReduction, start: f32) -> Vec<f32> {
     let contrast = clamp_unit(n.luminance_contrast / 100.0)
     let limits: Vec<f32> = []
     let level = start
-    while level < 5.0 {
+    while level < COARSEST_LEVEL {
         // Contrast keeps the coarse part of the texture.
         let kept = if level >= 1.0 { 1.0 - contrast * 0.75 } else { 1.0 }
         let limit = strength * noise_at(level) * firmness * kept
@@ -159,7 +214,7 @@ priv fn color_limits(n: NoiseReduction, strength: f32, start: f32) -> Vec<f32> {
     let smoothness = clamp_unit(n.color_smoothness / 100.0)
     let limits: Vec<f32> = []
     let level = start
-    while level < 6.0 {
+    while level < COARSEST_LEVEL + 1.0 {
         // Blotches are coarse, and stronger than white noise would be.
         let blotches = 1.0 + smoothness * level * 0.8
         let limit = strength * noise_at(level) * firmness * blotches
@@ -172,8 +227,8 @@ priv fn color_limits(n: NoiseReduction, strength: f32, start: f32) -> Vec<f32> {
 /// Removes details whose mean square over nine neighbors is below the limit for their size.
 ///
 /// A row of `source` has `channels` planes, one after the other, and then as much room for the
-/// details that stay. The channels decide together. The result has a row for each channel.
-priv fn without_faint(move source: Plane, channels: u64, limits: [f32]) -> Plane needs { std.tasks.Tasks } {
+/// details that stay, which the result has there. The channels decide together.
+priv fn sift_details(move source: Plane, channels: u64, limits: [f32]) -> Plane needs { std.tasks.Tasks } {
     let next = blank_plane(source.width, source.height)
     let step: u64 = 1
     for limit in limits {
@@ -181,6 +236,12 @@ priv fn without_faint(move source: Plane, channels: u64, limits: [f32]) -> Plane
         std.mem.swap(mut source, mut next)
         step *= 2
     }
+    source
+}
+
+/// `sift_details` with the details added to the rest. The result has a row for each channel.
+priv fn without_faint(move noisy: Plane, channels: u64, limits: [f32]) -> Plane needs { std.tasks.Tasks } {
+    let source = sift_details(move noisy, channels, limits)
     plane_by_rows(source.width / 2, source.height) { y, mut out =>
         let row = row_of(source, y)
         let _ = std.slice.copy_from(mut out, row[0..out.len()])

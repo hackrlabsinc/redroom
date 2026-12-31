@@ -669,3 +669,58 @@ priv fn largest_step(a: [u8], b: [u8]) -> i64 {
     for i in 0..a.len() { most = std.num.max(most, std.i64.abs(a[i].to_i64() - b[i].to_i64())) }
     most
 }
+
+test "a part of a photo without noise is the same as in the whole photo" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height) = (700u64, 500u64)
+        // Blotches of all sizes in the colors.
+        let pixels = Vec.from_fn(width * height * 3) { i =>
+            let (x, y) = (i / 3 % width, i / 3 / width)
+            let sum: f32 = 0.0
+            for size in 0..7u64 { sum += (((x >> size) * 7919 + (y >> size) * 104729 + (i % 3) * 1299709 + size * 31) * 2654435761 % 1000).to_f32() / 1000.0 - 0.5 }
+            0.3 + sum * 0.03
+        }
+        let source = Source { photo: Photo { width, height, pixels: move pixels }, is_raw: true }
+        let by_mask = Settings { masks: [Mask { name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 1.0 } }], adjustments: LocalAdjustments { noise: 100.0 } }] }
+        for s in [Settings { noise: NoiseReduction { color: 100.0, color_smoothness: 100.0 } }, Settings { noise: NoiseReduction { luminance: 100.0 } }, move by_mask] {
+            let whole = Developer.new(source.clone())
+            let all = whole.render(s, RenderOptions { width, height }).pixels
+            for (x, y) in [(300u64, 200u64), (333, 251), (0, 200), (640, 450)] {
+                let d = Developer.new(source.clone())
+                let part = d.render(s, RenderOptions { width, height, area: Region { x, y, width: 60, height: 50 } }).pixels
+                for row in 0..50u64 {
+                    let at = ((y + row) * width + x) * 4
+                    assert largest_step(part[row * 240..(row + 1) * 240], all[at..at + 240]) <= 1
+                }
+            }
+        }
+    }
+}
+
+test "the noise sliders start from the right photo while zoomed in" {
+    provide { std.tasks.PoolTasks } {
+        let o = RenderOptions { width: 200, height: 140, area: Region { x: 60, y: 40, width: 50, height: 40 } }
+        let s = Settings { noise: NoiseReduction { color: 50.0 } }
+        let d = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        assert distance_to_new(mut d, s, o) == 0 && !d.noisy.photo.pixels.is_empty()
+        s.noise.luminance = 60.0
+        let _ = d.render(s, RenderOptions { is_draft: true, ..o })
+        assert distance_to_new(mut d, s, o) == 0
+        s.spots = [Spot { kind: .Clone, points: [Dab { x: 0.4, y: 0.4 }], size: 0.1, has_source: true, source_dx: 0.3, source_dy: 0.2 }]
+        assert distance_to_new(mut d, s, o) <= 1
+        s.noise.color = 80.0
+        assert distance_to_new(mut d, s, o) == 0
+        s.transform.rotate = 3.0
+        assert distance_to_new(mut d, s, o) == 0
+        o.area.x = 20
+        assert distance_to_new(mut d, s, o) == 0
+        // All of the photo is in view, and then there is no noise reduction.
+        for next in [Settings { noise: s.noise }, Settings {}] {
+            let area = if next.noise.color > 0.0 { Region {} } else { o.area }
+            let _ = d.render(s, o)
+            assert !d.noisy.photo.pixels.is_empty()
+            let _ = d.render(next, RenderOptions { area, ..o })
+            assert d.noisy.photo.pixels.is_empty()
+        }
+    }
+}

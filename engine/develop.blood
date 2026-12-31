@@ -141,7 +141,8 @@ priv fn filter_area(s: Settings, o: RenderOptions, scale: f32) -> Region {
     let has_texture = s.panels.basic && s.presence.texture != 0.0
     let has_clarity = s.panels.basic && s.presence.clarity != 0.0
     let has_dehaze = s.panels.basic && s.presence.dehaze != 0.0
-    let has_noise = s.panels.detail && s.noise.removes_noise()
+    // Only what masks remove. Other noise is gone before anything else reads the base.
+    let has_noise = false
     let has_sharpening = (s.panels.detail && s.sharpening.amount > 0.0) || !(o.sharpening is .None) || o.shown is .SharpeningMask
     for mask in masks {
         let a = mask.adjustments
@@ -152,7 +153,7 @@ priv fn filter_area(s: Settings, o: RenderOptions, scale: f32) -> Region {
         if a.sharpness != 0.0 { has_sharpening = true }
         if a.moire != 0.0 { reach = moire_reach(scale) }
     }
-    if has_noise { reach += noise_reach(scale) }
+    if has_noise { reach += mask_noise_reach(scale) }
     if has_texture || has_clarity || has_dehaze { reach += local_contrast_reach(has_clarity, has_dehaze, scale) }
     if has_sharpening { reach += sharpening_reach(s.sharpening, scale) }
     let step = common_multiple(NOISE_STEP, local_contrast_step(has_clarity, has_dehaze, scale))
@@ -172,8 +173,11 @@ priv fn common_multiple(a: u64, b: u64) -> u64 {
 
 priv fn NoiseReduction.removes_noise(n: NoiseReduction) -> bool { n.luminance > 0.0 || n.color > 0.0 }
 
+/// Masks remove noise in the light and in the colors.
+priv fn mask_noise_reach(scale: f32) -> u64 { noise_reach(NoiseReduction { luminance: 1.0, color: 1.0 }, scale) }
+
 /// `area` with `reach` more pixels on each side, as far as the result goes.
-priv fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Region {
+fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Region {
     let x = area.x - std.num.min(area.x, reach)
     let y = area.y - std.num.min(area.y, reach)
     Region {
@@ -268,16 +272,33 @@ priv fn Developer.fill_base(mut d: Developer, s: Settings, o: RenderOptions, g: 
     if d.patch_base(s, o, key, scale) { return }
     key.is_draft = o.is_draft
     let photo = std.mem.replace(mut d.base.photo, blank_photo(0, 0))
-    d.sample(s, o, g, area, mut photo)
-    key.clean(mut photo, scale)
+    d.fill_clean(s, o, key, area, scale, mut photo)
     d.base = Base { key: .Some(move key), photo: move photo, tones: [], revision: d.base.revision + 1 }
 }
 
-/// Reduces noise and fringes.
-fn BaseKey.clean(k: BaseKey, mut photo: Photo, scale: f32) needs { std.tasks.Tasks } {
-    if k.noise.removes_noise() && !k.is_draft { reduce_noise(mut photo, k.noise, scale) }
-    if k.lens.defringe_purple > 0.0 || k.lens.defringe_green > 0.0 { defringe(mut photo, k.lens, [], scale) }
+/// The source at the size of the result, without noise and fringes.
+priv fn Developer.fill_clean(mut d: Developer, s: Settings, o: RenderOptions, key: BaseKey, area: Region, scale: f32, mut out: Photo) needs { std.tasks.Tasks } {
+    let around = area.grown(key.noise_reach(scale), o.width, o.height).aligned(NOISE_STEP)
+    if around == area {
+        // Drafts between two finals leave it alone.
+        if !key.is_draft || !key.noise.removes_noise() { d.noisy = Noisy {} }
+        d.sample(s, o, key.geometry, area, mut out)
+        if key.reduces_noise() { reduce_noise(mut out, key.noise, scale) }
+    } else {
+        let new = BaseKey { area: around, noise: NoiseReduction {}, ..key.clone() }
+        let noisy = std.mem.replace(mut d.noisy, Noisy {})
+        if noisy.key != .Some(new.clone()) { d.sample(s, o, key.geometry, around, mut noisy.photo) }
+        resize_photo(mut out, area.width, area.height)
+        reduce_noise_in(noisy.photo, Region { x: area.x - around.x, y: area.y - around.y, ..area }, key.noise, scale, mut out)
+        // A repair only needs its surroundings.
+        if key.area == area { d.noisy = Noisy { key: .Some(move new), photo: move noisy.photo } }
+    }
+    if key.lens.defringe_purple > 0.0 || key.lens.defringe_green > 0.0 { defringe(mut out, key.lens, [], scale) }
 }
+
+priv fn BaseKey.reduces_noise(k: BaseKey) -> bool { k.noise.removes_noise() && !k.is_draft }
+
+priv fn BaseKey.noise_reach(k: BaseKey, scale: f32) -> u64 { if k.reduces_noise() { noise_reach(k.noise, scale) } else { 0 } }
 
 /// If only the repairs are different from those of the last render, does the part again that they
 /// change. That is quick enough to skip drafts. Says whether it did.
@@ -291,14 +312,12 @@ priv fn Developer.patch_base(mut d: Developer, s: Settings, o: RenderOptions, ke
     eyes.append_copy(new.eyes)
     let .Some(repaired) = changed_region(old.spots, new.spots, eyes, new.geometry, o.width, o.height) else { return false }
     let area = new.area
-    let reach = if new.noise.removes_noise() && !new.is_draft { noise_reach(scale) } else { 0 }
-    let changed = repaired.grown(reach, o.width, o.height).within(area)
+    let changed = repaired.grown(new.noise_reach(scale), o.width, o.height).within(area)
     if changed.width > 0 && changed.height > 0 {
-        // What the filters read around it.
-        let around = changed.grown(reach * 2 + 16, o.width, o.height).within(area).aligned(NOISE_STEP)
+        // Fringes also depend on what is around them.
+        let around = changed.grown(16, o.width, o.height).within(area).aligned(NOISE_STEP)
         let part = blank_photo(0, 0)
-        d.sample(s, RenderOptions { is_draft: new.is_draft, ..o }, new.geometry, around, mut part)
-        new.clean(mut part, scale)
+        d.fill_clean(s, RenderOptions { is_draft: new.is_draft, ..o }, new, around, scale, mut part)
         for y in changed.y..changed.y + changed.height {
             let to = ((y - area.y) * area.width + changed.x - area.x) * 3
             let row = photo_row(part, y - around.y)[(changed.x - around.x) * 3..(changed.x - around.x + changed.width) * 3]
@@ -507,7 +526,7 @@ priv fn Developer.touch_up(mut d: Developer, s: Settings, o: RenderOptions, g: G
     if !d.is_touched() || (d.touched.base == d.base.revision && d.touched.locals == d.locals.revision) { return }
     let l = d.locals.planes
     let covered = covered_region([l.noise.view_of(), l.moire.view_of(), l.defringe.view_of()], area.width, area.height)
-    let reach = (if l.noise.is_empty() { 0 } else { noise_reach(scale) }) + (if l.moire.is_empty() { 0 } else { moire_reach(scale) }) + fringe_reach(scale)
+    let reach = (if l.noise.is_empty() { 0 } else { mask_noise_reach(scale) }) + (if l.moire.is_empty() { 0 } else { moire_reach(scale) }) + fringe_reach(scale)
     let around = covered.grown(reach, area.width, area.height).aligned(NOISE_STEP)
     let noise = cut_out(l.noise, 1, area.width, around)
     let moire = cut_out(l.moire, 1, area.width, around)

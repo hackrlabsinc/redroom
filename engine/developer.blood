@@ -96,6 +96,14 @@ pub struct Rendered16 {
     pub pixels: Vec<u16>
 }
 
+/// What a part of the photo looks like before `base` loses its noise, with more around it. The sliders for noise start
+/// from there. Empty while the whole photo is in view, or without noise reduction.
+priv struct Noisy {
+    /// Without settings for noise.
+    key: Option<BaseKey> = .None
+    photo: Photo = Photo { width: 0, height: 0, pixels: [] }
+}
+
 /// One open photo. It keeps the results of slow steps, so the next render with other settings
 /// only repeats what changed.
 pub struct Developer {
@@ -111,6 +119,7 @@ pub struct Developer {
     /// How much larger the lens drew red and blue, if no profile says so.
     color_scales: Option<ColorScales> = .None
     base: Base = Base {}
+    noisy: Noisy = Noisy {}
     look: Look = Look {}
     selections: SelectionCache
     selection_key: Option<SelectionKey> = .None
