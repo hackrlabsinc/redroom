@@ -59,9 +59,13 @@ struct bytes_t {
     }
 };
 
+// Compilers don't always make one load of a loop over bytes, and this is what decoders do the most.
 inline uint64_t load_big(const uint8_t *from) {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; i++) v = v << 8 | from[i];
+    uint64_t v;
+    memcpy(&v, from, sizeof v);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
     return v;
 }
 
