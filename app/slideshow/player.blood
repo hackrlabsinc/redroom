@@ -2,7 +2,6 @@
 namespace redroom
 
 priv const EMPTY_SHOW: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
-priv const MARGIN_GUIDE: ui.Color = ui.Color.from_rgb(0x3b82f6, 0.9)
 
 pub fn slideshow_center(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.slideshow.show.slides.is_empty() {
@@ -37,7 +36,7 @@ priv fn draw_slide_guides(state: SlideshowState, mut v: ui.View<Msg>, t: bloodyu
         ]
         for (edge, x, y, to_x, to_y) in lines {
             let is_hovered = hovered == .Some(edge) || (s.is_linked && hovered is .Some(_))
-            let stroke = if is_hovered { ui.canvas.StrokeStyle { ink: MARGIN_GUIDE, width: 2.0 } } else { ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.6), width: 1.0 } }
+            let stroke = if is_hovered { ui.canvas.StrokeStyle { ink: SELECTION, width: 2.0 } } else { ui.canvas.StrokeStyle { ink: t.muted_foreground.with_alpha(0.6), width: 1.0 } }
             c.line(space.to_view(x, y), space.to_view(to_x, to_y), stroke)
         }
     }

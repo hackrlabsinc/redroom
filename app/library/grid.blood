@@ -11,7 +11,7 @@ priv const STACK_COUNT: bloodyui.Class = bloodyui.css("w-fit h-4 px-1 items-cent
 priv const EMPTY: bloodyui.Class = bloodyui.css("w-full h-full items-center justify-center gap-3")
 priv const EMPTY_TEXT: bloodyui.Class = bloodyui.css("text-sm text-muted-foreground")
 priv const COPY_CORNER: bloodyui.Class = bloodyui.css("w-[18px] h-[18px] items-center justify-center bg-card")
-priv const DROP_LINE: bloodyui.Class = bloodyui.css("w-[3px] h-full bg-primary")
+priv const DROP_LINE: bloodyui.Class = bloodyui.css("w-[3px] h-full bg-brand")
 /// Smaller cells have no room for the rotate buttons.
 priv const ROTATE_ROOM: f32 = 130.0
 priv const CELL_BAR_HEIGHT: f32 = 22.0
@@ -43,7 +43,7 @@ pub fn App.prepare_grid(mut app: App) {
 
 pub fn draw_grid(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.browse.photos.is_empty() { draw_empty(app, mut v, t); return }
-    bloodyui.photo_grid(mut v, t, "photos", app.browse.photos.len(), app.grid_options(), app.library.grid, { mut v, move cell =>
+    bloodyui.photo_grid(mut v, grid_theme(t), "photos", app.browse.photos.len(), app.grid_options(), app.library.grid, { mut v, move cell =>
         if app.catalog.photo(app.browse.photos[cell.index]) is .Some(photo) {
             draw_cell(app, mut v, t, photo, cell)
             if app.library.grid.is_dragging() && app.can_reorder() { draw_drop_line(app, mut v, t, cell.index) }

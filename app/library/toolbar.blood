@@ -101,7 +101,7 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     if app.library.view == .Grid {
         let slider = TOOL_SLIDER.frame(mut v, t)
         v.col("size", slider) { mut v =>
-            bloodyui.slider_row(mut v, t, "cell", "Size", app.library.prefs.cell, cell_slider(), app.library.sliders) { move event => .Library(.SlideCell(event)) }
+            bloodyui.slider_row(mut v, slider_theme(t), "cell", "Size", app.library.prefs.cell, cell_slider(), app.library.sliders) { move event => .Library(.SlideCell(event)) }
         }
     }
 }

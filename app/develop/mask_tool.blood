@@ -565,7 +565,7 @@ priv fn drawing_hint(shape: NewShape) -> str {
 
 priv fn list_button(tools: Tools, mut v: ui.View<Msg>, t: bloodyui.Theme, label: str, list: ShapeList) {
     let look = bloodyui.ButtonOptions { variant: if tools.list == list { .Secondary } else { .Ghost }, size: .Small }
-    bloodyui.button(mut v, t, label, label, look, .Develop(.Tools(.Mask(.Open(list)))))
+    bloodyui.button(mut v, choice_theme(t), label, label, look, .Develop(.Tools(.Mask(.Open(list)))))
 }
 
 priv fn shape_choices(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, list: ShapeList) {

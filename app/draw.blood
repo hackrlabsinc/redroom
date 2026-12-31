@@ -6,7 +6,7 @@ priv const HEADER: bloodyui.Class = bloodyui.css("w-full h-10 pl-4 pr-2 gap-1 it
 priv const NAME: bloodyui.Class = bloodyui.css("text-[13px] font-semibold pr-3")
 priv const SPACE: bloodyui.Class = bloodyui.css("w-full h-full")
 priv const MODULE: bloodyui.Class = bloodyui.css("w-fit h-7 px-2.5 items-center rounded-md text-[13px] text-muted-foreground hover:text-foreground")
-priv const MODULE_OPEN: bloodyui.Class = MODULE.with("text-foreground font-medium")
+priv const MODULE_OPEN: bloodyui.Class = MODULE.with("bg-accent text-foreground font-medium")
 priv const SIDE: bloodyui.Class = bloodyui.css("w-full h-full bg-sidebar")
 priv const PANELS: bloodyui.Class = bloodyui.css("w-full h-full pb-6")
 priv const WINDOW_LINE: bloodyui.Class = bloodyui.css("w-full h-[1px]")
@@ -20,7 +20,7 @@ priv const ACTIVITY_BAR: bloodyui.Class = bloodyui.css("w-32 h-fit")
 priv const TOOLBAR: bloodyui.Class = bloodyui.css("w-full h-10 px-3 gap-2 items-center bg-sidebar")
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let t = if app.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    let t = app_theme(app.is_dark)
     let page = PAGE.frame(mut v, t)
     v.stack("root", page) { mut v =>
         if app.is_presenting() { draw_player(app, mut v); return }
@@ -77,7 +77,7 @@ priv fn draw_activity(mut v: ui.View<Msg>, t: bloodyui.Theme, running: Activity)
     v.row("activity", row) { mut v =>
         bloodyui.text(mut v, t, "title", running.title, ACTIVITY_TEXT)
         let bar = ACTIVITY_BAR.frame(mut v, t)
-        v.col("bar", bar) { mut v => bloodyui.progress(mut v, t, "progress", running.title, running.share) }
+        v.col("bar", bar) { mut v => bloodyui.progress(mut v, progress_theme(t), "progress", running.title, running.share) }
         bloodyui.icon_button(mut v, t, "stop", "Stop", .X, bloodyui.ButtonOptions { size: .Small, variant: .Ghost }, .CancelTask)
     }
 }

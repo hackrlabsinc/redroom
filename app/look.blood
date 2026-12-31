@@ -1,0 +1,41 @@
+/// The colors of the window. Everything around photos stays neutral, so that their colors look right.
+namespace redroom
+
+/// The red of Redroom, behind what is selected in the dark theme, and on buttons in the light one.
+priv const RED: ui.Color = ui.Color.from_rgb(0x40080A, 1.0)
+/// The same hue for buttons in the dark theme, where the red above would hardly show.
+priv const BUTTON_RED: ui.Color = ui.Color.from_rgb(0x8A1418, 1.0)
+/// The same hue for the logo and thin lines, which shows on dark and white.
+const BRIGHT_RED: ui.Color = ui.Color.from_rgb(0xC8363B, 1.0)
+priv const PALE_RED: ui.Color = ui.Color.from_rgb(0xFFE6DF, 1.0)
+/// Behind what is selected in the light theme.
+priv const FAINT_RED: ui.Color = ui.Color.from_rgb(0xF7E4E4, 1.0)
+
+fn app_theme(is_dark: bool) -> bloodyui.Theme {
+    if is_dark {
+        return bloodyui.Theme {
+            primary: BUTTON_RED, primary_foreground: PALE_RED, brand: BRIGHT_RED
+            accent: RED, sidebar_accent: RED, popover_accent: RED, ..bloodyui.Theme.dark()
+        }
+    }
+    bloodyui.Theme {
+        primary: RED, primary_foreground: PALE_RED, brand: BUTTON_RED
+        accent: FAINT_RED, sidebar_accent: FAINT_RED, popover_accent: FAINT_RED, ..bloodyui.Theme.light()
+    }
+}
+
+/// For grids of photos: only the ring around the active photo is red, as a red background would
+/// change how photos look and could be taken for the red label.
+fn grid_theme(t: bloodyui.Theme) -> bloodyui.Theme {
+    let plain = if t.is_dark { bloodyui.Theme.dark() } else { bloodyui.Theme.light() }
+    bloodyui.Theme { foreground: t.brand, accent: plain.accent, ..t }
+}
+
+/// For buttons that show with the background of a secondary button that they are on.
+fn choice_theme(t: bloodyui.Theme) -> bloodyui.Theme { bloodyui.Theme { secondary: t.accent, input: t.accent, ..t } }
+
+/// For the bar of a running task.
+fn progress_theme(t: bloodyui.Theme) -> bloodyui.Theme { bloodyui.Theme { primary: t.brand, ..t } }
+
+/// For slider rows, whose line and thumb have the color of muted text while nothing touches them.
+fn slider_theme(t: bloodyui.Theme) -> bloodyui.Theme { bloodyui.Theme { muted_foreground: t.brand, ..t } }

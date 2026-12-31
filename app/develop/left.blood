@@ -143,7 +143,7 @@ priv fn presets_panel(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }) { mut v =>
         if app.develop.applied is .Some(applied) {
             let options = bloodyui.SliderRowOptions { max: 200.0, default_value: 100.0 }
-            bloodyui.slider_row(mut v, t, "amount", "Amount", applied.amount, options, app.develop.sliders, { move event => .Develop(.PresetAmount(move event)) })
+            bloodyui.slider_row(mut v, slider_theme(t), "amount", "Amount", applied.amount, options, app.develop.sliders, { move event => .Develop(.PresetAmount(move event)) })
         }
         let list = LIST.frame(mut v, t)
         v.col("groups", list) { mut v =>

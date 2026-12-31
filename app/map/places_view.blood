@@ -61,7 +61,7 @@ priv fn place_editor(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, place: Sa
         bare_input(mut v, t, "name", "Name", place.name, "New location", { move name => .Map(.Places(.Rename(move name))) })
         v.on_input_masked(ui.InputMask.of(.Blur)) { move _event => .Send(.Map(.Places(.Save))) }
         v.on_key(.Enter, ui.Mods {}, .Map(.Places(.Save)))
-        bloodyui.slider_row(mut v, t, "radius", "Radius (km)", (place.radius / 1000.0).to_f32(), radius_options(), app.map.sliders) { move event => .Map(.Places(.Radius(move event))) }
+        bloodyui.slider_row(mut v, slider_theme(t), "radius", "Radius (km)", (place.radius / 1000.0).to_f32(), radius_options(), app.map.sliders) { move event => .Map(.Places(.Radius(move event))) }
         check_row(mut v, t, "private", "Private", place.is_private, .Map(.Places(.TogglePrivate)))
         v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             let small = bloodyui.ButtonOptions { variant: .Outline, size: .Small, is_disabled: app.browse.active == 0 }

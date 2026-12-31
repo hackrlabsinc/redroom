@@ -194,7 +194,7 @@ fn track_section(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
                 bloodyui.toolbar_button(mut v, t, "remove", "Remove tracklog", .X, bloodyui.ToolbarButtonOptions {}, .Map(.Track(.Remove)))
             }
             bloodyui.text(mut v, t, "time", track_times(track), TRACK_NOTE)
-            bloodyui.slider_row(mut v, t, "offset", "Offset (h)", app.map.track_offset.to_f32(), offset_options(), app.map.offset_slider) { move event => .Map(.Track(.Offset(move event))) }
+            bloodyui.slider_row(mut v, slider_theme(t), "offset", "Offset (h)", app.map.track_offset.to_f32(), offset_options(), app.map.offset_slider) { move event => .Map(.Track(.Offset(move event))) }
             let selected = app.browse.selection().len()
             let matches = app.track_matches().len()
             bloodyui.text(mut v, t, "matches", if selected == 1 { "$matches of 1 selected photo matches" } else { "$matches of $selected selected photos match" }, TRACK_NOTE)

@@ -155,7 +155,7 @@ priv fn draw_merge_form(s: MergeState, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         choice_row(mut v, t, "projection", "Projection", [projection_title(projection) for projection in PROJECTIONS], index_in(PROJECTIONS, p.projection), s.menu, .Merge(.Menu("projection"))) { index =>
             merge_change(MergeOptions { panorama: engine.PanoramaOptions { projection: PROJECTIONS[index], ..p }, ..o })
         }
-        bloodyui.slider_row(mut v, t, "warp", "Boundary warp", p.boundary_warp, number_options(0.0, 100.0, 1.0, 0), s.sliders, { move event => .Merge(.Warp(move event)) })
+        bloodyui.slider_row(mut v, slider_theme(t), "warp", "Boundary warp", p.boundary_warp, number_options(0.0, 100.0, 1.0, 0), s.sliders, { move event => .Merge(.Warp(move event)) })
         check_row(mut v, t, "fill", "Fill edges", p.fills_edges, merge_change(MergeOptions { panorama: engine.PanoramaOptions { fills_edges: !p.fills_edges, ..p }, ..o }))
         // Filled edges leave nothing to crop.
         if !p.fills_edges { check_row(mut v, t, "crop", "Auto crop", p.auto_crop, merge_change(MergeOptions { panorama: engine.PanoramaOptions { auto_crop: !p.auto_crop, ..p }, ..o })) }

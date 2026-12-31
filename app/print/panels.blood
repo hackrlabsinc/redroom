@@ -40,7 +40,7 @@ priv fn print_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key:
 }
 
 priv fn print_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: PrintState, key: str, label: str, number: PrintNumber, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Print(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, s.settings.number(number), options, s.sliders, { move event => .Print(.Slide { number, event: move event }) })
 }
 
 /// A slider for a length of up to `most` points, in the unit of the print.

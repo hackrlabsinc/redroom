@@ -175,7 +175,7 @@ priv fn draw_kind(mut v: ui.View<Msg>, t: bloodyui.Theme, title: str, value: Opt
     let next: Option<bool> = match value { .None => .Some(true), .Some(is_on) => if is_on { .Some(false) } else { .None } }
     let label: str = if value is .Some(is_on) && !is_on { "Not ${std.text.lower(title)}" } else { title.clone() }
     let options = bloodyui.ButtonOptions { variant: if value is .None { .Ghost } else { .Secondary }, size: .Small }
-    bloodyui.button(mut v, t, title, label, options, send(next))
+    bloodyui.button(mut v, choice_theme(t), title, label, options, send(next))
 }
 
 priv fn draw_columns(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

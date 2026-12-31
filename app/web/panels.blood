@@ -37,7 +37,7 @@ priv fn web_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: WebState, key: str
 }
 
 priv fn web_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: WebState, key: str, label: str, number: GalleryNumber, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Web(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, s.settings.number(number), options, s.sliders, { move event => .Web(.Slide { number, event: move event }) })
 }
 
 priv fn draw_site_info(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

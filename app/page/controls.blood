@@ -20,7 +20,7 @@ pub fn photo_use_buttons(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, uses:
 }
 
 /// Around what is picked on a page.
-pub const SELECTION: ui.Color = ui.Color.from_rgb(0x3b82f6, 0.8)
+pub const SELECTION: ui.Color = BRIGHT_RED
 
 /// The edges of a frame on a page that a viewer shows in points.
 pub fn outline_frame(mut c: ui.canvas.Ctx, space: bloodyui.ViewerSpace, frame: Frame, stroke: ui.canvas.StrokeStyle) {

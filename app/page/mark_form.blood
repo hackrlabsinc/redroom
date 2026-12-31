@@ -81,7 +81,7 @@ priv fn mark_slider(
     mut v: ui.View<Msg>, t: bloodyui.Theme, w: Watermark, form: MarkForm, key: str, label: str, number: MarkNumber, options: bloodyui.SliderRowOptions
     send: (move MarkEvent) -> Msg,
 ) {
-    bloodyui.slider_row(mut v, t, key, label, w.number(number), options, form.sliders, { move event => send(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, w.number(number), options, form.sliders, { move event => send(.Slide { number, event: move event }) })
 }
 
 pub fn align_row(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, align: lettering.Align, menu: str, move toggle: Msg, pick: (lettering.Align) -> Msg) {

@@ -57,7 +57,7 @@ fn overlay_options(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
     if !p.mask_view.has_color() { return }
     let options = bloodyui.SliderRowOptions { default_value: 55.0 }
-    bloodyui.slider_row(mut v, t, "overlay opacity", "Opacity", p.overlay_opacity, options, app.develop.sliders, { move event => .Develop(.Tools(.Mask(.OverlayOpacity(move event)))) })
+    bloodyui.slider_row(mut v, slider_theme(t), "overlay opacity", "Opacity", p.overlay_opacity, options, app.develop.sliders, { move event => .Develop(.Tools(.Mask(.OverlayOpacity(move event)))) })
 }
 
 /// The open color picker, or nothing. It lies over the whole window.

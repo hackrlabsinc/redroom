@@ -141,7 +141,7 @@ pub fn enhance_dialog(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         column_line(mut v, t, "between")
         bloodyui.scroll_area(mut v, t, "form", ENHANCE_FORM) { mut v =>
             check_row(mut v, t, "denoises", "Denoise", o.denoises, enhance_change(EnhanceOptions { denoises: !o.denoises, ..o }))
-            if o.denoises { bloodyui.slider_row(mut v, t, "denoise", "Amount", o.denoise, number_options(1.0, 100.0, 1.0, 0), app.enhance.sliders, { move event => .Enhance(.Denoise(move event)) }) }
+            if o.denoises { bloodyui.slider_row(mut v, slider_theme(t), "denoise", "Amount", o.denoise, number_options(1.0, 100.0, 1.0, 0), app.enhance.sliders, { move event => .Enhance(.Denoise(move event)) }) }
             check_row(mut v, t, "doubles", "Super resolution", o.doubles_size, enhance_change(EnhanceOptions { doubles_size: !o.doubles_size, ..o }))
             if o.doubles_size && app.enhance.full_width > 0 { form_note(mut v, t, "size", "${app.enhance.full_width * 2} × ${app.enhance.full_height * 2} px") }
             check_row(mut v, t, "stack", "Create stack", o.makes_stack, enhance_change(EnhanceOptions { makes_stack: !o.makes_stack, ..o }))

@@ -31,7 +31,7 @@ pub fn slideshow_right(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
 }
 
 priv fn slide_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: SlideshowState, key: str, label: str, number: SlideNumber, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Slideshow(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, s.settings.number(number), options, s.sliders, { move event => .Slideshow(.Slide { number, event: move event }) })
 }
 
 priv fn percent_options() -> bloodyui.SliderRowOptions { number_options(0.0, 100.0, 1.0, 0) }

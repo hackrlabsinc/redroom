@@ -41,7 +41,7 @@ pub fn App.strip_photos(app: App) -> Vec<u64> {
 
 pub fn draw_filmstrip(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     let options = app.strip_options()
-    bloodyui.photo_grid(mut v, t, "strip", app.browse.photos.len(), options, app.shell.strip, { mut v, move cell =>
+    bloodyui.photo_grid(mut v, grid_theme(t), "strip", app.browse.photos.len(), options, app.shell.strip, { mut v, move cell =>
         draw_thumb(app, mut v, t, app.browse.photos[cell.index], cell.size)
     }, { event => .Shell(.Strip(event)) })
 }

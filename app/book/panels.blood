@@ -21,7 +21,7 @@ priv fn wide_book_choice(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, k
 }
 
 priv fn book_number(mut v: ui.View<Msg>, t: bloodyui.Theme, s: BookState, key: str, label: str, number: BookNumber, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, key, label, s.number(number), options, s.sliders, { move event => .Book(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, s.number(number), options, s.sliders, { move event => .Book(.Slide { number, event: move event }) })
 }
 
 pub fn book_left(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {

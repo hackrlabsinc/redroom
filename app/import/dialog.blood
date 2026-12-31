@@ -123,7 +123,7 @@ priv fn draw_found(app: App, s: ImportState, mut v: ui.View<Msg>, t: bloodyui.Th
         }
         return
     }
-    bloodyui.photo_grid(mut v, t, "files", s.files.len(), IMPORT_GRID, s.grid, { mut v, move cell => draw_file(app, mut v, t, s.files[cell.index], cell) }) { event => .Import(.Grid(event)) }
+    bloodyui.photo_grid(mut v, grid_theme(t), "files", s.files.len(), IMPORT_GRID, s.grid, { mut v, move cell => draw_file(app, mut v, t, s.files[cell.index], cell) }) { event => .Import(.Grid(event)) }
 }
 
 priv fn draw_file(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, file: ImportFile, cell: bloodyui.PhotoCell) {

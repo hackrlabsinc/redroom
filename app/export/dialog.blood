@@ -93,7 +93,7 @@ priv fn export_section(mut v: ui.View<Msg>, t: bloodyui.Theme, s: ExportState, k
 
 /// A slider for one of the numbers.
 priv fn number_row(mut v: ui.View<Msg>, t: bloodyui.Theme, s: ExportState, key: str, label: str, number: ExportNumber, options: bloodyui.SliderRowOptions) {
-    bloodyui.slider_row(mut v, t, key, label, s.settings.number(number), options, s.sliders, { move event => .Export(.Slide { number, event: move event }) })
+    bloodyui.slider_row(mut v, slider_theme(t), key, label, s.settings.number(number), options, s.sliders, { move event => .Export(.Slide { number, event: move event }) })
 }
 
 priv fn change(move settings: ExportSettings) -> Msg { .Export(.Change(move settings)) }

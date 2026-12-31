@@ -522,7 +522,7 @@ pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     }
     if app.develop.view.compare == .Reference { bloodyui.button(mut v, t, "reference", "Set as reference", SMALL_GHOST, .Develop(.View(.SetReference))) }
     let grid = bloodyui.ButtonOptions { variant: if app.develop.view.has_grid { .Secondary } else { .Ghost }, size: .Small }
-    bloodyui.icon_button(mut v, t, "grid", "Show grid", .Grid3x3, grid, .Develop(.View(.ToggleGrid)))
+    bloodyui.icon_button(mut v, choice_theme(t), "grid", "Show grid", .Grid3x3, grid, .Develop(.View(.ToggleGrid)))
     v.row("proof", group) { mut v =>
         bloodyui.checkbox(mut v, t, "proof", "Soft proofing", bloodyui.CheckState.of(app.develop.view.proof is .Some(_)), bloodyui.CheckboxOptions {}, .Develop(.View(.ToggleProof)))
         if app.develop.view.proof is .Some(proof) {
@@ -537,8 +537,8 @@ pub fn develop_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.row("space", space) { mut _v => () }
     v.row("zoom", group) { mut v =>
         let on = bloodyui.ButtonOptions { variant: .Secondary, size: .Small }
-        bloodyui.button(mut v, t, "fit", "Fit", if app.develop.view.viewer.zoom == .Fit { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fit))))
-        bloodyui.button(mut v, t, "fill", "Fill", if app.develop.view.viewer.zoom == .Fill { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fill))))
+        bloodyui.button(mut v, choice_theme(t), "fit", "Fit", if app.develop.view.viewer.zoom == .Fit { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fit))))
+        bloodyui.button(mut v, choice_theme(t), "fill", "Fill", if app.develop.view.viewer.zoom == .Fill { on } else { SMALL_GHOST }, .Develop(.View(.Zoom(.Fill))))
         v.row("ratio", small) { mut v =>
             let titles = ["${(ratio * 100.0 + 0.5).to_u64()}%" for ratio in ZOOMS]
             bloodyui.select(mut v, t, "select", "Zoom", titles, nearest_zoom(app.develop.view.viewer.ratio()), app.develop.menu == .Zoom, .Develop(.OpenMenu(.Zoom)), { index => .Develop(.View(.Zoom(.Ratio(ZOOMS[index])))) })

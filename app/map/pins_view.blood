@@ -149,7 +149,7 @@ priv fn draw_popup(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, pin: Pin, x
 }
 
 priv fn popup_photo(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, photo: u64, w: f32, h: f32, is_active: bool) {
-    let look = v.style(ui.Style { bg: .Some(t.muted), radius: 4.0, border_w: if is_active { 2.0 } else { 0.0 }, border: .Some(t.primary) })
+    let look = v.style(ui.Style { bg: .Some(t.muted), radius: 4.0, border_w: if is_active { 2.0 } else { 0.0 }, border: .Some(t.brand) })
     v.stack_ix(photo, ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let .Some(thumb) = app.thumbs.get(photo) else { return }

@@ -542,7 +542,7 @@ const TOOL_ROW: bloodyui.Class = bloodyui.css("w-full gap-1 items-center")
 /// A small button of a tool.
 fn tool_button(mut v: ui.View<Msg>, t: bloodyui.Theme, key: str, label: str, icon: bloodyui.Icon, is_on: bool, move msg: ToolMsg) {
     let options = bloodyui.ButtonOptions { variant: if is_on { .Secondary } else { .Ghost }, size: .Small }
-    bloodyui.icon_button(mut v, t, key, label, icon, options, .Develop(.Tools(move msg)))
+    bloodyui.icon_button(mut v, choice_theme(t), key, label, icon, options, .Develop(.Tools(move msg)))
 }
 
 priv const TOOL_STRIP: bloodyui.Class = bloodyui.css("w-full px-4 py-2 gap-1 items-center")
@@ -560,7 +560,7 @@ fn tool_strip(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
         let tools: [(Tool, str, bloodyui.Icon); 4] = [(.Crop, "Crop", .Crop), (.Heal, "Healing", .Bandage), (.RedEye, "Red eye", .Eye), (.Mask, "Masking", .CircleDashed)]
         for (one, label, icon) in tools {
             let look = bloodyui.ButtonOptions { variant: if tool == one { .Secondary } else { .Ghost } }
-            bloodyui.icon_button(mut v, t, label, label, icon, look, .Develop(.PickTool(one)))
+            bloodyui.icon_button(mut v, choice_theme(t), label, label, icon, look, .Develop(.PickTool(one)))
         }
     }
     if tool != .None {
