@@ -95,7 +95,8 @@ pub fn library_toolbar(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme) {
     v.space()
     let selected = app.browse.selected.len()
     let count = app.browse.photos.len()
-    let photos: str = if selected > 1 { "$selected of $count" } else if count == 1 { "1 photo" } else { "$count photos" }
+    let is_part = app.library.view == .Survey && selected > SURVEY_MOST
+    let photos: str = if is_part { "Showing ${app.surveyed().len()} of $selected selected" } else if selected > 1 { "$selected of $count" } else if count == 1 { "1 photo" } else { "$count photos" }
     bloodyui.text(mut v, t, "count", photos, TOOL_TEXT)
     if app.library.view == .Grid {
         let slider = TOOL_SLIDER.frame(mut v, t)

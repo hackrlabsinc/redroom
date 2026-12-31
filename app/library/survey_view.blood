@@ -10,7 +10,7 @@ priv const SURVEY_TOOLS: bloodyui.Class = bloodyui.css("w-full p-1 items-start j
 
 /// More photos than this would be too small to see, and `Thumbs` couldn't hold their pictures next
 /// to those of the filmstrip.
-priv const SURVEY_MOST: u64 = MAX_THUMBS - 40
+const SURVEY_MOST: u64 = MAX_THUMBS - 40
 
 /// The selected photos that Survey shows. Of too many, it's the part with the active photo.
 pub fn App.surveyed(app: App) -> Vec<u64> {
