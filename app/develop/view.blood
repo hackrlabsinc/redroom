@@ -174,7 +174,7 @@ fn before_settings(now: engine.Settings, is_raw: bool) -> engine.Settings {
 
 /// Asks for all pictures that the center needs.
 pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs { ui.WindowHost, std.sys.Fs } {
-    let scale = bloodyui.pixels_per_point(window)
+    let scale = app.scale
     app.develop.view.device_scale = scale
     let work = app.develop.work
     let photo = work.photo

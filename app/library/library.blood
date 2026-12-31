@@ -333,7 +333,7 @@ pub fn App.prepare_library(mut app: App, mut window: ui.Window, jobs: Jobs) need
     app.follow_catalog()
     app.follow_source()
     app.prepare_facts()
-    app.library.device_scale = bloodyui.pixels_per_point(window)
+    app.library.device_scale = app.scale
     match app.library.view {
         .Grid => {
             app.prepare_grid()

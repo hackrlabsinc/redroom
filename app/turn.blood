@@ -4,7 +4,7 @@ namespace redroom
 /// Returns whether the window has to draw again.
 pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool needs { ui.WindowHost, lettering.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let has_changed = false
-    app.scale = bloodyui.pixels_per_point(window)
+    app.scale = window_scale(window)
     // Before looking, so that whatever finishes from here on wakes the window again.
     jobs.is_awake.store(false, .Release)
     while jobs.arrived.try_recv() is .Ok(done) {
@@ -36,6 +36,11 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     app.prepare_enhance(mut window, jobs)
     app.pages.sweep(mut window)
     has_changed || app.shown() != shown
+}
+
+/// Physical pixels per point. Without a display, a window has as many as its screenshots.
+priv fn window_scale(window: ui.Window) -> f32 needs { ui.WindowHost } {
+    match window.mode { .Headless { scale: .Retina2x, .. } => 2.0, .Headless { .. } => 1.0, _ => bloodyui.pixels_per_point(window) }
 }
 
 /// What the large views and the filmstrip show. An input draws them before `before_frame` takes them
