@@ -23,6 +23,9 @@ priv fn HueRange.share(r: HueRange, turn: f32) -> f32 {
     std.f32.min(std.f32.min(past, total - past) / SOFT_END, 1.0)
 }
 
+/// How many pixels around an area `defringe` reads.
+pub fn fringe_reach(scale: f32) -> u64 { std.f32.clamp(4.0 * scale, 1.0, 8.0).to_u64() }
+
 /// Takes the color out of purple and green fringes next to strong edges. `local` is what masks add,
 /// from -100 to 100 for each pixel, for both colors. `scale` is how many pixels of `photo` one of
 /// the original covers.
@@ -30,7 +33,7 @@ pub fn defringe(mut photo: Photo, s: LensCorrections, local: [f32], scale: f32) 
     let purple = HueRange.new(s.defringe_purple_from, s.defringe_purple_to)
     let green = HueRange.new(s.defringe_green_from, s.defringe_green_to)
     let light = luminance_plane(photo)
-    let reach = std.f32.clamp(4.0 * scale, 1.0, 8.0).to_i64()
+    let reach = fringe_reach(scale).to_i64()
     let cube_root = Table.new({ x => std.f32.cbrt(x) })
     let width = photo.width
     std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), width * 3) { y, mut row =>
@@ -74,9 +77,14 @@ priv fn edge_strength(light: Plane, x: i64, y: i64, reach: i64) -> f32 {
     if high <= 0.0001 { 0.0 } else { (high - low) / high }
 }
 
+priv fn moire_radius(scale: f32) -> u64 { std.f32.clamp(std.f32.round(9.0 * scale), 1.0, 40.0).to_u64() }
+
+/// How many pixels around an area `remove_moire` reads.
+pub fn moire_reach(scale: f32) -> u64 { moire_radius(scale) * 2 }
+
 /// Smooths the colors, but not the light, where `amounts` is above 0. They go up to 100.
 pub fn remove_moire(mut photo: Photo, amounts: [f32], scale: f32) needs { std.tasks.Tasks } {
-    let radius = std.f32.clamp(std.f32.round(9.0 * scale), 1.0, 40.0).to_u64()
+    let radius = moire_radius(scale)
     let width = photo.width
     let light = luminance_plane(photo)
     let red = box_blur(box_blur(difference(photo, light, 0), radius), radius)

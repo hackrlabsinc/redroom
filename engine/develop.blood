@@ -143,7 +143,7 @@ priv fn filter_area(s: Settings, o: RenderOptions, scale: f32) -> Region {
         if a.dehaze != 0.0 { has_dehaze = true }
         if a.noise != 0.0 { has_noise = true }
         if a.sharpness != 0.0 { has_sharpening = true }
-        if a.moire != 0.0 { reach = std.num.max(reach, std.f32.ceil(18.0 * scale).to_u64() + 2) }
+        if a.moire != 0.0 { reach = moire_reach(scale) }
     }
     if has_noise { reach += noise_reach(scale) }
     if has_texture || has_clarity || has_dehaze { reach += local_contrast_reach(has_clarity, has_dehaze, scale) }
@@ -481,38 +481,91 @@ priv fn Developer.find_look(
 
 priv fn row_or_nothing(values: [f32], y: u64, width: u64) -> [f32] { if values.is_empty() { values } else { values[y * width..(y + 1) * width] } }
 
-/// Does what masks ask for in noise, moiré and fringes, on a copy of the base.
+/// Does what masks ask for in noise, moiré and fringes, on a copy of the base. Only the part that they cover is worked out.
 priv fn Developer.touch_up(mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, scale: f32) needs { std.tasks.Tasks } {
     if !d.is_touched() || (d.touched.base == d.base.revision && d.touched.locals == d.locals.revision) { return }
-    let photo = Photo { width: area.width, height: area.height, pixels: d.base.photo.pixels.clone() }
     let l = d.locals.planes
-    if !l.noise.is_empty() {
+    let covered = covered_region([l.noise.view_of(), l.moire.view_of(), l.defringe.view_of()], area.width, area.height)
+    let reach = (if l.noise.is_empty() { 0 } else { noise_reach(scale) }) + (if l.moire.is_empty() { 0 } else { moire_reach(scale) }) + fringe_reach(scale)
+    let around = covered.grown(reach, area.width, area.height).aligned(NOISE_STEP)
+    let noise = cut_out(l.noise, 1, area.width, around)
+    let moire = cut_out(l.moire, 1, area.width, around)
+    let fringes = cut_out(l.defringe, 1, area.width, around)
+    let part = Photo { width: around.width, height: around.height, pixels: cut_out(d.base.photo.pixels, 3, area.width, around) }
+    if !noise.is_empty() {
         let strongest: f32 = 0.0
         let weakest: f32 = 0.0
-        for value in l.noise {
+        for value in noise {
             strongest = std.f32.max(strongest, value)
             weakest = std.f32.min(weakest, value)
         }
         if strongest > 0.0 {
-            let clean = Photo { width: area.width, height: area.height, pixels: photo.pixels.clone() }
+            let clean = Photo { width: around.width, height: around.height, pixels: part.pixels.clone() }
             reduce_noise(mut clean, NoiseReduction { luminance: std.f32.min(strongest, 100.0), color: std.f32.min(strongest * 0.5, 100.0) }, scale)
-            blend_photo(mut photo, clean, l.noise, 1.0 / strongest)
+            blend_photo(mut part, clean, noise, 1.0 / strongest)
         }
         if weakest < 0.0 && s.panels.detail && s.noise.removes_noise() {
             // As good as the base, which a draft may have from a final render or the other way around.
             let is_draft = if d.base.key is .Some(key) { key.is_draft } else { o.is_draft }
             let noisy = blank_photo(0, 0)
-            d.sample(s, RenderOptions { is_draft, ..o }, g, area, mut noisy)
-            blend_photo(mut photo, noisy, d.locals.planes.noise, -0.01)
+            d.sample(s, RenderOptions { is_draft, ..o }, g, Region { x: area.x + around.x, y: area.y + around.y, ..around }, mut noisy)
+            blend_photo(mut part, noisy, noise, -0.01)
         }
     }
-    let planes = d.locals.planes
-    if !planes.moire.is_empty() { remove_moire(mut photo, planes.moire, scale) }
-    if !planes.defringe.is_empty() {
+    if !moire.is_empty() { remove_moire(mut part, moire, scale) }
+    if !fringes.is_empty() {
         let lens = if s.panels.lens { s.lens } else { LensCorrections {} }
-        defringe(mut photo, LensCorrections { defringe_purple: 0.0, defringe_green: 0.0, ..lens }, planes.defringe, scale)
+        defringe(mut part, LensCorrections { defringe_purple: 0.0, defringe_green: 0.0, ..lens }, fringes, scale)
+    }
+    let photo = std.mem.replace(mut d.touched.photo, blank_photo(0, 0))
+    resize_photo(mut photo, area.width, area.height)
+    let base = d.base.photo
+    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut row =>
+        let _ = std.slice.copy_from(mut row, photo_row(base, y))
+        if y < covered.y || y >= covered.y + covered.height { return }
+        let from = ((y - around.y) * around.width + covered.x - around.x) * 3
+        let _ = std.slice.copy_from(mut row[covered.x * 3..(covered.x + covered.width) * 3], part.pixels[from..from + covered.width * 3])
     }
     d.touched = Touched { base: d.base.revision, locals: d.locals.revision, photo: move photo }
+}
+
+/// The smallest region with all numbers other than 0 of planes with `width` by `height` pixels. Planes may be empty.
+priv fn covered_region(planes: [[f32]], width: u64, height: u64) -> Region needs { std.tasks.Tasks } {
+    // The first and the last column of each row, or none.
+    let rows = std.tasks.par_map([y for y in 0..height]) { y =>
+        let (first, last) = (width, 0u64)
+        for plane in planes {
+            if plane.is_empty() { continue }
+            let row = plane[y * width..(y + 1) * width]
+            let left: u64 = 0
+            while left < first && row[left] == 0.0 { left += 1 }
+            let right = width
+            while right > last && row[right - 1] == 0.0 { right -= 1 }
+            first = left
+            last = right
+        }
+        (first, last)
+    }
+    let (left, right, top, bottom) = (width, 0u64, height, 0u64)
+    for y in 0..height {
+        if rows[y].0 >= rows[y].1 { continue }
+        left = std.num.min(left, rows[y].0)
+        right = std.num.max(right, rows[y].1)
+        top = std.num.min(top, y)
+        bottom = y + 1
+    }
+    if bottom == 0 { Region { width: 0, height: 0 } } else { Region { x: left, y: top, width: right - left, height: bottom - top } }
+}
+
+/// The numbers of `part` in a plane that is `width` pixels wide, with `each` numbers for a pixel. Nothing of nothing.
+priv fn cut_out(values: [f32], each: u64, width: u64, part: Region) -> Vec<f32> needs { std.tasks.Tasks } {
+    if values.is_empty() || part.width == 0 { return [] }
+    let result: Vec<f32> = Vec.filled(part.width * part.height * each, 0.0)
+    std.tasks.par_for_chunks_mut(mut result.view_of_mut(), part.width * each) { y, mut out =>
+        let from = ((part.y + y) * width + part.x) * each
+        let _ = std.slice.copy_from(mut out, values[from..from + out.len()])
+    }
+    result
 }
 
 priv fn Developer.is_touched(d: Developer) -> bool {

@@ -606,3 +606,20 @@ test "a small repair is enough to look for things again" {
         assert d.selection_version() != before
     }
 }
+
+test "what a mask cleans up is the same when another mask makes it work on all of the photo" {
+    provide { std.tasks.PoolTasks } {
+        let photo = chart(500, 400)
+        for i in 0..photo.pixels.len() { photo.pixels[i] += 0.1 * ((i * i) % 101).to_f32() / 101.0 }
+        let d = Developer.new(Source { photo: move photo, is_raw: true })
+        let o = RenderOptions { width: 500, height: 400 }
+        for a in [LocalAdjustments { noise: 80.0 }, LocalAdjustments { moire: 80.0 }, LocalAdjustments { defringe: 80.0 }] {
+            let small = Mask { name: "", parts: [MaskPart { shape: .Radial { x: 0.6, y: 0.4, radius_x: 0.1, radius_y: 0.07, angle: 0.0, feather: 50.0 } }], adjustments: a }
+            // Too little to see, at two corners.
+            let far = [Mask { name: "", parts: [MaskPart { shape: .Radial { x, y: x, radius_x: 0.01, radius_y: 0.01, angle: 0.0, feather: 0.0 } }], amount: 0.0001, adjustments: a } for x in [0.0f32, 1.0]]
+            let alone = d.render(Settings { masks: [small.clone()] }, o)
+            let wide = d.render(Settings { masks: [move small, far[0].clone(), far[1].clone()] }, o)
+            for i in 0..alone.pixels.len() { assert std.i64.abs(alone.pixels[i].to_i64() - wide.pixels[i].to_i64()) <= 1 }
+        }
+    }
+}
