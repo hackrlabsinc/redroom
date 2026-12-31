@@ -11,9 +11,9 @@ Lock {
     LockedDep {
       name: "bloodyui"
       url: "https://github.com/hackrlabsinc/bloody-ui.git"
-      version: "1.6.1"
-      commit: "6e3c4cf4d4d8f5dd2d22c388d48aae439732d8d2"
-      hash: "blake3:7a96fe1c14c87df89a62f14efd23352eb6d06913f8a337d7102b15ded6eb266f"
+      version: "1.7.0"
+      commit: "fd9510c0bf18314644733d1e8c3eeceb69a12311"
+      hash: "blake3:0beb8a38370bd842bac0460ea4965c0f8df80697ecd67b0735b11ef75c42a7da"
       path: "lib"
       deps: ["motion", "ui"]
       caps: [.Clock]
