@@ -1,0 +1,58 @@
+namespace engine
+
+/// The mean of a square, clamped at the edges, added up the slow way.
+priv fn slow_mean(p: Plane, x: u64, y: u64, radius: i64) -> f32 {
+    let sum: f32 = 0.0
+    for dy in -radius..=radius {
+        let row = row_near(p, y.to_i64() + dy)
+        for dx in -radius..=radius { sum += row[std.num.clamp(x.to_i64() + dx, 0, p.width.to_i64() - 1).to_u64()] }
+    }
+    sum / ((2 * radius + 1) * (2 * radius + 1)).to_f32()
+}
+
+priv fn slow_box(p: Plane, radius: i64) -> Plane { plane_of(p.width, p.height) { x, y => slow_mean(p, x, y, radius) } }
+
+test "guided filters give what their definition says, at any size" {
+    provide { std.tasks.PoolTasks } {
+        for (width, height, radius) in [(1u64, 1u64, 2u64), (3, 2, 4), (9, 50, 3), (41, 37, 5), (70, 90, 1)] {
+            let guide = plane_of(width, height) { x, y => ((x * 7 + y * 13) % 17).to_f32() / 17.0 + (if x > width / 2 { 0.5 } else { 0.0 }) }
+            let values = plane_of(width, height) { x, y => ((x * 5 + y * 3) % 11).to_f32() / 11.0 }
+            let reach = radius.to_i64()
+            let mean = slow_box(guide, reach)
+            let mean_value = slow_box(values, reach)
+            let square = slow_box(plane_of(width, height) { x, y => row_of(guide, y)[x] * row_of(guide, y)[x] }, reach)
+            let product = slow_box(plane_of(width, height) { x, y => row_of(guide, y)[x] * row_of(values, y)[x] }, reach)
+            let slope = plane_of(width, height) { x, y =>
+                let i = y * width + x
+                (product.values[i] - mean.values[i] * mean_value.values[i]) / (std.f32.max(square.values[i] - mean.values[i] * mean.values[i], 0.0) + 0.01)
+            }
+            let offset = plane_of(width, height) { x, y =>
+                let i = y * width + x
+                mean_value.values[i] - slope.values[i] * mean.values[i]
+            }
+            let fit = fit_to_guide(values, guide, radius, 0.01)
+            assert largest_difference(fit.slope.values, slow_box(slope, reach).values) < 0.0005
+            assert largest_difference(fit.offset.values, slow_box(offset, reach).values) < 0.0005
+        }
+    }
+}
+
+test "colors that explain the values give them back" {
+    provide { std.tasks.PoolTasks } {
+        let guide = blank_photo(45, 71)
+        for i in 0..guide.pixels.len() { guide.pixels[i] = ((i * 37) % 101).to_f32() / 101.0 }
+        let values = plane_of(45, 71) { x, y =>
+            let at = (y * 45 + x) * 3
+            0.2 + guide.pixels[at] * 0.5 - guide.pixels[at + 1] * 0.3 + guide.pixels[at + 2] * 0.1
+        }
+        let lines = fit_to_colors(values, guide, 4, 0.000001).lines
+        for y in 0..71u64 {
+            for x in 0..45u64 {
+                let row = row_of(lines, y)
+                let at = (y * 45 + x) * 3
+                let found = row[x] * guide.pixels[at] + row[45 + x] * guide.pixels[at + 1] + row[90 + x] * guide.pixels[at + 2] + row[135 + x]
+                assert std.f32.abs(found - row_of(values, y)[x]) < 0.002
+            }
+        }
+    }
+}

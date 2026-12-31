@@ -11,6 +11,8 @@ priv const LARGEST_BLUR: f32 = 0.025
 priv const WORKING_RADIUS: f32 = 5.0
 /// The longer side at which the depth follows the edges of the photo, at least.
 priv const DEPTH_SIDE: u64 = 900
+/// Up to this radius, a pixel stays sharp.
+priv const SHARP_RADIUS: f32 = 1.0
 /// How far from the focus the blur is at its largest. Less if the photo ends before that, so that
 /// the background of a deep subject also blurs, but not less than the second number.
 priv const FULL_BLUR_DEPTH: f32 = 0.55
@@ -74,7 +76,7 @@ pub fn lens_blur_in(
     if photo.width == 0 || photo.height == 0 { return }
     let largest = if b.is_on { std.num.max(width, height).to_f32() * LARGEST_BLUR * clamp_unit(b.amount / 100.0) } else { 0.0 }
     let columns = photo.width
-    if largest < 0.7 {
+    if largest <= SHARP_RADIUS {
         std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), columns * 3) { y, mut row =>
             let _ = std.slice.copy_from(mut row, photo_row(photo, y))
             if encodes { bend_row(mut row, false) }
@@ -164,7 +166,7 @@ priv fn extremes(plane: Plane) -> (f32, f32) needs { std.tasks.Tasks } {
 priv fn layer_radii(largest: f32) -> Vec<f32> {
     let result: Vec<f32> = []
     let radius = largest
-    while radius > 1.0 { result.push(radius); radius *= 0.55 }
+    while radius > SHARP_RADIUS { result.push(radius); radius *= 0.55 }
     result.push(0.0)
     result.reverse()
     result

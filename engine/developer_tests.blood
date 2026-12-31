@@ -501,3 +501,25 @@ test "guides become upright with a lens profile too" {
         }
     }
 }
+
+test "photos of any size go through every filter" {
+    provide { std.tasks.PoolTasks } {
+        for (width, height) in [(1u64, 1u64), (1, 9), (9, 1), (7, 5), (33, 31), (65, 34)] {
+            for bokeh in [Bokeh.Circle, Bokeh.CatEye] {
+                let d = Developer.new(Source { photo: chart(width, height), is_raw: true })
+                let s = Settings {}
+                s.presence = Presence { texture: 50.0, clarity: 50.0, dehaze: 40.0 }
+                s.noise = NoiseReduction { luminance: 50.0, color: 50.0 }
+                s.lens_blur = LensBlur { is_on: true, amount: 100.0, focus_near: 40.0, focus_far: 50.0, bokeh }
+                s.masks = [Mask {
+                    name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 1.0 } }]
+                    adjustments: LocalAdjustments { texture: 20.0, clarity: -20.0, dehaze: 10.0, noise: 30.0, moire: 30.0, defringe: 30.0, sharpness: 20.0 }
+                }]
+                let r = d.render(s, RenderOptions { width, height })
+                assert r.pixels.len() == width * height * 4
+                s.lens_blur.is_on = false
+                assert d.render(s, RenderOptions { width, height }).pixels.len() == width * height * 4
+            }
+        }
+    }
+}
