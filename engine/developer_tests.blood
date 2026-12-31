@@ -569,6 +569,33 @@ test "the edges of what a mask selects stay in place when the light changes" {
     }
 }
 
+test "a part looks like the whole wherever the smaller planes of the filters start" {
+    provide { std.tasks.PoolTasks } {
+        let photo = chart(640, 440)
+        for i in 0..photo.pixels.len() {
+            let is_bright = (i / 1920 / 7 + i % 1920 / 27) % 5 == 0
+            photo.pixels[i] = if is_bright { 0.8 } else { 0.05 * photo.pixels[i] + 0.1 * ((i * i) % 101).to_f32() / 101.0 }
+        }
+        let d = Developer.new(Source { photo: move photo, is_raw: true })
+        let masked = Settings { transform: Transform { vertical: 40.0, horizontal: 30.0 } }
+        masked.masks = [Mask { name: "", parts: [MaskPart { shape: .Radial { x: 0.5, y: 0.5, radius_x: 0.05, radius_y: 0.05, angle: 0.0, feather: 0.0 } }], adjustments: LocalAdjustments { exposure: 3.0 } }]
+        let cases: [Settings] = [
+            move masked, Settings { noise: NoiseReduction { color: 60.0 } }, Settings { presence: Presence { dehaze: 90.0 } }, Settings { presence: Presence { clarity: 80.0 } },
+        ]
+        let o = RenderOptions { width: 640, height: 440 }
+        for s in cases {
+            let whole = d.render(s, o)
+            for (x, y) in [(261u64, 193u64), (278, 202), (310, 189)] {
+                let part = d.render(s, RenderOptions { area: Region { x, y, width: 60, height: 40 }, ..o })
+                for i in 0..60 * 40u64 {
+                    let there = ((y + i / 60) * 640 + x + i % 60) * 4
+                    for c in 0..3u64 { assert std.i64.abs(part.pixels[i * 4 + c].to_i64() - whole.pixels[there + c].to_i64()) <= 2 }
+                }
+            }
+        }
+    }
+}
+
 test "a small repair is enough to look for things again" {
     provide { std.tasks.PoolTasks } {
         let d = Developer.new(Source { photo: chart(400, 300), is_raw: true })

@@ -126,8 +126,9 @@ priv fn corrected_plane(p: Plane, g: Geometry) -> Plane needs { std.tasks.Tasks 
     }
 }
 
-/// How many pixels around an area the filters of `s` read.
-priv fn filter_reach(s: Settings, o: RenderOptions, scale: f32) -> u64 {
+/// What the filters of `s` read for the area to render. Some of them work on smaller planes, and a part of a photo shares
+/// the pixels of those with all of it if it starts at a multiple of their steps.
+priv fn filter_area(s: Settings, o: RenderOptions, scale: f32) -> Region {
     let reach: u64 = 0
     let masks: [Mask] = if s.panels.masks { s.masks.view_of() } else { [] }
     let has_texture = s.panels.basic && s.presence.texture != 0.0
@@ -147,9 +148,19 @@ priv fn filter_reach(s: Settings, o: RenderOptions, scale: f32) -> u64 {
     if has_noise { reach += noise_reach(scale) }
     if has_texture || has_clarity || has_dehaze { reach += local_contrast_reach(has_clarity, has_dehaze, scale) }
     if has_sharpening { reach += sharpening_reach(s.sharpening, scale) }
-    if s.panels.lens_blur && s.lens_blur.is_on { reach += lens_blur_reach(std.num.max(o.width, o.height)) }
+    let step = common_multiple(NOISE_STEP, local_contrast_step(has_clarity, has_dehaze, scale))
+    if s.blurs_by_depth() {
+        reach += lens_blur_reach(std.num.max(o.width, o.height))
+        step = common_multiple(step, depth_step(o.width, o.height))
+    }
     // Steps of 32, so that a small change of a radius doesn't repeat the first steps.
-    (reach + 8 + 31) / 32 * 32
+    o.shown_area().grown((reach + 8 + 31) / 32 * 32, o.width, o.height).aligned(step)
+}
+
+priv fn common_multiple(a: u64, b: u64) -> u64 {
+    let multiple = a
+    while multiple % b != 0 { multiple += a }
+    multiple
 }
 
 priv fn NoiseReduction.removes_noise(n: NoiseReduction) -> bool { n.luminance > 0.0 || n.color > 0.0 }
@@ -163,6 +174,12 @@ priv fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Regio
     }
 }
 
+/// `area` and what it needs to start at multiples of `step` pixels.
+priv fn Region.aligned(area: Region, step: u64) -> Region {
+    let (extra_x, extra_y) = (area.x % step, area.y % step)
+    Region { x: area.x - extra_x, y: area.y - extra_y, width: area.width + extra_x, height: area.height + extra_y }
+}
+
 /// Goes through the steps that need the whole photo.
 fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame needs { std.tasks.Tasks } {
     let upright = d.find_upright(s)
@@ -170,7 +187,7 @@ fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame n
     let geometry = Geometry.new(source_width, d.source.photo.height, s, d.source.lens, upright, o.ignores_crop)
     let (full_width, full_height) = if o.ignores_crop { d.uncropped_size(s) } else { d.size(s) }
     let scale = std.f32.max(o.width.to_f32() / full_width.to_f32(), o.height.to_f32() / full_height.to_f32())
-    let area = o.shown_area().grown(filter_reach(s, o, scale), o.width, o.height)
+    let area = filter_area(s, o, scale)
     d.fill_base(s, o, geometry, area, scale)
 
     let white = d.white(s)
@@ -269,11 +286,8 @@ priv fn Developer.patch_base(mut d: Developer, s: Settings, o: RenderOptions, ke
     let reach = if new.noise.removes_noise() && !new.is_draft { noise_reach(scale) } else { 0 }
     let changed = repaired.grown(reach, o.width, o.height).within(area)
     if changed.width > 0 && changed.height > 0 {
-        // What the filters read around it. It starts at an even pixel, because color noise is
-        // reduced at half the size.
-        let around = changed.grown(reach * 2 + 16, o.width, o.height).within(area)
-        let (extra_x, extra_y) = ((around.x - area.x) % 2, (around.y - area.y) % 2)
-        around = Region { x: around.x - extra_x, y: around.y - extra_y, width: around.width + extra_x, height: around.height + extra_y }
+        // What the filters read around it.
+        let around = changed.grown(reach * 2 + 16, o.width, o.height).within(area).aligned(NOISE_STEP)
         let part = blank_photo(0, 0)
         d.sample(s, RenderOptions { is_draft: new.is_draft, ..o }, new.geometry, around, mut part)
         new.clean(mut part, scale)
@@ -535,7 +549,7 @@ priv fn Developer.fill_work(mut d: Developer, s: Settings, o: RenderOptions, fra
         std.mem.swap(mut d.work, mut d.sharp)
         if frame.is_encoded { decode_photo(mut d.sharp) }
         resize_photo(mut d.work, area.width, area.height)
-        let depth = d.depth_of(s, frame.geometry, o, area, depth_step(area.width, area.height))
+        let depth = d.depth_of(s, frame.geometry, o, area, depth_step(o.width, o.height))
         lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
     }
     if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, [], 1.0) }

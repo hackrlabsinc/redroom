@@ -17,6 +17,9 @@ priv fn noise_at(level: f32) -> f32 {
     mix(NOISE_BY_SIZE[first], NOISE_BY_SIZE[first + 1], place - first.to_f32())
 }
 
+/// How many times smaller than the photo `reduce_noise` works out the colors.
+pub const NOISE_STEP: u64 = 2
+
 /// How many pixels of the result around an area `reduce_noise` reads.
 pub fn noise_reach(scale: f32) -> u64 { if scale > 0.7 { 96 } else if scale > 0.3 { 48 } else { 24 } }
 

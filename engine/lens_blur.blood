@@ -65,7 +65,7 @@ pub fn lens_blur(mut photo: Photo, b: LensBlur, depth: Plane) needs { std.tasks.
 /// How far a pixel can spread in a result whose longer side is `side`.
 pub fn lens_blur_reach(side: u64) -> u64 { std.f32.ceil(side.to_f32() * LARGEST_BLUR).to_u64() + 2 }
 
-/// How many pixels of a photo share one of the depth that `lens_blur_in` takes.
+/// How many pixels of a result share one of the depth that `lens_blur_in` takes.
 pub fn depth_step(width: u64, height: u64) -> u64 { std.num.max(std.num.max(width, height) / DEPTH_SIDE, 1) }
 
 /// Blurs `photo`, which is `area` of a result with `width` by `height` pixels, and writes it to
@@ -89,7 +89,7 @@ pub fn lens_blur_in(
         middle_x: half_width - area.x.to_f32(), middle_y: half_height - area.y.to_f32()
         half_diagonal: std.f32.sqrt(half_width * half_width + half_height * half_height)
     }
-    let blurs = blur_radii(photo, depth, b, largest)
+    let blurs = blur_radii(photo, depth, depth_step(width, height), b, largest)
     let (nearest, farthest) = extremes(blurs)
     let boosts = highlight_boosts(photo, b.highlights, largest)
     let radii = layer_radii(largest)
@@ -121,12 +121,11 @@ pub fn lens_blur_in(
 }
 
 /// The radius that each pixel spreads over: positive behind the focus, and negative before it.
-priv fn blur_radii(photo: Photo, depth: Plane, b: LensBlur, largest: f32) -> Plane needs { std.tasks.Tasks } {
+priv fn blur_radii(photo: Photo, depth: Plane, by: u64, b: LensBlur, largest: f32) -> Plane needs { std.tasks.Tasks } {
     let near = std.f32.min(b.focus_near, b.focus_far) / 100.0
     let far = std.f32.max(b.focus_near, b.focus_far) / 100.0
     let behind = std.f32.clamp(1.0 - far, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
     let before = std.f32.clamp(near, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
-    let by = depth_step(photo.width, photo.height)
     let fit = fit_to_colors(depth, rooted(shrink_photo(photo, by)), 5, 0.0008)
     plane_by_rows(photo.width, photo.height) { y, mut out =>
         // The depth with its edges at those of the photo.

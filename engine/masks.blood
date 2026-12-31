@@ -61,28 +61,30 @@ priv fn version_of(photo: Photo) -> u64 {
     result
 }
 
-/// Where the pixels of an area are in the source, at the corners of a grid.
-priv struct SourceGrid { columns: u64, places: Vec<(f32, f32)> }
+/// Where the pixels of an area are in the source, at the corners of a grid. The area starts at (`left`, `top`) in it, so
+/// that all areas of a result share one grid.
+priv struct SourceGrid { left: u64, top: u64, columns: u64, places: Vec<(f32, f32)> }
 
 priv fn source_grid(g: Geometry, width: u64, height: u64, area: Region) -> SourceGrid {
-    let columns = area.width / GRID_STEP + 2
-    let rows = area.height / GRID_STEP + 2
+    let (left, top) = (area.x % GRID_STEP, area.y % GRID_STEP)
+    let columns = (left + area.width) / GRID_STEP + 2
+    let rows = (top + area.height) / GRID_STEP + 2
     let places: Vec<(f32, f32)> = Vec.with_capacity(columns * rows)
     for row in 0..rows {
         for column in 0..columns {
-            let x = ((area.x + column * GRID_STEP).to_f32() + 0.5) / width.to_f32()
-            let y = ((area.y + row * GRID_STEP).to_f32() + 0.5) / height.to_f32()
+            let x = ((area.x - left + column * GRID_STEP).to_f32() + 0.5) / width.to_f32()
+            let y = ((area.y - top + row * GRID_STEP).to_f32() + 0.5) / height.to_f32()
             places.push(g.to_source(x, y))
         }
     }
-    SourceGrid { columns, places: move places }
+    SourceGrid { left, top, columns, places: move places }
 }
 
 /// Writes where the pixels of row `y` are, from 0 to 1 across the source.
 priv fn locate_row(grid: SourceGrid, y: u64, mut xs: [f32], mut ys: [f32]) {
-    let row = y / GRID_STEP * grid.columns
-    let down = (y % GRID_STEP).to_f32() / GRID_STEP.to_f32()
-    for cell in 0..(xs.len() + GRID_STEP - 1) / GRID_STEP {
+    let row = (grid.top + y) / GRID_STEP * grid.columns
+    let down = ((grid.top + y) % GRID_STEP).to_f32() / GRID_STEP.to_f32()
+    for cell in 0..(grid.left + xs.len() + GRID_STEP - 1) / GRID_STEP {
         let above_left = grid.places[row + cell]
         let above_right = grid.places[row + cell + 1]
         let below_left = grid.places[row + grid.columns + cell]
@@ -92,9 +94,9 @@ priv fn locate_row(grid: SourceGrid, y: u64, mut xs: [f32], mut ys: [f32]) {
         let step_x = (mix(above_right.0, below_right.0, down) - from_x) / GRID_STEP.to_f32()
         let step_y = (mix(above_right.1, below_right.1, down) - from_y) / GRID_STEP.to_f32()
         let start = cell * GRID_STEP
-        for i in 0..std.num.min(GRID_STEP, xs.len() - start) {
-            xs[start + i] = from_x + step_x * i.to_f32()
-            ys[start + i] = from_y + step_y * i.to_f32()
+        for i in std.num.max(start, grid.left)..std.num.min(start + GRID_STEP, grid.left + xs.len()) {
+            xs[i - grid.left] = from_x + step_x * (i - start).to_f32()
+            ys[i - grid.left] = from_y + step_y * (i - start).to_f32()
         }
     }
 }
@@ -110,8 +112,7 @@ pub fn mask_plane(
         return plane_by_rows(area.width, area.height) { _, mut out => for value in mut out { value = if mask.is_inverted { 1.0 } else { 0.0 } } }
     }
     let grid = source_grid(g, width, height, area)
-    // How large a pixel of the result is, as a fraction of the longer side of the source.
-    let pixel = pixel_size(g, grid)
+    let pixel = pixel_size(g, width)
     // The first part has nothing before it to take away from, so its operation does not count.
     let first = mask.parts[0]
     let result = shape_plane(first.shape, g, grid, area, pixel, look, photo, mut cache)
@@ -125,14 +126,14 @@ pub fn mask_plane(
 
 priv fn invert(mut plane: Plane) needs { std.tasks.Tasks } { fill_rows(mut plane) { _, mut row => for value in mut row { value = 1.0 - value } } }
 
-priv fn pixel_size(g: Geometry, grid: SourceGrid) -> f32 {
-    let longer = std.f32.max(g.source_width, g.source_height)
-    let middle = grid.places.len() / grid.columns / 2 * grid.columns + grid.columns / 2
-    let a = grid.places[middle - 1]
-    let b = grid.places[middle]
-    let dx = (b.0 - a.0) * g.source_width / longer
-    let dy = (b.1 - a.1) * g.source_height / longer
-    std.f32.max(std.f32.sqrt(dx * dx + dy * dy) / GRID_STEP.to_f32(), 0.000001)
+/// How large a pixel in the middle of the result is, as a fraction of the longer side of the source.
+priv fn pixel_size(g: Geometry, width: u64) -> f32 {
+    let step = GRID_STEP.to_f32()
+    let a = g.to_source(0.5 - step / width.to_f32(), 0.5)
+    let b = g.to_source(0.5, 0.5)
+    let dx = (b.0 - a.0) * g.source_width / g.longer_side()
+    let dy = (b.1 - a.1) * g.source_height / g.longer_side()
+    std.f32.max(std.f32.sqrt(dx * dx + dy * dy) / step, 0.000001)
 }
 
 priv fn combine(mut result: Plane, part: Plane, op: MaskOp, is_inverted: bool) needs { std.tasks.Tasks } {
