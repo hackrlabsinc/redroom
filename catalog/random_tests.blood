@@ -1,0 +1,279 @@
+/// Random edits, compared with what the file has, with what undoing should lead back to, and with
+/// slow ways to find the same.
+namespace catalog
+
+priv const WORDS: [str; 8] = ["Heron", "heron at sea", "Ærø", "IMG 9", "", "two  words", "a\tb\nc", "Coast"]
+priv const PATHS: [str; 6] = ["Animals|Birds|Heron", "Animals|Birds", "Coast", "animals|Fish", "Places|Coast", "Ærø"]
+
+priv fn word(mut r: std.rand.Rng) -> str { WORDS[r.below(WORDS.len())].clone() }
+
+/// Up to six photos, each once.
+priv fn some_photos(c: Catalog, mut r: std.rand.Rng) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if c.photos.is_empty() { return ids }
+    for _ in 0..r.below(6) + 1 {
+        let id = c.photos[r.below(c.photos.len())].id
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn random_file(mut r: std.rand.Rng) -> NewFile {
+    let n = r.below(400)
+    let file = shot("/p/${n % 5}/${["", "in/"][n % 2]}IMG_$n.${["arw", "jpg", "dng", "heic"][n % 4]}", if r.below(5) == 0 { 0 } else { 1_700_000_000 + r.below(3_000_000).to_i64() })
+    file.metadata.keywords = [PATHS[r.below(PATHS.len())].clone() for _ in 0..r.below(3)]
+    file.metadata.rating = r.below(6).to_u32()
+    file.metadata.title = word(mut r)
+    file.metadata.model = ["", "X-T5", "EOS R5"][r.below(3)].clone()
+    file.metadata.iso = (r.below(4) * 100).to_u32()
+    file.metadata.aperture = [0.0f32, 2.8, 2.80078125, 4.0][r.below(4)]
+    file.metadata.exposure_time = [0.0f64, 0.004, 0.00401, 0.5, 2.0][r.below(5)]
+    file.metadata.focal_length = [0.0f32, 35.0, 50.0][r.below(3)]
+    if r.below(4) == 0 { file.settings = .Some(random_settings(mut r)) }
+    file
+}
+
+priv fn random_settings(mut r: std.rand.Rng) -> engine.Settings {
+    let s = engine.Settings.initial(r.below(2) == 0)
+    for _ in 0..r.below(4) { change_settings(mut r, mut s) }
+    s
+}
+
+priv fn change_settings(mut r: std.rand.Rng, mut s: engine.Settings) {
+    let presets = built_in_presets()
+    match r.below(9) {
+        0 => s.tone.exposure = [0.0f32, -0.0, 0.1, 1.0, -2.35][r.below(5)]
+        1 => s.tone.contrast = r.range_f32(-100.0, 100.0)
+        2 => s.crop.left = [0.0f32, 0.1, 0.25][r.below(3)]
+        3 => s.crop.turns = r.below(4).to_u32()
+        4 => s.is_monochrome = !s.is_monochrome
+        5 => s = presets[r.below(presets.len())].settings.clone()
+        6 => s = engine.Settings {}
+        7 => s = engine.Settings.initial(r.below(2) == 0)
+        _ => s.white.temperature = r.range_f32(2000.0, 9000.0)
+    }
+}
+
+priv fn random_rules(c: Catalog, mut r: std.rand.Rng) -> RuleSet {
+    let rules: Vec<Rule> = []
+    for _ in 0..r.below(3) + 1 {
+        let field = RULE_FIELDS[r.below(RULE_FIELDS.len())]
+        let rule = field.default_rule()
+        let ops = field.ops()
+        rule.op = ops[r.below(ops.len())]
+        match field.value_kind(rule.op) {
+            .Text => rule.value = word(mut r)
+            .Number => { rule.value = "${r.below(5)}"; rule.value2 = "${r.below(200)}" }
+            .Days => rule.value = "${r.below(3)}"
+            .Date => { rule.value = "2023-11-2${r.below(9)}"; rule.value2 = "2023-12-0${r.below(8) + 1}" }
+            .Choice => rule.value = field.choices()[r.below(field.choices().len())].clone()
+            .Collection => rule.value = "${c.collections[r.below(c.collections.len())].id}"
+            .Folder => if !c.folders.is_empty() { rule.value = "${c.folders[r.below(c.folders.len())].id}" }
+            .None => ()
+        }
+        rules.push(rule)
+    }
+    RuleSet { match_all: r.below(2) == 0, rules }
+}
+
+priv fn random_filter(c: Catalog, mut r: std.rand.Rng) -> Filter {
+    let f = Filter {}
+    if r.below(2) == 0 { f.text = word(mut r) }
+    f.text_field = TEXT_FIELDS[r.below(TEXT_FIELDS.len())]
+    f.text_rule = TEXT_RULES[r.below(TEXT_RULES.len())]
+    if r.below(3) == 0 { f.min_rating = r.below(6).to_u32() }
+    if r.below(5) == 0 { f.flags = [FLAGS[r.below(3)]] }
+    if r.below(5) == 0 { f.is_edited = .Some(r.below(2) == 0) }
+    for _ in 0..r.below(3) {
+        let by = FACETS[r.below(FACETS.len())]
+        let values = c.facets([photo.id for photo in c.photos], by)
+        if values.is_empty() || f.columns.any({ column => column.by == by }) { continue }
+        f.columns.push(MetadataFilter { by, values: [values[r.below(values.len())].0.clone()] })
+    }
+    f
+}
+
+/// Does one random thing that can be undone. Some of them change nothing or are refused.
+priv fn act(mut c: Catalog, mut r: std.rand.Rng) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let ids = some_photos(c, mut r)
+    let one = if ids.is_empty() { 0 } else { ids[0] }
+    let keyword = if c.keywords.is_empty() { 0 } else { c.keywords[r.below(c.keywords.len())].id }
+    let collection = c.collections[r.below(c.collections.len())].id
+    let kind = [CollectionKind.Set, .Manual, .Smart, .Smart][r.below(4)]
+    let name = ["Exposure", "Crop", "Reset"][r.below(3)].clone()
+    match r.below(38) {
+        0 | 1 => { let _ = c.add_photos([random_file(mut r) for _ in 0..r.below(5) + 1])? }
+        2 => { let _ = c.continue_import([random_file(mut r) for _ in 0..r.below(3) + 1])? }
+        3 => c.set_rating(ids, r.below(6).to_u32())?
+        4 => c.add_rating(ids, r.range_i32(-2, 3))?
+        5 => c.set_flag(ids, FLAGS[r.below(3)])?
+        6 => c.set_label(ids, LABELS[r.below(6)])?
+        7 | 8 | 9 => {
+            let to = random_settings(mut r)
+            c.set_settings(one, to, name)?
+        }
+        10 | 11 => {
+            let more = r.range_f32(-1.0, 1.0)
+            c.edit_settings(ids, name) { is_raw, mut s => if is_raw { s.tone.exposure += more } else { s.crop.turns = (s.crop.turns + 1) % 4 } }?
+        }
+        12 => c.apply_settings(ids, random_settings(mut r), if r.below(2) == 0 { SettingsParts.all() } else { SettingsParts {} }, "Paste settings")?
+        13 => c.sync_settings(one, random_settings(mut r), some_photos(c, mut r), SettingsParts {}, name)?
+        14 => { let _ = c.add_snapshot(one, word(mut r))? }
+        15 => { let found = c.snapshots(one)?; if !found.is_empty() { if r.below(2) == 0 { c.rename_snapshot(found[0].id, word(mut r))? } else { c.delete_snapshot(found[0].id)? } } }
+        16 => c.clear_history(one)?
+        17 => { let _ = c.make_virtual_copy(one)? }
+        18 => c.rename_copy(one, word(mut r))?
+        19 => c.set_metadata(ids, MetadataChange { field: METADATA_FIELDS[r.below(METADATA_FIELDS.len())], value: word(mut r) })?
+        20 => c.shift_time(ids, r.range_i64(-90_000, 90_000))?
+        21 => c.set_location(ids, if r.below(3) == 0 { .None } else { .Some(Location { latitude: r.range_f64(-90.0, 90.0), longitude: 12.5 }) })?
+        22 => { let _ = c.add_keyword(PATHS[r.below(PATHS.len())])? }
+        23 => c.tag(ids, keyword)?
+        24 => c.untag(ids, keyword)?
+        25 => c.rename_keyword(keyword, word(mut r))?
+        26 => c.move_keyword(keyword, if r.below(2) == 0 || c.keywords.is_empty() { 0 } else { c.keywords[r.below(c.keywords.len())].id })?
+        27 => if r.below(3) == 0 { c.delete_keyword(keyword)? } else { c.set_synonyms(keyword, [word(mut r), word(mut r)])? }
+        28 => { let _ = c.stack(ids)? }
+        29 => c.unstack(ids)?
+        30 => if r.below(2) == 0 { c.remove_from_stack(ids)? } else { c.set_stack_top(one)? }
+        31 => c.auto_stack([photo.id for photo in c.photos], 100_000)?
+        32 => { let _ = c.add_collection(word(mut r), if r.below(2) == 0 { 0 } else { collection }, kind, if kind == .Smart { random_rules(c, mut r) } else { RuleSet {} })? }
+        33 => c.add_to_collection(collection, ids)?
+        34 => match r.below(4) {
+            0 => c.delete_collection(collection)?
+            1 => c.move_collection(collection, c.collections[r.below(c.collections.len())].id)?
+            2 => c.remove_from_collection(collection, ids)?
+            _ => c.reorder_collection(collection, ids)?
+        }
+        35 => if c.collections.any({ it => it.id == collection && it.kind == .Smart }) { c.set_rules(collection, random_rules(c, mut r))? }
+        36 => c.remove_photos(ids[0..std.num.min(ids.len(), 2)])?
+        _ => match r.below(3) {
+            0 => { let _ = c.add_folder(["/p", "/p/1", "/q"][r.below(3)])? }
+            1 => if !c.folders.is_empty() && r.below(2) == 0 { c.remove_folder(c.folders[r.below(c.folders.len())].id)? }
+            _ => c.replace_metadata(one, random_file(mut r).metadata)?
+        }
+    }
+}
+
+/// Things that undoing leaves as they are.
+priv fn move_files(mut c: Catalog, mut r: std.rand.Rng) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let ids = some_photos(c, mut r)
+    if ids.is_empty() { return }
+    match r.below(4) {
+        0 => c.move_photo(ids[0], "/moved/${r.below(3)}", "IMG_${r.below(1000)}.jpg")?
+        1 => c.set_missing(ids, r.below(2) == 0)?
+        2 => c.update_file(ids[0], r.below(100), 7)?
+        _ => if !c.folders.is_empty() { c.relocate_folder(c.folders[r.below(c.folders.len())].id, "/new/${r.below(1000)}")? }
+    }
+}
+
+/// The columns the way that they are defined: each counts what `find` shows for the columns before it.
+priv fn slow_columns(c: Catalog, source: Source, filter: Filter, facets: [Facet], collapses: bool) -> Vec<Vec<(str, u64)>> needs { std.sys.Clock } {
+    let before = Filter { columns: [], ..filter.clone() }
+    let columns: Vec<Vec<(str, u64)>> = []
+    for by in facets {
+        columns.push(c.facets(c.find(source, before, Sort {}, collapses), by))
+        for column in filter.columns { if column.by == by { before.columns.push(column.clone()) } }
+    }
+    columns
+}
+
+/// Compares `c` with the same catalog read from a copy of its file, and quick answers with slow ones.
+priv fn check_everything(mut c: Catalog, copy_path: str, mut r: std.rand.Rng, what: str) needs { std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    for suffix in ["", "-wal", "-shm"] {
+        if std.sys.Fs.exists("$copy_path$suffix")? { std.sys.Fs.remove("$copy_path$suffix")? }
+        if suffix != "-shm" && std.sys.Fs.exists("${c.path}$suffix")? { let _ = std.sys.Fs.copy_file("${c.path}$suffix", "$copy_path$suffix")? }
+    }
+    let copy = Catalog.open(copy_path)?
+    defer copy.close()
+    std.r#test.assert_eq("in the file after $what", picture(copy)?, picture(c)?)
+    for photo in c.photos {
+        assert copy.photo(photo.id) is .Some(other) && other.revision == photo.revision
+        assert photo.is_edited == (c.settings(photo.id)? != engine.Settings.initial(photo.is_raw))
+    }
+    for i in 0..c.keywords.len() { assert c.find_keyword(c.keyword_path(c.keywords[i].id)) == c.keywords[i].id }
+    let counts = c.count_smart_collections()
+    for collection in c.collections {
+        if collection.kind != .Smart { continue }
+        let count = [photo.id for photo in c.photos if collection.rules.matches(c, photo.id)].len()
+        std.r#test.assert_eq("count of ${collection.id} after $what", counts.lookup(collection.id) ?? 999, copy.collection_count(collection.id))
+        if !c.has_nested_rules() { std.r#test.assert_eq("members of ${collection.id} after $what", count, copy.collection_count(collection.id)) }
+    }
+    for _ in 0..4 {
+        let filter = random_filter(c, mut r)
+        let source: Source = match r.below(4) {
+            0 => .Collection(c.collections[r.below(c.collections.len())].id)
+            1 => if c.folders.is_empty() { .All } else { .Folder { id: c.folders[r.below(c.folders.len())].id, includes_subfolders: r.below(2) == 0 } }
+            _ => .All
+        }
+        let sort = Sort { by: SORT_KEYS[r.below(SORT_KEYS.len())], is_descending: r.below(2) == 0 }
+        let collapses = r.below(2) == 0
+        std.r#test.assert_eq("find after $what", c.find(source, filter, sort, collapses), copy.find(source, filter, sort, collapses))
+        let facets: Vec<Facet> = [FACETS[r.below(FACETS.len())], FACETS[r.below(FACETS.len())]]
+        for column in filter.columns { facets.push(column.by) }
+        assert c.facet_columns(source, filter, facets, collapses) == slow_columns(copy, source, filter, facets, collapses)
+    }
+}
+
+@timeout(ms: 600000)
+test "random edits are in the file, can be undone, and show everywhere" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-random")?
+        defer (move dir).close()?
+        let r = std.rand.seeded(seed + 1)
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        let copy_path = dir.join("copy.redroom")?
+        // What undoing and redoing should lead to.
+        let before: Vec<str> = []
+        let after: Vec<str> = []
+        for step in 0..120u64 {
+            let was = picture(c)?
+            let what = "step $step of $seed"
+            let kind = r.below(20)
+            if kind < 3 {
+                let expected = (try before.pop()).ok()
+                let done = c.undo()?
+                assert done.is_some() == expected.is_some()
+                if expected is .Some(text) {
+                    std.r#test.assert_eq("undo ${c.redo_name() ?? ""} at $what", picture(c)?, text)
+                    after.push(was)
+                }
+            } else if kind < 5 {
+                let expected = (try after.pop()).ok()
+                let done = c.redo()?
+                assert done.is_some() == expected.is_some()
+                if expected is .Some(text) {
+                    std.r#test.assert_eq("redo ${c.undo_name() ?? ""} at $what", picture(c)?, text)
+                    before.push(was)
+                }
+            } else if kind == 5 {
+                let _ = try move_files(mut c, mut r)
+                c.done.clear()
+                c.undone.clear()
+                before.clear()
+                after.clear()
+            } else if kind == 6 {
+                c.reopen()?
+                std.r#test.assert_eq("reopened at $what", picture(c)?, was)
+                before.clear()
+                after.clear()
+            } else {
+                // Older versions saved settings in full.
+                for row in c.query("SELECT photo, settings FROM settings", [])?.rows {
+                    if r.below(4) != 0 { continue }
+                    let full = std.json.encode(std.json.decode<engine.Settings>(text_at(row, 1))?)
+                    c.write("UPDATE settings SET settings = ? WHERE photo = ?", [.text(full), integer(id_at(row, 0))])?
+                }
+                // Not every edit comes soon after the one before.
+                if !c.done.is_empty() && r.below(2) == 0 { c.done[c.done.len() - 1].made = 0 }
+                let count = c.done.len()
+                let redos = c.undone.len()
+                let result = try act(mut c, mut r)
+                if result is .Err(_) { std.r#test.assert_eq("refused at $what", picture(c)?, was) }
+                if c.done.len() > count { before.push(was) }
+                if c.undone.len() < redos { after.clear() }
+            }
+            check_everything(mut c, copy_path, mut r, what)?
+        }
+        c.close()
+    }
+}
