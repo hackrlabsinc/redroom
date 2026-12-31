@@ -185,3 +185,18 @@ test "a color range picks its color, and a luminance range its tones" {
         assert value_at(tones, 215, 50) == 0.0
     }
 }
+
+test "brushes and objects of a long session take little memory" {
+    provide { std.tasks.PoolTasks } {
+        let cache = SelectionCache.new()
+        let area = Region { width: 30, height: 20 }
+        for i in 0..20u64 {
+            let mask = mask_of([MaskPart { shape: .Brush { strokes: [Stroke { points: [Dab { x: 0.04 * i.to_f32(), y: 0.5 }], size: 0.1 }] } }])
+            let plane = mask_plane(mask, wide_geometry(), 30, 20, area, no_look(), no_look(), mut cache)
+            assert value_at(plane, i * 6 / 5, 10) > 0.0
+        }
+        let bytes: u64 = 0
+        for drawing in cache.drawings { bytes += bytes_of(drawing.plane) }
+        assert bytes <= REMEMBERED && cache.drawings.len() > 2
+    }
+}

@@ -1,8 +1,9 @@
 /// How much a mask covers each pixel of a result.
 namespace engine
 
-/// How many brushes and objects `SelectionCache` remembers.
-priv const REMEMBERED: u64 = 24
+/// How many bytes `SelectionCache` remembers of brushes, and as many of objects. A brush takes about 11 MB, and an object 3.
+/// The planes of masks in use are kept by `Developer`, so this is for going back and for other sizes of the result.
+priv const REMEMBERED: u64 = 64_000_000
 /// Positions in the source are worked out at a grid of pixels, and are straight lines between.
 priv const GRID_STEP: u64 = 16
 
@@ -360,15 +361,19 @@ priv fn SelectionCache.find_object(mut c: SelectionCache, sides: [f32; 4]) -> u6
     c.keep_object(sides, move plane)
 }
 
-/// Remembers an object, in place of the one that was used least recently, and returns its index.
+/// Remembers an object, and returns its index.
 priv fn SelectionCache.keep_object(mut c: SelectionCache, sides: [f32; 4], move plane: Plane) -> u64 {
-    let entry = ObjectSelection { sides, plane: move plane, used: c.uses }
-    if c.objects.len() < REMEMBERED { c.objects.push(move entry); return c.objects.len() - 1 }
-    let oldest: u64 = 0
-    for i in 0..c.objects.len() { if c.objects[i].used < c.objects[oldest].used { oldest = i } }
-    c.objects[oldest] = move entry
-    oldest
+    while c.objects.len() > 0 && (c.objects.len() + 1) * bytes_of(plane) > REMEMBERED {
+        let oldest: u64 = 0
+        for i in 0..c.objects.len() { if c.objects[i].used < c.objects[oldest].used { oldest = i } }
+        let _ = try c.objects.remove(oldest)
+    }
+    c.objects.push(ObjectSelection { sides, plane: move plane, used: c.uses })
+    c.objects.len() - 1
 }
+
+/// All drawings of a photo have the same size, and so do all objects.
+priv fn bytes_of(plane: Plane) -> u64 { plane.values.len() * 4 }
 
 /// Draws the strokes, or what is new in them, and returns the index of the drawing.
 priv fn SelectionCache.draw(mut c: SelectionCache, strokes: [Stroke], g: Geometry) -> u64 {
@@ -381,14 +386,15 @@ priv fn SelectionCache.draw(mut c: SelectionCache, strokes: [Stroke], g: Geometr
         let is_same_size = d.plane.width == width && d.plane.height == height
         if is_same_size && !d.strokes.is_empty() && d.strokes.len() >= most && can_continue(d, strokes) { best = .Some(i); most = d.strokes.len() }
     }
-    let index = if best is .Some(i) { i } else if c.drawings.len() < REMEMBERED {
-        c.drawings.push(BrushDrawing { strokes: [], plane: blank_plane(width, height) })
+    let index = if best is .Some(i) { i } else {
+        let plane = blank_plane(width, height)
+        while c.drawings.len() > 0 && (c.drawings.len() + 1) * bytes_of(plane) > REMEMBERED {
+            let oldest: u64 = 0
+            for i in 0..c.drawings.len() { if c.drawings[i].used < c.drawings[oldest].used { oldest = i } }
+            let _ = try c.drawings.remove(oldest)
+        }
+        c.drawings.push(BrushDrawing { strokes: [], plane: move plane })
         c.drawings.len() - 1
-    } else {
-        let oldest: u64 = 0
-        for i in 0..c.drawings.len() { if c.drawings[i].used < c.drawings[oldest].used { oldest = i } }
-        c.drawings[oldest] = BrushDrawing { strokes: [], plane: blank_plane(width, height) }
-        oldest
     }
     continue_drawing(mut c.drawings[index], strokes, c.colors)
     c.drawings[index].used = c.uses

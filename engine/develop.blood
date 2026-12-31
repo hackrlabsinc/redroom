@@ -199,7 +199,8 @@ fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame n
     if recipe.changes_regions { d.find_tones(o, geometry, area) }
     let presence = if s.panels.basic { s.presence } else { Presence {} }
     let has_contrast = presence.texture != 0.0 || presence.clarity != 0.0 || presence.dehaze != 0.0 || (d.locals.is_active && d.locals.planes.changes_contrast())
-    if has_contrast { d.fill_scene(recipe, presence, move tone_key, area, scale) }
+    if has_contrast { d.fill_scene(recipe, presence, move tone_key, area, scale) } else { d.scene = Scene {} }
+    if !d.is_touched() { d.touched = Touched {} }
 
     let is_encoded = d.sharpens(s) || !(o.sharpening is .None) || o.shown is .SharpeningMask
     let is_whole = s.blurs_by_depth() || !(o.sharpening is .None) || o.shown is .SharpeningMask | .Spots || (d.sharpens(s) && s.sharpening.masking > 0.0)
@@ -370,7 +371,12 @@ priv fn Developer.find_locals(
     let applies = s.panels.masks && !s.masks.is_empty()
     d.locals.is_active = false
     for known in mut d.planes { known.is_used = false }
-    if !applies && shown is .None { return }
+    if !applies { d.locals = Locals { revision: d.locals.revision } }
+    if !applies && shown is .None {
+        d.planes = []
+        d.look = Look { revision: d.look.revision }
+        return
+    }
 
     let needs_look = s.masks.any { mask => mask.parts.any { part => part.goes_by_tone() } }
     if needs_look { d.find_look(s, o, g, area, white, tone_key) }

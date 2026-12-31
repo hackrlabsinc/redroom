@@ -624,3 +624,16 @@ test "what a mask cleans up is the same when another mask makes it work on all o
         }
     }
 }
+
+test "masks and contrast that were off for a while look the same again" {
+    provide { std.tasks.PoolTasks } {
+        let o = RenderOptions { width: 200, height: 140 }
+        let s = Settings { presence: Presence { clarity: 40.0 }, tone: Tone { shadows: 30.0 }, sharpening: Sharpening { amount: 40.0, masking: 20.0 } }
+        s.masks = [Mask { name: "", parts: [MaskPart { shape: .LuminanceRange { low: 20.0, high: 60.0, low_fade: 10.0, high_fade: 10.0 } }], adjustments: LocalAdjustments { noise: 40.0, exposure: 1.0 } }]
+        let d = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        let first = d.render(s, o).pixels
+        let _ = d.render(Settings {}, o)
+        assert d.planes.is_empty() && d.scene.photo.pixels.is_empty() && d.touched.photo.pixels.is_empty()
+        assert d.render(s, o).pixels == first
+    }
+}
