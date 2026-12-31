@@ -158,7 +158,9 @@ pub fn Catalog.preference(c: Catalog, key: str) -> Option<str> { c.preferences.l
 
 pub fn Catalog.set_preference(mut c: Catalog, key: str, value: str) needs { std.sys.Fs } fails { Error } {
     if c.preferences.get_view_str(key) is .Some(old) && old == value { return }
+    c.write(flush_rule(c.flushes_later), [])?
     c.write("INSERT OR REPLACE INTO preferences VALUES(?, ?)", [.text(key), .text(value)])?
+    if c.flushes_later { c.has_unflushed = true }
     c.preferences.insert(key.clone(), value.clone())
 }
 

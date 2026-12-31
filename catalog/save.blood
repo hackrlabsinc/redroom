@@ -11,8 +11,7 @@ priv fn integer(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
 ///
 /// With `is_late` they are in the log, but not yet on the disk. See `Catalog.take_unflushed`.
 priv fn save_changes(mut db: bsqlite.Database, changes: [Change], next_id: u64, revision: u64, is_late: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // A full one also flushes the late ones before it.
-    let _ = db.exec(if is_late { "PRAGMA synchronous = NORMAL" } else { "PRAGMA synchronous = FULL" })?
+    let _ = db.exec(flush_rule(is_late))?
     db.transaction { mut db =>
         save_photos(mut db, changes)?
         save_settings(mut db, changes, revision)?
@@ -22,6 +21,9 @@ priv fn save_changes(mut db: bsqlite.Database, changes: [Change], next_id: u64, 
         let _ = db.exec_params("INSERT OR REPLACE INTO info VALUES('next_id', ?)", [integer(next_id)])?
     }?
 }
+
+/// Whether the next transaction may end before it is on the disk. One that may not also flushes those before it.
+fn flush_rule(is_late: bool) -> str { if is_late { "PRAGMA synchronous = NORMAL" } else { "PRAGMA synchronous = FULL" } }
 
 /// Runs `sql` with the values that `read` gives for each change, and not for those without any.
 priv fn run_each(mut db: bsqlite.Database, sql: str, changes: [Change], read: |Change| -> Option<Vec<bsqlite.OwnedVal>>) needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -65,6 +65,8 @@ test "changes that files depend on are flushed at once" {
         assert c.take_unflushed() is .None
         c.set_rating([c.photos[0].id], 4)?
         assert c.take_unflushed() is .Some(_)
+        c.set_preference("module", "Develop")?
+        assert c.take_unflushed() is .Some(_)
         assert !flush_log("${c.path}-no-such-log")
         c.flush_at_once()?
         c.set_rating([c.photos[0].id], 5)?
