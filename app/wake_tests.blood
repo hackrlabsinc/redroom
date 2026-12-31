@@ -1,0 +1,16 @@
+namespace redroom
+
+test "finished work reaches the window in order, and quiet work doesn't wake it" {
+    provide { Waker } {
+        let jobs = Jobs.new(true)
+        let _ = jobs.done.try_send(.Warmed)
+        let _ = jobs.done.try_send(.Families(["A"]))
+        let _ = jobs.done.try_send(.Families(["B"]))
+        std.sync.Channel.close(jobs.done)
+        run_wake(jobs, 0)
+        assert jobs.arrived.try_recv() is .Ok(.Warmed)
+        assert jobs.arrived.try_recv() is .Ok(.Families(names)) && names == ["A"]
+        assert jobs.arrived.try_recv() is .Ok(.Families(names)) && names == ["B"]
+        Jobs.release(move jobs)
+    }
+}

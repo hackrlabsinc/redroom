@@ -1,0 +1,22 @@
+/// Passes on what background tasks finished, and wakes the window for it. By itself the window looks
+/// only every 16 ms while nothing happens.
+namespace redroom
+
+/// `ui.WindowHost` belongs to the task of the window. This one function takes a lock on every system,
+/// so that any task may call it.
+pub shareable extern service Waker {
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// Runs until the channel closes. `host` is the window's, or 0 for none to wake.
+pub fn run_wake(jobs: Jobs, host: u64) needs { Waker } {
+    loop {
+        let done = try { jobs.done.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // Nothing on the screen changes.
+        let is_quiet = done is .Warmed
+        if jobs.arrived.try_send(move done) is .Err(_) { return }
+        // One event is enough until the window has looked.
+        if is_quiet || host == 0 || jobs.is_awake.swap(true, .AcqRel) { continue }
+        let _ = Waker.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+    }
+}

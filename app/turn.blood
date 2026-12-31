@@ -5,7 +5,9 @@ namespace redroom
 pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool needs { ui.WindowHost, lettering.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let has_changed = false
     app.scale = bloodyui.pixels_per_point(window)
-    while jobs.done.try_recv() is .Ok(done) {
+    // Before looking, so that whatever finishes from here on wakes the window again.
+    jobs.is_awake.store(false, .Release)
+    while jobs.arrived.try_recv() is .Ok(done) {
         if done is .Warmed { app.warm.is_working = false; continue }
         receive(mut app, mut window, move done, jobs)
         has_changed = true

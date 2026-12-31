@@ -14,4 +14,6 @@ Package {
         Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "fd9510c0bf18314644733d1e8c3eeceb69a12311", path: "lib" }, caps: [.Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
+    // Wakes the window from any task.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
 }
