@@ -30,6 +30,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             bind_shortcuts(app, mut v)
             bloodyui.command_shortcut(mut v, .Command(.Open))
         }
+        if app.module == .Develop && app.develop.menu != .None { bloodyui.click_away(mut v, "away", .Develop(.OpenMenu(.None))) }
         let column = PAGE.frame(mut v, t)
         v.col("window", column) { mut v =>
             if app.shell.is_full { return draw_module(app, mut v, t) }

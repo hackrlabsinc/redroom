@@ -1,0 +1,26 @@
+namespace redroom
+
+test "an open menu of Develop closes with Escape, a click elsewhere or a choice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-menu")?
+        defer std.r#test.TempDir.close(move dir)?
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: "" }, module: .Develop }
+        let scene = ui.Scene.new<Msg>(1480.0, 940.0)
+        let shell = ui.FakeShell {}
+        let escape: Vec<ui.Input> = [.Key { key: .Escape, mods: ui.Mods {} }]
+        let click: Vec<ui.Input> = [.Move { x: 700.0, y: 300.0 }, .Down { x: 700.0, y: 300.0 }, .Up { x: 700.0, y: 300.0 }]
+        for inputs in [escape, click] {
+            app.develop.menu = .Zoom
+            scene.invalidate()
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            for input in inputs { scene.input_with(mut app, input, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) }) }
+            assert app.develop.menu == .None
+        }
+        app.develop.menu = .Zoom
+        let _ = on(mut app, .Develop(.View(.Zoom(.Fit))), ui.Cmds.new<Msg>(), jobs)
+        assert app.develop.menu == .None
+        app.catalog.close()
+    }
+}

@@ -117,7 +117,7 @@ pub fn App.update_view(mut app: App, msg: ViewMsg, mut cmds: ui.Cmds<Msg>, jobs:
             }
         }
         .Reference(event) => { let own = app.reference_options(); app.develop.view.reference.update(event, own) }
-        .Zoom(zoom) => app.develop.view.viewer.set_zoom(zoom)
+        .Zoom(zoom) => { app.develop.menu = .None; app.develop.view.viewer.set_zoom(zoom) }
         .ToggleZoom => {
             let is_fit = app.develop.view.viewer.zoom == .Fit
             if is_fit && app.develop.view.pointer is .Some(at) { app.develop.view.viewer.show(at.0 * options.picture.w, at.1 * options.picture.h) }
