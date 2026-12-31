@@ -2,30 +2,35 @@
 namespace engine
 
 /// How often each level is there, for red, green, blue and the luminance in turn.
-struct LevelCounts { counts: Vec<u32> }
+struct LevelCounts { counts: [u32; 1024] }
 
-fn LevelCounts.new() -> LevelCounts { LevelCounts { counts: Vec.filled(1024, 0) } }
+fn LevelCounts.new() -> LevelCounts { LevelCounts { counts: [0; 1024] } }
 
 /// Counts the first `count` pixels where `is_photo` isn't 0. The luminance is that of the encoded
 /// channels.
-@inline(always)
+@inline(always) @overflow(wrap)
 fn LevelCounts.count8(mut c: LevelCounts, levels: Levels8, is_photo: simd<u32, 8>, count: u64) {
+    let of_red = std.simd.u32x8.splat(54)
+    let of_green = std.simd.u32x8.splat(183)
+    let of_blue = std.simd.u32x8.splat(19)
+    let luminance = std.simd.u32x8.to_array((levels.r * of_red + levels.g * of_green + levels.b * of_blue) >> std.simd.u32x8.splat(8))
     let red = std.simd.u32x8.to_array(levels.r)
     let green = std.simd.u32x8.to_array(levels.g)
     let blue = std.simd.u32x8.to_array(levels.b)
     let counted = std.simd.u32x8.to_array(is_photo)
     for k in 0..count {
         let one = counted[k]
-        c.counts[red[k].to_u64()] += one
-        c.counts[256 + green[k].to_u64()] += one
-        c.counts[512 + blue[k].to_u64()] += one
-        c.counts[768 + ((red[k] * 54 + green[k] * 183 + blue[k] * 19) / 256).to_u64()] += one
+        // Levels end at 255, and the masks say so to the compiler.
+        c.counts[(red[k] & 255).to_u64()] += one
+        c.counts[(green[k] & 255).to_u64() + 256] += one
+        c.counts[(blue[k] & 255).to_u64() + 512] += one
+        c.counts[(luminance[k] & 255).to_u64() + 768] += one
     }
 }
 
-fn LevelCounts.add(mut c: LevelCounts, other: LevelCounts) { for i in 0..c.counts.len() { c.counts[i] += other.counts[i] } }
+fn LevelCounts.add(mut c: LevelCounts, other: LevelCounts) { for i in 0..1024u64 { c.counts[i] += other.counts[i] } }
 
 fn LevelCounts.histogram(c: LevelCounts) -> Histogram {
     let all = c.counts
-    Histogram { red: all.slice(0, 256), green: all.slice(256, 512), blue: all.slice(512, 768), luminance: all.slice(768, 1024) }
+    Histogram { red: all[0..256].to_vec(), green: all[256..512].to_vec(), blue: all[512..768].to_vec(), luminance: all[768..1024].to_vec() }
 }
