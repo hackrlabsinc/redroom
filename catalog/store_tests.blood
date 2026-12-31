@@ -133,3 +133,33 @@ test "compact JSON leaves out what is the default" {
     assert json.len() < 120
     assert std.json.decode<codec.Metadata>(json)? == m
 }
+
+/// A disk that writes, and then says that it couldn't.
+priv layer Fs.FailingSync: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EIO, "") }
+    ..
+}
+
+test "an undo that the disk fails to finish doesn't bring photos back twice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-sync")?
+        defer (move dir).close()?
+        let c = sample(dir.path())?
+        let count = c.photos.len()
+        c.remove_photos([c.photos[0].id])?
+        provide { Fs.FailingSync } { assert (try c.undo()).ok() is .None }
+        // The change is in the log, so reading the file again finds it.
+        assert c.photos.len() == count
+        let _ = c.undo()?
+        assert c.photos.len() == count
+        c.remove_photos([c.photos[0].id])?
+        let _ = c.undo()?
+        provide { Fs.FailingSync } { assert (try c.redo()).ok() is .None }
+        let _ = c.redo()?
+        let shown = picture(c)?
+        c.reopen()?
+        std.r#test.assert_eq("after it", picture(c)?, shown)
+        c.close()
+    }
+}

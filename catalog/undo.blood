@@ -77,8 +77,10 @@ pub fn Catalog.undo(mut c: Catalog) -> Option<UndoDone> needs { std.sys.Clock, s
     let operation = c.done.pop() ?? return .None
     let back = c.without_used_folders([change.reversed() for change in operation.changes])
     back.reverse()
+    // A failure can read the file again, which may have the change already. That forgets what can be undone.
+    let serial = c.serial
     try { c.save(back)? } catch { e => {
-        c.done.push(move operation)
+        if c.serial == serial { c.done.push(move operation) }
         fail e
     } }
     let done = UndoDone { name: operation.name.clone(), photos: photos_of(back) }
@@ -89,8 +91,9 @@ pub fn Catalog.undo(mut c: Catalog) -> Option<UndoDone> needs { std.sys.Clock, s
 /// Does what was undone last again.
 pub fn Catalog.redo(mut c: Catalog) -> Option<UndoDone> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let operation = c.undone.pop() ?? return .None
+    let serial = c.serial
     try { c.save(operation.changes)? } catch { e => {
-        c.undone.push(move operation)
+        if c.serial == serial { c.undone.push(move operation) }
         fail e
     } }
     let done = UndoDone { name: operation.name.clone(), photos: photos_of(operation.changes) }
