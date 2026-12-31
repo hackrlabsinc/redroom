@@ -10,8 +10,8 @@ Package {
         Dep { name: "vision", allow_ffi: true }
         Dep { name: "lettering", allow_ffi: true }
         Dep { name: "catalog", caps: [.Clock, .Fs, .Stdio] }
-        // BloodyUI v1.3.0.
-        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "24b0004329e90ca6ba076f4f5f41f8826bb92579", path: "lib" }, caps: [.Clock], allow_ffi: true }
+        // BloodyUI v1.6.1.
+        Dep { name: "bloodyui", source: .Git { url: "https://github.com/hackrlabsinc/bloody-ui.git", rev: "6e3c4cf4d4d8f5dd2d22c388d48aae439732d8d2", path: "lib" }, caps: [.Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }
