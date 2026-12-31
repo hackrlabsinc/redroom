@@ -39,6 +39,13 @@ priv fn plane_by_rows(width: u64, height: u64, f: |u64, mut [f32]| -> () from {}
     result
 }
 
+/// `count` columns of `plane`, starting with `first`.
+priv fn columns_of(plane: Plane, first: u64, count: u64) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(count, plane.height) { y, mut out =>
+        let _ = std.slice.copy_from(mut out, row_of(plane, y)[first..first + count])
+    }
+}
+
 priv fn luminance_plane(photo: Photo) -> Plane needs { std.tasks.Tasks } {
     plane_by_rows(photo.width, photo.height) { y, mut out =>
         let row = photo_row(photo, y)
@@ -171,16 +178,13 @@ priv fn shrink(plane: Plane, by: u64) -> Plane needs { std.tasks.Tasks } {
     let height = (plane.height + by - 1) / by
     plane_by_rows(width, height) { y, mut out =>
         let bottom = std.num.min((y + 1) * by, plane.height)
-        for from in y * by..bottom {
-            let row = row_of(plane, from)
-            for x in 0..width {
-                for i in x * by..std.num.min((x + 1) * by, plane.width) { out[x] += row[i] }
-            }
-        }
-        let rows = bottom - y * by
+        let sums = row_of(plane, y * by).to_vec()
+        for from in y * by + 1..bottom { add_row(mut sums, row_of(plane, from)) }
         for x in 0..width {
-            let columns = std.num.min((x + 1) * by, plane.width) - x * by
-            out[x] /= (rows * columns).to_f32()
+            let cell = sums[x * by..std.num.min((x + 1) * by, plane.width)]
+            let sum: f32 = 0.0
+            for value in cell { sum += value }
+            out[x] = sum / ((bottom - y * by) * cell.len()).to_f32()
         }
     }
 }
@@ -222,68 +226,6 @@ priv fn enlarge_row(small: Plane, by: u64, y: u64, mut out: [f32]) {
         left = right
         start += by
     }
-}
-
-/// Values at a coarse grid as straight lines of the guide, `slope * guide + offset`: a guided
-/// filter, which smooths without crossing edges.
-priv struct EdgeFit { slope: Plane, offset: Plane }
-
-/// Smooths `guide` over `radius`. Differences whose square is well below `flatness` go away.
-priv fn fit_edges(guide: Plane, radius: u64, flatness: f32) -> EdgeFit needs { std.tasks.Tasks } {
-    let mean = box_blur(guide, radius)
-    let squares = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let row = row_of(guide, y)
-        for x in 0..out.len() { out[x] = row[x] * row[x] }
-    }
-    let mean_square = box_blur(squares, radius)
-    let slope = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let means = row_of(mean, y)
-        let mean_squares = row_of(mean_square, y)
-        for x in 0..out.len() {
-            let variance = std.f32.max(mean_squares[x] - means[x] * means[x], 0.0)
-            out[x] = variance / (variance + flatness)
-        }
-    }
-    let offset = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let means = row_of(mean, y)
-        let slopes = row_of(slope, y)
-        for x in 0..out.len() { out[x] = means[x] * (1.0 - slopes[x]) }
-    }
-    EdgeFit { slope: box_blur(slope, radius), offset: box_blur(offset, radius) }
-}
-
-/// Smooths `values` over `radius`, but keeps edges where `guide` has them.
-priv fn fit_to_guide(values: Plane, guide: Plane, radius: u64, flatness: f32) -> EdgeFit needs { std.tasks.Tasks } {
-    let mean_guide = box_blur(guide, radius)
-    let mean_value = box_blur(values, radius)
-    let products = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let guides = row_of(guide, y)
-        let row = row_of(values, y)
-        for x in 0..out.len() { out[x] = guides[x] * row[x] }
-    }
-    let squares = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let guides = row_of(guide, y)
-        for x in 0..out.len() { out[x] = guides[x] * guides[x] }
-    }
-    let mean_product = box_blur(products, radius)
-    let mean_square = box_blur(squares, radius)
-    let slope = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let guides = row_of(mean_guide, y)
-        let rows = row_of(mean_value, y)
-        let mean_products = row_of(mean_product, y)
-        let mean_squares = row_of(mean_square, y)
-        for x in 0..out.len() {
-            let variance = std.f32.max(mean_squares[x] - guides[x] * guides[x], 0.0)
-            out[x] = (mean_products[x] - guides[x] * rows[x]) / (variance + flatness)
-        }
-    }
-    let offset = plane_by_rows(guide.width, guide.height) { y, mut out =>
-        let guides = row_of(mean_guide, y)
-        let rows = row_of(mean_value, y)
-        let slopes = row_of(slope, y)
-        for x in 0..out.len() { out[x] = rows[x] - slopes[x] * guides[x] }
-    }
-    EdgeFit { slope: box_blur(slope, radius), offset: box_blur(offset, radius) }
 }
 
 /// Values as a weighted sum of a photo's channels, for a coarse grid of places.

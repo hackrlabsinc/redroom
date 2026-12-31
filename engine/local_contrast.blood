@@ -16,21 +16,63 @@ pub fn local_contrast_reach(clarity: bool, dehaze: bool, scale: f32) -> u64 {
     std.f32.ceil(radius * scale).to_u64() + 8
 }
 
-/// A smoothed version of the light, at a size where its radius is only a few pixels.
-priv struct SmoothLight { fit: EdgeFit, by: u64 }
+/// A smoothed version of the light. It is worked out at a size where its radius is only a few
+/// pixels.
+priv struct SmoothLight {
+    /// How many times smaller that size is.
+    by: u64
+    radius: u64
+    flatness: f32
+    /// What to smooth in place of the light, for haze.
+    values: Option<Plane> = .None
+    /// `None` at the size of the photo, where `SmoothRows` works out one row after the other.
+    fit: Option<EdgeFit> = .None
+}
 
 priv fn smooth_light(light: Plane, radius: f32, flatness: f32) -> SmoothLight needs { std.tasks.Tasks } {
     let by = std.num.clamp((radius / 5.0).to_u64(), 1, 16)
     let small_radius = std.num.max(std.f32.round(radius / by.to_f32()).to_u64(), 1)
-    let fit = if by == 1 { fit_edges(light, small_radius, flatness) } else { fit_edges(shrink(light, by), small_radius, flatness) }
-    SmoothLight { fit: move fit, by }
+    let fit: Option<EdgeFit> = if by == 1 { .None } else { .Some(fit_edges(shrink(light, by), small_radius, flatness)) }
+    SmoothLight { by, radius: small_radius, flatness, fit: move fit }
 }
 
-/// Writes row `y` of the smooth version of `light` to `out`.
-priv fn smooth_row(s: SmoothLight, light: [f32], y: u64, mut slopes: [f32], mut out: [f32]) {
-    enlarge_row(s.fit.slope, s.by, y, mut slopes)
-    enlarge_row(s.fit.offset, s.by, y, mut out)
-    for x in 0..out.len() { out[x] += slopes[x] * light[x] }
+/// Goes through the rows of a `SmoothLight` from top to bottom.
+priv struct SmoothRows {
+    /// Has no width if the fit is already there.
+    fit: FitRows
+    /// The slopes of a row, and then its offsets.
+    lines: Vec<f32>
+    smooth: Vec<f32>
+}
+
+/// `first` is the first row to ask for. Without `s` there are none.
+priv fn SmoothRows.new(s: Option<SmoothLight>, light: Plane, first: u64) -> SmoothRows {
+    let .Some(known) = s else { return SmoothRows { fit: FitRows.new(false, 0, 1, 0, 0.0, 0), lines: [], smooth: [] } }
+    let width = if known.fit is .Some(_) { 0 } else { light.width }
+    SmoothRows {
+        fit: FitRows.new(known.values is .Some(_), width, light.height, known.radius, known.flatness, first)
+        lines: Vec.filled(light.width * 2, 0.0), smooth: Vec.filled(light.width, 0.0)
+    }
+}
+
+/// Puts row `y` of the smooth version of `light` in `smooth`.
+priv fn SmoothRows.next(mut rows: SmoothRows, s: Option<SmoothLight>, light: Plane, y: u64) {
+    let .Some(known) = s else { return }
+    let width = light.width
+    if known.fit is .Some(fit) {
+        enlarge_row(fit.slope, known.by, y, mut rows.lines[0..width])
+        enlarge_row(fit.offset, known.by, y, mut rows.lines[width..width * 2])
+    } else {
+        let values: Option<view Plane> = if known.values is .Some(plane) { .Some(plane) } else { .None }
+        FitRows.write_row(mut rows.fit, y, light, values, mut rows.lines)
+    }
+    let lights = row_of(light, y)
+    let x: u64 = 0
+    while x < width {
+        let count = std.num.min(width - x, LANES)
+        store8(load8(rows.lines, width + x, count) + load8(rows.lines, x, count) * load8(lights, x, count), mut rows.smooth, x, count)
+        x += LANES
+    }
 }
 
 /// The color of haze in `photo`, which is linear: what its haziest part looks like. Estimate it
@@ -74,16 +116,14 @@ priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
     let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
     std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(width * 3, 1)) { y, mut out =>
         let bottom = std.num.min((y + 1) * by, photo.height)
-        for from in y * by..bottom {
-            let row = photo_row(photo, from)
-            for x in 0..photo.width {
-                for c in 0..3u64 { out[x / by * 3 + c] += row[x * 3 + c] }
-            }
-        }
+        let sums = photo_row(photo, y * by).to_vec()
+        for from in y * by + 1..bottom { add_row(mut sums, photo_row(photo, from)) }
         for x in 0..width {
-            let columns = std.num.min((x + 1) * by, photo.width) - x * by
-            let share = 1.0 / ((bottom - y * by) * columns).to_f32()
-            for c in 0..3u64 { out[x * 3 + c] *= share }
+            let cell = sums[x * by * 3..std.num.min((x + 1) * by, photo.width) * 3]
+            let sum: [f32; 3] = [0.0; 3]
+            for i in 0..cell.len() / 3 { for c in 0..3u64 { sum[c] += cell[i * 3 + c] } }
+            let share = 1.0 / ((bottom - y * by) * (cell.len() / 3)).to_f32()
+            for c in 0..3u64 { out[x * 3 + c] = sum[c] * share }
         }
     }
     Photo { width, height, pixels: move pixels }
@@ -93,32 +133,60 @@ priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
 priv fn haze_plane(photo: Photo, light: Plane, airlight: [f32; 3], scale: f32) -> SmoothLight needs { std.tasks.Tasks } {
     let radius = std.f32.max(HAZE_RADIUS * scale, 2.0)
     let by = std.num.clamp((radius / 4.0).to_u64(), 1, 16)
-    let small = shrink_photo(photo, by)
-    let reach = std.num.max((radius / by.to_f32() * 0.5).to_u64(), 1).to_i64()
-    let veil = plane_by_rows(small.width, small.height) { y, mut out =>
-        let row = photo_row(small, y)
-        for x in 0..out.len() {
-            let share = std.f32.min(std.f32.min(row[x * 3] / airlight[0], row[x * 3 + 1] / airlight[1]), row[x * 3 + 2] / airlight[2])
-            out[x] = clamp_unit(share)
+    let reach = std.num.max((radius / by.to_f32() * 0.5).to_u64(), 1)
+    let result = SmoothLight { by, radius: reach * 2 + 2, flatness: 0.0008 }
+    if by == 1 { result.values = .Some(least_veil(photo, airlight, reach)) } else {
+        let lowest = least_veil(shrink_photo(photo, by), airlight, reach)
+        result.fit = .Some(fit_to_guide(lowest, shrink(light, by), result.radius, result.flatness))
+    }
+    result
+}
+
+/// How much haze there can be at most in the square of pixels up to `reach` away: haze leaves no
+/// channel dark.
+priv fn least_veil(photo: Photo, airlight: [f32; 3], reach: u64) -> Plane needs { std.tasks.Tasks } {
+    let width = photo.width
+    let result = blank_plane(width, photo.height)
+    std.tasks.par_for_chunks_mut<f32>(mut result.values.view_of_mut(), std.num.max(width * BAND_ROWS, 1)) { band, mut rows =>
+        let top = band * BAND_ROWS
+        let count = rows.len() / width
+        for value in mut rows { value = 1.0 }
+        let veil: Vec<f32> = Vec.filled(width + reach * 2, 0.0)
+        let lowest: Vec<f32> = Vec.filled(width, 0.0)
+        for y in top.saturating_sub(reach)..std.num.min(top + count + reach, photo.height) {
+            write_veil(mut veil[reach..reach + width], photo_row(photo, y), airlight)
+            for i in 0..reach {
+                veil[i] = veil[reach]
+                veil[reach + width + i] = veil[reach + width - 1]
+            }
+            std.slice.copy_from(mut lowest, veil[0..width])
+            for i in 1..=reach * 2 { keep_lower(mut lowest, veil[i..i + width]) }
+            for i in y.saturating_sub(reach + top)..std.num.min((y + reach + 1).saturating_sub(top), count) { keep_lower(mut rows[i * width..(i + 1) * width], lowest) }
         }
     }
-    let lowest_across = plane_by_rows(small.width, small.height) { y, mut out =>
-        let row = row_of(veil, y)
-        let last = row.len().to_i64() - 1
-        for x in 0..out.len() {
-            let lowest: f32 = 1.0
-            for i in x.to_i64() - reach..=x.to_i64() + reach { lowest = std.f32.min(lowest, row[std.num.clamp(i, 0, last).to_u64()]) }
-            out[x] = lowest
-        }
+    result
+}
+
+priv fn write_veil(mut out: [f32], row: [f32], airlight: [f32; 3]) {
+    let x: u64 = 0
+    while x < out.len() {
+        let count = std.num.min(out.len() - x, LANES)
+        let c = load_colors(row, x, count)
+        let share = lower8(lower8(c.r / all8(airlight[0]), c.g / all8(airlight[1])), c.b / all8(airlight[2]))
+        store8(clamp8(share, 0.0, 1.0), mut out, x, count)
+        x += LANES
     }
-    let lowest = plane_by_rows(small.width, small.height) { y, mut out =>
-        for x in 0..out.len() { out[x] = 1.0 }
-        for i in y.to_i64() - reach..=y.to_i64() + reach {
-            let row = row_near(lowest_across, i)
-            for x in 0..out.len() { out[x] = std.f32.min(out[x], row[x]) }
-        }
+}
+
+/// `to[i] = min(to[i], from[i])`.
+priv fn keep_lower(mut to: [f32], from: [f32]) {
+    let count = to.len()
+    let i: u64 = 0
+    while i + LANES <= count {
+        std.simd.f32x8.store_slice(lower8(std.simd.f32x8.load_slice(to, i), std.simd.f32x8.load_slice(from, i)), mut to, i)
+        i += LANES
     }
-    SmoothLight { fit: fit_to_guide(lowest, shrink(light, by), reach.to_u64() * 2 + 2, 0.0008), by }
+    while i < count { to[i] = std.f32.min(to[i], from[i]); i += 1 }
 }
 
 /// Changes the contrast of small details (`texture`), of larger ones in the midtones (`clarity`),
@@ -148,89 +216,111 @@ pub fn local_contrast_in(
     if photo.width == 0 || photo.height == 0 || !(has_texture || has_clarity || has_dehaze) { return }
 
     let width = photo.width
-    let source = photo
-    let light = plane_by_rows(width, photo.height) { y, mut out =>
-        let row = photo_row(source, y)
-        for x in 0..out.len() {
-            out[x] = std.f32.sqrt(std.f32.max(luminance_of(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]), 0.0) + LIGHT_OFFSET)
-        }
-    }
-    let none = SmoothLight { fit: EdgeFit { slope: blank_plane(0, 0), offset: blank_plane(0, 0) }, by: 1 }
-    let fine = if has_texture { smooth_light(light, TEXTURE_RADIUS * scale, 0.0016) } else { copy_of_smooth(none) }
-    let coarse = if has_clarity { smooth_light(light, CLARITY_RADIUS * scale, 0.006) } else { copy_of_smooth(none) }
-    let haze = if has_dehaze { haze_plane(photo, light, airlight, scale) } else { move none }
+    let light = root_light(photo)
+    let fine: Option<SmoothLight> = if has_texture { .Some(smooth_light(light, TEXTURE_RADIUS * scale, 0.0016)) } else { .None }
+    let coarse: Option<SmoothLight> = if has_clarity { .Some(smooth_light(light, CLARITY_RADIUS * scale, 0.006)) } else { .None }
+    let haze: Option<SmoothLight> = if has_dehaze { .Some(haze_plane(photo, light, airlight, scale)) } else { .None }
     let finest = gaussian(FINEST_RADIUS * scale)
+    let band_rows = band_for(std.num.max(rows_radius(fine), std.num.max(rows_radius(coarse), rows_radius(haze))))
 
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * band_rows) { band, mut rows =>
+        let top = band * band_rows
         let scratch = scratch_for(finest, width)
-        let slopes: Vec<f32> = Vec.filled(width, 0.0)
         let soft: Vec<f32> = Vec.filled(width, 0.0)
-        let fine_base: Vec<f32> = Vec.filled(width, 0.0)
-        let coarse_base: Vec<f32> = Vec.filled(width, 0.0)
-        let veil: Vec<f32> = Vec.filled(width, 0.0)
+        let fines = SmoothRows.new(fine, light, top)
+        let coarses = SmoothRows.new(coarse, light, top)
+        let veils = SmoothRows.new(haze, light, top)
         for i in 0..rows.len() / (width * 3) {
-            let y = band * BAND_ROWS + i
+            let y = top + i
             let lights = row_of(light, y)
-            if has_texture {
-                blur_row(light, finest, y, mut scratch, mut soft)
-                smooth_row(fine, lights, y, mut slopes, mut fine_base)
-            }
-            if has_clarity { smooth_row(coarse, lights, y, mut slopes, mut coarse_base) }
-            if has_dehaze { smooth_row(haze, lights, y, mut slopes, mut veil) }
-            for x in 0..width {
+            if has_texture { blur_row(light, finest, y, mut scratch, mut soft) }
+            fines.next(fine, light, y)
+            coarses.next(coarse, light, y)
+            veils.next(haze, light, y)
+            let x: u64 = 0
+            while x < width {
+                let count = std.num.min(width - x, LANES)
                 let index = y * width + x
-                let value = lights[x]
-                let change: f32 = 0.0
+                let change = all8(0.0)
                 if has_texture {
-                    let amount = std.f32.clamp((texture + local_at(more_texture, index)) / 100.0, -1.0, 1.5)
-                    change += texture_change(soft[x] - fine_base[x], amount)
+                    let amount = amount8(texture, more_texture, index, count)
+                    change = texture_change(load8(soft, x, count) - load8(fines.smooth, x, count), amount)
                 }
+                let value = load8(lights, x, count)
                 if has_clarity {
-                    let amount = std.f32.clamp((clarity + local_at(more_clarity, index)) / 100.0, -1.0, 1.5)
-                    change += clarity_change(value - coarse_base[x], coarse_base[x], amount)
+                    let base = load8(coarses.smooth, x, count)
+                    change = change + clarity_change(value - base, base, amount8(clarity, more_clarity, index, count))
                 }
-                let ratio = std.f32.max(1.0 + change / value, 0.1)
-                let gain = ratio * ratio
-                let at = (i * width + x) * 3
-                if has_dehaze {
-                    let amount = std.f32.clamp((dehaze + local_at(more_dehaze, index)) / 100.0, -1.0, 1.5)
-                    let clear = clearness(veil[x], amount)
-                    for c in 0..3u64 {
-                        let color = rows[at + c] * gain
-                        // Haze covers a color with that of the air.
-                        rows[at + c] = if amount >= 0.0 { std.f32.max((color - airlight[c]) / clear + airlight[c], color * 0.12) } else { mix(airlight[c], color, clear) }
-                    }
-                } else {
-                    for c in 0..3u64 { rows[at + c] *= gain }
-                }
+                // Past the end of the row, `value` is 0.
+                let ratio = higher8(all8(1.0) + change / higher8(value, all8(LIGHT_OFFSET)), all8(0.1))
+                let color = load_colors(rows, i * width + x, count).scaled(ratio * ratio)
+                if has_dehaze { color = without_haze(color, load8(veils.smooth, x, count), amount8(dehaze, more_dehaze, index, count), airlight) }
+                store_colors(color, mut rows, i * width + x, count)
+                x += LANES
             }
         }
     }
 }
 
-priv fn copy_of_smooth(s: SmoothLight) -> SmoothLight {
-    SmoothLight { fit: EdgeFit { slope: copy_of(s.fit.slope), offset: copy_of(s.fit.offset) }, by: s.by }
+/// The square root of the light of each pixel, which is close to how bright it looks.
+priv fn root_light(photo: Photo) -> Plane needs { std.tasks.Tasks } {
+    plane_by_rows(photo.width, photo.height) { y, mut out =>
+        let row = photo_row(photo, y)
+        let x: u64 = 0
+        while x < out.len() {
+            let count = std.num.min(out.len() - x, LANES)
+            let light = higher8(load_colors(row, x, count).luminance(), all8(0.0))
+            store8(std.simd.f32x8.sqrt(light + all8(LIGHT_OFFSET)), mut out, x, count)
+            x += LANES
+        }
+    }
+}
+
+/// The radius of a filter that `SmoothRows` works out, or 0 if there is nothing to work out.
+priv fn rows_radius(s: Option<SmoothLight>) -> u64 { if s is .Some(known) { if known.fit is .None { known.radius } else { 0 } } else { 0 } }
+
+/// A slider together with what masks add to it, from -1 to 1.5.
+@inline(always)
+priv fn amount8(slider: f32, local: [f32], index: u64, count: u64) -> simd<f32, 8> {
+    clamp8((all8(slider) + local8(local, index, count)) * all8(0.01), -1.0, 1.5)
 }
 
 /// How much to add for a detail of the texture. Strong ones are edges, which grow less.
 @inline(always)
-priv fn texture_change(detail: f32, amount: f32) -> f32 {
-    if amount < 0.0 { return detail * amount * 0.85 }
-    detail * amount * 1.5 / (1.0 + std.f32.abs(detail) * 12.0)
+priv fn texture_change(detail: simd<f32, 8>, amount: simd<f32, 8>) -> simd<f32, 8> {
+    let change = detail * amount
+    let stronger = change * all8(1.5) / (all8(1.0) + std.simd.f32x8.abs(detail) * all8(12.0))
+    std.simd.f32x8.select(amount < all8(0.0), change * all8(0.85), stronger)
 }
 
 /// How much to add for a detail around `base`. Shadows and highlights change less than midtones.
 @inline(always)
-priv fn clarity_change(detail: f32, base: f32, amount: f32) -> f32 {
-    let middle = clamp_unit(base) * 2.0 - 1.0
-    let weight = 1.0 - middle * middle * middle * middle
-    if amount < 0.0 { return detail * amount * 0.65 * (0.4 + 0.6 * weight) }
-    detail * amount * 1.15 * weight / (1.0 + std.f32.abs(detail) * 8.0)
+priv fn clarity_change(detail: simd<f32, 8>, base: simd<f32, 8>, amount: simd<f32, 8>) -> simd<f32, 8> {
+    let middle = clamp8(base, 0.0, 1.0) * all8(2.0) - all8(1.0)
+    let square = middle * middle
+    let weight = all8(1.0) - square * square
+    let change = detail * amount
+    let weaker = change * all8(0.65) * (all8(0.4) + all8(0.6) * weight)
+    let stronger = change * all8(1.15) * weight / (all8(1.0) + std.simd.f32x8.abs(detail) * all8(8.0))
+    std.simd.f32x8.select(amount < all8(0.0), weaker, stronger)
 }
 
-/// How much light gets through haze that covers `veil` of a pixel.
+/// Takes away the haze that covers `veil` of a pixel, or adds some for an amount below 0. Haze
+/// covers a color with that of the air.
 @inline(always)
-priv fn clearness(veil: f32, amount: f32) -> f32 {
-    let covered = clamp_unit(veil)
-    if amount >= 0.0 { std.f32.max(1.0 - amount * 0.8 * covered, 0.15) } else { 1.0 + amount * (0.15 + 0.5 * covered) }
+priv fn without_haze(c: Colors8, veil: simd<f32, 8>, amount: simd<f32, 8>, airlight: [f32; 3]) -> Colors8 {
+    let covered = clamp8(veil, 0.0, 1.0)
+    let removes = amount >= all8(0.0)
+    let left = higher8(all8(1.0) - amount * all8(0.8) * covered, all8(0.15))
+    let clear = all8(1.0) + amount * (all8(0.15) + all8(0.5) * covered)
+    Colors8 {
+        r: without_air(c.r, all8(airlight[0]), removes, left, clear)
+        g: without_air(c.g, all8(airlight[1]), removes, left, clear)
+        b: without_air(c.b, all8(airlight[2]), removes, left, clear)
+    }
+}
+
+@inline(always)
+priv fn without_air(value: simd<f32, 8>, air: simd<f32, 8>, removes: simd<bool, 8>, left: simd<f32, 8>, clear: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(removes, higher8((value - air) / left + air, value * all8(0.12)), mix8(air, value, clear))
 }
