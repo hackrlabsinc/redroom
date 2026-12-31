@@ -46,8 +46,9 @@ pub struct Previews {
     spare: Vec<ui.ImageId> = []
 }
 
-/// As large as the screen, each takes 4 bytes per pixel here and on the graphics card.
-priv const KEPT_PICTURES: u64 = 4
+/// Enough to go two photos on and back again. As large as the screen, each takes 4 bytes per pixel here and
+/// on the graphics card.
+priv const KEPT_PICTURES: u64 = 6
 
 priv struct Sent { photo: u64, options: engine.RenderOptions, settings: engine.Settings, serial: u64 }
 
