@@ -126,8 +126,7 @@ fn App.remove_location(mut app: App, removes_names: bool) needs { std.sys.Clock,
 
 /// Whether a selected photo is on the map.
 fn App.has_placed_selection(app: App) -> bool {
-    for one in app.map.placed { if app.browse.selected.contains(one.photo) { return true } }
-    false
+    app.map.lit_pins.any { is_lit => is_lit }
 }
 
 /// Moves the map so that all of `photos` are in view.
@@ -139,12 +138,17 @@ fn App.show_photos(mut app: App, photos: [u64], mut cmds: ui.Cmds<Msg>) {
 
 /// Finds the pins again if the photos or the zoom changed, and asks for the pictures of the popup.
 fn App.prepare_pins(mut app: App) {
-    let placed = placed_photos(app.catalog, app.browse.photos)
     let zoom = app.map.prefs.place.zoom
-    if placed != app.map.placed || zoom != app.map.pins_zoom {
-        app.map.pins = group_pins(placed, app.map.prefs.place.world_size())
-        app.map.placed = move placed
-        app.map.pins_zoom = zoom
+    let now = (app.browse.serial, app.catalog.serial)
+    if app.map.pins_of != .Some(now) || zoom != app.map.pins_zoom {
+        let placed = if app.map.pins_of == .Some(now) { app.map.placed.clone() } else { placed_photos(app.catalog, app.browse.photos) }
+        if placed != app.map.placed || zoom != app.map.pins_zoom {
+            app.map.pins = group_pins(placed, app.map.prefs.place.world_size())
+            app.map.placed = move placed
+            app.map.pins_zoom = zoom
+        }
+        app.map.lit_pins = [pin.photos.any({ photo => app.browse.selected.contains(photo) }) for pin in app.map.pins]
+        app.map.pins_of = .Some(now)
     }
     if app.popup_pin() is .Some(pin) { app.thumbs.want(app.popup_photos(pin)) }
 }

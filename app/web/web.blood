@@ -22,6 +22,13 @@ pub struct WebState {
     /// What the preview shows, and what that was made from.
     pub preview: GalleryPage = GalleryPage { page: Page { width: 0.0, height: 0.0 } }
     made_from: Option<GalleryKey> = .None
+    /// The photos in the preview, and how many the gallery has.
+    photos: Vec<GalleryPhoto> = []
+    count: u64 = 0
+    /// The `Browse.serial` and `Catalog.serial` that those were read at.
+    read_at: Option<(u64, u64)> = .None
+    /// The page in parts of `GALLERY_STRIP` points.
+    strips: Vec<Page> = []
     logo: GalleryLogo = GalleryLogo {}
     /// What the last frame found out: the size of the center, and the field of the description.
     room: std.cell.Cell<ui.Size> = new_gallery_room()
@@ -42,8 +49,6 @@ priv fn new_about_field() -> std.cell.Cell<ui.Id> { std.cell.Cell.new(ui.Id.none
 @derive(Eq)
 priv struct GalleryKey {
     settings: GallerySettings
-    photos: Vec<GalleryPhoto>
-    count: u64
     page: u64
     shown: Option<u64>
     is_dark: bool
@@ -272,13 +277,12 @@ pub fn App.prepare_web(mut app: App, mut window: ui.Window, jobs: Jobs) needs { 
     app.web.view.set_zoom(ratio)
     app.web.photo_view.set_zoom(ratio)
     let part = if app.web.shown is .Some(_) { app.web.photo_view.visible_part() } else { app.web.view.visible_part() }
-    let page = app.web.preview.page.clone()
-    let strips = gallery_strips(page.height)
+    let strips = app.web.strips.len()
     // One strip more on both sides, for scrolling.
     let first = (part.y / GALLERY_STRIP).to_u64()
     let end = ((part.y + std.num.max(part.h, room.h)) / GALLERY_STRIP).to_u64() + 2
     for index in (if first > 0 { first - 1 } else { 0 })..std.num.min(end, strips) {
-        app.show_page(jobs, PageKey { view: .Web, index }, page.strip(index), app.scale)
+        app.show_page(jobs, PageKey { view: .Web, index }, app.web.strips[index].clone(), app.scale)
     }
 }
 
@@ -288,6 +292,13 @@ pub fn gallery_strips(height: f32) -> u64 { std.f32.ceil(height / GALLERY_STRIP)
 priv fn App.lay_out_gallery(mut app: App, room: ui.Size) needs { lettering.Native, std.sys.Fs } {
     let s = app.web.settings.clone()
     if app.web.logo.path != s.logo { app.web.logo = GalleryLogo { path: s.logo.clone(), aspect: logo_aspect(s.logo) } }
+    let key = GalleryKey {
+        page: app.web.page, shown: app.web.shown, is_dark: app.web.is_dark()
+        width: if app.web.is_phone { std.num.min(PHONE_WIDTH, room.w) } else { room.w }, height: room.h
+        logo_aspect: app.web.logo.aspect, watermark: app.export.watermark(s.watermark), settings: s.clone()
+    }
+    let now = (app.browse.serial, app.catalog.serial)
+    if app.web.read_at == .Some(now) && app.web.made_from == .Some(key.clone()) { return }
     let ids = app.used_photos(s.uses)
     let count = ids.len()
     let pages = s.page_count(count)
@@ -296,16 +307,19 @@ priv fn App.lay_out_gallery(mut app: App, room: ui.Size) needs { lettering.Nativ
     // Closing a photo goes to the page that it is on.
     if app.web.shown is .Some(index) && s.page_size() > 0 { app.web.page = index / s.page_size() }
     let (first, end) = if app.web.shown is .Some(index) { (index, index + 1) } else { s.page_range(app.web.page, count) }
-    let key = GalleryKey {
-        photos: app.gallery_photos(ids[first..end], first, count), count, page: app.web.page, shown: app.web.shown, is_dark: app.web.is_dark()
-        width: if app.web.is_phone { std.num.min(PHONE_WIDTH, room.w) } else { room.w }, height: room.h
-        logo_aspect: app.web.logo.aspect, watermark: app.export.watermark(s.watermark), settings: move s
-    }
-    if app.web.made_from is .Some(old) && old == key { return }
+    let photos = app.gallery_photos(ids[first..end], first, count)
+    key.page = app.web.page
+    key.shown = app.web.shown
+    app.web.read_at = .Some(now)
+    // Another photo may have become the active one, which the gallery doesn't show.
+    if app.web.photos == photos && app.web.count == count && app.web.made_from == .Some(key.clone()) { return }
+    app.web.photos = photos.clone()
+    app.web.count = count
     let look = GalleryLook { settings: key.settings.clone(), palette: key.settings.palette(key.is_dark), watermark: key.watermark.clone() }
-    app.web.preview = if key.shown is .Some(index) && !key.photos.is_empty() { look.photo_page(key.photos[0], index, count, key.width, key.height) } else {
-        look.index_page(GalleryPart { photos: key.photos.clone(), first, count, page: key.page, pages }, key.width, key.logo_aspect)
+    app.web.preview = if key.shown is .Some(index) && !photos.is_empty() { look.photo_page(photos[0], index, count, key.width, key.height) } else {
+        look.index_page(GalleryPart { photos: move photos, first, count, page: key.page, pages }, key.width, key.logo_aspect)
     }
+    app.web.strips = app.web.preview.page.strips()
     app.web.made_from = .Some(move key)
 }
 
@@ -315,18 +329,23 @@ priv fn logo_aspect(path: str) -> f32 needs { std.sys.Fs } {
     if logo.h == 0 { 0.0 } else { logo.w.to_f32() / logo.h.to_f32() }
 }
 
-/// The part of a long page between two lines, as a page of its own.
-fn Page.strip(p: Page, index: u64) -> Page {
-    let top = index.to_f32() * GALLERY_STRIP
-    let height = std.num.min(p.height - top, GALLERY_STRIP)
-    let shown = Frame { y: top, width: p.width, height }
-    let strip = Page { width: p.width, height, background: p.background }
+/// A long page in parts below each other, as pages of their own.
+fn Page.strips(p: Page) -> Vec<Page> {
+    let strips: Vec<Page> = [
+        Page { width: p.width, height: std.num.min(p.height - index.to_f32() * GALLERY_STRIP, GALLERY_STRIP), background: p.background }
+        for index in 0..gallery_strips(p.height)
+    ]
     for item in p.items {
         // Shadows and letters reach out of their frames.
         let frame = item.frame().inset(-16.0)
-        if frame.y < shown.bottom() && frame.bottom() > shown.y { strip.items.push(item.raised(top)) }
+        let first = std.num.max(frame.y / GALLERY_STRIP, 0.0).to_u64()
+        for index in first..strips.len() {
+            let top = index.to_f32() * GALLERY_STRIP
+            if frame.bottom() <= top { break }
+            strips[index].items.push(item.raised(top))
+        }
     }
-    strip
+    strips
 }
 
 priv fn PageItem.frame(item: PageItem) -> Frame {

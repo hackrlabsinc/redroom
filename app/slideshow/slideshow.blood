@@ -33,12 +33,20 @@ pub struct SlideshowState {
     motions: Map<u64, SlideMotion> = Map.new()
     /// `Browse.active` when the slide last followed it.
     active: u64 = 0
+    /// What the slides were listed from.
+    listed: Option<SlidesKey> = .None
+    /// The numbers of the slides in the show.
+    numbers: SlideNumbers = SlideNumbers {}
     starts_from_still: bool = false
     /// The height of the window in pixels, now and before it went to full screen.
     window_height: u64 = 0
     height_before: u64 = 0
     is_loaded: bool = false
 }
+
+/// Everything that the list of slides depends on.
+@derive(Copy, Eq)
+priv struct SlidesKey { selection: u64, catalog: u64, uses: PhotoUse, has_intro: bool, has_ending: bool }
 
 /// A slide on the screen. A moving one has two layers.
 @derive(Copy)
@@ -222,6 +230,8 @@ priv fn App.play_slideshow(mut app: App, is_full: bool, mut cmds: ui.Cmds<Msg>) 
     if at + 1 == slides.len() { at = 0 }
     app.slideshow.starts_from_still = !is_full || slides[at] == slide
     app.slideshow.show = Playback { cycle: slides.len(), slides: move slides, at }
+    // These may be in another order than the list that comes back after the show.
+    app.slideshow.listed = .None
     app.slideshow.run += 1
     app.slideshow.is_playing = true
     app.slideshow.is_full = is_full
@@ -295,12 +305,11 @@ priv fn App.tick_slideshow(mut app: App, mut cmds: ui.Cmds<Msg>) {
         let picked = app.browse.active
         if app.slideshow.show.slides.find_index({ slide => slide == .Photo(picked) }) is .Some(index) { app.slideshow.show.pending = .Some(index) }
     }
-    let last = app.slideshow.show.slides.len().to_i64() - 1
-    let ready = [app.is_slide_ready(index.to_u64()) for index in 0..=last if (index - app.slideshow.show.at.to_i64()) <= SLIDES_AHEAD.to_i64()]
     let pending = app.slideshow.show.pending
     let is_pending_ready = if pending is .Some(index) { app.is_slide_ready(index) } else { false }
     let at = app.slideshow.show.at
-    app.slideshow.show.advance(std.perf.now_ns(), app.slideshow.settings) { index => if pending == .Some(index) { is_pending_ready } else { index < ready.len() && ready[index] } }
+    let (is_ready, is_next_ready) = (app.is_slide_ready(at), app.is_slide_ready(at + 1))
+    app.slideshow.show.advance(std.perf.now_ns(), app.slideshow.settings) { index => if pending == .Some(index) { is_pending_ready } else { if index == at { is_ready } else { index == at + 1 && is_next_ready } } }
     if app.slideshow.show.is_over { app.stop_slideshow(mut cmds) } else if app.slideshow.show.at != at || app.slideshow.active == 0 { app.select_slide() }
 }
 
@@ -402,6 +411,7 @@ pub fn App.prepare_slideshow(mut app: App, mut window: ui.Window, jobs: Jobs) ne
     if !app.slideshow.is_playing { app.follow_browse() }
     let size = (SLIDE_HEIGHT * app.slideshow.aspect, SLIDE_HEIGHT)
     let scale = if app.slideshow.is_full { std.num.min(width / size.0, height / size.1) } else { preview_scale(app.slideshow.view.ratio(), size) }
+    app.number_slides()
     let wanted = app.slides_to_prepare()
     let motions: Map<u64, SlideMotion> = Map.new()
     for index in wanted { app.request_slide(index, scale, jobs, mut motions) }
@@ -434,7 +444,7 @@ priv fn App.slides_to_prepare(app: App) -> Vec<u64> {
 
 priv fn App.request_slide(mut app: App, index: u64, scale: f32, jobs: Jobs, mut motions: Map<u64, SlideMotion>) needs { std.sys.Fs } {
     let slide = app.slideshow.show.slides[index]
-    let place = app.slideshow.show.place_of(index)
+    let place = app.slideshow.numbers.place_of(app.slideshow.show.slides, index)
     let key = app.slideshow.slide_key(index)
     let aspect = app.slideshow.aspect
     let is_moving = app.slideshow.moves(slide)
@@ -450,23 +460,44 @@ priv fn App.request_slide(mut app: App, index: u64, scale: f32, jobs: Jobs, mut 
     app.show_page(jobs, slide_page_key(key, .Moving), move page, most)
 }
 
-/// Which photo of all a slide has. A show that repeats counts from the start again.
-fn Playback.place_of(p: Playback, index: u64) -> SlidePlace {
-    let ids: Set<u64> = Set.new()
-    let number: u64 = 0
-    let seen: Set<u64> = Set.new()
-    for i in 0..p.slides.len() {
-        let .Photo(id) = p.slides[i] else { continue }
-        let _ = ids.insert(id)
-        if i > index { continue }
-        if !seen.insert(id) { seen = Set.new(); let _ = seen.insert(id) }
-        number = seen.len()
-    }
-    SlidePlace { slide: p.slides[index], number, total: ids.len() }
+/// Which photo of all each slide has. A show that repeats counts from the start again.
+pub struct SlideNumbers {
+    /// The show that these are for, as `SlideshowState.run`.
+    run: u64 = 0
+    numbers: Vec<u32> = []
+    total: u64 = 0
 }
 
-/// Lists the slides again, and shows the one of the active photo when that changed.
+fn SlideNumbers.of(slides: [Slide]) -> SlideNumbers {
+    let numbers = Vec.with_capacity<u32>(slides.len())
+    let ids: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    for slide in slides {
+        if slide is .Photo(id) {
+            let _ = ids.insert(id)
+            if !seen.insert(id) { seen = Set.new(); let _ = seen.insert(id) }
+        }
+        numbers.push(seen.len().to_u32())
+    }
+    SlideNumbers { numbers: move numbers, total: ids.len() }
+}
+
+fn SlideNumbers.place_of(n: SlideNumbers, slides: [Slide], index: u64) -> SlidePlace {
+    SlidePlace { slide: slides[index], number: n.numbers[index].to_u64(), total: n.total }
+}
+
+/// Counts the slides again if there are other ones.
+priv fn App.number_slides(mut app: App) {
+    let is_known = app.slideshow.numbers.run == app.slideshow.run && app.slideshow.numbers.numbers.len() == app.slideshow.show.slides.len()
+    if !is_known { app.slideshow.numbers = SlideNumbers { run: app.slideshow.run, ..SlideNumbers.of(app.slideshow.show.slides) } }
+}
+
+/// Lists the slides again if they changed, and shows the one of the active photo when that changed.
 priv fn App.follow_browse(mut app: App) {
+    let s = app.slideshow.settings
+    let key = SlidesKey { selection: app.browse.serial, catalog: app.catalog.serial, uses: s.uses, has_intro: s.intro.is_on, has_ending: s.ending.is_on }
+    if app.slideshow.listed == .Some(key) { return }
+    app.slideshow.listed = .Some(key)
     let slides = app.slideshow.settings.slides(app.used_photos(app.slideshow.settings.uses))
     let active = app.browse.active
     let has_moved = active != app.slideshow.active
@@ -502,12 +533,13 @@ pub fn SlideshowState.export_format(s: SlideshowState) -> SlideFormat { if s.set
 priv fn SlideshowSettings.export_aspect(s: SlideshowSettings) -> f32 { s.shape.aspect(16.0 / 9.0) }
 
 priv fn App.slide_output(app: App, s: SlideshowSettings, photos: [u64], base: str) -> PageOutput needs { std.sys.Fs } fails { catalog.Error } {
-    let show = Playback { slides: s.slides(photos) }
+    let slides = s.slides(photos)
+    let numbers = SlideNumbers.of(slides)
     let used = photos.to_vec()
     if s.backdrop != 0 { used.push(s.backdrop) }
     PageOutput {
         title: if s.format == .Jpeg { "Writing JPEGs" } else { "Writing PDF" }
-        pages: [app.slide_page(s, show.place_of(i), s.export_aspect(), false) for i in 0..show.slides.len()]
+        pages: [app.slide_page(s, numbers.place_of(slides, i), s.export_aspect(), false) for i in 0..slides.len()]
         sources: app.sources_of(used)?, target: if s.format == .Jpeg { .Jpegs(base.clone()) } else { .Pdf(base.clone()) }
         resolution: s.export_height.to_f32() / SLIDE_HEIGHT * POINTS_PER_INCH, sharpening: .Screen, quality: s.quality, opens: true
     }
@@ -515,14 +547,15 @@ priv fn App.slide_output(app: App, s: SlideshowSettings, photos: [u64], base: st
 
 priv fn App.slide_video(app: App, s: SlideshowSettings, photos: [u64], base: str) -> VideoJob needs { std.sys.Fs } fails { catalog.Error } {
     let ordered = if s.is_random { shuffled_photos(photos, 0, std.perf.now_ns()) } else { photos.to_vec() }
-    let show = Playback { slides: s.slides(ordered) }
+    let order = s.slides(ordered)
+    let numbers = SlideNumbers.of(order)
     let aspect = s.export_aspect()
     let slides: Vec<VideoSlide> = []
-    for i in 0..show.slides.len() {
-        let motion: Option<SlideMotion> = if s.has_motion { app.slide_motion(s, show.slides[i], aspect, i) } else { .None }
+    for i in 0..order.len() {
+        let motion: Option<SlideMotion> = if s.has_motion { app.slide_motion(s, order[i], aspect, i) } else { .None }
         slides.push(VideoSlide {
-            page: app.slide_page(s, show.place_of(i), aspect, motion is .Some(_)), motion
-            photo: if motion is .Some(m) { .Some(app.moving_page(show.slides[i], m)) } else { .None }
+            page: app.slide_page(s, numbers.place_of(order, i), aspect, motion is .Some(_)), motion
+            photo: if motion is .Some(m) { .Some(app.moving_page(order[i], m)) } else { .None }
         })
     }
     let used = photos.to_vec()

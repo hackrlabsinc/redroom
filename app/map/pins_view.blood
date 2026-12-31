@@ -40,9 +40,9 @@ fn draw_pins(app: App, mut v: ui.View<Msg>, t: bloodyui.Theme, frame: MapFrame) 
     v.stack("pins", ui.Box { h: .Fill }) { mut v =>
         // Selected pins go on top.
         for is_on_top in [false, true] {
-            for pin in app.map.pins {
-                let selected = [photo for photo in pin.photos if app.browse.selected.contains(photo)].len()
-                if (selected > 0) != is_on_top { continue }
+            for i in 0..app.map.pins.len() {
+                if app.map.lit_pins[i] != is_on_top { continue }
+                let pin = app.map.pins[i]
                 let (x, y) = app.map.prefs.place.point_in(pin.at, frame)
                 if x < -40.0 || y < -40.0 || x > frame.w + 40.0 || y > frame.h + 40.0 { continue }
                 draw_pin(app, mut v, t, pin, x.to_f32(), y.to_f32(), is_on_top)

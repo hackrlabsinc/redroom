@@ -36,11 +36,12 @@ test "a gallery has a page for each part of its photos" {
 test "strips show each item where it is on the page" {
     let fill = PageFill { frame: Frame { x: 0.0, y: 500.0, width: 10.0, height: 100.0 }, ink: BLACK }
     let page = Page { width: 100.0, height: 1500.0, items: [.Fill(fill)] }
-    assert gallery_strips(1500.0) == 3
-    assert page.strip(0).items == page.items
-    assert page.strip(1).items == [PageItem.Fill(PageFill { frame: Frame { y: 500.0 - GALLERY_STRIP, ..fill.frame }, ..fill })]
-    assert page.strip(2).items.is_empty()
-    assert near(page.strip(2).height, 1500.0 - 2.0 * GALLERY_STRIP)
+    let strips = page.strips()
+    assert strips.len() == 3
+    assert strips[0].items == page.items
+    assert strips[1].items == [PageItem.Fill(PageFill { frame: Frame { y: 500.0 - GALLERY_STRIP, ..fill.frame }, ..fill })]
+    assert strips[2].items.is_empty()
+    assert near(strips[2].height, 1500.0 - 2.0 * GALLERY_STRIP)
 }
 
 test "a mark over the edge of a canvas stays in its place" {

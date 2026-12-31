@@ -35,6 +35,10 @@ pub struct MapState {
     /// What `pins` were made of.
     placed: Vec<Placed> = []
     pins_zoom: f64 = 0.0
+    /// The `Browse.serial` and `Catalog.serial` that `placed` and `lit_pins` are of.
+    pins_of: Option<(u64, u64)> = .None
+    /// Whether each pin has a selected photo.
+    lit_pins: Vec<bool> = []
     /// The pin under the pointer.
     hovered: Option<u64> = .None
     /// The pin whose photos stay open after a click, and the first one that shows.
