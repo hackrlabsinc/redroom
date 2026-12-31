@@ -102,3 +102,18 @@ test "undo forgets old edits of very many photos, but never the last one" {
         c.close()
     }
 }
+
+test "an import of very many photos stays one thing to undo" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-large-import")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        let _ = c.add_photos([shot("/photos/1.jpg", 5)])?
+        // As if the first part had been as large as undo allows.
+        c.done[0].changes.append_move(Vec.filled(UNDO_CHANGES, Change.CopyName { photo: 1, before: "", after: "a" }))
+        let _ = c.continue_import([shot("/photos/2.jpg", 6)])?
+        let _ = c.undo()?
+        assert c.photos.is_empty() && c.undo_name() is .None
+        c.close()
+    }
+}

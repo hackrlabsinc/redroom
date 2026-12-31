@@ -99,8 +99,7 @@ priv fn Catalog.import(mut c: Catalog, files: [NewFile], continues: bool) -> Vec
         changes.push(.Collection(changed(previous.to_owned(), Collection { photos, ..previous.to_owned() })))
     }
     let joins = continues && !c.done.is_empty() && c.done[c.done.len() - 1].name == IMPORT
-    c.commit(IMPORT, move changes)?
-    if joins { c.join_operations() }
+    if joins { c.commit_more(move changes)? } else { c.commit(IMPORT, move changes)? }
     ids
 }
 
@@ -134,13 +133,6 @@ priv fn Catalog.push_photo(mut c: Catalog, mut changes: Vec<Change>, mut keyword
         if after.is_edited { changes.push(.Settings { photo: id, before: SavedSettings {}, after }) }
     }
     id
-}
-
-/// Makes one operation of the last two.
-priv fn Catalog.join_operations(mut c: Catalog) {
-    let last = c.done.pop() ?? return
-    let at = c.done.len() - 1
-    c.done[at].changes.append_move(move last.changes)
 }
 
 /// A photo that was the same file on a card, or 0: one with the same name and capture time, or the
