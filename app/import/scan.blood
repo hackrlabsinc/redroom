@@ -11,7 +11,7 @@ pub struct ScanJob {
 /// Reading metadata from a slow card takes a while, so files arrive in batches.
 priv const SCAN_BATCH: u64 = 32
 
-pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs } {
+pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     for folder in job.folders {
         let all = try { catalog.scan_folder(folder, job.includes_subfolders)? } catch { e => {
             let _ = jobs.done.try_send(.Side(.ScanFailed { serial: job.serial, why: e.message() }))
@@ -23,7 +23,7 @@ pub fn run_scan(job: ScanJob, jobs: Jobs) needs { codec.Native, std.sys.Fs } {
         while from < found.len() {
             if jobs.scan_serial.load(.Acquire) != job.serial { return }
             let end = std.num.min(from + SCAN_BATCH, found.len())
-            let files = [read_found(entry) for entry in found.view_of()[from..end]]
+            let files = std.tasks.par_map(found.view_of()[from..end]) { entry => read_found(entry) }
             let _ = jobs.done.try_send(.Side(.Scanned { serial: job.serial, files: move files, is_last: false }))
             from = end
         }
