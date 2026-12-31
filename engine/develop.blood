@@ -89,7 +89,12 @@ priv struct Touched { base: u64 = 0, locals: u64 = 0, photo: Photo = Photo { wid
 priv struct SceneKey { tone: ToneKey, locals: u64, texture: f32, clarity: f32, dehaze: f32 }
 
 /// The light after the exposure and `local_contrast`, which is slow enough to keep.
-priv struct Scene { key: Option<SceneKey> = .None, photo: Photo = Photo { width: 0, height: 0, pixels: [] } }
+priv struct Scene {
+    key: Option<SceneKey> = .None
+    photo: Photo = Photo { width: 0, height: 0, pixels: [] }
+    /// Only for its memory, which `local_contrast_in` uses again.
+    light: Plane = Plane { width: 0, height: 0, values: [] }
+}
 
 /// The settings are those of the render, but with a new `LensBlur`.
 @derive(Eq)
@@ -519,7 +524,7 @@ priv fn Developer.find_look(
     d.look = Look { key: .Some(key.clone()), photo: move photo, revision: d.look.revision + 1 }
 }
 
-priv fn row_or_nothing(values: [f32], y: u64, width: u64) -> [f32] { if values.is_empty() { values } else { values[y * width..(y + 1) * width] } }
+fn row_or_nothing(values: [f32], y: u64, width: u64) -> [f32] { if values.is_empty() { values } else { values[y * width..(y + 1) * width] } }
 
 /// Does what masks ask for in noise, moiré and fringes, on a copy of the base. Only the part that they cover is worked out.
 priv fn Developer.touch_up(mut d: Developer, s: Settings, o: RenderOptions, g: Geometry, area: Region, scale: f32) needs { std.tasks.Tasks } {
@@ -685,17 +690,15 @@ priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move
         d.airlight = .Some(estimate_airlight(d.level(index)))
     }
     let photo = std.mem.replace(mut d.scene.photo, blank_photo(0, 0))
+    let light = std.mem.replace(mut d.scene.light, blank_plane(0, 0))
     resize_photo(mut photo, area.width, area.height)
     let from: view Photo = if d.is_touched() { d.touched.photo } else { d.base.photo }
     let tones = d.base.tones.view_of()
     let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
-    std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
-        recipe.expose_row(photo_row(from, y), row_or_nothing(tones, y, area.width), locals, y * area.width, mut out)
-    }
     let airlight = transform_color(recipe.matrix, d.airlight ?? [1.0, 1.0, 1.0])
     for i in 0..3u64 { airlight[i] = std.f32.max(airlight[i], 0.01) }
-    local_contrast_in(mut photo, p.texture, p.clarity, p.dehaze, locals, airlight, scale)
-    d.scene = Scene { key: .Some(move key), photo: move photo }
+    local_contrast_in(mut photo, p.texture, p.clarity, p.dehaze, locals, airlight, scale, Exposing { photo: from, recipe: .Some(recipe), tones, locals }, mut light)
+    d.scene = Scene { key: .Some(move key), photo: move photo, light: move light }
 }
 
 priv fn decode_photo(mut photo: Photo) needs { std.tasks.Tasks } {

@@ -5,7 +5,8 @@ namespace engine
 pub fn Developer.bytes(d: Developer) -> u64 {
     let numbers = d.selections.count_numbers() + d.locals.planes.count_numbers() + d.base.tones.len()
     for photo in [
-        d.source.photo.pixels.view_of(), d.base.photo.pixels.view_of(), d.look.photo.pixels.view_of(), d.touched.photo.pixels.view_of(), d.scene.photo.pixels.view_of(), d.work.pixels.view_of()
+        d.source.photo.pixels.view_of(), d.base.photo.pixels.view_of(), d.look.photo.pixels.view_of(), d.touched.photo.pixels.view_of(), d.scene.photo.pixels.view_of(), d.scene.light.values.view_of()
+        d.work.pixels.view_of()
         d.noisy.photo.pixels.view_of(), d.sharp.photo.pixels.view_of(), d.sharp.depth.values.view_of()
     ] { numbers += photo.len() }
     for level in d.levels { numbers += level.pixels.len() }

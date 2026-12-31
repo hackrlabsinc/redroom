@@ -10,6 +10,19 @@ priv const HAZE_RADIUS: f32 = 24.0
 /// Added before a square root, so that ratios of dark pixels stay sane.
 priv const LIGHT_OFFSET: f32 = 0.0004
 
+/// Rows of a photo, after the first part of `recipe` if there is one.
+struct Exposing {
+    photo: view Photo
+    recipe: Option<view Recipe> = .None
+    tones: [f32] = []
+    locals: Option<view LocalPlanes> = .None
+}
+
+priv fn Exposing.write_row(e: Exposing, y: u64, mut out: [f32]) {
+    let row = photo_row(e.photo, y)
+    if e.recipe is .Some(recipe) { recipe.expose_row(row, row_or_nothing(e.tones, y, e.photo.width), e.locals, y * e.photo.width, mut out) } else { let _ = std.slice.copy_from(mut out, row) }
+}
+
 /// How many pixels of the result around an area `local_contrast` reads.
 pub fn local_contrast_reach(clarity: bool, dehaze: bool, scale: f32) -> u64 {
     let radius = if dehaze { HAZE_RADIUS * 5.0 } else if clarity { CLARITY_RADIUS * 2.0 } else { TEXTURE_RADIUS * 2.0 }
@@ -122,13 +135,23 @@ priv fn darkest_channel(pixels: [f32], index: u64) -> f32 {
 
 /// `photo` with each square of `by` pixels averaged into one.
 priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
-    let width = (photo.width + by - 1) / by
-    let height = (photo.height + by - 1) / by
+    shrink_rows(photo.width, photo.height, by, Exposing { photo })
+}
+
+/// The same for the rows of `from`, which has `full_width` by `full_height` pixels.
+priv fn shrink_rows(full_width: u64, full_height: u64, by: u64, from: view Exposing) -> Photo needs { std.tasks.Tasks } {
+    let width = (full_width + by - 1) / by
+    let height = (full_height + by - 1) / by
     let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
     std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(width * 3, 1)) { y, mut out =>
-        let bottom = std.num.min((y + 1) * by, photo.height)
-        let sums = photo_row(photo, y * by).to_vec()
-        for from in y * by + 1..bottom { add_row(mut sums, photo_row(photo, from)) }
+        let bottom = std.num.min((y + 1) * by, full_height)
+        let sums: Vec<f32> = Vec.filled(full_width * 3, 0.0)
+        from.write_row(y * by, mut sums)
+        let row: Vec<f32> = Vec.filled(full_width * 3, 0.0)
+        for next in y * by + 1..bottom {
+            from.write_row(next, mut row)
+            add_row(mut sums, row)
+        }
         for x in 0..width {
             if (x + 1) * by * 3 < sums.len() {
                 let sum = std.simd.f32x4.splat(0.0)
@@ -138,7 +161,7 @@ priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
                 continue
             }
             // The last pixel has no fourth number after it, and its square may be cut off.
-            let cell = sums[x * by * 3..std.num.min((x + 1) * by, photo.width) * 3]
+            let cell = sums[x * by * 3..std.num.min((x + 1) * by, full_width) * 3]
             let sum: [f32; 3] = [0.0; 3]
             for i in 0..cell.len() / 3 { for c in 0..3u64 { sum[c] += cell[i * 3 + c] } }
             let share = 1.0 / ((bottom - y * by) * (cell.len() / 3)).to_f32()
@@ -149,13 +172,14 @@ priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
 }
 
 /// How much of each pixel is haze, from 0 to 1, along the edges of `light`.
-priv fn haze_plane(photo: Photo, light: Plane, airlight: [f32; 3], scale: f32) -> SmoothLight needs { std.tasks.Tasks } {
+priv fn haze_plane(light: Plane, airlight: [f32; 3], scale: f32, from: view Exposing) -> SmoothLight needs { std.tasks.Tasks } {
     let radius = haze_radius(scale)
     let by = haze_step(radius)
     let reach = std.num.max((radius / by.to_f32() * 0.5).to_u64(), 1)
     let result = SmoothLight { by, radius: reach * 2 + 2, flatness: 0.0008 }
-    if by == 1 { result.values = .Some(least_veil(photo, airlight, reach)) } else {
-        let lowest = least_veil(shrink_photo(photo, by), airlight, reach)
+    let small = shrink_rows(light.width, light.height, by, from)
+    if by == 1 { result.values = .Some(least_veil(small, airlight, reach)) } else {
+        let lowest = least_veil(small, airlight, reach)
         result.fit = .Some(fit_to_guide(lowest, shrink(light, by), result.radius, result.flatness))
     }
     result
@@ -215,15 +239,20 @@ pub fn local_contrast(
     mut photo: Photo, texture: f32, clarity: f32, dehaze: f32, local: Option<view LocalPlanes>, scale: f32,
 ) needs { std.tasks.Tasks } {
     let airlight = if dehaze != 0.0 || has_local_dehaze(local) { estimate_airlight(photo) } else { [1.0f32; 3] }
-    local_contrast_in(mut photo, texture, clarity, dehaze, local, airlight, scale)
+    let light = blank_plane(0, 0)
+    let from = Photo { width: photo.width, height: photo.height, pixels: photo.pixels.clone() }
+    local_contrast_in(mut photo, texture, clarity, dehaze, local, airlight, scale, Exposing { photo: from }, mut light)
 }
 
 priv fn has_local_dehaze(local: Option<view LocalPlanes>) -> bool { if local is .Some(l) { !l.dehaze.is_empty() } else { false } }
 
 /// `local_contrast` for an area of a photo whose haze has the color `airlight`, so that areas look
-/// the same as the whole.
+/// the same as the whole. It writes `from` with its changes to `photo`, and works out each row of
+/// `from` more than once: that is quicker than to write all of it first. `light` is only for its
+/// memory. At least one of the three has to change something.
 pub fn local_contrast_in(
     mut photo: Photo, texture: f32, clarity: f32, dehaze: f32, local: Option<view LocalPlanes>, airlight: [f32; 3], scale: f32,
+    from: view Exposing, mut light: Plane,
 ) needs { std.tasks.Tasks } {
     let nothing: [f32] = []
     let (more_texture, more_clarity, more_dehaze) = if local is .Some(l) {
@@ -235,10 +264,10 @@ pub fn local_contrast_in(
     if photo.width == 0 || photo.height == 0 || !(has_texture || has_clarity || has_dehaze) { return }
 
     let width = photo.width
-    let light = root_light(photo)
+    fill_light(mut light, photo.width, photo.height, from)
     let fine: Option<SmoothLight> = if has_texture { .Some(smooth_light(light, TEXTURE_RADIUS * scale, 0.0016)) } else { .None }
     let coarse: Option<SmoothLight> = if has_clarity { .Some(smooth_light(light, CLARITY_RADIUS * scale, 0.006)) } else { .None }
-    let haze: Option<SmoothLight> = if has_dehaze { .Some(haze_plane(photo, light, airlight, scale)) } else { .None }
+    let haze: Option<SmoothLight> = if has_dehaze { .Some(haze_plane(light, airlight, scale, from)) } else { .None }
     let finest = gaussian(FINEST_RADIUS * scale)
     let band_rows = band_for(std.num.max(rows_radius(fine), std.num.max(rows_radius(coarse), rows_radius(haze))))
 
@@ -251,6 +280,7 @@ pub fn local_contrast_in(
         let veils = SmoothRows.new(haze, light, top)
         for i in 0..rows.len() / (width * 3) {
             let y = top + i
+            from.write_row(y, mut rows[i * width * 3..(i + 1) * width * 3])
             let lights = row_of(light, y)
             if has_texture { blur_row(light, finest, y, mut scratch, mut soft) }
             fines.next(fine, light, y)
@@ -282,9 +312,11 @@ pub fn local_contrast_in(
 }
 
 /// The square root of the light of each pixel, which is close to how bright it looks.
-priv fn root_light(photo: Photo) -> Plane needs { std.tasks.Tasks } {
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        let row = photo_row(photo, y)
+priv fn fill_light(mut light: Plane, width: u64, height: u64, from: view Exposing) needs { std.tasks.Tasks } {
+    if light.width != width || light.height != height { light = blank_plane(width, height) }
+    fill_rows(mut light) { y, mut out =>
+        let row: Vec<f32> = Vec.filled(width * 3, 0.0)
+        from.write_row(y, mut row)
         let x: u64 = 0
         while x < out.len() {
             let count = std.num.min(out.len() - x, LANES)
