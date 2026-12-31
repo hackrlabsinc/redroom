@@ -2,8 +2,9 @@
 /// did shows on the screen.
 namespace redroom
 
-/// How long each frame took to prepare and to draw.
-struct Meter { prepare: Vec<u64> = [], draw: Vec<u64> = [], waits: Vec<u64> = [] }
+/// How long each frame took to prepare and to draw, how long each step took to show in a first frame,
+/// and until its last picture was there.
+struct Meter { prepare: Vec<u64> = [], draw: Vec<u64> = [], first: Vec<u64> = [], waits: Vec<u64> = [] }
 
 priv const QUIET_FRAMES: u64 = 3
 priv const FRAME_NS: u64 = 16_666_667
@@ -26,6 +27,7 @@ fn rounded(ms: f64) -> f64 { std.f64.round(ms * 100.0) / 100.0 }
 
 fn Meter.report(m: Meter, name: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(name)
+    say("first frame", m.first)
     say("until it shows", m.waits)
     say("prepare", m.prepare)
     say("draw", m.draw)
@@ -52,9 +54,11 @@ fn Meter.until_settled(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Wi
 } {
     // A frame can ask for pictures that the next one sends for, so one quiet frame isn't enough.
     let (quiet, settled): (u64, u64) = (0, 0)
+    let is_first = true
     loop {
         m.frame(mut turns, mut window, mut scene, mut app, jobs)
         let spent = std.perf.now_ns() - from
+        if is_first { m.first.push(spent); is_first = false }
         if spent > MOST_NS { return spent }
         if app.is_settled() {
             if quiet == 0 { settled = spent }
