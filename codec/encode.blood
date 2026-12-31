@@ -175,6 +175,20 @@ priv fn jpeg_front(extras: Extras) -> Vec<u8> {
 /// Where the tables of a JPEG start, after the header that libjpeg wrote.
 priv fn after_jfif(d: [u8]) -> u64 { if d.len() > 6 && d[3] == 0xe0 { 4 + std.bytes.load_u16_be(d, 4).to_u64() } else { 2 } }
 
+/// A JPEG without metadata, made by all threads, or nothing if it can't be made.
+priv fn encode_strips(pixels: [u8], width: u32, height: u32, quality: u32) -> Vec<u8> needs { Native, std.tasks.Tasks } {
+    let handle = Native.jpeg_encoder_open(width, height, quality)
+    if handle == 0 { return [] }
+    defer Native.jpeg_encoder_close(handle)
+    let strips: Vec<u32> = [i for i in 0..Native.jpeg_encoder_strips(handle)]
+    let encoded = std.tasks.par_map_dynamic(strips, 1) { i => Native.jpeg_encoder_strip(handle, pixels, i) }
+    if encoded.contains(0) { return [] }
+    Native.jpeg_encoder_plan(handle)
+    let coded = std.tasks.par_map_dynamic(strips, 1) { i => Native.jpeg_encoder_code(handle, i) }
+    if coded.contains(0) { return [] }
+    take_blob(Native.jpeg_encoder_join(handle))
+}
+
 priv const TRIES: u64 = 8
 
 priv fn encode_jpeg(p: Picture, options: EncodeOptions, extras: Extras) -> Option<Vec<u8>> needs { Native, std.tasks.Tasks } {
@@ -183,7 +197,7 @@ priv fn encode_jpeg(p: Picture, options: EncodeOptions, extras: Extras) -> Optio
     let height = p.height.to_u32()
     let front = jpeg_front(extras)
     let highest = std.num.clamp(options.quality, 1, 100)
-    let best = take_blob(Native.jpeg_encode(pixels, width, height, highest))
+    let best = encode_strips(pixels, width, height, highest)
     if best.is_empty() { return .None }
 
     if options.max_bytes > 0 && best.len() + front.len() > options.max_bytes {
@@ -197,7 +211,7 @@ priv fn encode_jpeg(p: Picture, options: EncodeOptions, extras: Extras) -> Optio
             let low = fits
             std.tasks.par_for_chunks_mut<Vec<u8>>(mut results.view_of_mut(), 1) { i, mut result =>
                 let quality = low + (step * (i.to_u32() + 1)) / (TRIES.to_u32() + 1)
-                if quality > low { result[0] = take_blob(Native.jpeg_encode(pixels, width, height, quality)) }
+                if quality > low { result[0] = encode_strips(pixels, width, height, quality) }
             }
             for i in 0..TRIES {
                 let quality = low + (step * (i.to_u32() + 1)) / (TRIES.to_u32() + 1)
@@ -211,7 +225,7 @@ priv fn encode_jpeg(p: Picture, options: EncodeOptions, extras: Extras) -> Optio
             }
         }
         // Even the lowest quality is bigger, so this is as small as it gets.
-        if best.is_empty() { best = take_blob(Native.jpeg_encode(pixels, width, height, 1)) }
+        if best.is_empty() { best = encode_strips(pixels, width, height, 1) }
         if best.is_empty() { return .None }
     }
     front.push_bytes(best.view_of()[after_jfif(best)..best.len()])

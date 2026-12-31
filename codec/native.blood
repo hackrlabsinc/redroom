@@ -29,7 +29,13 @@ pub shareable extern service Native {
 
     priv fn jpeg_inspect(data: [u8], mut width: u32, mut height: u32, mut is_cmyk: u32) -> i32 = "redroom_jpeg_inspect"
     priv fn jpeg_decode(data: [u8], eighths: u32, mut out: [u8]) -> i32 = "redroom_jpeg_decode"
-    priv fn jpeg_encode(pixels: [u8], width: u32, height: u32, quality: u32) -> u64 = "redroom_jpeg_encode"
+    priv fn jpeg_encoder_open(width: u32, height: u32, quality: u32) -> u64 = "redroom_jpeg_encoder_open"
+    priv fn jpeg_encoder_close(handle: u64) = "redroom_jpeg_encoder_close"
+    priv fn jpeg_encoder_strips(handle: u64) -> u32 = "redroom_jpeg_encoder_strips"
+    priv fn jpeg_encoder_strip(handle: u64, pixels: [u8], index: u32) -> i32 = "redroom_jpeg_encoder_strip"
+    priv fn jpeg_encoder_plan(handle: u64) = "redroom_jpeg_encoder_plan"
+    priv fn jpeg_encoder_code(handle: u64, index: u32) -> i32 = "redroom_jpeg_encoder_code"
+    priv fn jpeg_encoder_join(handle: u64) -> u64 = "redroom_jpeg_encoder_join"
 
     priv fn webp_inspect(data: [u8], mut width: u32, mut height: u32) -> i32 = "redroom_webp_inspect"
     priv fn webp_decode(data: [u8], mut out: [u8], width: u32) -> i32 = "redroom_webp_decode"

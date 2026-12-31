@@ -95,3 +95,22 @@ test "pictures without enough pixels are refused" {
         assert encode_picture(Picture { width: 0, height: 9 }, EncodeOptions {}) is .None
     }
 }
+
+test "a JPEG in strips has no seams" {
+    provide { std.tasks.PoolTasks, Native } {
+        // One strip, several, and sizes that end in the middle of a block.
+        for (width, height) in [(1u64, 1u64), (40, 24), (1283, 1301), (17, 9000), (9001, 135)] {
+            for quality in [95u32, 70, 50] {
+                let pixels: Vec<u8> = []
+                for y in 0..height { for x in 0..width { pixels.push_bytes([(x * 255 / width).to_u8(), (y * 255 / height).to_u8(), ((x + y) / 8 % 256).to_u8(), 255]) } }
+                let raster = decode_jpeg(encode_strips(pixels, width.to_u32(), height.to_u32(), quality), 0) ?? fail image.Error.Malformed
+                let .Bytes(back) = raster.samples else { fail image.Error.Malformed }
+                assert raster.width == width && raster.height == height
+                let far: u64 = 0
+                for i in 0..pixels.len() { if back[i].to_i32() - pixels[i].to_i32() > 24 || pixels[i].to_i32() - back[i].to_i32() > 24 { far += 1 } }
+                // Only where blue jumps back to 0.
+                assert far * 20 < pixels.len()
+            }
+        }
+    }
+}
