@@ -54,3 +54,35 @@ test "an edit of many photos starts from the settings of each" {
         c.close()
     }
 }
+
+test "the defaults of settings never change" {
+    // Catalogs only save what differs from them, so a new default would change photos that are already edited.
+    // Add new settings here, but leave the old ones as they are.
+    let parts: Vec<str> = [
+        "'profile':'Color'"
+        "'profile_amount':100.0"
+        "'is_monochrome':false"
+        "'white':{'mode':'AsShot','temperature':5500.0,'tint':0.0}"
+        "'tone':{'exposure':0.0,'contrast':0.0,'highlights':0.0,'shadows':0.0,'whites':0.0,'blacks':0.0}"
+        "'presence':{'texture':0.0,'clarity':0.0,'dehaze':0.0,'vibrance':0.0,'saturation':0.0}"
+        "'curve':{'highlights':0.0,'lights':0.0,'darks':0.0,'shadows':0.0,'shadow_split':25.0,'midtone_split':50.0,'highlight_split':75.0,'refine_saturation':100.0,'rgb':[],'red':[],'green':[],'blue':[]}"
+        "'mixer':{'hue':{'red':0.0,'orange':0.0,'yellow':0.0,'green':0.0,'aqua':0.0,'blue':0.0,'purple':0.0,'magenta':0.0},'saturation':{'red':0.0,'orange':0.0,'yellow':0.0,'green':0.0,'aqua':0.0,'blue':0.0,'purple':0.0,'magenta':0.0},'luminance':{'red':0.0,'orange':0.0,'yellow':0.0,'green':0.0,'aqua':0.0,'blue':0.0,'purple':0.0,'magenta':0.0},'gray':{'red':0.0,'orange':0.0,'yellow':0.0,'green':0.0,'aqua':0.0,'blue':0.0,'purple':0.0,'magenta':0.0}}"
+        "'point_colors':[]"
+        "'grading':{'shadows':{'hue':0.0,'saturation':0.0,'luminance':0.0},'midtones':{'hue':0.0,'saturation':0.0,'luminance':0.0},'highlights':{'hue':0.0,'saturation':0.0,'luminance':0.0},'global':{'hue':0.0,'saturation':0.0,'luminance':0.0},'blending':50.0,'balance':0.0}"
+        "'sharpening':{'amount':0.0,'radius':1.0,'detail':25.0,'masking':0.0}"
+        "'noise':{'luminance':0.0,'luminance_detail':50.0,'luminance_contrast':0.0,'color':0.0,'color_detail':50.0,'color_smoothness':50.0}"
+        "'lens':{'uses_profile':false,'profile_distortion':100.0,'profile_vignetting':100.0,'removes_chromatic_aberration':false,'distortion':0.0,'vignetting':0.0,'vignetting_midpoint':50.0,'defringe_purple':0.0,'defringe_purple_from':270.0,'defringe_purple_to':310.0,'defringe_green':0.0,'defringe_green_from':80.0,'defringe_green_to':150.0}"
+        "'transform':{'upright':'Off','guides':[],'vertical':0.0,'horizontal':0.0,'rotate':0.0,'aspect':0.0,'scale':100.0,'offset_x':0.0,'offset_y':0.0,'constrains_crop':false}"
+        "'crop':{'left':0.0,'top':0.0,'right':1.0,'bottom':1.0,'angle':0.0,'turns':0,'flips_horizontally':false,'flips_vertically':false,'aspect':0.0}"
+        "'effects':{'vignette_style':'HighlightPriority','vignette':0.0,'vignette_midpoint':50.0,'vignette_roundness':0.0,'vignette_feather':50.0,'vignette_highlights':0.0,'grain':0.0,'grain_size':25.0,'grain_roughness':50.0}"
+        "'lens_blur':{'is_on':false,'amount':50.0,'focus_near':0.0,'focus_far':30.0,'bokeh':'Circle','highlights':50.0}"
+        "'calibration':{'shadow_tint':0.0,'red_hue':0.0,'red_saturation':0.0,'green_hue':0.0,'green_saturation':0.0,'blue_hue':0.0,'blue_saturation':0.0}"
+        "'spots':[]"
+        "'red_eyes':[]"
+        "'masks':[]"
+        "'panels':{'basic':true,'curve':true,'mixer':true,'grading':true,'detail':true,'lens':true,'transform':true,'effects':true,'calibration':true,'masks':true,'spots':true,'lens_blur':true}"
+    ]
+    let saved = "{${std.text.join(parts, ",")}}".replace("'", "\"")
+    assert std.json.decode<engine.Settings>(saved)? == engine.Settings {}
+    assert std.json.encode(engine.Settings {}) == saved
+}
