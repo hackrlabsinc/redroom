@@ -52,51 +52,70 @@ fn Catalog.load(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
         })
     }
     c.show_favorites()
-    c.load_photos()?
     c.sort_lists()
+    c.load_photos()?
     c.count_photos()
 }
 
 fn Catalog.load_photos(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
-    let rows = c.query("SELECT * FROM photos", [])?.rows
-    c.photos = Vec.with_capacity<Photo>(rows.len())
-    for row in rows {
-        let photo = read_photo(row)
-        c.revision = std.num.max(c.revision, photo.revision)
-        c.photos.push(move photo)
+    if c.db == 0 { fail .Refused { why: "The catalog is closed." } }
+    let db = std.hot.box_take<bsqlite.Database>(c.db)
+    let result = try read_photos(mut db)
+    std.hot.box_put<bsqlite.Database>(c.db, move db)
+    match move result {
+        .Ok(photos) => c.photos = move photos
+        .Err(e) => fail storage_error(c.path, e)
     }
+    for photo in c.photos { c.revision = std.num.max(c.revision, photo.revision) }
     c.index_photos()
     c.index_texts()
 }
 
+/// Reads one row after the other. A query for all of them at once fails for large catalogs, and has
+/// everything in memory twice.
+priv fn read_photos(mut db: bsqlite.Database) -> Vec<Photo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.prepare("SELECT * FROM photos")?
+    let photos: Vec<Photo> = []
+    let result = try {
+        while rows.step(mut db)? is .Row { photos.push(read_photo(rows)?) }
+    }
+    finish(move rows, mut db)?
+    result?
+    photos
+}
+
 /// The columns are those of the table `photos`.
-priv fn read_photo(row: bsqlite.OutRow) -> Photo {
-    let metadata = json_at(row, 21, codec.Metadata {})
-    metadata.rating = number(row, 10).to_u32()
+priv fn read_photo(row: bsqlite.Statement) -> Photo fails { bsqlite.Error } {
+    let metadata = match row.column(21)? { .Text(bytes) => std.json.decode_bytes<codec.Metadata>(bytes) ?? codec.Metadata {}, _ => codec.Metadata {} }
+    metadata.rating = column_number(row, 10)?.to_u32()
     Photo {
-        id: id_at(row, 0)
-        folder: id_at(row, 1)
-        file_name: text_at(row, 2)
-        original_name: text_at(row, 3)
-        original_captured: number(row, 4)
-        size_bytes: id_at(row, 5)
-        modified_ns: number(row, 6)
-        added: number(row, 7)
-        is_raw: flag_at(row, 8)
-        is_missing: flag_at(row, 9)
+        id: column_id(row, 0)?
+        folder: column_id(row, 1)?
+        file_name: column_text(row, 2)?
+        original_name: column_text(row, 3)?
+        original_captured: column_number(row, 4)?
+        size_bytes: column_id(row, 5)?
+        modified_ns: column_number(row, 6)?
+        added: column_number(row, 7)?
+        is_raw: column_number(row, 8)? != 0
+        is_missing: column_number(row, 9)? != 0
         metadata
-        flag: FLAGS[std.num.min(id_at(row, 11), FLAGS.len() - 1)]
-        label: LABELS[std.num.min(id_at(row, 12), LABELS.len() - 1)]
-        keywords: json_at<Vec<u64>>(row, 13, [])
-        master: id_at(row, 14)
-        copy_name: text_at(row, 15)
-        stack: id_at(row, 16)
-        stack_order: number(row, 17).to_u32()
-        is_edited: flag_at(row, 18)
-        is_cropped: flag_at(row, 19)
-        revision: id_at(row, 20)
+        flag: FLAGS[std.num.min(column_id(row, 11)?, FLAGS.len() - 1)]
+        label: LABELS[std.num.min(column_id(row, 12)?, LABELS.len() - 1)]
+        keywords: match row.column(13)? { .Text(bytes) => std.json.decode_bytes<Vec<u64>>(bytes) ?? [], _ => [] }
+        master: column_id(row, 14)?
+        copy_name: column_text(row, 15)?
+        stack: column_id(row, 16)?
+        stack_order: column_number(row, 17)?.to_u32()
+        is_edited: column_number(row, 18)? != 0
+        is_cropped: column_number(row, 19)? != 0
+        revision: column_id(row, 20)?
     }
 }
+
+priv fn column_number(row: bsqlite.Statement, column: u32) -> i64 fails { bsqlite.Error } { row.column(column)?.as_i64() ?? 0 }
+priv fn column_id(row: bsqlite.Statement, column: u32) -> u64 fails { bsqlite.Error } { column_number(row, column)?.to_u64() }
+priv fn column_text(row: bsqlite.Statement, column: u32) -> str fails { bsqlite.Error } { (row.column(column)?.as_str() ?? "").clone() }
 
 /// Deletes what `save_photo` left of removed photos, which nothing can bring back anymore.
 fn Catalog.finish_removals(mut c: Catalog) needs { std.sys.Fs } fails { Error } {

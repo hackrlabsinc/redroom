@@ -2,6 +2,7 @@
 namespace catalog
 
 fn Catalog.show(mut c: Catalog, changes: [Change]) {
+    c.serial += 1
     let lists_changed = false
     let counts_changed = false
     let is_renamed = false
@@ -79,8 +80,8 @@ fn Catalog.show(mut c: Catalog, changes: [Change]) {
         c.photos.retain { photo => !gone.contains(photo.id) }
         c.index_photos()
     }
-    if is_renamed || !gone.is_empty() { c.index_texts() } else if !stale.is_empty() { c.index_texts_of(stale.items_view()) }
     if lists_changed { c.sort_lists() }
+    if is_renamed || !gone.is_empty() { c.index_texts() } else if !stale.is_empty() { c.index_texts_of(stale.items_view()) }
     if lists_changed || counts_changed { c.count_photos() }
 }
 
@@ -129,6 +130,7 @@ fn Catalog.sort_lists(mut c: Catalog) {
     c.folders.sort_by { a, b => std.text.cmp(a.path, b.path) }
     c.collections.sort_by { a, b => compare_collections(a, b) }
     c.keywords.sort_by { a, b => compare_names(a.name, b.name) }
+    c.index_keywords()
     c.presets.sort_by { a, b => compare_presets(a, b) }
 }
 

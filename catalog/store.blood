@@ -101,6 +101,16 @@ priv fn prepare(mut db: bsqlite.Database, version: u64, migrations: [str]) needs
     }
 }
 
+/// Ends a prepared statement, which `db` made.
+priv fn finish(move statement: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match statement.finish(mut db) {
+        .Closed => ()
+        .Failed(e) => fail e
+        // Only for a statement of another database, which `db` rules out.
+        .WrongOwner(other) => finish(move other, mut db)?
+    }
+}
+
 /// The first column of the only row of `sql`, or 0.
 priv fn read_number(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query(sql)?

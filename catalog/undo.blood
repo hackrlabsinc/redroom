@@ -36,7 +36,7 @@ fn Catalog.save(mut c: Catalog, changes: [Change]) needs { std.sys.Clock, std.sy
 /// Opens the file again after a failure that leaves it unclear whether the last change was saved.
 priv fn Catalog.reload(mut c: Catalog) needs { std.sys.Fs } fails { Error } {
     c.close()
-    c = Catalog { path: c.path.clone() }
+    c = Catalog { path: c.path.clone(), serial: c.serial + 1 }
     c.connect()?
     c.load()?
 }

@@ -20,6 +20,9 @@ pub struct Catalog {
     pub path: str
     /// Photos whose settings or metadata changed, also by undoing. The app empties it.
     pub touched: Set<u64> = Set.new<u64>()
+    /// Counts up with each change, so that what an app works out from the catalog can stay as it is
+    /// until then.
+    pub serial: u64 = 0
     /// A `std.hot` box with the database, since a struct with the database itself couldn't be in the
     /// state of a window. 0 after `close`.
     priv db: u64 = 0
@@ -28,6 +31,9 @@ pub struct Catalog {
     priv revision: u64 = 0
     /// Where each photo is in `photos`.
     priv places: Map<u64, u64> = Map.new<u64, u64>()
+    /// Where each keyword is in `keywords`, by id and by `keyword_key`.
+    priv keyword_places: Map<u64, u64> = Map.new<u64, u64>()
+    priv keyword_names: Map<str, u64> = Map.new<str, u64>()
     /// What a text search looks through, for each of `photos`. See `search_text`.
     priv texts: Vec<str> = []
     /// Photos by `duplicate_key`.
@@ -115,7 +121,7 @@ pub fn Catalog.collection(c: Catalog, id: u64) -> Option<view Collection> {
 }
 
 pub fn Catalog.keyword(c: Catalog, id: u64) -> Option<view Keyword> {
-    let .Some(at) = c.keywords.find_index { keyword => keyword.id == id } else { return .None }
+    let .Some(at) = c.keyword_places.lookup(id) else { return .None }
     c.keywords.get_view(at)
 }
 

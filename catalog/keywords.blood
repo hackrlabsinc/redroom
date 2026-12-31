@@ -16,10 +16,21 @@ pub fn Catalog.keyword_path(c: Catalog, id: u64) -> str {
 /// What finds a keyword among those with the same parent, without regard to case.
 priv fn keyword_key(parent: u64, name: str) -> str { "$parent|${std.text.lower(name)}" }
 
-fn Catalog.keyword_ids(c: Catalog) -> Map<str, u64> {
-    let ids = Map.new<str, u64>()
-    for keyword in c.keywords { ids.insert(keyword_key(keyword.parent, keyword.name), keyword.id) }
-    ids
+/// Finds keywords again after `keywords` changed.
+fn Catalog.index_keywords(mut c: Catalog) {
+    c.keyword_places.clear()
+    c.keyword_names.clear()
+    for at in 0..c.keywords.len() {
+        c.keyword_places.insert(c.keywords[at].id, at)
+        c.keyword_names.insert(keyword_key(c.keywords[at].parent, c.keywords[at].name), c.keywords[at].id)
+    }
+}
+
+/// The keyword with a path such as `Animals|Birds|Heron`, without regard to case, or 0.
+pub fn Catalog.find_keyword(c: Catalog, path: str) -> u64 {
+    let id: u64 = 0
+    for name in path.split("|") { id = c.keyword_names.lookup_str(keyword_key(id, name)) ?? return 0 }
+    id
 }
 
 /// Adds the changes for the keywords of `path` that aren't in `known` yet, and returns the id of the
@@ -46,7 +57,7 @@ fn Catalog.push_keyword(mut c: Catalog, mut changes: Vec<Change>, mut known: Map
 /// the last one.
 pub fn Catalog.add_keyword(mut c: Catalog, path: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let changes: Vec<Change> = []
-    let known = c.keyword_ids()
+    let known = c.keyword_names.clone()
     let id = c.push_keyword(mut changes, mut known, path)
     if id == 0 { fail .Refused { why: "A keyword needs a name." } }
     c.commit("Add keyword", move changes)?

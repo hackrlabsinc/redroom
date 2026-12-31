@@ -81,7 +81,7 @@ priv const IMPORT: str = "Import photos"
 priv fn Catalog.import(mut c: Catalog, files: [NewFile], continues: bool) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let changes: Vec<Change> = []
     let folders = c.folder_ids()
-    let keywords = c.keyword_ids()
+    let keywords = c.keyword_names.clone()
     let taken = Set.new<str>()
     for photo in c.photos { if photo.master == 0 { let _ = taken.insert("${photo.folder}/${photo.file_name}") } }
     let ids: Vec<u64> = []
