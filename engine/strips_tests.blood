@@ -1,0 +1,31 @@
+namespace engine
+
+test "strips have the same colors as the whole photo, up to its edges" {
+    provide { std.tasks.PoolTasks } {
+        let d = Developer.new(Source { photo: chart(150, 110), is_raw: true })
+        let s = Settings { sharpening: Sharpening { amount: 90.0, radius: 2.0 }, tone: Tone { shadows: 40.0 } }
+        s.masks = [Mask { name: "", parts: [MaskPart { shape: .Linear { x0: 0.5, y0: 0.0, x1: 0.5, y1: 1.0 } }], adjustments: LocalAdjustments { exposure: 1.0, sharpness: -60.0 } }]
+        let sizes: [(u64, u64); 4] = [(150, 110), (97, 71), (9, 3), (1, 1)]
+        for (width, height) in sizes {
+            let o = RenderOptions { width, height }
+            let frame = d.develop(s, o)
+            assert !frame.is_whole
+            let whole = blank_photo(width, height)
+            let coloring = d.coloring(s, frame)
+            for y in 0..height { coloring.write_row(y, mut whole.pixels[y * width * 3..(y + 1) * width * 3]) }
+            sharpen(mut whole, s.sharpening, d.locals.planes.sharpness, frame.scale)
+            // The same memory for all of them, as a thread has it.
+            let strip = Strip {}
+            for rows in [1u64, 7, 32] {
+                let first: u64 = 0
+                while first < height {
+                    let count = std.num.min(rows, height - first)
+                    let start = coloring.fill(mut strip, first, count)
+                    let length = count * width * 3
+                    assert strip.pixels.view_of()[start..start + length] == whole.pixels.view_of()[first * width * 3..first * width * 3 + length]
+                    first += rows
+                }
+            }
+        }
+    }
+}

@@ -36,67 +36,88 @@ priv fn edge_mask(luminance: Plane, masking: f32, scale: f32) -> Plane needs { s
     blur(edges, kernel)
 }
 
+/// `Sharpening`, ready for pixels. At a low detail, only edges get sharper, and none gets a halo. At a high one, fine
+/// texture does too, by undoing a blur of that radius.
+struct Sharpener {
+    amount: f32
+    detail: f32
+    /// Weaker differences than this are texture or noise.
+    faint: f32
+    overshoot: f32
+    near: Kernel
+    /// Blurring twice is one blur with a radius that is a square root of 2 larger.
+    twice: Kernel
+}
+
+/// `scale` is how many pixels of the result one of the original covers.
+fn Sharpener.new(s: Sharpening, scale: f32) -> Sharpener {
+    let detail = std.f32.clamp(s.detail / 100.0, 0.0, 1.0)
+    Sharpener {
+        amount: s.amount * 0.01, detail, faint: 0.022 * (1.0 - detail) * (1.0 - detail), overshoot: 0.012 + 0.35 * detail * detail
+        near: gaussian(s.radius * scale), twice: gaussian(s.radius * scale * std.f32.sqrt(2.0))
+    }
+}
+
+/// How many rows around those that it sharpens it reads.
+fn Sharpener.reach(s: Sharpener) -> u64 { std.num.max(std.num.max(reach_of(s.near), reach_of(s.twice)), 1) }
+
 /// Sharpens `photo`, whose values are display-encoded, from 0 to 1. `scale` is how many pixels of
 /// `photo` one of the original covers. `local` adds to the amount of each pixel, from -100 to 100,
 /// and an amount below 0 blurs.
-///
-/// At a low detail, only edges get sharper, and none gets a halo. At a high one, fine texture does
-/// too, by undoing a blur of that radius.
-pub fn sharpen(mut photo: Photo, s: Sharpening, local: Option<view Plane>, scale: f32) needs { std.tasks.Tasks } {
-    if photo.width == 0 || photo.height == 0 || (s.amount <= 0.0 && local is .None) { return }
-    let width = photo.width
+pub fn sharpen(mut photo: Photo, s: Sharpening, local: [f32], scale: f32) needs { std.tasks.Tasks } {
+    if photo.width == 0 || photo.height == 0 || (s.amount <= 0.0 && local.is_empty()) { return }
     let luminance = luminance_plane(photo)
     let mask = if s.masking > 0.0 { edge_mask(luminance, s.masking, scale) } else { blank_plane(0, 0) }
-    let near = gaussian(s.radius * scale)
-    // Blurring twice is one blur with a radius that is a square root of 2 larger.
-    let twice = gaussian(s.radius * scale * std.f32.sqrt(2.0))
-    let detail = std.f32.clamp(s.detail / 100.0, 0.0, 1.0)
-    // Weaker differences than this are texture or noise.
-    let faint = 0.022 * (1.0 - detail) * (1.0 - detail)
-    let overshoot = 0.012 + 0.35 * detail * detail
+    let sharpener = Sharpener.new(s, scale)
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), photo.width * 3 * BAND_ROWS) { band, mut rows =>
+        sharpener.sharpen_rows(luminance, mask.values, local, band * BAND_ROWS, mut rows)
+    }
+}
 
-    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), width * 3 * BAND_ROWS) { band, mut rows =>
-        let scratch = scratch_for(twice, width)
-        let blurred: Vec<f32> = Vec.filled(width, 0.0)
-        let blurred_twice: Vec<f32> = Vec.filled(width, 0.0)
-        // The row with its first and its last pixel once more.
-        let padded: Vec<f32> = Vec.filled(width + 2, 0.0)
-        for i in 0..rows.len() / (width * 3) {
-            let y = band * BAND_ROWS + i
-            let row = row_of(luminance, y)
-            let above = row_near(luminance, y.to_i64() - 1)
-            let below = row_near(luminance, y.to_i64() + 1)
-            blur_row(luminance, near, y, mut scratch, mut blurred)
-            blur_row(luminance, twice, y, mut scratch, mut blurred_twice)
-            std.slice.copy_from(mut padded[1..width + 1], row)
-            padded[0] = row[0]
-            padded[width + 1] = row[width - 1]
-            let masks: [f32] = if mask.width > 0 { row_of(mask, y) } else { [] }
-            let extras: [f32] = if local is .Some(plane) { row_of(plane, y) } else { [] }
-            let x: u64 = 0
-            while x < width {
-                let count = std.num.min(width - x, LANES)
-                let value = load8(row, x, count)
-                let amount = all8(s.amount * 0.01)
-                if !extras.is_empty() { amount = amount + load8(extras, x, count) * all8(0.01) }
-                if !masks.is_empty() { amount = amount * load8(masks, x, count) }
-                let soft = load8(blurred, x, count)
-                let edge = value - soft
-                let texture = edge * all8(2.0) - soft + load8(blurred_twice, x, count)
-                let signal = mix8(edge, texture, all8(detail))
-                let energy = signal * signal
-                let kept = energy / (energy + all8(faint * faint + 0.0000001))
-                let left = load8(padded, x, count)
-                let right = load8(padded, x + 2, count)
-                let over = load8(above, x, count)
-                let under = load8(below, x, count)
-                let lowest = lower8(lower8(left, right), lower8(lower8(over, under), value))
-                let highest = higher8(higher8(left, right), higher8(higher8(over, under), value))
-                let sharper = limit8(signal * kept * amount * all8(1.8), lowest - value, highest - value, overshoot)
-                let change = std.simd.f32x8.select(amount <= all8(0.0), higher8(amount, all8(-1.0)) * edge, sharper)
-                add_to_colors(change, mut rows, i * width + x, count)
-                x += LANES
-            }
+/// Sharpens `rows`, the first of which is row `first` of `luminance`. `masks` and `local` have a number for each pixel of
+/// `luminance`, or none at all.
+fn Sharpener.sharpen_rows(s: Sharpener, luminance: Plane, masks: [f32], local: [f32], first: u64, mut rows: [f32]) {
+    let width = luminance.width
+    let scratch = scratch_for(s.twice, width)
+    let blurred: Vec<f32> = Vec.filled(width, 0.0)
+    let blurred_twice: Vec<f32> = Vec.filled(width, 0.0)
+    // The row with its first and its last pixel once more.
+    let padded: Vec<f32> = Vec.filled(width + 2, 0.0)
+    for i in 0..rows.len() / (width * 3) {
+        let y = first + i
+        let row = row_of(luminance, y)
+        let above = row_near(luminance, y.to_i64() - 1)
+        let below = row_near(luminance, y.to_i64() + 1)
+        blur_row(luminance, s.near, y, mut scratch, mut blurred)
+        blur_row(luminance, s.twice, y, mut scratch, mut blurred_twice)
+        std.slice.copy_from(mut padded[1..width + 1], row)
+        padded[0] = row[0]
+        padded[width + 1] = row[width - 1]
+        let shares = row_or_nothing(masks, y, width)
+        let extras = row_or_nothing(local, y, width)
+        let x: u64 = 0
+        while x < width {
+            let count = std.num.min(width - x, LANES)
+            let value = load8(row, x, count)
+            let amount = all8(s.amount)
+            if !extras.is_empty() { amount = amount + load8(extras, x, count) * all8(0.01) }
+            if !shares.is_empty() { amount = amount * load8(shares, x, count) }
+            let soft = load8(blurred, x, count)
+            let edge = value - soft
+            let texture = edge * all8(2.0) - soft + load8(blurred_twice, x, count)
+            let signal = mix8(edge, texture, all8(s.detail))
+            let energy = signal * signal
+            let kept = energy / (energy + all8(s.faint * s.faint + 0.0000001))
+            let left = load8(padded, x, count)
+            let right = load8(padded, x + 2, count)
+            let over = load8(above, x, count)
+            let under = load8(below, x, count)
+            let lowest = lower8(lower8(left, right), lower8(lower8(over, under), value))
+            let highest = higher8(higher8(left, right), higher8(higher8(over, under), value))
+            let sharper = limit8(signal * kept * amount * all8(1.8), lowest - value, highest - value, s.overshoot)
+            let change = std.simd.f32x8.select(amount <= all8(0.0), higher8(amount, all8(-1.0)) * edge, sharper)
+            add_to_colors(change, mut rows, i * width + x, count)
+            x += LANES
         }
     }
 }

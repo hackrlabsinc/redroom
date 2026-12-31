@@ -119,10 +119,12 @@ pub struct Developer {
     /// `base`, after what masks do to noise and fringes.
     touched: Touched = Touched {}
     scene: Scene = Scene {}
-    /// The photo that a render works on. It stays for its memory.
+    /// The finished colors of the whole photo, for steps such as the lens blur that need all of it. Otherwise it is empty.
     work: Photo = Photo { width: 0, height: 0, pixels: [] }
     /// The same before the lens blur, while that is on.
     sharp: Photo = Photo { width: 0, height: 0, pixels: [] }
+    /// Kept for their memory, one for each thread at most.
+    strips: Vec<Strip> = []
 }
 
 pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source, selections: SelectionCache.new() } }
@@ -156,11 +158,11 @@ pub fn Developer.render(mut d: Developer, s: Settings, o: RenderOptions) -> Rend
     let frame = d.develop(s, o)
     let mask = d.mask_to_show(s, o, frame)
     let plane = d.plane_to_show(s, o, frame)
-    let locals = d.locals.planes.grain.view_of()
-    let grain: [f32] = if d.locals.is_active { locals } else { [] }
-    let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
+    let spare = std.sync.Mutex.new(std.mem.take(mut d.strips))
+    let finished = d.finished(s, o, frame)
     // The histogram is that of the photo, whatever shows in its place.
-    let (pixels, histogram) = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_8_bits(finished)
+    let (pixels, histogram) = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !finished.grain.is_empty()).to_8_bits(finished, spare)
+    d.strips = std.sync.Mutex.into_inner(move spare)
     if plane is .Some(gray) { pixels = gray_pixels(gray, frame.area, area) }
     let has_warnings = plane is .None && (o.warns_about_shadows || o.warns_about_highlights || o.proof is .Some(_))
     if has_warnings { paint_warnings(mut pixels.view_of_mut(), area.width) }
@@ -171,11 +173,20 @@ pub fn Developer.render(mut d: Developer, s: Settings, o: RenderOptions) -> Rend
 pub fn Developer.render_16(mut d: Developer, s: Settings, o: RenderOptions) -> Rendered16 needs { std.tasks.Tasks } {
     let area = o.shown_area()
     let frame = d.develop(s, RenderOptions { shown: .Photo, ..o })
-    let locals = d.locals.planes.grain.view_of()
-    let grain: [f32] = if d.locals.is_active { locals } else { [] }
-    let finished = Finished { photo: d.work, has: frame.area, area, width: o.width, height: o.height, grain }
-    let pixels = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !grain.is_empty()).to_16_bits(finished)
+    let spare = std.sync.Mutex.new(std.mem.take(mut d.strips))
+    let finished = d.finished(s, o, frame)
+    let pixels = Encoder.new(s, o, frame.geometry, frame.scale, frame.is_encoded, !finished.grain.is_empty()).to_16_bits(finished, spare)
+    d.strips = std.sync.Mutex.into_inner(move spare)
     Rendered16 { width: area.width, height: area.height, pixels: move pixels }
+}
+
+/// What the last step reads.
+priv fn Developer.finished(d: Developer, s: Settings, o: RenderOptions, frame: view Frame) -> Finished from { d, frame } {
+    let grain = d.locals.planes.grain.view_of()
+    Finished {
+        colors: if frame.is_whole { .Whole(d.work) } else { .Strips(d.coloring(s, frame)) }
+        has: frame.area, area: o.shown_area(), width: o.width, height: o.height, grain: grain[0..if d.locals.is_active { grain.len() } else { 0 }]
+    }
 }
 
 /// The white that makes the photo look neutral.

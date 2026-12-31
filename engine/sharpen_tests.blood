@@ -19,7 +19,7 @@ test "sharpening makes an edge steeper and leaves flat parts alone" {
     provide { std.tasks.PoolTasks } {
         let before = soft_edge()
         let after = soft_edge()
-        sharpen(mut after, Sharpening { amount: 80.0, detail: 25.0 }, .None, 1.0)
+        sharpen(mut after, Sharpening { amount: 80.0, detail: 25.0 }, [], 1.0)
         assert red_at(after, 33) - red_at(after, 30) > (red_at(before, 33) - red_at(before, 30)) * 1.05
         assert red_at(after, 5) == red_at(before, 5)
         assert red_at(after, 60) == red_at(before, 60)
@@ -29,9 +29,9 @@ test "sharpening makes an edge steeper and leaves flat parts alone" {
 test "a low detail leaves no halo" {
     provide { std.tasks.PoolTasks } {
         let careful = hard_edge()
-        sharpen(mut careful, Sharpening { amount: 150.0, radius: 2.0, detail: 0.0 }, .None, 1.0)
+        sharpen(mut careful, Sharpening { amount: 150.0, radius: 2.0, detail: 0.0 }, [], 1.0)
         let strong = hard_edge()
-        sharpen(mut strong, Sharpening { amount: 150.0, radius: 2.0, detail: 100.0 }, .None, 1.0)
+        sharpen(mut strong, Sharpening { amount: 150.0, radius: 2.0, detail: 100.0 }, [], 1.0)
         assert careful.pixels[(20 * 64 + 32) * 3] < 0.715
         assert strong.pixels[(20 * 64 + 32) * 3] > 0.8
     }
@@ -41,7 +41,7 @@ test "sharpening adds the same to red, green and blue" {
     provide { std.tasks.PoolTasks } {
         let photo = soft_edge()
         for i in 0..64u64 * 40 { photo.pixels[i * 3] += 0.1 }
-        sharpen(mut photo, Sharpening { amount: 100.0 }, .None, 1.0)
+        sharpen(mut photo, Sharpening { amount: 100.0 }, [], 1.0)
         for i in 0..64u64 * 40 { assert std.f32.abs(photo.pixels[i * 3] - photo.pixels[i * 3 + 1] - 0.1) < 0.00001 }
     }
 }
@@ -62,7 +62,7 @@ test "a local amount sharpens or blurs only its pixels" {
         let before = soft_edge()
         let photo = soft_edge()
         let local = plane_of(64, 40) { _, y => if y < 20 { 100.0 } else { -100.0 } }
-        sharpen(mut photo, Sharpening { amount: 0.0 }, .Some(local), 1.0)
+        sharpen(mut photo, Sharpening { amount: 0.0 }, local.values, 1.0)
         assert steepness(photo, 10) > steepness(before, 10)
         assert steepness(photo, 30) < steepness(before, 30)
     }

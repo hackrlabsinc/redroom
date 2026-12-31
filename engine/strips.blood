@@ -1,0 +1,77 @@
+/// The last steps, from the light of the scene to finished colors. They take a few rows at a time, which stay in the cache
+/// from the first of these steps to the numbers of the result.
+namespace engine
+
+/// Rows of the result that one task finishes. More of them repeat less of the rows between two strips, and fewer share the
+/// work more evenly.
+priv const STRIP_ROWS: u64 = 32
+
+/// What turns light into finished colors.
+struct Coloring {
+    recipe: view Recipe
+    /// The light of `Frame.area`.
+    from: view Photo
+    /// Whether the first part of `recipe` is in `from` already.
+    is_exposed: bool
+    tones: [f32]
+    locals: Option<view LocalPlanes>
+    encodes: bool
+    sharpener: Option<Sharpener>
+}
+
+/// Writes row `y` without its sharpening.
+fn Coloring.write_row(c: Coloring, y: u64, mut out: [f32]) {
+    let width = c.from.width
+    let row = photo_row(c.from, y)
+    if c.is_exposed {
+        std.slice.copy_from(mut out, row)
+        c.recipe.finish_row(mut out, c.locals, y * width, c.encodes)
+    } else { c.recipe.develop_row(row, row_or_nothing(c.tones, y, width), c.locals, y * width, c.encodes, mut out) }
+}
+
+/// Memory for one strip and the rows around it, and for the luminance of those. `Developer` keeps one for each thread.
+struct Strip { pixels: Vec<f32> = [], light: Plane = Plane { width: 0, height: 0, values: [] } }
+
+/// Finishes `count` rows from `first` on, and says where in `strip.pixels` they start.
+fn Coloring.fill(c: Coloring, mut strip: Strip, first: u64, count: u64) -> u64 {
+    let width = c.from.width
+    let reach = if c.sharpener is .Some(sharpener) { sharpener.reach() } else { 0 }
+    let top = first - std.num.min(first, reach)
+    let rows = std.num.min(first + count + reach, c.from.height) - top
+    if strip.pixels.len() < rows * width * 3 { strip.pixels = Vec.filled(rows * width * 3, 0.0) }
+    for i in 0..rows { c.write_row(top + i, mut strip.pixels[i * width * 3..(i + 1) * width * 3]) }
+    let start = (first - top) * width * 3
+    if c.sharpener is .Some(sharpener) {
+        if strip.light.values.len() < rows * width { strip.light.values = Vec.filled(rows * width, 0.0) }
+        strip.light.width = width
+        strip.light.height = rows
+        for i in 0..rows { write_luminance(mut strip.light.values[i * width..(i + 1) * width], strip.pixels.view_of()[i * width * 3..(i + 1) * width * 3]) }
+        let planes = c.locals
+        let local: [f32] = if planes is .Some(l) && !l.sharpness.is_empty() { l.sharpness.view_of()[top * width..(top + rows) * width] } else { [] }
+        sharpener.sharpen_rows(strip.light, [], local, first - top, mut strip.pixels[start..start + count * width * 3])
+    }
+    start
+}
+
+/// Where the last step finds its colors: in a photo, or in strips that it makes on the way.
+enum Colors { Whole(view Photo), Strips(Coloring) }
+
+/// What `Encoder` reads: `colors` are those of `has`, and the result needs `area`, which is a part of it. `grain` is what
+/// masks add to it for each pixel of `has`.
+struct Finished { colors: Colors, has: Region, area: Region, width: u64, height: u64, grain: [f32] }
+
+/// Calls `f` with the number and the colors of each of `count` rows of `area`, from `first` on.
+fn Finished.each_row(f: Finished, spare: view std.sync.Mutex<Vec<Strip>>, first: u64, count: u64, use_row: |u64, [f32]| -> () from { use_row }) {
+    let left = (f.area.x - f.has.x) * 3
+    let top = f.area.y - f.has.y + first
+    let stride = f.has.width * 3
+    match f.colors {
+        .Whole(photo) => for i in 0..count { use_row(first + i, photo_row(photo, top + i)[left..left + f.area.width * 3]) }
+        .Strips(coloring) => {
+            let strip = spare.with { mut strips => (try strips.pop()).ok() } ?? Strip {}
+            let start = coloring.fill(mut strip, top, count) + left
+            for i in 0..count { use_row(first + i, strip.pixels.view_of()[start + i * stride..start + i * stride + f.area.width * 3]) }
+            spare.with { mut strips => strips.push(move strip) }
+        }
+    }
+}

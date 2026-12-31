@@ -1,16 +1,20 @@
 /// How `Developer` goes through the steps, and what it keeps of each for the next render.
 namespace engine
 
-/// Where the finished photo is, before it becomes numbers for a screen or a file.
-@derive(Copy)
+/// Where the photo is once the slow steps are done, and what the rest needs.
 priv struct Frame {
     geometry: Geometry
     /// How many pixels of the result one of the original covers.
     scale: f32
-    /// What `Developer.work` shows: the area to render, and what its filters read around it.
+    /// The area to render, and what its filters read around it.
     area: Region
-    /// Whether the pixels are encoded for a screen instead of linear.
+    recipe: Recipe
+    /// Whether texture, clarity or dehaze put their result in `Developer.scene`.
+    has_contrast: bool
+    /// Whether the finished colors are encoded for a screen instead of linear.
     is_encoded: bool
+    /// Whether they are in `Developer.work`. Otherwise `Developer.coloring` makes them.
+    is_whole: bool
 }
 
 /// The upright matrix of the last render that needed one. `lens` has nothing but the lens corrections.
@@ -159,7 +163,7 @@ priv fn Region.grown(area: Region, reach: u64, width: u64, height: u64) -> Regio
     }
 }
 
-/// Goes through all steps but the last one, and leaves the photo in `work`.
+/// Goes through the steps that need the whole photo.
 fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame needs { std.tasks.Tasks } {
     let upright = d.find_upright(s)
     let source_width = d.source.photo.width
@@ -173,9 +177,38 @@ fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame n
     let tone_key = tone_key_of(s, white, d.base.revision)
     d.find_locals(s, o, geometry, area, white, tone_key)
     d.touch_up(s, o, geometry, area, scale)
-    let is_encoded = d.finish_colors(s, o, white, move tone_key, geometry, area, scale)
-    Frame { geometry, scale, area, is_encoded }
+
+    let recipe = Recipe.new(d.source, s, white, if d.locals.is_active { .Some(d.locals.planes) } else { .None })
+    if recipe.changes_regions { d.find_tones(o, geometry, area) }
+    let presence = if s.panels.basic { s.presence } else { Presence {} }
+    let has_contrast = presence.texture != 0.0 || presence.clarity != 0.0 || presence.dehaze != 0.0 || (d.locals.is_active && d.locals.planes.changes_contrast())
+    if has_contrast { d.fill_scene(recipe, presence, move tone_key, area, scale) }
+
+    let is_encoded = d.sharpens(s) || !(o.sharpening is .None) || o.shown is .SharpeningMask
+    let is_whole = s.blurs_by_depth() || !(o.sharpening is .None) || o.shown is .SharpeningMask | .Spots || (d.sharpens(s) && s.sharpening.masking > 0.0)
+    let frame = Frame { geometry, scale, area, recipe: move recipe, has_contrast, is_encoded, is_whole }
+    if is_whole { d.fill_work(s, o, frame) } else { d.work = blank_photo(0, 0) }
+    if !s.blurs_by_depth() { d.sharp = blank_photo(0, 0) }
+    frame
 }
+
+/// Whether the photo or a mask gets sharper.
+priv fn Developer.sharpens(d: Developer, s: Settings) -> bool {
+    (s.panels.detail && s.sharpening.amount > 0.0) || (d.locals.is_active && !d.locals.planes.sharpness.is_empty())
+}
+
+/// What finishes the colors of `frame.area`. It sharpens too, unless that needs the whole photo.
+fn Developer.coloring(d: Developer, s: Settings, frame: view Frame) -> Coloring from { d, frame } {
+    Coloring {
+        recipe: frame.recipe
+        from: if frame.has_contrast { d.scene.photo } else if d.is_touched() { d.touched.photo } else { d.base.photo }
+        is_exposed: frame.has_contrast, tones: d.base.tones, locals: if d.locals.is_active { .Some(d.locals.planes) } else { .None }
+        encodes: frame.is_encoded
+        sharpener: if d.sharpens(s) && !frame.is_whole { .Some(Sharpener.new(s.own_sharpening(), frame.scale)) } else { .None }
+    }
+}
+
+priv fn Settings.own_sharpening(s: Settings) -> Sharpening { if s.panels.detail { s.sharpening } else { Sharpening {} } }
 
 priv fn tone_key_of(s: Settings, white: White, base: u64) -> ToneKey {
     ToneKey {
@@ -498,54 +531,27 @@ priv fn blend_photo(mut photo: Photo, other: Photo, amounts: [f32], by: f32) nee
     }
 }
 
-/// Everything from white balance to lens blur. Says whether the result is encoded for a screen.
-priv fn Developer.finish_colors(
-    mut d: Developer, s: Settings, o: RenderOptions, white: White, move tone_key: ToneKey, g: Geometry, area: Region, scale: f32,
-) -> bool needs { std.tasks.Tasks } {
-    let has_locals = d.locals.is_active
-    let recipe = Recipe.new(d.source, s, white, if has_locals { .Some(d.locals.planes) } else { .None })
-    if recipe.changes_regions { d.find_tones(o, g, area) }
-    let presence = if s.panels.basic { s.presence } else { Presence {} }
-    let has_contrast = presence.texture != 0.0 || presence.clarity != 0.0 || presence.dehaze != 0.0 || (has_locals && d.locals.planes.changes_contrast())
-    if has_contrast { d.fill_scene(recipe, presence, move tone_key, area, scale) }
-
-    let shows_mask = o.shown is .SharpeningMask
-    let sharpens = s.panels.detail && s.sharpening.amount > 0.0
-    let sharpens_locally = has_locals && !d.locals.planes.sharpness.is_empty()
-    let is_encoded = sharpens || sharpens_locally || shows_mask || !(o.sharpening is .None)
+/// Finishes the colors of the whole photo, for the steps that need all of it.
+priv fn Developer.fill_work(mut d: Developer, s: Settings, o: RenderOptions, frame: view Frame) needs { std.tasks.Tasks } {
+    let area = frame.area
     let work = std.mem.replace(mut d.work, blank_photo(0, 0))
     resize_photo(mut work, area.width, area.height)
-    let from = if has_contrast { d.scene.photo } else if d.is_touched() { d.touched.photo } else { d.base.photo }
-    let tones = d.base.tones.view_of()
-    let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
-    std.tasks.par_for_chunks_mut(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out =>
-        let row = photo_row(from, y)
-        if has_contrast {
-            std.slice.copy_from(mut out, row)
-            recipe.finish_row(mut out, locals, y * area.width, is_encoded)
-        } else { recipe.develop_row(row, row_or_nothing(tones, y, area.width), locals, y * area.width, is_encoded, mut out) }
+    let coloring = d.coloring(s, frame)
+    std.tasks.par_for_chunks_mut(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out => coloring.write_row(y, mut out) }
+    if !(o.shown is .SharpeningMask) && d.sharpens(s) {
+        let local: [f32] = if d.locals.is_active { d.locals.planes.sharpness } else { [] }
+        sharpen(mut work, s.own_sharpening(), local, frame.scale)
     }
     d.work = move work
-    if shows_mask { return true }
-
-    if sharpens || sharpens_locally {
-        let amounts = if s.panels.detail { s.sharpening } else { Sharpening {} }
-        if sharpens_locally {
-            let plane = Plane { width: area.width, height: area.height, values: std.mem.take(mut d.locals.planes.sharpness) }
-            sharpen(mut d.work, amounts, .Some(plane), scale)
-            let Plane { values, .. } = move plane
-            d.locals.planes.sharpness = move values
-        } else { sharpen(mut d.work, amounts, .None, scale) }
-    }
+    if o.shown is .SharpeningMask { return }
     if s.blurs_by_depth() {
         std.mem.swap(mut d.work, mut d.sharp)
-        if is_encoded { decode_photo(mut d.sharp) }
+        if frame.is_encoded { decode_photo(mut d.sharp) }
         resize_photo(mut d.work, area.width, area.height)
-        let depth = d.depth_of(s, g, o, area, depth_step(area.width, area.height))
-        lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, is_encoded, mut d.work)
-    } else { d.sharp = blank_photo(0, 0) }
-    if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, .None, 1.0) }
-    is_encoded
+        let depth = d.depth_of(s, frame.geometry, o, area, depth_step(area.width, area.height))
+        lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
+    }
+    if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, [], 1.0) }
 }
 
 pub fn LocalPlanes.changes_contrast(l: LocalPlanes) -> bool { !l.texture.is_empty() || !l.clarity.is_empty() || !l.dehaze.is_empty() }

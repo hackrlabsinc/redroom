@@ -149,41 +149,37 @@ priv fn Geometry.coverage8(g: Geometry, x: simd<f32, 8>, y: simd<f32, 8>) -> sim
     clamp8(lower8(inside_x, inside_y) + all8(0.5), 0.0, 1.0)
 }
 
-/// What `Encoder` reads: `photo` shows `has`, and the result needs `area`, which is a part of it.
-/// `grain` is what masks add to it for each pixel of `photo`.
-pub struct Finished { photo: view Photo, has: Region, area: Region, width: u64, height: u64, grain: [f32] }
-
-/// `count` pixels of `area`.
+/// `count` pixels of a row of `area`, whose colors are `line`.
 @inline(always)
-priv fn Encoder.block(e: Encoder, f: Finished, row: u64, column: u64, count: u64) -> Encoded8 {
-    let first = (f.area.y - f.has.y + row) * f.photo.width + (f.area.x - f.has.x)
+priv fn Encoder.block(e: Encoder, f: Finished, line: [f32], row: u64, column: u64, count: u64) -> Encoded8 {
     let x = count8((f.area.x + column).to_f32() + 0.5) * all8(1.0 / f.width.to_f32())
     let y = all8(((f.area.y + row).to_f32() + 0.5) / f.height.to_f32())
-    let line = f.photo.pixels.view_of()[first * 3..(first + f.area.width) * 3]
-    e.finish8(load_colors(line, column, count), x, y, local8(f.grain, first + column, count))
+    let index = (f.area.y - f.has.y + row) * f.has.width + f.area.x - f.has.x + column
+    e.finish8(load_colors(line, column, count), x, y, local8(f.grain, index, count))
 }
 
 /// The pixels with their marks, and the histogram of the levels where clipping counts.
-pub fn Encoder.to_8_bits(e: Encoder, f: Finished) -> (Vec<u8>, Histogram) needs { std.tasks.Tasks } {
+fn Encoder.to_8_bits(e: Encoder, f: Finished, spare: view std.sync.Mutex<Vec<Strip>>) -> (Vec<u8>, Histogram) needs { std.tasks.Tasks } {
     let out: Vec<u8> = Vec.filled(f.area.width * f.area.height * 4, 0)
     let total = std.sync.Mutex.new(LevelCounts.new())
     let stride = f.area.width * 4
-    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), stride * ROWS_PER_COUNT) { band, mut lines =>
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), stride * STRIP_ROWS) { band, mut lines =>
         let counts = LevelCounts.new()
-        for k in 0..lines.len() / stride { e.encode_row(f, band * ROWS_PER_COUNT + k, mut lines[k * stride..(k + 1) * stride], mut counts) }
+        let first = band * STRIP_ROWS
+        f.each_row(spare, first, lines.len() / stride) { row, colors =>
+            let at = (row - first) * stride
+            e.encode_row(f, colors, row, mut lines[at..at + stride], mut counts)
+        }
         total.with { mut total => total.add(counts) }
     }
     (move out, std.sync.Mutex.into_inner(move total).histogram())
 }
 
-/// So many rows share their counts, because adding those up takes time too.
-priv const ROWS_PER_COUNT: u64 = 16
-
-priv fn Encoder.encode_row(e: Encoder, f: Finished, row: u64, mut line: [u8], mut counts: LevelCounts) {
+priv fn Encoder.encode_row(e: Encoder, f: Finished, colors: [f32], row: u64, mut line: [u8], mut counts: LevelCounts) {
     let i: u64 = 0
     while i < f.area.width {
         let count = std.num.min(f.area.width - i, LANES)
-        let Encoded8 { color: c, marks, levels, is_photo } = e.block(f, row, i, count)
+        let Encoded8 { color: c, marks, levels, is_photo } = e.block(f, colors, row, i, count)
         counts.count8(levels, is_photo, count)
         let red = whole8(c.r * all8(255.0), 255)
         let green = whole8(c.g * all8(255.0), 255) << std.simd.u32x8.splat(8)
@@ -198,25 +194,34 @@ priv fn Encoder.encode_row(e: Encoder, f: Finished, row: u64, mut line: [u8], mu
     }
 }
 
-pub fn Encoder.to_16_bits(e: Encoder, f: Finished) -> Vec<u16> needs { std.tasks.Tasks } {
+fn Encoder.to_16_bits(e: Encoder, f: Finished, spare: view std.sync.Mutex<Vec<Strip>>) -> Vec<u16> needs { std.tasks.Tasks } {
     let out: Vec<u16> = Vec.filled(f.area.width * f.area.height * 3, 0)
-    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), f.area.width * 3) { row, mut line =>
-        let i: u64 = 0
-        while i < f.area.width {
-            let count = std.num.min(f.area.width - i, LANES)
-            let Encoded8 { color: c, .. } = e.block(f, row, i, count)
-            let red = std.simd.u32x8.to_array(whole8(c.r * all8(65535.0), 65535))
-            let green = std.simd.u32x8.to_array(whole8(c.g * all8(65535.0), 65535))
-            let blue = std.simd.u32x8.to_array(whole8(c.b * all8(65535.0), 65535))
-            for k in 0..count {
-                line[(i + k) * 3] = red[k].to_u16()
-                line[(i + k) * 3 + 1] = green[k].to_u16()
-                line[(i + k) * 3 + 2] = blue[k].to_u16()
-            }
-            i += LANES
+    let stride = f.area.width * 3
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), stride * STRIP_ROWS) { band, mut lines =>
+        let first = band * STRIP_ROWS
+        f.each_row(spare, first, lines.len() / stride) { row, colors =>
+            let at = (row - first) * stride
+            e.encode_row_16(f, colors, row, mut lines[at..at + stride])
         }
     }
     out
+}
+
+priv fn Encoder.encode_row_16(e: Encoder, f: Finished, colors: [f32], row: u64, mut line: [u16]) {
+    let i: u64 = 0
+    while i < f.area.width {
+        let count = std.num.min(f.area.width - i, LANES)
+        let Encoded8 { color: c, .. } = e.block(f, colors, row, i, count)
+        let red = std.simd.u32x8.to_array(whole8(c.r * all8(65535.0), 65535))
+        let green = std.simd.u32x8.to_array(whole8(c.g * all8(65535.0), 65535))
+        let blue = std.simd.u32x8.to_array(whole8(c.b * all8(65535.0), 65535))
+        for k in 0..count {
+            line[(i + k) * 3] = red[k].to_u16()
+            line[(i + k) * 3 + 1] = green[k].to_u16()
+            line[(i + k) * 3 + 2] = blue[k].to_u16()
+        }
+        i += LANES
+    }
 }
 
 /// Colors the marked pixels: red for too bright, blue for too dark and gray for out of gamut.
