@@ -1,9 +1,24 @@
 namespace redroom
 
-test "a filter button goes on and off" {
-    let flags: Vec<catalog.Flag> = toggled([], catalog.Flag.Pick)
-    assert flags == [catalog.Flag.Pick]
-    flags = toggled(flags, catalog.Flag.Reject)
-    assert flags == [catalog.Flag.Pick, catalog.Flag.Reject]
-    assert toggled(flags, catalog.Flag.Pick) == [catalog.Flag.Reject]
+priv fn draw_first_column(app: App, mut v: ui.View<Msg>) { v.col("bar", ui.Box { w: .Fixed(300.0), h: .Fixed(300.0) }) { mut v => draw_column(app, mut v, bloodyui.Theme.dark(), 0) } }
+
+test "screen readers find the values of a column that are out of view" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-values")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("v.catalog")?)?, thumbs: Thumbs { cache: "" } }
+        app.library.facet_values = [[("Value $n", n) for n in 0..40u64]]
+        let scene = ui.Scene.open<Msg>(4096, 300.0, 300.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_first_column)
+        let spoken: u64 = 0
+        for id in scene.slab.v.decl.id { if scene.a11y.speak(id).starts_with("Value ") { spoken += 1 } }
+        assert spoken == 40
+        // Thousands of dates don't make each frame slow.
+        app.library.facet_values = [[("Value $n", n) for n in 0..5000u64]]
+        scene.invalidate()
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_first_column)
+        assert scene.slab.v.decl.id.len() < 600
+        app.catalog.close()
+    }
 }
