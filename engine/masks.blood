@@ -101,9 +101,10 @@ priv fn locate_row(grid: SourceGrid, y: u64, mut xs: [f32], mut ys: [f32]) {
 
 /// How much `mask` covers each pixel of `area`, from 0 to 1, in a whole result of `width` by
 /// `height` pixels. `look` is the developed photo of the area, linear, for ranges of colors and
-/// tones, and to find edges.
+/// tones. Edges come from `photo`, which is the same area before any of that, so that they stay in
+/// place when someone changes the light.
 pub fn mask_plane(
-    mask: Mask, g: Geometry, width: u64, height: u64, area: Region, look: Photo, mut cache: SelectionCache,
+    mask: Mask, g: Geometry, width: u64, height: u64, area: Region, look: Photo, photo: Photo, mut cache: SelectionCache,
 ) -> Plane needs { std.tasks.Tasks } {
     if area.width == 0 || area.height == 0 || mask.parts.is_empty() {
         return plane_by_rows(area.width, area.height) { _, mut out => for value in mut out { value = if mask.is_inverted { 1.0 } else { 0.0 } } }
@@ -113,10 +114,10 @@ pub fn mask_plane(
     let pixel = pixel_size(g, grid)
     // The first part has nothing before it to take away from, so its operation does not count.
     let first = mask.parts[0]
-    let result = shape_plane(first.shape, g, grid, area, pixel, look, mut cache)
+    let result = shape_plane(first.shape, g, grid, area, pixel, look, photo, mut cache)
     if first.is_inverted { invert(mut result) }
     for part in mask.parts[1..] {
-        combine(mut result, shape_plane(part.shape, g, grid, area, pixel, look, mut cache), part.op, part.is_inverted)
+        combine(mut result, shape_plane(part.shape, g, grid, area, pixel, look, photo, mut cache), part.op, part.is_inverted)
     }
     if mask.is_inverted { invert(mut result) }
     result
@@ -149,7 +150,7 @@ priv fn combine(mut result: Plane, part: Plane, op: MaskOp, is_inverted: bool) n
 }
 
 priv fn shape_plane(
-    shape: MaskShape, g: Geometry, grid: SourceGrid, area: Region, pixel: f32, look: Photo, mut cache: SelectionCache,
+    shape: MaskShape, g: Geometry, grid: SourceGrid, area: Region, pixel: f32, look: Photo, photo: Photo, mut cache: SelectionCache,
 ) -> Plane needs { std.tasks.Tasks } {
     match shape {
         .Linear { x0, y0, x1, y1 } => linear_plane(g, grid, area, [x0, y0, x1, y1])
@@ -159,30 +160,30 @@ priv fn shape_plane(
         .Brush { strokes } => {
             let index = cache.draw(strokes, g)
             let has_edges = strokes.any { s => s.auto_mask }
-            place_selection(cache.drawings[index].plane, grid, area, pixel, look, has_edges)
+            place_selection(cache.drawings[index].plane, grid, area, pixel, photo, has_edges)
         }
         .Subject => {
             cache.find_subject()
-            if cache.subject is .Some(plane) { place_selection(plane, grid, area, pixel, look, true) } else { blank_plane(area.width, area.height) }
+            if cache.subject is .Some(plane) { place_selection(plane, grid, area, pixel, photo, true) } else { blank_plane(area.width, area.height) }
         }
         .Background => {
             cache.find_subject()
             if cache.subject is .Some(plane) {
-                let covered = place_selection(plane, grid, area, pixel, look, true)
+                let covered = place_selection(plane, grid, area, pixel, photo, true)
                 invert(mut covered)
                 covered
             } else { blank_plane(area.width, area.height) }
         }
         .Sky => {
             cache.find_sky()
-            if cache.sky is .Some(plane) { place_selection(plane, grid, area, pixel, look, true) } else { blank_plane(area.width, area.height) }
+            if cache.sky is .Some(plane) { place_selection(plane, grid, area, pixel, photo, true) } else { blank_plane(area.width, area.height) }
         }
         .Object { x0, y0, x1, y1 } => {
             let index = cache.find_object([x0, y0, x1, y1])
-            place_selection(cache.objects[index].plane, grid, area, pixel, look, true)
+            place_selection(cache.objects[index].plane, grid, area, pixel, photo, true)
         }
         .People(part) => {
-            for found in cache.people { if found.0 == part { return place_selection(found.1, grid, area, pixel, look, true) } }
+            for found in cache.people { if found.0 == part { return place_selection(found.1, grid, area, pixel, photo, true) } }
             blank_plane(area.width, area.height)
         }
     }
@@ -274,15 +275,15 @@ priv fn luminance_range_plane(look: Photo, area: Region, range: [f32; 4]) -> Pla
 }
 
 /// Puts a selection of the whole source where the area shows it. With `has_edges`, a selection
-/// that is coarser than the area follows the edges of `look`.
-priv fn place_selection(selection: Plane, grid: SourceGrid, area: Region, pixel: f32, look: Photo, has_edges: bool) -> Plane needs { std.tasks.Tasks } {
+/// that is coarser than the area follows the edges of `photo`.
+priv fn place_selection(selection: Plane, grid: SourceGrid, area: Region, pixel: f32, photo: Photo, has_edges: bool) -> Plane needs { std.tasks.Tasks } {
     let coarseness = 1.0 / (std.num.max(selection.width, selection.height).to_f32() * pixel)
-    if !has_edges || coarseness < 1.5 || !has_look(look, area) { return sample_selection(selection, grid, area, 1) }
+    if !has_edges || coarseness < 1.5 || !has_look(photo, area) { return sample_selection(selection, grid, area, 1) }
     let by = std.num.clamp(std.f32.round(coarseness).to_u64(), 2, 12)
     let coarse = sample_selection(selection, grid, area, by)
-    let fit = fit_to_colors(coarse, rooted(shrink_photo(look, by)), 2, 0.0001)
+    let fit = fit_to_colors(coarse, rooted(shrink_photo(photo, by)), 2, 0.0001)
     plane_by_rows(area.width, area.height) { y, mut out =>
-        fit.write_row(photo_row(look, y), by, y, mut out)
+        fit.write_row(photo_row(photo, y), by, y, mut out)
         for x in 0..out.len() { out[x] = clamp_unit(out[x] * 1.06 - 0.03) }
     }
 }

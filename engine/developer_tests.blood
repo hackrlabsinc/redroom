@@ -558,6 +558,17 @@ test "a final render doesn't use noise from a draft" {
     }
 }
 
+test "the edges of what a mask selects stay in place when the light changes" {
+    provide { std.tasks.PoolTasks } {
+        let edges = Settings { masks: [Mask { name: "", parts: [MaskPart { shape: .Object { x0: 0.4, y0: 0.2, x1: 0.9, y1: 0.9 } }], adjustments: LocalAdjustments { exposure: -2.0 } }] }
+        let large = RenderOptions { width: 400, height: 280 }
+        let of_edges = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        let _ = of_edges.render(edges, large)
+        edges.tone.exposure = 2.5
+        assert distance_to_new(mut of_edges, edges, large) <= 1
+    }
+}
+
 test "a small repair is enough to look for things again" {
     provide { std.tasks.PoolTasks } {
         let d = Developer.new(Source { photo: chart(400, 300), is_raw: true })

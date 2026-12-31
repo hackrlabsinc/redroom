@@ -9,7 +9,7 @@ priv fn mask_of(move parts: Vec<MaskPart>) -> Mask { Mask { name: "", parts: mov
 /// The whole of a 300 by 200 result.
 priv fn render_mask(mask: Mask) -> Plane needs { std.tasks.Tasks } {
     let cache = SelectionCache.new()
-    mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, no_look(), mut cache)
+    mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, no_look(), no_look(), mut cache)
 }
 
 priv fn value_at(p: Plane, x: u64, y: u64) -> f32 { p.values[y * p.width + x] }
@@ -77,7 +77,7 @@ test "an area shows the same as that part of the whole" {
         let whole = render_mask(mask)
         let cache = SelectionCache.new()
         let area = Region { x: 70, y: 33, width: 101, height: 77 }
-        let part = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), mut cache)
+        let part = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), no_look(), mut cache)
         for y in 0..77u64 { for x in 0..101u64 { assert std.f32.abs(value_at(part, x, y) - value_at(whole, x + 70, y + 33)) < 0.002 } }
     }
 }
@@ -136,7 +136,7 @@ test "a stroke that grows point by point looks like one drawn at once" {
         let last = blank_plane(0, 0)
         for count in 1..=20u64 {
             let mask = mask_of([MaskPart { shape: .Brush { strokes: [Stroke { points: points[0..count].to_vec(), size: 0.06, flow: 40.0 }] } }])
-            last = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), mut growing)
+            last = mask_plane(mask, wide_geometry(), 300, 200, area, no_look(), no_look(), mut growing)
         }
         assert growing.drawings.len() == 1
         let whole = render_mask(mask_of([MaskPart { shape: .Brush { strokes: [Stroke { points: move points, size: 0.06, flow: 40.0 }] } }]))
@@ -160,7 +160,7 @@ test "auto-mask stays on the color where the brush is" {
         cache.prepare(look)
         let stroke = Stroke { points: [Dab { x: 0.47, y: 0.2 }, Dab { x: 0.47, y: 0.8 }], size: 0.2, feather: 0.0, auto_mask: true }
         let mask = mask_of([MaskPart { shape: .Brush { strokes: [move stroke] } }])
-        let plane = mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, look, mut cache)
+        let plane = mask_plane(mask, wide_geometry(), 300, 200, Region { width: 300, height: 200 }, look, look, mut cache)
         assert value_at(plane, 140, 100) > 0.95
         assert value_at(plane, 156, 100) < 0.05
     }
@@ -172,12 +172,12 @@ test "a color range picks its color, and a luminance range its tones" {
         let cache = SelectionCache.new()
         let area = Region { width: 300, height: 200 }
         let blue = ColorSample.from_linear(0.05, 0.08, 0.5)
-        let colors = mask_plane(mask_of([MaskPart { shape: .ColorRange { samples: [blue], refine: 50.0 } }]), wide_geometry(), 300, 200, area, look, mut cache)
+        let colors = mask_plane(mask_of([MaskPart { shape: .ColorRange { samples: [blue], refine: 50.0 } }]), wide_geometry(), 300, 200, area, look, look, mut cache)
         assert value_at(colors, 50, 50) > 0.99
         assert value_at(colors, 250, 50) < 0.01
         let ramped = gray_photo(300, 200) { x, _ => decode_srgb(x.to_f32() / 299.0) }
         let tones = mask_plane(
-            mask_of([MaskPart { shape: .LuminanceRange { low: 40.0, high: 60.0, low_fade: 20.0, high_fade: 10.0 } }]), wide_geometry(), 300, 200, area, ramped, mut cache,
+            mask_of([MaskPart { shape: .LuminanceRange { low: 40.0, high: 60.0, low_fade: 20.0, high_fade: 10.0 } }]), wide_geometry(), 300, 200, area, ramped, ramped, mut cache,
         )
         assert value_at(tones, 150, 50) == 1.0
         assert is_about(value_at(tones, 90, 50), 0.5)

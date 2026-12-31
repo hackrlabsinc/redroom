@@ -345,18 +345,7 @@ priv fn Developer.find_tones(mut d: Developer, o: RenderOptions, g: Geometry, ar
     if d.tone_fit is .Some(fit) { d.base.tones = surrounding_tones(d.base.photo, fit, g, o.width, o.height, area) }
 }
 
-priv fn MaskPart.goes_by_look(p: MaskPart) -> bool {
-    match p.shape {
-        .Linear { .. } | .Radial { .. } => false
-        .Brush { strokes } => {
-            for stroke in strokes { if stroke.auto_mask { return true } }
-            false
-        }
-        _ => true
-    }
-}
-
-/// Whether the tone sliders change what the part covers. Objects stay the same at any exposure.
+/// Whether the part goes by the developed photo, so that the tone sliders change what it covers.
 priv fn MaskPart.goes_by_tone(p: MaskPart) -> bool { p.shape is .ColorRange { .. } | .LuminanceRange { .. } }
 
 /// Makes the planes of the masks, and their sums.
@@ -369,16 +358,9 @@ priv fn Developer.find_locals(
     for known in mut d.planes { known.is_used = false }
     if !applies && shown is .None { return }
 
-    let needs_look = false
-    let needs_tone = false
-    for mask in s.masks {
-        for part in mask.parts {
-            if part.goes_by_look() { needs_look = true }
-            if part.goes_by_tone() { needs_tone = true }
-        }
-    }
+    let needs_look = s.masks.any { mask => mask.parts.any { part => part.goes_by_tone() } }
     if needs_look { d.find_look(s, o, g, area, white, tone_key) }
-    let look_revision = if needs_tone { d.look.revision } else { 0 }
+    let look_revision = if needs_look { d.look.revision } else { 0 }
     for i in 0..s.masks.len() {
         let mask = s.masks[i]
         let is_shown = if shown is .Some(index) { index == i } else { false }
@@ -421,7 +403,7 @@ priv fn Developer.find_plane(mut d: Developer, s: Settings, mask: Mask, g: Geome
     }
     let look = d.look_for(mask)
     if mask.needs_source() { d.prepare_selections(s) }
-    let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, mut d.selections)
+    let plane = mask_plane(mask, g, o.width, o.height, area, d.look.photo, d.base.photo, mut d.selections)
     d.planes.push(KnownPlane { parts: mask.parts.clone(), is_inverted: mask.is_inverted, base: d.base.revision, look, plane: move plane, is_used: true })
 }
 
