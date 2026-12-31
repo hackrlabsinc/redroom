@@ -175,6 +175,31 @@ fn Catalog.query(c: Catalog, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.Ro
     try { db.query_params(sql, params)? } catch { e => fail storage_error(c.path, e) }
 }
 
+/// Runs `sql` for each of `ids`, its only parameter. Returns the text in the first column of each
+/// first row, or an empty one if there is no row.
+fn Catalog.query_each(c: Catalog, sql: str, ids: [u64]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if c.db == 0 { fail .Refused { why: "The catalog is closed." } }
+    let db = std.hot.box_take<bsqlite.Database>(c.db)
+    defer std.hot.box_put<bsqlite.Database>(c.db, move db)
+    try { read_each(mut db, sql, ids)? } catch { e => fail storage_error(c.path, e) }
+}
+
+priv fn read_each(mut db: bsqlite.Database, sql: str, ids: [u64]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let texts: Vec<str> = Vec.with_capacity(ids.len())
+    let statement = db.prepare(sql)?
+    let result = try {
+        for id in ids {
+            statement.bind(1, integer(id))?
+            texts.push(if statement.step(mut db)? is .Row { column_text(statement, 0)? } else { "" })
+            statement.reset(mut db)?
+        }
+    }
+    let finished = try finish(move statement, mut db)
+    result?
+    finished?
+    texts
+}
+
 /// Runs one statement that isn't part of an `Operation`.
 fn Catalog.write(c: Catalog, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
     if c.db == 0 { fail .Refused { why: "The catalog is closed." } }

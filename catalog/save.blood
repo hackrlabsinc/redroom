@@ -3,72 +3,82 @@ namespace catalog
 
 priv fn integer(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
 
-priv const PUT_PHOTO: str = "INSERT OR REPLACE INTO photos VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-
 /// Saves all of `changes` or none. `revision` is for photos whose settings change.
+///
+/// Each kind of change has one statement, which the database prepares once for all of them. No two
+/// kinds change the same thing, so only the order within a kind matters, except that photos come
+/// first: other changes are about them.
 priv fn save_changes(mut db: bsqlite.Database, changes: [Change], next_id: u64, revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let defaults = std.json.encode(codec.Metadata {})
     db.transaction { mut db =>
-        for change in changes { save_change(mut db, change, revision, defaults)? }
+        save_photos(mut db, changes)?
+        save_settings(mut db, changes, revision)?
+        save_steps(mut db, "history", changes)?
+        save_steps(mut db, "snapshots", changes)?
+        save_lists(mut db, changes)?
         let _ = db.exec_params("INSERT OR REPLACE INTO info VALUES('next_id', ?)", [integer(next_id)])?
     }?
 }
 
-priv fn save_change(mut db: bsqlite.Database, change: Change, revision: u64, defaults: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = match change {
-        .Photo(swap) => save_photo(mut db, swap, defaults)?
-        .Marks { photo, after, .. } => db.exec_params(
-            "UPDATE photos SET rating = ?, flag = ?, label = ?, stack = ?, stack_order = ? WHERE id = ?",
-            [
-                integer(after.rating.to_u64()),
-                integer(after.flag.index()),
-                integer(after.label.index()),
-                integer(after.stack),
-                integer(after.stack_order.to_u64()),
-                integer(photo),
-            ],
-        )?
-        .Place { photo, after, .. } => db.exec_params(
-            "UPDATE photos SET folder = ?, file_name = ?, size_bytes = ?, modified_ns = ?, is_missing = ? WHERE id = ?",
-            [
-                integer(after.folder),
-                .text(after.file_name),
-                integer(after.size_bytes),
-                .Int(after.modified_ns),
-                .bool(after.is_missing),
-                integer(photo),
-            ],
-        )?
-        .Tags { photo, after, .. } => db.exec_params(
-            "UPDATE photos SET keywords = ? WHERE id = ?", [.text(std.json.encode(after)), integer(photo)],
-        )?
-        .CopyName { photo, after, .. } => db.exec_params("UPDATE photos SET copy_name = ? WHERE id = ?", [.text(after), integer(photo)])?
-        .Metadata { photo, after, .. } => db.exec_params(
-            "UPDATE photos SET metadata = ? WHERE id = ?", [.text(compact_json(std.json.encode(after.view()), defaults)), integer(photo)],
-        )?
-        .Settings { photo, after, .. } => save_settings(mut db, photo, after, revision)?
-        .Step(swap) => save_step(mut db, "history", swap)?
-        .Snapshot(swap) => save_step(mut db, "snapshots", swap)?
-        .Folder(swap) => save_folder(mut db, swap)?
-        .Collection(swap) => save_collection(mut db, swap)?
-        .Keyword(swap) => save_keyword(mut db, swap)?
-        .Preset(swap) => save_preset(mut db, swap)?
+/// Runs `sql` with the values that `read` gives for each change, and not for those without any.
+priv fn run_each(mut db: bsqlite.Database, sql: str, changes: [Change], read: |Change| -> Option<Vec<bsqlite.OwnedVal>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let first = changes.find_index { change => read(change).is_some() } ?? return
+    let statement = db.prepare(sql)?
+    let result = try {
+        for at in first..changes.len() {
+            let values = read(changes[at]) ?? continue
+            for i in 0..values.len() { statement.bind(i.to_u32() + 1, values[i])? }
+            while statement.step(mut db)? is .Row {}
+            statement.reset(mut db)?
+        }
     }
-}
-
-priv fn forget(mut db: bsqlite.Database, table: str, id: u64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.exec_params("DELETE FROM $table WHERE id = ?", [integer(id)])?
+    let finished = try finish(move statement, mut db)
+    result?
+    finished?
 }
 
 /// Removing a photo leaves its settings, history and snapshots, so that undoing is quick.
 /// `Catalog.finish_removals` deletes them.
-priv fn save_photo(mut db: bsqlite.Database, swap: Swap<Photo>, defaults: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(it) = swap.thing() else { return 0 }
-    if swap.after.is_empty() {
+priv fn save_photos(mut db: bsqlite.Database, changes: [Change]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let defaults = std.json.encode(codec.Metadata {})
+    run_each(mut db, "INSERT OR REPLACE INTO photos VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", changes) { change =>
+        if change is .Photo(swap) && swap.after.get_view(0) is .Some(photo) { .Some(photo_values(photo, defaults)) } else { .None }
+    }?
+    if changes.any({ change => change is .Photo(swap) && swap.after.is_empty() }) {
         let _ = db.exec("INSERT OR REPLACE INTO info VALUES('has_removed', 1)")?
-        return forget(mut db, "photos", it.id)?
     }
-    db.exec_params(PUT_PHOTO, photo_values(it, defaults))?
+    forget(mut db, "photos", changes) { change => if change is .Photo(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
+    run_each(mut db, "UPDATE photos SET rating = ?, flag = ?, label = ?, stack = ?, stack_order = ? WHERE id = ?", changes) { change =>
+        let .Marks { photo, after, .. } = change else { return .None }
+        .Some([
+            integer(after.rating.to_u64()),
+            integer(after.flag.index()),
+            integer(after.label.index()),
+            integer(after.stack),
+            integer(after.stack_order.to_u64()),
+            integer(photo),
+        ])
+    }?
+    run_each(mut db, "UPDATE photos SET folder = ?, file_name = ?, size_bytes = ?, modified_ns = ?, is_missing = ? WHERE id = ?", changes) { change =>
+        let .Place { photo, after, .. } = change else { return .None }
+        .Some([integer(after.folder), .text(after.file_name), integer(after.size_bytes), .Int(after.modified_ns), .bool(after.is_missing), integer(photo)])
+    }?
+    run_each(mut db, "UPDATE photos SET keywords = ? WHERE id = ?", changes) { change =>
+        if change is .Tags { photo, after, .. } { .Some([.text(std.json.encode(after)), integer(photo)]) } else { .None }
+    }?
+    run_each(mut db, "UPDATE photos SET copy_name = ? WHERE id = ?", changes) { change =>
+        if change is .CopyName { photo, after, .. } { .Some([.text(after), integer(photo)]) } else { .None }
+    }?
+    run_each(mut db, "UPDATE photos SET metadata = ? WHERE id = ?", changes) { change =>
+        if change is .Metadata { photo, after, .. } { .Some([.text(compact_json(std.json.encode(after.view()), defaults)), integer(photo)]) } else { .None }
+    }?
+}
+
+/// Deletes the rows of `table` whose ids `read` gives. 0 is for changes that don't delete any.
+priv fn forget(mut db: bsqlite.Database, table: str, changes: [Change], read: |Change| -> u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_each(mut db, "DELETE FROM $table WHERE id = ?", changes) { change =>
+        let id = read(change)
+        if id == 0 { .None } else { .Some([integer(id)]) }
+    }?
 }
 
 /// In the order of the columns of `photos`.
@@ -99,64 +109,66 @@ priv fn photo_values(p: Photo, defaults: str) -> Vec<bsqlite.OwnedVal> {
     ]
 }
 
-priv fn save_settings(mut db: bsqlite.Database, photo: u64, after: SavedSettings, revision: u64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = if after.json.is_empty() {
-        db.exec_params("DELETE FROM settings WHERE photo = ?", [integer(photo)])?
-    } else {
-        db.exec_params("INSERT OR REPLACE INTO settings VALUES(?, ?)", [integer(photo), .text(after.json)])?
+priv fn save_settings(mut db: bsqlite.Database, changes: [Change], revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_each(mut db, "INSERT OR REPLACE INTO settings VALUES(?, ?)", changes) { change =>
+        if change is .Settings { photo, after, .. } && !after.json.is_empty() { .Some([integer(photo), .text(after.json)]) } else { .None }
+    }?
+    run_each(mut db, "DELETE FROM settings WHERE photo = ?", changes) { change =>
+        if change is .Settings { photo, after, .. } && after.json.is_empty() { .Some([integer(photo)]) } else { .None }
+    }?
+    run_each(mut db, "UPDATE photos SET is_edited = ?, is_cropped = ?, revision = ? WHERE id = ?", changes) { change =>
+        if change is .Settings { photo, after, .. } { .Some([.bool(after.is_edited), .bool(after.is_cropped), integer(revision), integer(photo)]) } else { .None }
+    }?
+}
+
+/// The step that a change saves in `table`.
+priv fn Change.step_in(change: Change, table: str) -> Option<view Swap<StepRow>> {
+    match change {
+        .Step(swap) => if table == "history" { .Some(swap) } else { .None }
+        .Snapshot(swap) => if table == "snapshots" { .Some(swap) } else { .None }
+        _ => .None
     }
-    db.exec_params(
-        "UPDATE photos SET is_edited = ?, is_cropped = ?, revision = ? WHERE id = ?",
-        [.bool(after.is_edited), .bool(after.is_cropped), integer(revision), integer(photo)],
-    )?
 }
 
 /// `table` is `history` or `snapshots`, which have the same columns.
-priv fn save_step(mut db: bsqlite.Database, table: str, swap: Swap<StepRow>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(step) = swap.thing() else { return 0 }
-    if swap.after.is_empty() { return forget(mut db, table, step.id)? }
-    db.exec_params(
-        "INSERT OR REPLACE INTO $table VALUES(?, ?, ?, ?, ?)",
-        [integer(step.id), integer(step.photo), .text(step.name), .Int(step.made), .text(step.settings)],
-    )?
+priv fn save_steps(mut db: bsqlite.Database, table: str, changes: [Change]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_each(mut db, "INSERT OR REPLACE INTO $table VALUES(?, ?, ?, ?, ?)", changes) { change =>
+        if change.step_in(table) is .Some(swap) && swap.after.get_view(0) is .Some(step) {
+            .Some([integer(step.id), integer(step.photo), .text(step.name), .Int(step.made), .text(step.settings)])
+        } else { .None }
+    }?
+    forget(mut db, table, changes) { change => if change.step_in(table) is .Some(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
 }
 
-priv fn save_folder(mut db: bsqlite.Database, swap: Swap<Folder>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(it) = swap.thing() else { return 0 }
-    if swap.after.is_empty() { return forget(mut db, "folders", it.id)? }
-    db.exec_params("INSERT OR REPLACE INTO folders VALUES(?, ?, ?)", [integer(it.id), integer(it.parent), .text(it.path)])?
-}
-
-priv fn save_collection(mut db: bsqlite.Database, swap: Swap<Collection>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(it) = swap.thing() else { return 0 }
-    if swap.after.is_empty() { return forget(mut db, "collections", it.id)? }
-    db.exec_params(
-        "INSERT OR REPLACE INTO collections VALUES(?, ?, ?, ?, ?, ?)",
-        [
+/// Folders, collections, keywords and presets.
+priv fn save_lists(mut db: bsqlite.Database, changes: [Change]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_each(mut db, "INSERT OR REPLACE INTO folders VALUES(?, ?, ?)", changes) { change =>
+        if change is .Folder(swap) && swap.after.get_view(0) is .Some(it) { .Some([integer(it.id), integer(it.parent), .text(it.path)]) } else { .None }
+    }?
+    forget(mut db, "folders", changes) { change => if change is .Folder(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
+    run_each(mut db, "INSERT OR REPLACE INTO collections VALUES(?, ?, ?, ?, ?, ?)", changes) { change =>
+        let .Collection(swap) = change else { return .None }
+        let .Some(it) = swap.after.get_view(0) else { return .None }
+        .Some([
             integer(it.id),
             integer(it.parent),
             .text(it.name),
             .text(std.json.encode(it.kind)),
             .text(std.json.encode(it.rules)),
             .text(std.json.encode(it.photos)),
-        ],
-    )?
-}
-
-priv fn save_keyword(mut db: bsqlite.Database, swap: Swap<Keyword>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(it) = swap.thing() else { return 0 }
-    if swap.after.is_empty() { return forget(mut db, "keywords", it.id)? }
-    db.exec_params(
-        "INSERT OR REPLACE INTO keywords VALUES(?, ?, ?, ?, ?)",
-        [integer(it.id), integer(it.parent), .text(it.name), .text(std.json.encode(it.synonyms)), .bool(it.is_exported)],
-    )?
-}
-
-priv fn save_preset(mut db: bsqlite.Database, swap: Swap<Preset>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let .Some(it) = swap.thing() else { return 0 }
-    if swap.after.is_empty() { return forget(mut db, "presets", it.id)? }
-    db.exec_params(
-        "INSERT OR REPLACE INTO presets VALUES(?, ?, ?, ?, ?)",
-        [integer(it.id), .text(it.group), .text(it.name), .text(std.json.encode(it.settings)), .text(std.json.encode(it.parts))],
-    )?
+        ])
+    }?
+    forget(mut db, "collections", changes) { change => if change is .Collection(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
+    run_each(mut db, "INSERT OR REPLACE INTO keywords VALUES(?, ?, ?, ?, ?)", changes) { change =>
+        if change is .Keyword(swap) && swap.after.get_view(0) is .Some(it) {
+            .Some([integer(it.id), integer(it.parent), .text(it.name), .text(std.json.encode(it.synonyms)), .bool(it.is_exported)])
+        } else { .None }
+    }?
+    forget(mut db, "keywords", changes) { change => if change is .Keyword(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
+    run_each(mut db, "INSERT OR REPLACE INTO presets VALUES(?, ?, ?, ?, ?)", changes) { change =>
+        if change is .Preset(swap) && swap.after.get_view(0) is .Some(it) {
+            .Some([integer(it.id), .text(it.group), .text(it.name), .text(std.json.encode(it.settings)), .text(std.json.encode(it.parts))])
+        } else { .None }
+    }?
+    forget(mut db, "presets", changes) { change => if change is .Preset(swap) && swap.after.is_empty() { swap.before[0].id } else { 0 } }?
 }

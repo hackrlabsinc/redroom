@@ -97,7 +97,7 @@ priv fn App.paint_photo(mut app: App, photo: u64) needs { std.sys.Clock, std.sys
         .Flag(flag) => app.catalog.set_flag([photo], if takes_off { .None } else { flag })?
         .Label(label) => app.catalog.set_label([photo], if takes_off { .None } else { label })?
         .Collection => if takes_off { app.catalog.remove_from_collection(app.target_collection(), [photo])? } else { app.catalog.add_to_collection(app.target_collection(), [photo])? }
-        .Rotate { is_clockwise } => app.rotate_photo(photo, is_clockwise)?
+        .Rotate { is_clockwise } => app.rotate_photos([photo], is_clockwise)?
         .Settings(id) => {
             let .Some(preset) = app.catalog.preset(id) else { return }
             let (settings, parts, name) = (preset.settings.clone(), preset.parts, preset.name.clone())
@@ -110,10 +110,10 @@ priv fn App.paint_photo(mut app: App, photo: u64) needs { std.sys.Clock, std.sys
 /// The collection that B and the painter fill.
 pub fn App.target_collection(app: App) -> u64 { if app.catalog.collection(app.library.prefs.target) is .Some(_) { app.library.prefs.target } else { catalog.QUICK_COLLECTION } }
 
-fn App.rotate_photo(mut app: App, photo: u64, is_clockwise: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
-    let settings = app.catalog.settings(photo)?
-    settings.crop.turns = (settings.crop.turns + if is_clockwise { 1 } else { 3 }) % 4
-    app.catalog.set_settings(photo, settings, if is_clockwise { "Rotate right" } else { "Rotate left" })?
+/// Turns photos by a quarter.
+fn App.rotate_photos(mut app: App, photos: [u64], is_clockwise: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
+    let turns = if is_clockwise { 1 } else { 3 }
+    app.catalog.edit_settings(photos, if is_clockwise { "Rotate right" } else { "Rotate left" }) { _, mut settings => settings.crop.turns = (settings.crop.turns + turns) % 4 }?
 }
 
 priv fn paint_title(app: App, paint: Paint) -> str {

@@ -55,7 +55,8 @@ priv fn Catalog.commit_stacks(mut c: Catalog, name: str, stacks: Stacks) needs {
 /// Stacks photos with the first on top, and returns the stack's id. Those in other stacks move.
 pub fn Catalog.stack(mut c: Catalog, ids: [u64]) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let members: Vec<u64> = []
-    for id in ids { if c.photo(id) is .Some(_) && !members.contains(id) { members.push(id) } }
+    let known = Set.new<u64>()
+    for id in ids { if c.photo(id) is .Some(_) && known.insert(id) { members.push(id) } }
     if members.len() < 2 { fail .Refused { why: "A stack needs at least two photos." } }
     let stacks = c.stack_marks()
     let id = c.new_id()

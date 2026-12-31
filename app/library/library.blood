@@ -194,7 +194,7 @@ pub fn App.update_library(mut app: App, move msg: LibraryMsg, mut cmds: ui.Cmds<
         .Grid(event) => app.update_grid(event, mut cmds)?
         .RatePhoto { photo, rating } => { app.catalog.set_rating([photo], rating)?; app.refresh() }
         .FlagPhoto { photo, flag } => { app.catalog.set_flag([photo], flag)?; app.refresh() }
-        .RotatePhoto { photo, is_clockwise } => { app.rotate_photo(photo, is_clockwise)?; app.refresh() }
+        .RotatePhoto { photo, is_clockwise } => { app.rotate_photos([photo], is_clockwise)?; app.refresh() }
         .Sidecars(msg) => app.update_sidecars(msg, jobs)?
         .Painter(msg) => app.update_painter(move msg)
         .ApplyFilterPreset(index) => if index < app.library.prefs.filter_presets.len() {

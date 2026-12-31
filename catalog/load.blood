@@ -79,8 +79,9 @@ priv fn read_photos(mut db: bsqlite.Database) -> Vec<Photo> needs { std.sys.Fs }
     let result = try {
         while rows.step(mut db)? is .Row { photos.push(read_photo(rows)?) }
     }
-    finish(move rows, mut db)?
+    let finished = try finish(move rows, mut db)
     result?
+    finished?
     photos
 }
 

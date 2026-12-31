@@ -51,24 +51,11 @@ fn add_tone(mut s: engine.Settings, tone: QuickTone, amount: f32) {
 pub fn App.update_quick(mut app: App, msg: QuickMsg) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
     match msg {
         .Add { tone, amount } => {
-            let changes: Vec<(u64, engine.Settings)> = []
-            for id in app.targets() {
-                let settings = app.catalog.settings(id)?
-                add_tone(mut settings, tone, amount)
-                changes.push((id, move settings))
-            }
-            app.catalog.set_settings_of(changes, tone.title())?
+            app.catalog.edit_settings(app.targets(), tone.title()) { _, mut settings => add_tone(mut settings, tone, amount) }?
         }
         .White(mode) => {
-            let changes: Vec<(u64, engine.Settings)> = []
-            for id in app.targets() {
-                let is_raw = if app.catalog.photo(id) is .Some(photo) { photo.is_raw } else { false }
-                if !is_raw && place_of(OTHER_WHITES, mode) == 0 && mode != .AsShot { continue }
-                let settings = app.catalog.settings(id)?
-                settings.white.mode = mode
-                changes.push((id, move settings))
-            }
-            app.catalog.set_settings_of(changes, "White balance: ${white_title(mode)}")?
+            let is_for_all = place_of(OTHER_WHITES, mode) != 0 || mode == .AsShot
+            app.catalog.edit_settings(app.targets(), "White balance: ${white_title(mode)}") { photo, mut settings => if photo.is_raw || is_for_all { settings.white.mode = mode } }?
         }
         .Preset(id) => {
             let .Some(preset) = app.catalog.preset(id) else { return }

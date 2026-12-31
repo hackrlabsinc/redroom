@@ -10,6 +10,11 @@ pub fn Catalog.set_rating(mut c: Catalog, ids: [u64], rating: u32) needs { std.s
     c.set_marks("Set rating", ids) { marks => Marks { rating: stars, ..marks } }?
 }
 
+/// Adds `change` to the rating of each photo.
+pub fn Catalog.add_rating(mut c: Catalog, ids: [u64], change: i32) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.set_marks("Set rating", ids) { marks => Marks { rating: std.num.clamp(marks.rating.to_i32() + change, 0, 5).to_u32(), ..marks } }?
+}
+
 pub fn Catalog.set_flag(mut c: Catalog, ids: [u64], flag: Flag) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     c.set_marks("Set flag", ids) { marks => Marks { flag, ..marks } }?
 }

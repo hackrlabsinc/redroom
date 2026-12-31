@@ -18,11 +18,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         .SelectInverse => app.browse.invert()
         .Rate(rating) => { app.catalog.set_rating(app.targets(), rating)?; app.refresh() }
         .RateBy(change) => {
-            for id in app.targets() {
-                let .Some(photo) = app.catalog.photo(id) else { continue }
-                let rating = std.num.clamp(photo.metadata.rating.to_i32() + change, 0, 5).to_u32()
-                app.catalog.set_rating([id], rating)?
-            }
+            app.catalog.add_rating(app.targets(), change)?
             app.refresh()
         }
         .SetFlag(flag) => { app.catalog.set_flag(app.targets(), flag)?; app.refresh() }
@@ -34,7 +30,7 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
             app.catalog.set_label(ids, if all_have { .None } else { label })?
             app.refresh()
         }
-        .Rotate { is_clockwise } => rotate(mut app, is_clockwise)?
+        .Rotate { is_clockwise } => app.rotate_photos(app.targets(), is_clockwise)?
         .Undo => if app.catalog.undo()? is .Some(done) { app.tell(.Neutral, "Undid ${std.text.lower(done.name)}", mut cmds); app.refresh() }
         .Redo => if app.catalog.redo()? is .Some(done) { app.tell(.Neutral, "Redid ${std.text.lower(done.name)}", mut cmds); app.refresh() }
         .CopySettings => {
@@ -57,8 +53,8 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
             let ids = app.targets()
             let target = app.target_collection()
             let .Some(quick) = app.catalog.collection(target) else { return }
-            let has_all = true
-            for id in ids { if !quick.photos.contains(id) { has_all = false } }
+            let members = set_of(quick.photos)
+            let has_all = ids.all { id => members.contains(id) }
             if has_all { app.catalog.remove_from_collection(target, ids)? } else { app.catalog.add_to_collection(target, ids)? }
             app.refresh()
         }
@@ -93,15 +89,4 @@ fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: Jobs) needs
         }
         .Quit => cmds.quit()
     }
-}
-
-/// Turns the selected photos by a quarter.
-priv fn rotate(mut app: App, is_clockwise: bool) needs { std.sys.Clock, std.sys.Fs } fails { catalog.Error } {
-    let changes: Vec<(u64, engine.Settings)> = []
-    for id in app.targets() {
-        let settings = app.catalog.settings(id)?
-        settings.crop.turns = (settings.crop.turns + if is_clockwise { 1 } else { 3 }) % 4
-        changes.push((id, move settings))
-    }
-    app.catalog.set_settings_of(changes, if is_clockwise { "Rotate right" } else { "Rotate left" })?
 }
