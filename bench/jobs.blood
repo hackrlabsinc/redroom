@@ -1,0 +1,170 @@
+/// The slow jobs that run once: finding things for masks, merges, and enhancing.
+namespace bench
+
+/// A slow job runs this often. The middle one counts.
+priv const JOB_RUNS: u64 = 3
+
+@derive(Copy)
+priv enum MergeKind { Bracket, MovedBracket, Panorama, FilledPanorama }
+
+priv fn measure_jobs(path: str, name: str, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, codec.Native, vision.Native } fails { codec.Error } {
+    let selections: [(str, engine.MaskShape); 5] = [
+        ("sky", .Sky), ("subject", .Subject), ("people", .People(.Everything)), ("object", .Object { x0: 0.3, y0: 0.3, x1: 0.7, y1: 0.7 })
+        ("small object", .Object { x0: 0.45, y0: 0.45, x1: 0.6, y1: 0.6 })
+    ]
+    let preview = codec.open(path, 2560)?
+    for (title, shape) in selections {
+        let settings = engine.Settings.initial(preview.is_raw)
+        settings.masks = [engine.Mask { name: "", parts: [engine.MaskPart { shape: shape.clone() }] }]
+        time_selection(preview, name, "find $title", settings, .Mask(0), o)
+    }
+    time_selection(preview, name, "find depth", engine.Settings.initial(preview.is_raw), .Depth, o)
+
+    let whole = codec.open(path, 0)?
+    for (title, kind) in [("merge HDR", MergeKind.Bracket), ("merge HDR by hand", .MovedBracket), ("merge panorama", .Panorama), ("merge and fill panorama", .FilledPanorama)] {
+        if !"job $title".contains(o.only) { continue }
+        let sources = if kind is .Bracket | .MovedBracket { bracket_of(whole, kind is .MovedBracket) } else { views_of(whole) }
+        let times: Vec<u64> = []
+        let light: Vec<f32> = []
+        for _ in 0..JOB_RUNS {
+            let from = std.perf.now_ns()
+            let merged = try { merged_from(sources, kind)? } catch { e => { std.sys.Stdio.eprintln("$name\tjob $title\tfailed: $e"); return } }
+            times.push(std.perf.now_ns() - from)
+            light = std.mem.take(mut merged.photo.pixels)
+        }
+        say(name, "job $title", middle(mut times), check_light(o, "$name-job-$title", light))
+    }
+    for (title, doubles) in [("enhance", false), ("enhance to twice the size", true)] {
+        if !"job $title".contains(o.only) { continue }
+        let from = std.perf.now_ns()
+        let better = engine.enhance(whole, 50.0, doubles)
+        say(name, "job $title", std.perf.now_ns() - from, check_light(o, "$name-job-$title", better.photo.pixels))
+    }
+    for (title, mode) in [("auto tone", 0u64), ("auto white", 1u64), ("upright", 2u64)] {
+        if !"job $title".contains(o.only) { continue }
+        let times: Vec<u64> = []
+        let found = ""
+        for _ in 0..JOB_RUNS {
+            let developer = engine.Developer.new(preview.clone())
+            let settings = engine.Settings.initial(preview.is_raw)
+            let from = std.perf.now_ns()
+            if mode == 0 { found = "${developer.auto_tone(settings).tone.exposure}" }
+            if mode == 1 { found = "${developer.auto_white(settings).temperature}" }
+            if mode == 2 {
+                settings.transform.upright = .Full
+                let crop = developer.constrained_crop(settings)
+                found = "${crop.left} ${crop.top}"
+            }
+            times.push(std.perf.now_ns() - from)
+        }
+        say(name, "job $title", middle(mut times), found)
+    }
+}
+
+/// How long finding something takes the first time, and once the models are open.
+priv fn time_selection(source: engine.Source, name: str, title: str, settings: engine.Settings, shown: engine.Shown, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, vision.Native } {
+    if !title.contains(o.only) { return }
+    let first: u64 = 0
+    let times: Vec<u64> = []
+    let picture: Vec<u8> = []
+    for i in 0..=JOB_RUNS {
+        let developer = engine.Developer.new(source.clone())
+        let options = engine.RenderOptions { shown, ..fitted(mut developer, settings) }
+        let _ = developer.wanted_selections(settings, options)
+        let from = std.perf.now_ns()
+        vision.supply(mut developer, settings, options)
+        if i == 0 { first = std.perf.now_ns() - from } else { times.push(std.perf.now_ns() - from) }
+        if i == JOB_RUNS {
+            let missing = !developer.wanted_selections(settings, options).is_empty()
+            if missing { std.sys.Stdio.eprintln("$name\t$title\tno model: set REDROOM_MODELS"); return }
+            picture = std.mem.take(mut developer.render(settings, options).pixels)
+        }
+    }
+    say(name, "$title, first", first, "")
+    say(name, title, middle(mut times), check(o, "$name-$title", picture))
+}
+
+priv fn merged_from(sources: [engine.Source], kind: MergeKind) -> engine.Source needs { std.tasks.Tasks } fails { engine.MergeError } {
+    match kind {
+        .Bracket => engine.merge_hdr(sources, [0.0, -2.0, 2.0], engine.HdrOptions { aligns: false })?
+        .MovedBracket => engine.merge_hdr(sources, [0.0, -2.0, 2.0], engine.HdrOptions { deghost: .Medium })?
+        .Panorama => engine.merge_panorama(sources, [], engine.PanoramaOptions {})?
+        .FilledPanorama => engine.merge_panorama(sources, [], engine.PanoramaOptions { fills_edges: true })?
+    }
+}
+
+/// The same photo with three exposures. `is_moved` also turns the camera a little between them.
+priv fn bracket_of(source: engine.Source, is_moved: bool) -> Vec<engine.Source> needs { std.tasks.Tasks } {
+    let (width, height) = (source.photo.width.to_f64(), source.photo.height.to_f64())
+    let all: Vec<engine.Source> = []
+    for (gain, x, y) in [(1.0f32, 0.0f64, 0.0f64), (0.25, 0.008, -0.006), (4.0, -0.007, 0.009)] {
+        let map = if is_moved { engine.Homography.translation(x * width, y * height) } else { engine.Homography.identity() }
+        all.push(seen_with(source, map, source.photo.width, source.photo.height, gain))
+    }
+    all
+}
+
+/// Three upright photos from one place, each a part of `source`, with a camera that turns.
+priv fn views_of(source: engine.Source) -> Vec<engine.Source> needs { std.tasks.Tasks } {
+    let (width, height) = (source.photo.width.to_f64(), source.photo.height.to_f64())
+    let focal = width
+    let (out_width, out_height) = (source.photo.width / 2, source.photo.height * 9 / 10)
+    let from_middle = engine.Homography { m: [1.0 / focal, 0.0, -0.5 * out_width.to_f64() / focal, 0.0, 1.0 / focal, -0.5 * out_height.to_f64() / focal, 0.0, 0.0, 1.0] }
+    let to_source = engine.Homography { m: [focal, 0.0, 0.5 * width, 0.0, focal, 0.5 * height, 0.0, 0.0, 1.0] }
+    let all: Vec<engine.Source> = []
+    for (yaw, gain) in [(-0.22f64, 0.9f32), (0.0, 1.0), (0.22, 1.1)] {
+        let (sin, cos) = std.f64.sin_cos(yaw)
+        let turn = engine.Homography { m: [cos, 0.0, sin, 0.0, 1.0, 0.0, -sin, 0.0, cos] }
+        all.push(seen_with(source, to_source.after(turn.after(from_middle)), out_width, out_height, gain))
+    }
+    all
+}
+
+/// What a camera sees whose pixels `map` leads to those of `source`. Light above 1 is clipped.
+priv fn seen_with(source: engine.Source, map: engine.Homography, width: u64, height: u64, gain: f32) -> engine.Source needs { std.tasks.Tasks } {
+    let photo = source.photo
+    let pixels: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), width * 3) { y, mut out =>
+        for x in 0..width {
+            let (u, v) = map.apply(x.to_f64(), y.to_f64())
+            let left = std.f64.clamp(u, 0.0, (photo.width - 2).to_f64())
+            let top = std.f64.clamp(v, 0.0, (photo.height - 2).to_f64())
+            let (across, down) = ((left - left.to_u64().to_f64()).to_f32(), (top - top.to_u64().to_f64()).to_f32())
+            let at = (top.to_u64() * photo.width + left.to_u64()) * 3
+            for c in 0..3u64 {
+                let upper = photo.pixels[at + c] * (1.0 - across) + photo.pixels[at + 3 + c] * across
+                let below = at + photo.width * 3
+                let lower = photo.pixels[below + c] * (1.0 - across) + photo.pixels[below + 3 + c] * across
+                out[x * 3 + c] = std.f32.min((upper * (1.0 - down) + lower * down) * gain, 1.0)
+            }
+        }
+    }
+    engine.Source { photo: engine.Photo { width, height, pixels: move pixels }, is_raw: source.is_raw, as_shot: source.as_shot }
+}
+
+/// `check` for linear light: its root, in 65535 steps for `[0, 1]`.
+priv fn check_light(o: Options, name: str, light: [f32]) -> str needs { std.sys.Fs } {
+    if o.keep.is_empty() && o.against.is_empty() { return "" }
+    let file = name.replace(" ", "-")
+    let bytes: Vec<u8> = Vec.with_capacity(light.len() * 2)
+    for value in light {
+        let level = (std.f32.sqrt(std.f32.clamp(value, 0.0, 1.0)) * 65535.0 + 0.5).to_u32()
+        bytes.push((level & 255).to_u8())
+        bytes.push((level >> 8).to_u8())
+    }
+    if !o.keep.is_empty() {
+        try { std.sys.Fs.make_dir_all(o.keep)?; std.sys.Fs.write("${o.keep}/$file", bytes)? } catch { std.sys.IoError { .. } => return "can't write" }
+        return "kept"
+    }
+    let old = (try std.sys.Fs.read("${o.against}/$file")).ok() ?? return "nothing to compare with"
+    if old.len() != bytes.len() { return "OTHER SIZE" }
+    let (most, sum): (u64, u64) = (0, 0)
+    for i in 0..light.len() {
+        let new = bytes[i * 2].to_u64() + bytes[i * 2 + 1].to_u64() * 256
+        let before = old[i * 2].to_u64() + old[i * 2 + 1].to_u64() * 256
+        let by = if new > before { new - before } else { before - new }
+        most = std.num.max(most, by)
+        sum += by
+    }
+    if most == 0 { "same" } else { "DIFFERS by up to $most of 65535 and ${sum.to_f64() / light.len().to_f64()} on average" }
+}

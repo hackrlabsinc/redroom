@@ -12,7 +12,7 @@ nix develop --command /tmp/bench --keep /tmp/before photo.nef    # Before a chan
 nix develop --command /tmp/bench --against /tmp/before photo.nef # After it
 ```
 
-The second run also says how far each picture is from the one before. A change that only makes something faster says `same`, or differs by 1 of 255 where the rounding changed. `--only NAME` runs the steps with that name, and `--masks` finds the sky and the subject too.
+The second run also says how far each picture is from the one before. A change that only makes something faster says `same`, or differs by 1 of 255 where the rounding changed. `--only NAME` runs the steps with that name. `--jobs` also times what runs once: finding the sky, a subject, people, an object and depth, merging photos, enhancing and the automatic settings. It needs the models, so run it in the development shell.
 
 ## The app
 

@@ -1,7 +1,8 @@
 /// Prints how long each step takes for some photos, in milliseconds.
 ///
 /// `--keep FOLDER` also writes the pictures, and `--against FOLDER` tells how much they differ from
-/// those: a change that should only be faster has to say `same`.
+/// those: a change that should only be faster has to say `same`. `--jobs` also times what runs once,
+/// such as finding a subject and merging photos.
 namespace bench
 
 priv const WIDTH: u64 = 2400
@@ -14,7 +15,7 @@ priv struct Options {
     against: str = ""
     /// Only the cases whose names have this.
     only: str = ""
-    has_masks: bool = false
+    has_jobs: bool = false
 }
 
 pub fn main() -> u8 {
@@ -27,13 +28,13 @@ pub fn main() -> u8 {
                 "--keep" => { i += 1; o.keep = args[i].clone() }
                 "--against" => { i += 1; o.against = args[i].clone() }
                 "--only" => { i += 1; o.only = args[i].clone() }
-                "--masks" => o.has_masks = true
+                "--jobs" => o.has_jobs = true
                 _ => o.photos.push(args[i].clone())
             }
             i += 1
         }
         if o.photos.is_empty() {
-            std.sys.Stdio.eprintln("Usage: bench [--masks] [--only NAME] [--keep FOLDER | --against FOLDER] PHOTO...")
+            std.sys.Stdio.eprintln("Usage: bench [--jobs] [--only NAME] [--keep FOLDER | --against FOLDER] PHOTO...")
             return 2
         }
         for photo in o.photos {
@@ -114,17 +115,7 @@ priv fn measure(path: str, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.ta
             say(name, "$kind ${case.name}", middle(mut times), check(o, "$name-$kind-${case.name}", picture.pixels))
         }
     }
-    if o.has_masks {
-        for shape in [engine.MaskShape.Sky, engine.MaskShape.Subject] {
-            let settings = base.clone()
-            settings.masks = [engine.Mask { name: "Mask", parts: [engine.MaskPart { shape: shape.clone() }] }]
-            let finder = vision.Finder.new()
-            let fresh = engine.Developer.new(codec.open(path, 2560)?)
-            let from = std.perf.now_ns()
-            finder.supply(mut fresh, settings, options)
-            say(name, "mask $shape", std.perf.now_ns() - from, "")
-        }
-    }
+    if o.has_jobs { measure_jobs(path, name, o)? }
     if "export".contains(o.only) {
         let full = engine.Developer.new(codec.open(path, 0)?)
         let (width, height) = full.size(base)
