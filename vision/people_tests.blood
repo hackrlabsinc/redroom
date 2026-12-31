@@ -48,7 +48,7 @@ test "only clear people and those with a face count" {
 
 test "a landscape has no people in it" {
     provide { std.tasks.PoolTasks, Native } {
-        if !has_models_for(.People(.Everything)) { return }
+        if !can_find(.People(.Everything)) { return }
         let d = landscape()
         let finder = Finder.new()
         for part in [engine.PersonPart.Everything, engine.PersonPart.FaceSkin, engine.PersonPart.Eyes] {

@@ -69,7 +69,8 @@ pub fn Developer.subject_focus(mut d: Developer, s: Settings) -> Option<(f32, f3
 
 fn Settings.blurs_by_depth(s: Settings) -> bool { s.panels.lens_blur && s.lens_blur.is_on && s.lens_blur.amount > 0.0 }
 
-fn MaskShape.selection(shape: MaskShape) -> Option<Selection> {
+/// What a part of a mask needs to find in the photo.
+pub fn MaskShape.selection(shape: MaskShape) -> Option<Selection> {
     match shape {
         .Sky => .Some(.Sky)
         .Subject | .Background => .Some(.Subject)

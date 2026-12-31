@@ -20,7 +20,7 @@ priv fn landscape() -> engine.Developer {
 
 test "the sky ends at the horizon" {
     provide { std.tasks.PoolTasks, Native } {
-        if !has_models_for(.Sky) { return }
+        if !can_find(.Sky) { return }
         let d = landscape()
         let s = engine.Settings { masks: [engine.Mask { name: "", parts: [engine.MaskPart { shape: .Sky }] }] }
         let o = engine.RenderOptions { width: 480, height: 320, shown: .Mask(0) }
@@ -46,7 +46,7 @@ test "a missing model or a wrong input gives nothing" {
 
 test "a closed model opens again" {
     provide { std.tasks.PoolTasks, Native } {
-        if !has_models_for(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
+        if !can_find(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
         let photo = ball().source.photo
         let whole = engine.Region { x: 0, y: 0, width: photo.width, height: photo.height }
         open_models(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
@@ -89,7 +89,7 @@ priv fn ball() -> engine.Developer {
 
 test "an object fills its rectangle, however that was drawn" {
     provide { std.tasks.PoolTasks, Native } {
-        if !has_models_for(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
+        if !can_find(.Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }) { return }
         let d = ball()
         let finder = Finder.new()
         for shape in [engine.MaskShape.Object { x0: 0.48, y0: 0.26, x1: 0.77, y1: 0.68 }, engine.MaskShape.Object { x0: 0.77, y0: 0.68, x1: 0.48, y1: 0.26 }] {

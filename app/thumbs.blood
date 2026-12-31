@@ -43,17 +43,19 @@ pub fn Thumbs.want(mut t: Thumbs, photos: [u64]) { for photo in photos { t.wante
 /// Asks for the pictures of files that aren't in the catalog. Their ids come from `file_thumb_id`.
 pub fn Thumbs.want_files(mut t: Thumbs, move files: Vec<(u64, str)>) { t.wanted_files = move files }
 
-/// Sends jobs for the photos in view that have no current picture.
-pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
-    t.send_wanted(c, jobs)
+/// Sends jobs for the photos in view that have no current picture. The one of `busy` waits, because the
+/// large picture of that photo is still being made and comes first.
+pub fn Thumbs.request(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs, busy: Option<u64>) needs { std.sys.Fs } {
+    t.send_wanted(c, jobs, busy)
     t.wanted.clear()
 }
 
-priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs) needs { std.sys.Fs } {
+priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs, busy: Option<u64>) needs { std.sys.Fs } {
     t.turn += 1
     t.request_files(jobs)
     for i in 0..t.wanted.len() {
         let id = t.wanted[i]
+        if busy == .Some(id) { continue }
         let .Some(photo) = c.photo(id) else { continue }
         if t.is_current(id, photo.revision) { continue }
         if t.waiting >= MAX_WAITING { return }

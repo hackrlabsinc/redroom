@@ -6,31 +6,88 @@ namespace vision
 pub struct Finder {
     priv view: Option<View>
     priv people: Option<People>
+    /// What the models failed to find, so that the engine finds it by itself.
+    priv missing: Vec<engine.Selection>
 }
 
-pub fn Finder.new() -> Finder { Finder { view: .None, people: .None } }
+pub fn Finder.new() -> Finder { Finder { view: .None, people: .None, missing: [] } }
 
 /// Finds what `s` needs in the photo of `d` and it doesn't know yet. Call it before a render with
-/// the same settings, away from the thread of the window: the first time takes a second or more.
-/// Without the models, the engine finds everything by itself.
+/// the same settings, away from the thread of the window: it may take a second or more. Without the
+/// models, the engine finds everything by itself.
 pub fn Finder.supply(mut f: Finder, mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) needs { Native, std.tasks.Tasks } {
-    let wanted = [selection for selection in d.wanted_selections(s, o) if has_models_for(selection)]
-    if wanted.is_empty() || is_too_small(d.selection_photo()) { return }
     // Empty as long as everything comes from what an earlier call found.
     let shown: Option<engine.Photo> = .None
-    for selection in wanted {
-        if shown is .None && !f.has_view_for(d, selection) { shown = .Some(as_shown(d.selection_photo())) }
-        if f.find(d, shown, selection) is .Some(plane) { d.supply(selection, plane) }
+    for selection in f.wanted(mut d, s, o) {
+        let version = d.selection_version()
+        if shown is .None && !f.is_quick(d.selection_photo(), version, selection) { shown = .Some(as_shown(d.selection_photo())) }
+        let plane = f.find(d.selection_photo(), version, shown, selection)
+        f.keep(mut d, selection, plane)
     }
 }
 
-/// The nearest and farthest depth to keep in focus, for the subject to be sharp.
-pub fn Finder.focus_on_subject(mut f: Finder, mut d: engine.Developer, s: engine.Settings) -> Option<(f32, f32)> needs { Native, std.tasks.Tasks } {
+/// What `s` needs that the models can find and `d` doesn't know yet.
+priv fn Finder.wanted(f: Finder, mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) -> Vec<engine.Selection> needs { Native, std.tasks.Tasks } {
+    findable(mut d, s, o).filter { selection => !f.missing.contains(selection) }
+}
+
+priv fn Finder.keep(mut f: Finder, mut d: engine.Developer, selection: engine.Selection, plane: Option<engine.Plane>) needs { std.tasks.Tasks } {
+    match plane { .Some(found) => d.supply(selection, found), .None => f.missing.push(selection) }
+}
+
+/// Like `Finder.supply`, but only finds what is quick after an earlier search. Returns the rest, for
+/// `Search`.
+pub fn Finder.supply_quick(mut f: Finder, mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) -> Vec<engine.Selection> needs { Native, std.tasks.Tasks } {
+    let slow: Vec<engine.Selection> = []
+    for selection in f.wanted(mut d, s, o) {
+        let version = d.selection_version()
+        if !f.is_quick(d.selection_photo(), version, selection) { slow.push(selection); continue }
+        let plane = f.find(d.selection_photo(), version, .None, selection)
+        f.keep(mut d, selection, plane)
+    }
+    slow
+}
+
+/// What `s` needs that `d` doesn't know yet and there are models for.
+pub fn findable(mut d: engine.Developer, s: engine.Settings, o: engine.RenderOptions) -> Vec<engine.Selection> needs { Native, std.tasks.Tasks } {
+    let wanted = [selection for selection in d.wanted_selections(s, o) if can_find(selection)]
+    if wanted.is_empty() || is_too_small(d.selection_photo()) { [] } else { wanted }
+}
+
+/// Finds one thing without the `Developer`, so that another task can do it while renders go on. It
+/// takes the `Finder` along, and has a copy of the photo.
+pub struct Search {
+    priv finder: Finder
+    priv photo: engine.Photo
+    priv version: u64
+    priv selection: engine.Selection
+    priv plane: Option<engine.Plane>
+}
+
+/// `d` is as `Finder.supply_quick` left it when it returned `selection`.
+pub fn Search.new(move finder: Finder, d: engine.Developer, selection: engine.Selection) -> Search {
+    let photo = d.selection_photo()
+    Search { finder: move finder, photo: engine.Photo { width: photo.width, height: photo.height, pixels: photo.pixels.clone() }, version: d.selection_version(), selection, plane: .None }
+}
+
+pub fn Search.run(mut s: Search) needs { Native, std.tasks.Tasks } {
+    let shown = as_shown(s.photo)
+    s.plane = s.finder.find(s.photo, s.version, .Some(move shown), s.selection)
+}
+
+/// Gives `d` what was found, unless its photo has other spots by now.
+pub fn Search.finish(move s: Search, mut d: engine.Developer) -> Finder needs { std.tasks.Tasks } {
+    let Search { finder, version, selection, plane, .. } = move s
+    if version == d.selection_version() { finder.keep(mut d, selection, plane) }
+    finder
+}
+
+/// Settings and options that need what `engine.Developer.subject_focus` does.
+pub fn for_subject_focus(s: engine.Settings) -> (engine.Settings, engine.RenderOptions) {
     let both = s.clone()
     both.panels.masks = true
     both.masks = [engine.Mask { name: "", parts: [engine.MaskPart { shape: .Subject }] }]
-    f.supply(mut d, both, engine.RenderOptions { width: 1, height: 1, shown: .Depth })
-    d.subject_focus(s)
+    (both, engine.RenderOptions { width: 1, height: 1, shown: .Depth })
 }
 
 /// `Finder.supply` for a photo that is rendered once.
@@ -51,7 +108,8 @@ priv fn models_for(selection: engine.Selection) -> Vec<str> {
     }
 }
 
-priv fn has_models_for(selection: engine.Selection) -> bool needs { Native } { models_for(selection).all { name => has_model(name) } }
+/// Whether there are models for `selection`.
+pub fn can_find(selection: engine.Selection) -> bool needs { Native } { models_for(selection).all { name => has_model(name) } }
 
 /// Opens the models that find `selection`, which takes up to a second, so that the first use of them
 /// is as fast as the others.
@@ -63,32 +121,35 @@ pub fn open_models(selection: engine.Selection) needs { Native, std.tasks.Tasks 
 /// whether any stay open.
 pub fn close_unused_models(seconds: u32) -> bool needs { Native } { Native.close_unused(seconds) > 0 }
 
-priv fn Finder.find(mut f: Finder, d: engine.Developer, shown: Option<engine.Photo>, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
+/// `shown` is only needed for what isn't quick.
+priv fn Finder.find(mut f: Finder, photo: engine.Photo, version: u64, shown: Option<engine.Photo>, selection: engine.Selection) -> Option<engine.Plane> needs { Native, std.tasks.Tasks } {
     match selection {
         .Sky => find_sky(shown?)
         .Subject => find_subject(shown?)
         .Depth => find_depth(shown?)
         .People(part) => {
-            if !f.has_view_for(d, selection) { f.people = find_people(shown?, d.selection_version()) }
+            if !f.is_quick(photo, version, selection) { f.people = find_people(shown?, version) }
             match f.people { .Some(people) => .Some(plane_of_people(people, part)), .None => .None }
         }
         .Object { x0, y0, x1, y1 } => {
-            let photo = d.selection_photo()
             let sides = sorted_sides([x0, y0, x1, y1])
-            if !f.has_view_for(d, selection) { f.view = encode_view(shown?, view_area(sides, photo.width, photo.height), d.selection_version()) }
+            if !f.is_quick(photo, version, selection) { f.view = encode_view(shown?, view_area(sides, photo.width, photo.height), version) }
             let .Some(view) = f.view else { return .None }
             find_object(view, sides, photo.width, photo.height)
         }
     }
 }
 
-/// Whether what an earlier call found is enough for this one.
-priv fn Finder.has_view_for(f: Finder, d: engine.Developer, selection: engine.Selection) -> bool {
-    if selection is .People(_) { return match f.people { .Some(people) => people.version == d.selection_version(), .None => false } }
-    let .Object { x0, y0, x1, y1 } = selection else { return false }
-    let photo = d.selection_photo()
-    let area = view_area(sorted_sides([x0, y0, x1, y1]), photo.width, photo.height)
-    match f.view { .Some(view) => view.version == d.selection_version() && view.area == area, .None => false }
+/// Whether what an earlier search found is enough for this one.
+priv fn Finder.is_quick(f: Finder, photo: engine.Photo, version: u64, selection: engine.Selection) -> bool {
+    match selection {
+        .People(_) => match f.people { .Some(people) => people.version == version, .None => false }
+        .Object { x0, y0, x1, y1 } => {
+            let area = view_area(sorted_sides([x0, y0, x1, y1]), photo.width, photo.height)
+            match f.view { .Some(view) => view.version == version && view.area == area, .None => false }
+        }
+        .Sky | .Subject | .Depth => false
+    }
 }
 
 /// The left, top, right and bottom of a rectangle that may have been drawn in any direction.

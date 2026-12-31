@@ -133,7 +133,10 @@ pub fn App.update_develop(mut app: App, move msg: DevelopMsg, mut cmds: ui.Cmds<
         .ToggleSolo => { app.develop.prefs.is_solo = !app.develop.prefs.is_solo; app.save_develop_prefs()? }
         .ToggleAutoSync => { app.develop.prefs.is_auto_sync = !app.develop.prefs.is_auto_sync; app.save_develop_prefs()? }
         .OpenMenu(menu) => app.develop.menu = if app.develop.menu == menu { .None } else { menu }
-        .PickTool(tool) => app.open_tool(tool)?
+        .PickTool(tool) => {
+            app.open_tool(tool)?
+            if app.develop.tool == .Mask { let _ = jobs.finds.try_send(.OpenModels) }
+        }
         .SetMonochrome(is_monochrome) => app.edit(if is_monochrome { "Black and white" } else { "Color" }, "", .Now, mut cmds) { mut s => s.is_monochrome = is_monochrome }?
         .PickWhite(mode) => app.pick_white(mode, mut cmds, jobs)?
         .PickProfile(profile) => {

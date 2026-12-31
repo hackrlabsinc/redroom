@@ -59,6 +59,8 @@ pub enum DevelopJob {
     Ask { photo: u64, path: str, settings: engine.Settings, question: Question }
     /// The file changed, so open it again.
     Forget(u64)
+    /// What `run_finds` found. `opening` is that of `Opened`.
+    Found { opening: u64, search: vision.Search }
 }
 
 pub enum Answer {
@@ -82,8 +84,9 @@ pub struct ThumbJob {
 
 /// Everything that background tasks send back.
 pub enum Done {
-    /// `width` and `height` are those of the whole photo with its crop, at full resolution.
-    Rendered { photo: u64, slot: Slot, serial: u64, picture: engine.Rendered, width: u64, height: u64 }
+    /// `width` and `height` are those of the whole photo with its crop, at full resolution. If something
+    /// still has to be found for a mask, `is_complete` is false, and another follows for the same job.
+    Rendered { photo: u64, slot: Slot, serial: u64, is_complete: bool, picture: engine.Rendered, width: u64, height: u64 }
     Opened { photo: u64, as_shot: engine.White, has_lens_profile: bool }
     OpenFailed { photo: u64, why: str }
     Answered { photo: u64, answer: Answer }
@@ -103,6 +106,7 @@ pub enum Done {
 /// The channels to and from the background tasks.
 pub struct Jobs {
     pub develop: std.sync.Channel<DevelopJob>
+    pub finds: std.sync.Channel<FindJob>
     pub thumbs: std.sync.Channel<ThumbJob>
     pub tasks: std.sync.Channel<TaskJob>
     pub side: std.sync.Channel<SideJob>
@@ -121,7 +125,7 @@ pub struct Jobs {
 pub fn Jobs.new(is_scripted: bool = false) -> Jobs {
     Jobs {
         is_scripted
-        develop: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), side: std.sync.Channel.new(0)
+        develop: std.sync.Channel.new(0), finds: std.sync.Channel.new(0), thumbs: std.sync.Channel.new(0), tasks: std.sync.Channel.new(0), side: std.sync.Channel.new(0)
         maps: std.sync.Channel.new(0), pages: std.sync.Channel.new(0), merges: std.sync.Channel.new(0), done: std.sync.Channel.new(0), is_cancelled: std.sync.Atomic.new(false), scan_serial: std.sync.Atomic.new(0)
     }
 }
@@ -131,6 +135,7 @@ pub fn Jobs.close(jobs: Jobs) {
     jobs.is_cancelled.store(true, .Release)
     jobs.scan_serial.store(0, .Release)
     std.sync.Channel.close(jobs.develop)
+    std.sync.Channel.close(jobs.finds)
     std.sync.Channel.close(jobs.thumbs)
     std.sync.Channel.close(jobs.tasks)
     std.sync.Channel.close(jobs.side)
@@ -141,8 +146,9 @@ pub fn Jobs.close(jobs: Jobs) {
 }
 
 pub fn Jobs.release(move jobs: Jobs) {
-    let Jobs { develop, thumbs, tasks, side, maps, pages, merges, done, .. } = move jobs
+    let Jobs { develop, finds, thumbs, tasks, side, maps, pages, merges, done, .. } = move jobs
     std.sync.Channel.release(move develop)
+    std.sync.Channel.release(move finds)
     std.sync.Channel.release(move thumbs)
     std.sync.Channel.release(move tasks)
     std.sync.Channel.release(move side)

@@ -10,8 +10,13 @@ priv const PREVIEW_SIDE: u64 = 2560
 
 priv struct Opened {
     photo: u64
+    /// Tells apart the times that the same photo was opened.
+    opening: u64
     developer: engine.Developer
-    finder: vision.Finder
+    /// Away while `run_finds` has it.
+    finder: Option<vision.Finder>
+    /// The jobs that can only be done in full after that.
+    held: Vec<DevelopJob> = []
     is_full: bool
 }
 
@@ -28,6 +33,12 @@ pub fn run_develop(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, 
         while jobs.develop.try_recv() is .Ok(next) { add_job(mut waiting, move next) }
         let job = waiting.remove(0) ?? { continue }
         run_job(mut open, move job, jobs)
+        let ready: Vec<DevelopJob> = []
+        for opened in mut open { if opened.finder is .Some(_) { ready.append_move(std.mem.take(mut opened.held)) } }
+        if ready.is_empty() { continue }
+        // Jobs that came later may replace them.
+        let later_jobs = std.mem.replace(mut waiting, move ready)
+        for later in move later_jobs { add_job(mut waiting, move later) }
     }
 }
 
@@ -55,18 +66,44 @@ priv fn run_job(mut open: Vec<Opened>, move job: DevelopJob, jobs: Jobs) needs {
                 options.width = width
                 options.height = height
             }
-            open[last].finder.supply(mut open[last].developer, render.settings, options)
-            let picture = open[last].developer.render(render.settings, options)
+            let slot = render.slot
+            open[last].held.retain { held => if held is .Render(old) { old.slot != slot } else { true } }
+            let missing = open[last].find(render.settings, options, jobs)
+            let (settings, shown) = without_selections(render.settings, options, missing)
+            let picture = open[last].developer.render(settings, shown)
             let (width, height) = full_size(size, open[last].developer.source.photo, render.longest)
-            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot: render.slot, serial: render.serial, picture: move picture, width, height })
+            let is_complete = missing.is_empty()
+            let _ = jobs.done.try_send(.Rendered { photo: render.photo, slot, serial: render.serial, is_complete, picture: move picture, width, height })
+            if !is_complete { open[last].held.push(.Render(move render)) }
         }
         .Ask { photo, path, settings, question } => {
             if !open_photo(mut open, photo, path, false, jobs) { return }
             let last = open.len() - 1
+            if question is .SubjectFocus {
+                let (both, options) = vision.for_subject_focus(settings)
+                if !open[last].find(both, options, jobs).is_empty() {
+                    open[last].held.push(.Ask { photo, path: move path, settings: move settings, question })
+                    return
+                }
+            }
             let answer = find_answer(mut open[last], settings, question)
             let _ = jobs.done.try_send(.Answered { photo, answer: move answer })
         }
+        .Found { opening, search } => for i in 0..open.len() {
+            if open[i].opening == opening { open[i].finder = .Some(search.finish(mut open[i].developer)); return }
+        }
     }
+}
+
+/// Finds what is quick, and has `run_finds` look for the rest, one thing at a time. Returns what isn't
+/// known yet.
+priv fn Opened.find(mut opened: Opened, settings: engine.Settings, options: engine.RenderOptions, jobs: Jobs) -> Vec<engine.Selection> needs { vision.Native, std.tasks.Tasks } {
+    let .Some(finder) = std.mem.replace(mut opened.finder, .None) else { return vision.findable(mut opened.developer, settings, options) }
+    let missing = finder.supply_quick(mut opened.developer, settings, options)
+    if missing.is_empty() { opened.finder = .Some(move finder); return [] }
+    let search = vision.Search.new(move finder, opened.developer, missing[0])
+    let _ = jobs.finds.try_send(.Find { opening: opened.opening, search: move search })
+    missing
 }
 
 /// The size of what a render shows, in pixels of the open photo.
@@ -88,12 +125,13 @@ priv fn find_answer(mut open: Opened, settings: engine.Settings, question: Quest
         .WhiteAt { x, y } => .White(open.developer.white_at(settings, x, y))
         .ColorAt { x, y, purpose } => .Color { sample: open.developer.color_at(settings, x, y), purpose }
         .SpotSource(index) => .Spot { index, spot: open.developer.find_source(settings, settings.spots[index]) }
-        .SubjectFocus => .Focus(open.finder.focus_on_subject(mut open.developer, settings))
+        .SubjectFocus => .Focus(open.developer.subject_focus(settings))
     }
 }
 
 /// Moves `photo` to the end of `open`, opening it first if needed. Returns whether it is there.
 priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: bool, jobs: Jobs) -> bool needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let held: Vec<DevelopJob> = []
     for i in 0..open.len() {
         if open[i].photo != photo { continue }
         if open[i].is_full || !needs_full {
@@ -101,6 +139,7 @@ priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: boo
             open.push(move found)
             return true
         }
+        held = std.mem.take(mut open[i].held)
         let _ = try open.remove(i)
         break
     }
@@ -110,6 +149,6 @@ priv fn open_photo(mut open: Vec<Opened>, photo: u64, path: str, needs_full: boo
     } }
     while open.len() >= OPEN_PHOTOS { let _ = try open.remove(0) }
     let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
-    open.push(Opened { photo, developer: engine.Developer.new(move source), finder: vision.Finder.new(), is_full: needs_full })
+    open.push(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), held, is_full: needs_full })
     true
 }

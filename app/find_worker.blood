@@ -1,0 +1,51 @@
+/// The task that finds skies, subjects and the like for the open photo, so that its renders go on.
+namespace redroom
+
+pub enum FindJob {
+    /// Someone is about to make a mask.
+    OpenModels
+    /// `opening` is that of `Opened`.
+    Find { opening: u64, search: vision.Search }
+}
+
+/// Models close when nobody used them for so many seconds, also those that exports opened.
+priv const CLOSE_AFTER: u32 = 90
+priv const LOOK_EVERY: u64 = 30_000_000_000
+
+/// Finds until the channel closes. Each result goes back to the task that renders.
+pub fn run_finds(jobs: Jobs) needs { vision.Native, std.tasks.Tasks } {
+    // Models to open while there is nothing to find.
+    let to_open: Vec<engine.Selection> = []
+    loop {
+        let next = if to_open.is_empty() { jobs.finds.recv_timeout(LOOK_EVERY) } else { jobs.finds.recv_timeout(0) }
+        match move next {
+            .Ok(.OpenModels) => to_open = [.Subject, .Sky, .Object { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, .People(.Everything)]
+            .Ok(.Find { opening, search }) => {
+                search.run()
+                let _ = jobs.develop.try_send(.Found { opening, search: move search })
+            }
+            .Err(.Timeout) => if to_open.is_empty() { let _ = vision.close_unused_models(CLOSE_AFTER) } else {
+                vision.open_models(to_open[0])
+                let _ = try to_open.remove(0)
+            }
+            .Err(.Closed) => return
+        }
+    }
+}
+
+/// `s` and `o` without what still has to be found: those masks cover nothing, and depth doesn't blur.
+fn without_selections(s: engine.Settings, o: engine.RenderOptions, missing: [engine.Selection]) -> (engine.Settings, engine.RenderOptions) {
+    let (settings, options) = (s.clone(), o)
+    for i in 0..s.masks.len() {
+        let is_ready = s.masks[i].parts.all { part => match part.shape.selection() { .Some(selection) => !missing.any({ one => one == selection }), .None => true } }
+        if !is_ready {
+            settings.masks[i].parts = []
+            settings.masks[i].is_inverted = false
+        }
+    }
+    if missing.any({ one => one == .Depth }) {
+        settings.lens_blur.is_on = false
+        if o.shown is .Depth { options.shown = .Photo }
+    }
+    (settings, options)
+}

@@ -70,7 +70,7 @@ pub fn Previews.request(mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, pat
 }
 
 /// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.
-pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
+pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, is_complete: bool, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
     let old = p.get(slot)
     if serial < old.serial { return false }
     let .Some(sent) = p.sent.get_view(slot) else { return false }
@@ -87,7 +87,7 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     p.set(slot, Preview { image, photo, serial, width, height, full_width: full.0, full_height: full.1, area, geometry: picture.geometry })
     if slot == .Fit {
         p.error = ""
-        if is_last { p.is_working = false }
+        if is_last && is_complete { p.is_working = false }
         p.pixels = std.mem.replace(mut picture.pixels, [])
         p.histogram = std.mem.replace(mut picture.histogram, engine.Histogram {})
         p.bins = bloodyui.HistogramBins.of(p.histogram.red, p.histogram.green, p.histogram.blue, [])

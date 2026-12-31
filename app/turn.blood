@@ -25,7 +25,8 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     if app.import.is_open { app.prepare_import(mut window, jobs) }
     if app.export.is_open { app.prepare_export(mut window, jobs) }
     app.thumbs.want(app.strip_photos())
-    app.thumbs.request(app.catalog, jobs)
+    let busy: Option<u64> = if app.module == .Develop && app.previews.is_working { .Some(app.browse.active) } else { .None }
+    app.thumbs.request(app.catalog, jobs, busy)
     app.prepare_merge(mut window, jobs)
     app.prepare_enhance(mut window, jobs)
     app.pages.sweep(mut window)
@@ -35,7 +36,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
 priv fn receive(mut app: App, mut window: ui.Window, move done: Done, jobs: Jobs) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     match move done {
         .Thumb { photo, revision, width, height, pixels } => app.thumbs.receive(mut window, photo, revision, width, height, pixels)
-        .Rendered { photo, slot, serial, picture, width, height } => { let _ = app.previews.receive(mut window, photo, slot, serial, move picture, (width, height)) }
+        .Rendered { photo, slot, serial, is_complete, picture, width, height } => { let _ = app.previews.receive(mut window, photo, slot, serial, is_complete, move picture, (width, height)) }
         .Opened { photo, as_shot, has_lens_profile } => app.develop.receive_opened(photo, as_shot, has_lens_profile)
         .OpenFailed { photo, why } => if photo == app.browse.active { app.previews.error = move why; app.previews.is_working = false }
         .Answered { photo, answer } => app.receive_answer(photo, move answer)
