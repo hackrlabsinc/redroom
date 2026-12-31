@@ -129,14 +129,6 @@ pub struct Developer {
 
 pub fn Developer.new(move source: Source) -> Developer { Developer { source: move source, selections: SelectionCache.new() } }
 
-/// How much memory the photo and the results of its steps take, in bytes.
-pub fn Developer.bytes(d: Developer) -> u64 {
-    let steps = d.base.photo.pixels.len() + d.base.tones.len() + d.look.photo.pixels.len() + d.touched.photo.pixels.len() + d.scene.photo.pixels.len() + d.work.pixels.len()
-    let count = d.source.photo.pixels.len() + steps
-    for level in d.levels { count += level.pixels.len() }
-    count * 4
-}
-
 /// The size of the cropped photo at full resolution, in pixels.
 pub fn Developer.size(mut d: Developer, s: Settings) -> (u64, u64) needs { std.tasks.Tasks } {
     let (width, height) = d.uncropped_size(s)

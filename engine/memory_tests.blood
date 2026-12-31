@@ -1,0 +1,48 @@
+namespace engine
+
+priv const MB: u64 = 1_000_000
+
+/// How much memory the process takes now, without what is free in the allocator.
+priv fn used_bytes() -> u64 {
+    let _ = std.mem.trim_heap()
+    std.perf.rss_bytes() ?? 0
+}
+
+priv fn render_new(move photo: Photo, settings: Settings, options: RenderOptions) -> Rendered needs { std.tasks.Tasks } {
+    let d = Developer.new(Source { photo: move photo, is_raw: true })
+    d.render(settings, options)
+}
+
+/// Uses every step that keeps something.
+priv fn busy_settings() -> Settings {
+    let s = Settings {}
+    s.tone.exposure = 0.3
+    s.tone.shadows = 40.0
+    s.presence.clarity = 20.0
+    s.presence.dehaze = 10.0
+    s.lens_blur.is_on = true
+    s.lens_blur.amount = 30.0
+    s.spots = [Spot { points: [Dab { x: 0.3, y: 0.3 }], size: 0.03, has_source: true, source_dx: 0.1 }]
+    let shapes: [MaskShape; 5] = [
+        .Sky, .Subject, .Object { x0: 0.2, y0: 0.2, x1: 0.6, y1: 0.7 }, .LuminanceRange { low: 20.0, high: 70.0, low_fade: 10.0, high_fade: 10.0 }, .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }
+    ]
+    for shape in shapes {
+        s.masks.push(Mask { name: "", parts: [MaskPart { shape: shape.clone() }], adjustments: LocalAdjustments { exposure: 0.5, clarity: 20.0, saturation: 10.0, noise: 30.0, temperature: 5.0 } })
+    }
+    s
+}
+
+test "an open photo knows how much memory it takes" {
+    provide { std.tasks.PoolTasks } {
+        // The first render leaves some with the tasks.
+        let options = RenderOptions { width: 1800, height: 1200 }
+        let _ = render_new(chart(2400, 1600), busy_settings(), options)
+        let before = used_bytes()
+        let d = Developer.new(Source { photo: chart(3000, 2000), is_raw: true })
+        let _ = d.render(busy_settings(), options)
+        let used = used_bytes().saturating_sub(before)
+        let counted = d.bytes()
+        assert counted > 300 * MB
+        assert used < counted + counted / 8 && counted < used + used / 8
+    }
+}

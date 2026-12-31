@@ -1,0 +1,38 @@
+/// How much memory an open photo takes.
+namespace engine
+
+/// Everything that the photo keeps between renders, in bytes, apart from its settings.
+pub fn Developer.bytes(d: Developer) -> u64 {
+    let numbers = d.selections.count_numbers() + d.locals.planes.count_numbers() + d.base.tones.len()
+    for photo in [
+        d.source.photo.pixels.view_of(), d.base.photo.pixels.view_of(), d.look.photo.pixels.view_of(), d.touched.photo.pixels.view_of(), d.scene.photo.pixels.view_of(), d.work.pixels.view_of()
+        d.sharp.pixels.view_of()
+    ] { numbers += photo.len() }
+    for level in d.levels { numbers += level.pixels.len() }
+    for patch in d.repairs.patches { numbers += patch.pixels.len() }
+    for known in d.planes { numbers += known.plane.values.len() }
+    for strip in d.strips { numbers += strip.pixels.len() + strip.light.values.len() }
+    if d.tone_fit is .Some(fit) { numbers += fit.slope.values.len() + fit.offset.values.len() }
+    numbers * 4
+}
+
+priv fn SelectionCache.count_numbers(c: SelectionCache) -> u64 {
+    let numbers = c.source.pixels.len() + c.colors.pixels.len()
+    if c.sky is .Some(plane) { numbers += plane.values.len() }
+    if c.subject is .Some(plane) { numbers += plane.values.len() }
+    if c.depth is .Some(plane) { numbers += plane.values.len() }
+    for i in 0..c.people.len() { numbers += c.people[i].1.values.len() }
+    for object in c.objects { numbers += object.plane.values.len() }
+    for drawing in c.drawings { numbers += drawing.plane.values.len() }
+    numbers
+}
+
+priv fn LocalPlanes.count_numbers(l: LocalPlanes) -> u64 {
+    let numbers: u64 = 0
+    for plane in [
+        l.temperature.view_of(), l.tint.view_of(), l.exposure.view_of(), l.contrast.view_of(), l.highlights.view_of(), l.shadows.view_of(), l.whites.view_of(), l.blacks.view_of()
+        l.texture.view_of(), l.clarity.view_of(), l.dehaze.view_of(), l.hue.view_of(), l.saturation.view_of(), l.sharpness.view_of(), l.noise.view_of(), l.moire.view_of()
+        l.defringe.view_of(), l.grain.view_of(), l.color_a.view_of(), l.color_b.view_of()
+    ] { numbers += plane.len() }
+    numbers
+}
