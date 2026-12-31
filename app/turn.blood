@@ -6,6 +6,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     let has_changed = false
     app.scale = bloodyui.pixels_per_point(window)
     while jobs.done.try_recv() is .Ok(done) {
+        if done is .Warmed { app.warm.is_working = false; continue }
         receive(mut app, mut window, move done, jobs)
         has_changed = true
     }
@@ -28,6 +29,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     app.thumbs.want(app.strip_photos())
     let busy: Option<u64> = if app.module == .Develop && app.previews.is_working { .Some(app.browse.active) } else { .None }
     app.thumbs.request(app.catalog, jobs, busy)
+    app.warm_thumbs(jobs)
     app.prepare_merge(mut window, jobs)
     app.prepare_enhance(mut window, jobs)
     app.pages.sweep(mut window)
@@ -65,6 +67,7 @@ priv fn receive(mut app: App, mut window: ui.Window, move done: Done, jobs: Jobs
             .Import(event) => app.receive_import(move event)
         }
         .Side(done) => app.receive_side(move done, jobs)
+        .Warmed => ()
         .Map(done) => app.receive_map(mut window, move done)
     }
 }

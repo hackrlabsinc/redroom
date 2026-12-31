@@ -64,7 +64,7 @@ priv fn Thumbs.send_wanted(mut t: Thumbs, c: catalog.Catalog, jobs: Jobs, busy: 
     }
 }
 
-priv fn Thumbs.job_for(t: Thumbs, c: catalog.Catalog, photo: catalog.Photo) -> ThumbJob needs { std.sys.Fs } {
+fn Thumbs.job_for(t: Thumbs, c: catalog.Catalog, photo: catalog.Photo) -> ThumbJob needs { std.sys.Fs } {
     let settings: Option<engine.Settings> = if photo.is_edited || photo.is_cropped { .Some((try c.settings(photo.id)).ok() ?? engine.Settings {}) } else { .None }
     ThumbJob { photo: photo.id, revision: photo.revision, path: c.photo_path(photo.id), settings: move settings, longest: THUMB_SIDE, cache: t.cache.clone() }
 }

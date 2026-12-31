@@ -77,9 +77,9 @@ fn run(options: Options) -> u8 needs {
         let last_maps = fork { run_map(jobs) }
         let pages = fork { run_pages(jobs) }
         let merges = fork { run_merge_previews(jobs) }
-        let thumbs = fork { run_thumbs(jobs) }
-        let more_thumbs = fork { run_thumbs(jobs) }
-        let even_more_thumbs = fork { run_thumbs(jobs) }
+        let thumb_count = thumb_tasks(std.tasks.Tasks.width())
+        let thumbs = fork { std.tasks.for_n_unordered(thumb_count, thumb_count) { _ => run_thumbs(jobs) } }
+        let warm = fork { run_warm(jobs) }
         if !options.paths.is_empty() { app.open_paths(options.paths, jobs) }
         if options.script.is_empty() {
             bloodyui.run_with(mut window, mut scene, mut app, draw, { mut app, move msg, move cmds => on(mut app, move msg, move cmds, jobs) }) { mut app, mut window =>
@@ -100,8 +100,7 @@ fn run(options: Options) -> u8 needs {
         pages.join_ok()
         merges.join_ok()
         thumbs.join_ok()
-        more_thumbs.join_ok()
-        even_more_thumbs.join_ok()
+        warm.join_ok()
     }
     Jobs.release(move jobs)
     app.save_shell()?

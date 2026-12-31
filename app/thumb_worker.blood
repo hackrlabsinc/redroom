@@ -1,6 +1,10 @@
 /// The tasks that make small pictures for the grid and the filmstrip, and keep them on disk.
 namespace redroom
 
+/// How many tasks make pictures on a computer with `width` threads. More than 8 gain little, and each
+/// may have a photo open.
+pub fn thumb_tasks(width: u64) -> u64 { std.num.clamp(width / 4, 3, 8) }
+
 pub fn run_thumbs(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.thumbs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
@@ -8,6 +12,16 @@ pub fn run_thumbs(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, s
         let image.Image { w, h, pixels } = move picture
         let _ = jobs.done.try_send(.Thumb { photo: job.photo, revision: job.revision, width: w.to_u64(), height: h.to_u64(), pixels: move pixels })
     }
+}
+
+/// Makes the picture for later, unless it is on disk. A photo that can't be read says so once it is
+/// in view.
+fn keep_thumb(job: ThumbJob) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+    let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
+    if (try std.sys.Fs.exists(path)).ok() ?? false { return }
+    let made = (try make_thumb(job)).ok() ?? return
+    // Someone may scroll there meanwhile, and that task writes its own.
+    write_cached(path, made, "warm")
 }
 
 /// Where the picture of a photo with a revision of its settings is kept.
@@ -19,9 +33,13 @@ priv fn load_thumb(mut job: ThumbJob) -> image.Image needs { codec.Native, visio
     let path = thumb_path(job.cache, job.photo, job.revision, job.longest)
     if read_cached(path) is .Some(kept) { return kept }
     let larger = std.mem.replace(mut job.made, .None)
-    let made = if move larger is .Some(picture) { smaller(move picture, job.longest) } else if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
-    write_cached(path, made)
+    let made = if move larger is .Some(picture) { smaller(move picture, job.longest) } else { make_thumb(job)? }
+    write_cached(path, made, "partial")
     move made
+}
+
+priv fn make_thumb(job: ThumbJob) -> image.Image needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } fails { codec.Error } {
+    if job.settings is .Some(settings) { develop_thumb(job.path, settings, job.longest)? } else { preview_of(job.path, job.longest)? }
 }
 
 priv fn read_cached(path: str) -> Option<image.Image> needs { std.sys.Fs } {
@@ -29,14 +47,14 @@ priv fn read_cached(path: str) -> Option<image.Image> needs { std.sys.Fs } {
     (try image.decode(bytes, image.Caps.default())).ok()
 }
 
-/// A picture that can't be kept is made again next time.
-priv fn write_cached(path: str, picture: image.Image) needs { std.sys.Fs } {
+/// A picture that can't be kept is made again next time. Until it is whole, its name has `ending`.
+priv fn write_cached(path: str, picture: image.Image, ending: str) needs { std.sys.Fs } {
     let bytes = (try image.jpeg_encode(picture, 88)).ok() ?? return
     let folder = (try std.path.parent(path)).ok() ?? return
     try {
         std.sys.Fs.make_dir_all(folder)?
         // Renaming keeps a half-written file from being read.
-        let partial = "$path.partial"
+        let partial = "$path.$ending"
         std.sys.Fs.write(partial, bytes)?
         std.sys.Fs.rename(partial, path)?
     } catch { std.sys.IoError { .. } => return }

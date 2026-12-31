@@ -1,0 +1,31 @@
+namespace redroom
+
+test "thumbnails for later wait while something else happens, and each is tried once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-warm")?
+        defer std.r#test.TempDir.close(move dir)?
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: dir.join("previews")? } }
+        let _ = app.catalog.add_photos([catalog.NewFile { path: "/photos/$i.jpg", size_bytes: 1 } for i in 0..20u64])?
+        app.refresh()
+        let count = app.browse.photos.len()
+        assert count == 20
+        app.previews.is_working = true
+        app.warm_thumbs(jobs)
+        assert jobs.is_busy.load(.Acquire) && jobs.warm.try_recv() is .Err(_)
+        app.previews.is_working = false
+        app.warm_thumbs(jobs)
+        app.warm_thumbs(jobs)
+        assert jobs.warm.try_recv() is .Ok(first) && first.len() == 16
+        assert jobs.warm.try_recv() is .Err(_)
+        app.warm.is_working = false
+        app.warm_thumbs(jobs)
+        assert jobs.warm.try_recv() is .Ok(rest) && rest.len() == 4
+        // The list comes again after each edit.
+        app.warm.is_working = false
+        app.refresh()
+        app.warm_thumbs(jobs)
+        assert jobs.warm.try_recv() is .Err(_)
+    }
+}

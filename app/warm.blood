@@ -1,0 +1,56 @@
+/// Makes the missing thumbnails of the photos in the list while nothing else happens, so that
+/// scrolling finds them on disk.
+namespace redroom
+
+/// Few enough that a job never holds up closing the window or a new list for long.
+priv const PER_JOB: u64 = 16
+/// The most photos to look at in one frame.
+priv const PER_FRAME: u64 = 500
+
+/// How far the photos of the list have been looked at.
+pub struct WarmState {
+    /// The `Browse.serial` of the list.
+    serial: u64 = 0
+    next: u64 = 0
+    is_working: bool = false
+    /// Each photo gets one try, so that a file that can't be read costs nothing after that.
+    tried: Set<u64> = Set.new()
+}
+
+/// Whether the computer has nothing to do for the window.
+fn App.is_idle(app: App) -> bool { !app.previews.is_working && !app.develop.work.is_live && !app.thumbs.is_waiting() && app.activity is .None && !app.import.is_open }
+
+/// Sends the next photos while nothing else happens. A job under way stops for as long as something does.
+fn App.warm_thumbs(mut app: App, jobs: Jobs) needs { std.sys.Fs } {
+    let is_idle = app.is_idle()
+    jobs.is_busy.store(!is_idle, .Release)
+    if app.warm.serial != app.browse.serial {
+        app.warm.serial = app.browse.serial
+        app.warm.next = 0
+    }
+    if !is_idle || app.warm.is_working || app.warm.next >= app.browse.photos.len() { return }
+    let batch: Vec<ThumbJob> = []
+    let end = std.num.min(app.warm.next + PER_FRAME, app.browse.photos.len())
+    while app.warm.next < end && batch.len() < PER_JOB {
+        let id = app.browse.photos[app.warm.next]
+        app.warm.next += 1
+        let .Some(photo) = app.catalog.photo(id) else { continue }
+        if app.warm.tried.insert(id) { batch.push(app.thumbs.job_for(app.catalog, photo)) }
+    }
+    if !batch.is_empty() { app.warm.is_working = jobs.warm.try_send(move batch) is .Ok(_) }
+}
+
+/// Makes the thumbnails that aren't on disk, one at a time, until the channel closes.
+pub fn run_warm(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let batch = try { jobs.warm.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        for job in batch {
+            while jobs.is_busy.load(.Acquire) && !jobs.is_closing.load(.Acquire) {
+                if (try std.tasks.sleep(std.time.millis(20))).is_err() { return }
+            }
+            if jobs.is_closing.load(.Acquire) { return }
+            keep_thumb(job)
+        }
+        let _ = jobs.done.try_send(.Warmed)
+    }
+}
