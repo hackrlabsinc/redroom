@@ -20,6 +20,9 @@ pub enum Slot {
     Profile(u64)
     /// The whole photo like `Fit`, before anyone asked to see it.
     Ahead
+    /// The finished photo for its thumbnail, while `Fit` shows something else, such as a mask. The window
+    /// doesn't use it.
+    Thumb
 }
 
 /// The upright size of a photo in its file, in pixels, or 0 if it isn't known.

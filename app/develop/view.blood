@@ -198,6 +198,7 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
         let thumb = if app.previews.has_asked(.Fit, photo, settings, whole) || !work.is_saved() || !is_plain(whole) { Option<ThumbJob>.None } else { app.thumbs.take_job(app.catalog, photo) }
         app.previews.request(jobs, .Fit, photo, path, settings, whole, file, move thumb)
     }
+    if !is_plain(whole) { app.request_thumb(jobs, path, file, whole) }
     if app.develop.view.compare == .Reference && app.develop.view.reference_photo != 0 { app.look_only_at(jobs, [photo, app.develop.view.reference_photo]) }
     else { app.look_ahead(jobs, photo, whole, app.develop.view.viewer.zoom != .Fit) }
     app.request_trial(jobs, path, file)
@@ -224,6 +225,16 @@ pub fn App.request_views(mut app: App, mut window: ui.Window, jobs: Jobs) needs 
 fn is_plain(o: engine.RenderOptions) -> bool {
     !o.is_draft && !o.ignores_crop && o.shown == .Photo && !o.warns_about_shadows && !o.warns_about_highlights && o.proof is .None
         && std.num.max(o.width, o.height) >= THUMB_SIDE
+}
+
+/// Has the thumbnail of an edit made from the open photo while the large picture isn't good for it. From
+/// the file, everything that its masks select would have to be found again.
+priv fn App.request_thumb(mut app: App, jobs: Jobs, path: str, file: FileSize, whole: engine.RenderOptions) needs { std.sys.Fs } {
+    let photo = app.develop.work.photo
+    if !app.develop.work.is_saved() { return }
+    let .Some(thumb) = app.thumbs.take_job(app.catalog, photo) else { return }
+    let options = engine.RenderOptions { width: std.num.max(whole.width, THUMB_SIDE), height: std.num.max(whole.height, THUMB_SIDE) }
+    app.previews.request(jobs, .Thumb, photo, path, app.develop.work.now, options, file, .Some(move thumb))
 }
 
 /// How large the picture in the navigator is, for the longer side.

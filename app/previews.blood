@@ -64,13 +64,13 @@ priv fn Sent.looks_like(a: Sent, b: Sent) -> bool {
 }
 
 pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
-    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} }, .Ahead => Preview {} }
+    match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} }, .Ahead | .Thumb => Preview {} }
 }
 
 priv fn Previews.set(mut p: Previews, slot: Slot, preview: Preview) {
     match slot { .Fit => p.fit = preview, .Detail => p.detail = preview, .Before => p.before = preview, .BeforeDetail => p.before_detail = preview, .Try => p.trial = preview, .Closeup => p.closeup = preview
         .Profile(index) => { while p.profiles.len() <= index { p.profiles.push(Preview {}) }; p.profiles[index] = preview }
-        .Ahead => ()
+        .Ahead | .Thumb => ()
     }
 }
 
@@ -98,6 +98,8 @@ pub fn Previews.request(
     let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, file, slot, serial: p.serial, thumb: move thumb }
     if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
     if slot == .Fit { p.is_working = true }
+    // Each one is about another thumbnail, even with the settings of an earlier one.
+    if slot == .Thumb { return }
     p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
 }
 
@@ -167,6 +169,7 @@ pub fn Previews.look_ahead(mut p: Previews, photo: u64, path: str, move settings
 
 /// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.
 pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot: Slot, serial: u64, is_complete: bool, move picture: engine.Rendered, full: (u64, u64)) -> bool needs { ui.WindowHost } {
+    if slot == .Thumb { return false }
     if slot == .Ahead { return is_complete && p.receive_ahead(mut window, serial, move picture, full) }
     let old = p.get(slot)
     if serial < old.serial { return false }

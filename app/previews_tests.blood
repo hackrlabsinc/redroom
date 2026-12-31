@@ -127,3 +127,16 @@ test "a sharp part of older settings goes once the whole photo has newer ones" {
     assert !p.has_asked(.Detail, 1, brighter, part)
     Jobs.release(move jobs)
 }
+
+test "each thumbnail of an open photo gets a render, also one with the settings of an earlier one" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    for revision in [7u64, 9] {
+        let thumb = ThumbJob { photo: 1, revision, path: "1", settings: .None, longest: 512, cache: "" }
+        p.request(jobs, .Thumb, 1, "", settings, SHOWN, FileSize {}, .Some(move thumb))
+        assert jobs.develop.try_recv() is .Ok(.Render(render)) && render.thumb is .Some(passed) && passed.revision == revision
+    }
+    assert !p.is_working
+    Jobs.release(move jobs)
+}
