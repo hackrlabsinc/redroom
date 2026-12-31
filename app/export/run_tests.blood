@@ -21,6 +21,21 @@ test "photos with one name get different files, in every batch" {
     }
 }
 
+test "fewer photos are open at once when memory is short or the files get large" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemTotal: 64000000 kB\nMemAvailable:   40000000 kB\n"))?
+        let same = sample_export(["/a.jpg"], [ExportSettings {}])
+        let larger = sample_export(["/a.jpg"], [ExportSettings { resize: .LongEdge, edge: 16000.0, enlarges: true }])
+        same.photos[0].metadata = codec.Metadata { width: 4000, height: 3000, ..codec.Metadata {} }
+        larger.photos[0].metadata = codec.Metadata { width: 4000, height: 3000, ..codec.Metadata {} }
+        assert open_photo_limit(same) == 6
+        assert open_photo_limit(larger) == 2
+        std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemAvailable: 100000 kB\n"))?
+        assert open_photo_limit(same) == 1
+    }
+}
+
 test "originals keep their bytes, and a missing one is a failure" {
     provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native, lettering.Native } {
         let dir = std.r#test.TempDir.with_prefix("redroom-export")?

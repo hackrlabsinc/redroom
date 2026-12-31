@@ -42,8 +42,9 @@ struct ExportTally {
 }
 
 priv const MAX_OPEN_PHOTOS: u64 = 6
-/// Developing a photo takes about this many bytes for each of its pixels.
-priv const BYTES_PER_PIXEL: u64 = 80
+/// Working on a photo takes about this many bytes for each of its pixels, and again for each pixel
+/// of the new file if that is larger.
+priv const BYTES_PER_PIXEL: u64 = 40
 
 /// Runs in the background. Reports through `jobs.done`, and stops early once `jobs.is_cancelled`.
 pub fn run_export(job: ExportJob, jobs: Jobs) needs {
@@ -102,9 +103,18 @@ fn plan_export(job: ExportJob) -> Vec<ExportTarget> needs { std.sys.Fs } {
 
 /// How many photos to work on at once: as many as fit in half of the free memory.
 priv fn open_photo_limit(job: ExportJob) -> u64 needs { std.sys.Fs } {
-    let largest: u64 = 1
-    for photo in job.photos { largest = std.num.max(largest, photo.metadata.width * photo.metadata.height) }
-    std.num.clamp(free_memory() / 2 / (largest * BYTES_PER_PIXEL), 1, MAX_OPEN_PHOTOS)
+    let most: u64 = 1
+    for photo in job.photos {
+        let size = (photo.metadata.width, photo.metadata.height)
+        let largest = size.0 * size.1
+        for batch in job.batches {
+            if !batch.settings.format.is_developed() { continue }
+            let (width, height) = batch.settings.output_size(size)
+            largest = std.num.max(largest, width * height)
+        }
+        most = std.num.max(most, size.0 * size.1 + largest)
+    }
+    std.num.clamp(free_memory() / 2 / (most * BYTES_PER_PIXEL), 1, MAX_OPEN_PHOTOS)
 }
 
 /// In bytes. Assumes 8 GB where the system doesn't say.
