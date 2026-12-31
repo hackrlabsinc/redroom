@@ -6,7 +6,7 @@ pub fn Developer.bytes(d: Developer) -> u64 {
     let numbers = d.selections.count_numbers() + d.locals.planes.count_numbers() + d.base.tones.len()
     for photo in [
         d.source.photo.pixels.view_of(), d.base.photo.pixels.view_of(), d.look.photo.pixels.view_of(), d.touched.photo.pixels.view_of(), d.scene.photo.pixels.view_of(), d.work.pixels.view_of()
-        d.sharp.pixels.view_of()
+        d.sharp.photo.pixels.view_of(), d.sharp.depth.values.view_of()
     ] { numbers += photo.len() }
     for level in d.levels { numbers += level.pixels.len() }
     for patch in d.repairs.patches { numbers += patch.pixels.len() }
@@ -27,7 +27,7 @@ pub fn Developer.forget_steps(mut d: Developer) {
     d.touched = Touched {}
     d.scene = Scene {}
     d.work = blank_photo(0, 0)
-    d.sharp = blank_photo(0, 0)
+    d.sharp = Sharp {}
     d.strips = []
 }
 

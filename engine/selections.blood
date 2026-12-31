@@ -48,6 +48,7 @@ pub fn Developer.supply(mut d: Developer, selection: Selection, plane: Plane) ne
     // Masks that an earlier render made may show something else.
     d.planes = []
     d.locals.masks = []
+    d.sharp.key = .None
 }
 
 /// The nearest and farthest depth of the subject, from 0 to 100 as in `LensBlur`. Nothing if the

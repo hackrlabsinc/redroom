@@ -131,7 +131,8 @@ priv fn soften(inside: [bool], width: u64, height: u64, photo: Photo) -> Plane n
 /// Moves the edges of `full` to those of `photo`, which has the same size. They are off by about
 /// `step` pixels.
 priv fn fit_to_photo(full: Plane, photo: Photo, step: u64) -> Plane needs { std.tasks.Tasks } {
-    let guide = rooted(photo)
+    let guide = Photo { width: photo.width, height: photo.height, pixels: photo.pixels.clone() }
+    take_roots(mut guide)
     let edges = apply_colors(fit_to_colors(full, guide, step * 2 + 1, 0.0004), guide)
     let finer = apply_colors(fit_to_colors(edges, guide, step + 1, 0.0001), guide)
     plane_by_rows(photo.width, photo.height) { y, mut out =>

@@ -637,3 +637,35 @@ test "masks and contrast that were off for a while look the same again" {
         assert d.render(s, o).pixels == first
     }
 }
+
+test "the lens blur follows its own sliders, all others and a new depth, and drafts show it as it will be" {
+    provide { std.tasks.PoolTasks } {
+        let o = RenderOptions { width: 200, height: 140 }
+        let s = Settings { lens_blur: LensBlur { is_on: true, amount: 40.0, focus_near: 0.0, focus_far: 30.0 }, sharpening: Sharpening { amount: 60.0 } }
+        let d = Developer.new(Source { photo: chart(200, 140), is_raw: true })
+        let first = d.render(s, o).pixels
+        s.lens_blur = LensBlur { amount: 100.0, focus_near: 60.0, focus_far: 80.0, bokeh: .CatEye, ..s.lens_blur }
+        assert distance_to_new(mut d, s, o) == 0
+        s.tone.exposure = 1.5
+        assert distance_to_new(mut d, s, o) == 0
+        s.masks = [Mask { name: "", parts: [MaskPart { shape: .Radial { x: 0.4, y: 0.6, radius_x: 0.2, radius_y: 0.2, angle: 0.0, feather: 20.0 } }], adjustments: LocalAdjustments { sharpness: 70.0 } }]
+        assert distance_to_new(mut d, s, o) == 0
+        s.sharpening.masking = 50.0
+        assert distance_to_new(mut d, s, o) == 0
+
+        let before = d.render(s, o).pixels
+        assert before != first && d.render(s, RenderOptions { is_draft: true, ..o }).pixels == before
+        d.supply(.Depth, Plane { width: 200, height: 140, values: Vec.filled(200 * 140, 0.7) })
+        let sharp = s.clone()
+        sharp.lens_blur.is_on = false
+        // All of it is in focus now.
+        assert d.render(s, o).pixels != before && largest_step(d.render(s, o).pixels, d.render(sharp, o).pixels) <= 1
+        assert d.sharp.photo.pixels.is_empty() && d.sharp.depth.values.is_empty()
+    }
+}
+
+priv fn largest_step(a: [u8], b: [u8]) -> i64 {
+    let most: i64 = 0
+    for i in 0..a.len() { most = std.num.max(most, std.i64.abs(a[i].to_i64() - b[i].to_i64())) }
+    most
+}

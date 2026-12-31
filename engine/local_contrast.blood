@@ -130,6 +130,14 @@ priv fn shrink_photo(photo: Photo, by: u64) -> Photo needs { std.tasks.Tasks } {
         let sums = photo_row(photo, y * by).to_vec()
         for from in y * by + 1..bottom { add_row(mut sums, photo_row(photo, from)) }
         for x in 0..width {
+            if (x + 1) * by * 3 < sums.len() {
+                let sum = std.simd.f32x4.splat(0.0)
+                for i in x * by..(x + 1) * by { sum = sum + std.simd.f32x4.load_slice(sums, i * 3) }
+                let mean = std.simd.f32x4.to_array(sum * std.simd.f32x4.splat(1.0 / ((bottom - y * by) * by).to_f32()))
+                for c in 0..3u64 { out[x * 3 + c] = mean[c] }
+                continue
+            }
+            // The last pixel has no fourth number after it, and its square may be cut off.
             let cell = sums[x * by * 3..std.num.min((x + 1) * by, photo.width) * 3]
             let sum: [f32; 3] = [0.0; 3]
             for i in 0..cell.len() / 3 { for c in 0..3u64 { sum[c] += cell[i * 3 + c] } }

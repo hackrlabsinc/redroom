@@ -13,10 +13,6 @@ priv const WORKING_RADIUS: f32 = 4.0
 priv const DEPTH_SIDE: u64 = 900
 /// Up to this radius, a pixel stays sharp.
 priv const SHARP_RADIUS: f32 = 1.0
-/// The least of the largest radius for a blur that drafts work out at half the size.
-priv const LEAST_DRAFT_RADIUS: f32 = 6.0
-/// Rows that a draft finishes together.
-priv const DRAFT_ROWS: u64 = 16
 /// How far from the focus the blur is at its largest. Less if the photo ends before that, so that
 /// the background of a deep subject also blurs, but not less than the second number.
 priv const FULL_BLUR_DEPTH: f32 = 0.55
@@ -26,14 +22,21 @@ priv const BLOCK_SIDE: u64 = 8
 /// Pixels across a block otherwise. Its rows fit the fastest memory.
 priv const WIDE_BLOCK: u64 = 64
 
+/// Layers that are at least this many times smaller than the photo are blurred as a whole. The rows of others are blurred
+/// when they are needed, which takes less memory than it repeats work.
+priv const LEAST_WHOLE_STEP: u64 = 4
+/// Pixels across a square of `BlurCells`, at least. It is a multiple of `BLOCK_SIDE`.
+priv const CELL_SIDE: u64 = 16
+
 /// Some rows of a layer, and `margin` more above and below them. Each row has four numbers for
 /// each pixel: a color multiplied by how much there is of it, and that amount. It starts and ends
-/// with `margin` more pixels. After those, there is one number for each `BLOCK_SIDE` pixels, which
-/// is above 0 if there is anything in them.
+/// with `margin` more pixels.
 priv struct Layer { width: u64, height: u64, margin: u64, rows: Vec<f32> }
 
-priv fn cells_start(l: Layer) -> u64 { (l.width + l.margin * 2) * 4 }
-priv fn stride_of(l: Layer) -> u64 { cells_start(l) + l.width / BLOCK_SIDE + 1 }
+priv fn stride_of(l: Layer) -> u64 { (l.width + l.margin * 2) * 4 }
+
+/// The least and the largest radius in each square of the photo, so that layers only work where they have something.
+priv struct BlurCells { side: u64, columns: u64, ranges: Vec<(f32, f32)> }
 
 /// Where the parts of the photo with one radius go, before they are blurred.
 priv struct Plan {
@@ -44,8 +47,12 @@ priv struct Plan {
     /// How many times smaller the layer is, and the radius there.
     by: u64
     radius: f32
-    /// The blurred layer, with four numbers per pixel. It is empty for one with the size of the
-    /// photo, which is worked out when it is needed.
+    /// The squares of `BlurCells` with something of this layer, and those where the result shows it once it is blurred.
+    holds: Vec<bool>
+    shows: Vec<bool>
+    /// `shows` and the squares next to those, since enlarging the layer reads a bit more.
+    works: Vec<bool>
+    /// The blurred layer, with four numbers per pixel, from `LEAST_WHOLE_STEP` on.
     blurred: Vec<f32> = []
 }
 
@@ -62,18 +69,27 @@ priv struct LensView { middle_x: f32, middle_y: f32, half_diagonal: f32 }
 pub fn lens_blur(mut photo: Photo, b: LensBlur, depth: Plane) needs { std.tasks.Tasks } {
     let area = Region { width: photo.width, height: photo.height }
     let result = blank_photo(photo.width, photo.height)
-    lens_blur_in(photo, b, shrink(depth, depth_step(photo.width, photo.height)), photo.width, photo.height, area, false, mut result)
+    let by = depth_step(photo.width, photo.height)
+    lens_blur_in(photo, b, fit_depth(photo, shrink(depth, by), by), photo.width, photo.height, area, false, mut result)
     photo = move result
 }
 
 /// How far a pixel can spread in a result whose longer side is `side`.
 pub fn lens_blur_reach(side: u64) -> u64 { std.f32.ceil(side.to_f32() * LARGEST_BLUR).to_u64() + 2 }
 
-/// How many pixels of a result share one of the depth that `lens_blur_in` takes.
+/// How many pixels of a result share one of the depth that `fit_depth` takes.
 pub fn depth_step(width: u64, height: u64) -> u64 { power_of_2(std.num.max(width, height).to_f32() / DEPTH_SIDE.to_f32()) }
 
+/// How far away each pixel of `photo` is, with edges at those of the photo. One number of `depth` is for `by` pixels.
+pub fn fit_depth(photo: Photo, depth: Plane, by: u64) -> Plane needs { std.tasks.Tasks } {
+    let guide = shrink_photo(photo, by)
+    take_roots(mut guide)
+    let fit = fit_to_colors(depth, guide, 5, 0.0008)
+    plane_by_rows(photo.width, photo.height) { y, mut out => fit.write_row(photo_row(photo, y), by, y, mut out) }
+}
+
 /// Blurs `photo`, which is `area` of a result with `width` by `height` pixels, and writes it to
-/// `out`, which has the same size. `encodes` encodes that for a screen.
+/// `out`, which has the same size. `encodes` encodes the result for a screen.
 pub fn lens_blur_in(
     photo: Photo, b: LensBlur, depth: Plane, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
 ) needs { std.tasks.Tasks } {
@@ -86,74 +102,16 @@ pub fn lens_blur_in(
         }
         return
     }
-    let blurs = blur_radii(photo, depth, depth_step(width, height), b, largest)
-    spread_layers(photo, b, blurs, largest, width, height, area, encodes, mut out)
+    spread_layers(photo, b, BlurRadii.new(b, depth, largest), width, height, area, encodes, mut out)
 }
 
 priv fn LensBlur.largest_radius(b: LensBlur, width: u64, height: u64) -> f32 {
     if b.is_on { std.num.max(width, height).to_f32() * LARGEST_BLUR * clamp_unit(b.amount / 100.0) } else { 0.0 }
 }
 
-/// Whether `draft_lens_blur_in` can take the place of `lens_blur_in`. At half the size, a small blur would be too coarse.
-pub fn LensBlur.has_draft(b: LensBlur, width: u64, height: u64) -> bool { b.largest_radius(width, height) >= LEAST_DRAFT_RADIUS }
-
-/// `depth_step` for `draft_lens_blur_in`: twice as coarse.
-pub fn draft_depth_step(width: u64, height: u64) -> u64 { depth_step(half_up(width), half_up(height)) * 4 }
-
-priv fn half_up(size: u64) -> u64 { (size + 1) / 2 }
-
-/// A quicker `lens_blur_in` for drafts, which blurs at half the size. What is in focus comes from `photo` itself and stays
-/// as sharp. `area` starts at even pixels.
-pub fn draft_lens_blur_in(
-    photo: Photo, b: LensBlur, depth: Plane, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
-) needs { std.tasks.Tasks } {
-    if photo.width == 0 || photo.height == 0 { return }
-    let small = shrink_photo(photo, 2)
-    let (small_width, small_height) = (half_up(width), half_up(height))
-    let largest = b.largest_radius(small_width, small_height)
-    let blurs = blur_radii(small, depth, depth_step(small_width, small_height) * 2, b, largest)
-    let blurred = blank_photo(small.width, small.height)
-    let small_area = Region { x: area.x / 2, y: area.y / 2, width: small.width, height: small.height }
-    spread_layers(small, b, blurs, largest, small_width, small_height, small_area, false, mut blurred)
-
-    // What isn't in focus stays in `blurred`, and `blurs` becomes how much is in focus.
-    let columns = small.width
-    let next = layer_radii(largest)[1]
-    fill_rows(mut blurs) { _, mut sizes => for size in mut sizes { size = std.f32.max(1.0 - std.f32.abs(size) / next, 0.0) } }
-    std.tasks.par_for_chunks_mut<f32>(mut blurred.pixels.view_of_mut(), columns * 3) { y, mut row =>
-        let own = photo_row(small, y)
-        let focus = row_of(blurs, y)
-        for x in 0..columns { for c in 0..3u64 { row[x * 3 + c] -= own[x * 3 + c] * focus[x] } }
-    }
-    let places = [between(x, 2, columns) for x in 0..photo.width]
-    std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), photo.width * 3 * DRAFT_ROWS) { band, mut rows =>
-        let rest: Vec<f32> = Vec.filled(columns * 3, 0.0)
-        let focus: Vec<f32> = Vec.filled(columns, 0.0)
-        // Both for each pixel of the small photo.
-        let mixed: Vec<f32> = Vec.filled(columns * 4, 0.0)
-        for i in 0..rows.len() / (photo.width * 3) {
-            let y = band * DRAFT_ROWS + i
-            let vertical = between(y, 2, small.height)
-            mix_rows(mut rest, photo_row(blurred, vertical.first), photo_row(blurred, vertical.second), vertical.part)
-            mix_rows(mut focus, row_of(blurs, vertical.first), row_of(blurs, vertical.second), vertical.part)
-            for x in 0..columns { std.simd.f32x4.store_slice(std.simd.f32x4.from_array([rest[x * 3], rest[x * 3 + 1], rest[x * 3 + 2], focus[x]]), mut mixed, x * 4) }
-            let own = photo_row(photo, y)
-            let start = i * photo.width * 3
-            for x in 0..places.len() {
-                let place = places[x]
-                let left = std.simd.f32x4.load_slice(mixed, place.first * 4)
-                let right = std.simd.f32x4.load_slice(mixed, place.second * 4)
-                let color = std.simd.f32x4.to_array(left + (right - left) * std.simd.f32x4.splat(place.part))
-                for c in 0..3u64 { rows[start + x * 3 + c] = std.f32.max(color[c] + own[x * 3 + c] * color[3], 0.0) }
-            }
-        }
-        if encodes { bend_row(mut rows, false) }
-    }
-}
-
-/// Blurs each pixel of `photo` over the radius that `blurs` has for it, at most `largest`.
+/// Blurs each pixel of `photo` over the radius that `blurs` has for it.
 priv fn spread_layers(
-    photo: Photo, b: LensBlur, blurs: Plane, largest: f32, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
+    photo: Photo, b: LensBlur, blurs: BlurRadii, width: u64, height: u64, area: Region, encodes: bool, mut out: Photo,
 ) needs { std.tasks.Tasks } {
     let columns = photo.width
     let half_width = width.to_f32() * 0.5
@@ -162,75 +120,148 @@ priv fn spread_layers(
         middle_x: half_width - area.x.to_f32(), middle_y: half_height - area.y.to_f32()
         half_diagonal: std.f32.sqrt(half_width * half_width + half_height * half_height)
     }
-    let (nearest, farthest) = extremes(blurs)
-    let boosts = highlight_boosts(photo, b.highlights, largest)
-    let radii = layer_radii(largest)
+    let boosts = highlight_boosts(photo, b.highlights, blurs.largest)
+    let radii = layer_radii(blurs.largest)
+    let cells = BlurCells.new(blurs, std.num.max(CELL_SIDE, working_step(blurs.largest)))
+    let layers = Layers { photo, blurs, boosts, radii, cells, bokeh: b.bokeh, view }
     // From far to near.
-    let behind = [Plan.new(radii, radii.len() - i, 1.0) for i in 1..radii.len() if farthest > radii[radii.len() - i - 1]]
-    let before = [Plan.new(radii, i, -1.0) for i in 1..radii.len() if -nearest > radii[i - 1]]
-    for plan in mut behind { plan.prepare(photo, blurs, boosts, radii, b.bokeh, view) }
-    for plan in mut before { plan.prepare(photo, blurs, boosts, radii, b.bokeh, view) }
+    let behind = [Plan.new(layers, radii.len() - i, 1.0) for i in 1..radii.len()]
+    let before = [Plan.new(layers, i, -1.0) for i in 1..radii.len()]
+    for plan in mut behind { plan.prepare(layers) }
+    for plan in mut before { plan.prepare(layers) }
 
     std.tasks.par_for_chunks_mut<f32>(mut out.pixels.view_of_mut(), columns * 3 * BAND_ROWS) { band, mut rows =>
         let top = band * BAND_ROWS
         let count = rows.len() / (columns * 3)
         // The sum of the layers so far.
         let sums: Vec<f32> = Vec.filled(columns * count * 4, 0.0)
-        for plan in behind { plan.lay_over(mut sums, top, count, photo, blurs, boosts, radii, b.bokeh, view) }
-        for i in 0..count { add_sharp_row(mut sums[i * columns * 4..(i + 1) * columns * 4], photo_row(photo, top + i), row_of(blurs, top + i), radii[1]) }
-        for plan in before { plan.lay_over(mut sums, top, count, photo, blurs, boosts, radii, b.bokeh, view) }
+        for plan in behind { plan.lay_over(mut sums, top, layers) }
+        let sizes: Vec<f32> = Vec.filled(columns, 0.0)
+        for i in 0..count {
+            blurs.write(top + i, 0, mut sizes)
+            add_sharp_row(mut sums[i * columns * 4..(i + 1) * columns * 4], photo_row(photo, top + i), sizes, radii[1])
+        }
+        for plan in before { plan.lay_over(mut sums, top, layers) }
         for i in 0..count {
             let row = photo_row(photo, top + i)
             for x in 0..columns {
                 let at = (i * columns + x) * 4
                 // Where hardly anything arrived, the photo itself fills in.
-                let scale = 1.0 / (sums[at + 3] + 0.001)
-                for c in 0..3u64 { rows[(i * columns + x) * 3 + c] = (sums[at + c] + row[x * 3 + c] * 0.001) * scale }
+                let own = std.simd.f32x4.from_array([row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 1.0]) * std.simd.f32x4.splat(0.001)
+                let sum = std.simd.f32x4.load_slice(sums, at) + own
+                let color = std.simd.f32x4.to_array(sum / std.simd.f32x4.splat(std.simd.f32x4.lane(sum, 3)))
+                for c in 0..3u64 { rows[(i * columns + x) * 3 + c] = color[c] }
             }
         }
         if encodes { bend_row(mut rows, false) }
     }
 }
 
+/// What all layers are made of.
+priv struct Layers { photo: view Photo, blurs: view BlurRadii, boosts: view Plane, radii: [f32], cells: view BlurCells, bokeh: Bokeh, view: LensView }
+
+fn BlurCells.new(blurs: BlurRadii, side: u64) -> BlurCells needs { std.tasks.Tasks } {
+    let (width, height) = (blurs.depth.width, blurs.depth.height)
+    let columns = (width + side - 1) / side
+    let ranges: Vec<(f32, f32)> = Vec.filled(columns * ((height + side - 1) / side), (0.0, 0.0))
+    std.tasks.par_for_chunks_mut(mut ranges.view_of_mut(), columns) { row, mut out =>
+        for range in mut out { range = (std.f32.INFINITY, -std.f32.INFINITY) }
+        for y in row * side..std.num.min((row + 1) * side, height) {
+            let depths = row_of(blurs.depth, y)
+            for column in 0..columns {
+                let (low, high) = lowest_and_highest(depths[column * side..std.num.min((column + 1) * side, width)])
+                out[column] = (std.f32.min(out[column].0, low), std.f32.max(out[column].1, high))
+            }
+        }
+        // The blur never gets less from near to far.
+        for range in mut out { range = (blurs.at(range.0), blurs.at(range.1)) }
+    }
+    BlurCells { side, columns, ranges: move ranges }
+}
+
+priv fn lowest_and_highest(values: [f32]) -> (f32, f32) {
+    if values.len() < LANES {
+        let (low, high) = (values[0], values[0])
+        for value in values { low = std.f32.min(low, value); high = std.f32.max(high, value) }
+        return (low, high)
+    }
+    // The last eight may count some numbers twice.
+    let low = load8(values, values.len() - LANES, LANES)
+    let high = low
+    let x: u64 = 0
+    while x + LANES < values.len() {
+        let some = load8(values, x, LANES)
+        low = lower8(low, some)
+        high = higher8(high, some)
+        x += LANES
+    }
+    (std.simd.f32x8.reduce_min(low), std.simd.f32x8.reduce_max(high))
+}
+
+/// `flags`, and those up to `reach` squares from one that is set.
+fn BlurCells.around(c: BlurCells, flags: [bool], reach: u64) -> Vec<bool> {
+    let wide: Vec<bool> = Vec.filled(flags.len(), false)
+    let result: Vec<bool> = Vec.filled(flags.len(), false)
+    let rows = flags.len() / c.columns
+    for i in 0..flags.len() {
+        if !flags[i] { continue }
+        let (row, x) = (i / c.columns, i % c.columns)
+        for to in x - std.num.min(x, reach)..std.num.min(x + reach + 1, c.columns) { wide[row * c.columns + to] = true }
+    }
+    for i in 0..flags.len() {
+        if !wide[i] { continue }
+        let (row, x) = (i / c.columns, i % c.columns)
+        for to in row - std.num.min(row, reach)..std.num.min(row + reach + 1, rows) { result[to * c.columns + x] = true }
+    }
+    result
+}
+
+/// Whether a flag is set for any of these pixels of the photo. `right` and `bottom` may be past its end.
+fn BlurCells.has_any(c: BlurCells, flags: [bool], left: u64, right: u64, top: u64, bottom: u64) -> bool {
+    let last = std.num.min((right - 1) / c.side, c.columns - 1)
+    for row in top / c.side..std.num.min((bottom - 1) / c.side + 1, flags.len() / c.columns) {
+        for flag in flags[row * c.columns + left / c.side..=row * c.columns + last] { if flag { return true } }
+    }
+    false
+}
+
 /// The radius that each pixel spreads over: positive behind the focus, and negative before it.
-priv fn blur_radii(photo: Photo, depth: Plane, by: u64, b: LensBlur, largest: f32) -> Plane needs { std.tasks.Tasks } {
+priv struct BlurRadii { depth: view Plane, near: f32, far: f32, before: f32, behind: f32, largest: f32 }
+
+fn BlurRadii.new(b: LensBlur, depth: Plane, largest: f32) -> BlurRadii from { depth } {
     let near = std.f32.min(b.focus_near, b.focus_far) / 100.0
     let far = std.f32.max(b.focus_near, b.focus_far) / 100.0
-    let behind = std.f32.clamp(1.0 - far, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
-    let before = std.f32.clamp(near, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
-    let fit = fit_to_colors(depth, rooted(shrink_photo(photo, by)), 5, 0.0008)
-    plane_by_rows(photo.width, photo.height) { y, mut out =>
-        // The depth with its edges at those of the photo.
-        fit.write_row(photo_row(photo, y), by, y, mut out)
-        for value in mut out {
-            let away = if value > far { value - far } else if value < near { value - near } else { 0.0 }
-            let size = clamp_unit(if away < 0.0 { -away / before } else { away / behind })
-            // Eases in, so that the end of the focus doesn't show.
-            let eased = size * size * (3.0 - 2.0 * size) * 0.5 + size * 0.5
-            value = if away < 0.0 { -eased * largest } else { eased * largest }
-        }
+    BlurRadii {
+        depth, near, far, largest
+        before: std.f32.clamp(near, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH), behind: std.f32.clamp(1.0 - far, LEAST_BLUR_DEPTH, FULL_BLUR_DEPTH)
     }
 }
 
-/// The lowest and the highest number of a plane, or 0 if that is lower or higher.
-priv fn extremes(plane: Plane) -> (f32, f32) needs { std.tasks.Tasks } {
-    let found = std.tasks.par_map([y for y in 0..plane.height]) { y =>
-        let row = row_of(plane, y)
-        let low = all8(0.0)
-        let high = all8(0.0)
-        let x: u64 = 0
-        while x < row.len() {
-            let values = load8(row, x, std.num.min(row.len() - x, LANES))
-            low = lower8(low, values)
-            high = higher8(high, values)
-            x += LANES
-        }
-        (std.simd.f32x8.reduce_min(low), std.simd.f32x8.reduce_max(high))
+@inline(always)
+priv fn BlurRadii.at8(b: BlurRadii, depth: simd<f32, 8>) -> simd<f32, 8> {
+    let farther = eased8((depth - all8(b.far)) / all8(b.behind))
+    let nearer = eased8((all8(b.near) - depth) / all8(b.before))
+    (farther - nearer) * all8(b.largest)
+}
+
+fn BlurRadii.at(b: BlurRadii, depth: f32) -> f32 { std.simd.f32x8.lane(b.at8(all8(depth)), 0) }
+
+/// Writes those of row `y` from pixel `left` on.
+fn BlurRadii.write(b: BlurRadii, y: u64, left: u64, mut out: [f32]) {
+    let depths = row_of(b.depth, y)[left..left + out.len()]
+    let x: u64 = 0
+    while x < out.len() {
+        let count = std.num.min(out.len() - x, LANES)
+        store8(b.at8(load8(depths, x, count)), mut out, x, count)
+        x += LANES
     }
-    let low: f32 = 0.0
-    let high: f32 = 0.0
-    for row in found { low = std.f32.min(low, row.0); high = std.f32.max(high, row.1) }
-    (low, high)
+}
+
+/// From 0 to 1. It eases in, so that the end of the focus doesn't show.
+@inline(always)
+priv fn eased8(size: simd<f32, 8>) -> simd<f32, 8> {
+    let x = clamp8(size, 0.0, 1.0)
+    x * x * (all8(3.0) - all8(2.0) * x) * all8(0.5) + x * all8(0.5)
 }
 
 /// From 0, which is sharp, to `largest`.
@@ -263,7 +294,13 @@ priv fn highlight_boosts(photo: Photo, highlights: f32, largest: f32) -> Plane n
             }
             means.average(y, mut rows[i * width..(i + 1) * width])
             write_luminance(mut light, photo_row(photo, y))
-            for x in 0..width { rows[i * width + x] = strength * ramp(0.15, 0.7, light[x] - rows[i * width + x]) }
+            let x: u64 = 0
+            while x < width {
+                let count = std.num.min(width - x, LANES)
+                let brighter = load8(light, x, count) - load8(rows, i * width + x, count)
+                store8(all8(strength) * rise8(0.15, 0.7, brighter), mut rows, i * width + x, count)
+                x += LANES
+            }
         }
     }
     result
@@ -283,9 +320,11 @@ priv fn share_of(blur: simd<f32, 8>, radii: [f32], index: u64) -> simd<f32, 8> {
 /// Puts the pixels in focus over `sums`. They don't spread. `next` is the first radius above 0.
 priv fn add_sharp_row(mut sums: [f32], row: [f32], sizes: [f32], next: f32) {
     for x in 0..sizes.len() {
-        let share = std.f32.max(1.0 - std.f32.abs(sizes[x]) / next, 0.0)
-        for c in 0..3u64 { sums[x * 4 + c] = sums[x * 4 + c] * (1.0 - share) + row[x * 3 + c] * share }
-        sums[x * 4 + 3] = sums[x * 4 + 3] * (1.0 - share) + share
+        let share = 1.0 - std.f32.abs(sizes[x]) / next
+        if share <= 0.0 { continue }
+        let color = std.simd.f32x4.from_array([row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 1.0])
+        let below = std.simd.f32x4.load_slice(sums, x * 4) * std.simd.f32x4.splat(1.0 - share)
+        std.simd.f32x4.store_slice(below + color * std.simd.f32x4.splat(share), mut sums, x * 4)
     }
 }
 
@@ -302,12 +341,21 @@ priv fn power_of_2(most: f32) -> u64 {
 /// The number of pixels at whose multiples a part of a result has to start, to look like that part of the whole.
 pub fn lens_blur_step(b: LensBlur, width: u64, height: u64) -> u64 {
     let block = if b.bokeh == .CatEye { BLOCK_SIDE } else { 1 }
-    std.num.max(working_step(b.largest_radius(width, height)) * block, draft_depth_step(width, height))
+    std.num.max(working_step(b.largest_radius(width, height)) * block, depth_step(width, height))
 }
 
-fn Plan.new(radii: [f32], index: u64, side: f32) -> Plan {
-    let by = working_step(radii[index])
-    Plan { index, side, by, radius: radii[index] / by.to_f32() }
+fn Plan.new(l: Layers, index: u64, side: f32) -> Plan {
+    let radius = l.radii[index]
+    let by = working_step(radius)
+    let least = l.radii[index - 1]
+    let most = if index + 1 < l.radii.len() { l.radii[index + 1] } else { std.f32.INFINITY }
+    let holds = [if side > 0.0 { high > least && low < most } else { -low > least && -high < most } for (low, high) in l.cells.ranges]
+    let reach = (std.f32.ceil(radius / by.to_f32()).to_u64() + 1) * by
+    let shows = l.cells.around(holds, (reach + l.cells.side - 1) / l.cells.side)
+    // What is in focus hides all that is behind it.
+    if side > 0.0 { for i in 0..shows.len() { if l.cells.ranges[i] == (0.0, 0.0) { shows[i] = false } } }
+    let works = l.cells.around(shows, 1)
+    Plan { index, side, by, radius: radius / by.to_f32(), holds: move holds, shows: move shows, works: move works }
 }
 
 fn Plan.width(p: Plan, photo: Photo) -> u64 { (photo.width + p.by - 1) / p.by }
@@ -320,15 +368,15 @@ fn Plan.blank_layer(p: Plan, photo: Photo, count: u64) -> Layer {
     layer
 }
 
-/// Blurs the layer, if it is smaller than the photo.
-fn Plan.prepare(mut p: Plan, photo: Photo, blurs: Plane, boosts: Plane, radii: [f32], bokeh: Bokeh, view: LensView) needs { std.tasks.Tasks } {
-    if p.by == 1 { return }
-    let (width, height) = (p.width(photo), p.height(photo))
-    let layer = p.blank_layer(photo, height)
+/// Blurs the whole layer, if it is much smaller than the photo.
+fn Plan.prepare(mut p: Plan, l: Layers) needs { std.tasks.Tasks } {
+    if p.by < LEAST_WHOLE_STEP || !p.holds.contains(true) { return }
+    let (width, height) = (p.width(l.photo), p.height(l.photo))
+    let layer = p.blank_layer(l.photo, height)
     let (margin, stride) = (layer.margin, stride_of(layer))
     let plan = p
-    std.tasks.par_for_chunks_mut<f32>(mut layer.rows[margin * stride..(margin + height) * stride], stride) { y, mut row =>
-        plan.write_sharp(mut row, y, width, margin, photo, blurs, boosts, radii)
+    std.tasks.par_for_chunks_mut<f32>(mut layer.rows[margin * stride..(margin + height) * stride], stride * BLOCK_SIDE) { band, mut rows =>
+        for i in 0..rows.len() / stride { plan.write_sharp(mut rows[i * stride..(i + 1) * stride], band * BLOCK_SIDE + i, width, margin, l) }
     }
     // Above and below the photo, the layer goes on with its first and its last row.
     for i in 0..margin {
@@ -337,39 +385,58 @@ fn Plan.prepare(mut p: Plan, photo: Photo, blurs: Plane, boosts: Plane, radii: [
     }
     let blurred: Vec<f32> = Vec.filled(width * height * 4, 0.0)
     std.tasks.par_for_chunks_mut<f32>(mut blurred.view_of_mut(), width * 4 * BLOCK_SIDE) { band, mut rows =>
-        plan.spread(layer, band * BLOCK_SIDE, band * BLOCK_SIDE, bokeh, view, mut rows)
+        plan.spread(layer, band * BLOCK_SIDE, band * BLOCK_SIDE, l, plan.works, mut rows)
     }
     p.blurred = move blurred
 }
 
-/// Puts `count` rows of the blurred layer, from row `top` of the photo on, over `sums`.
-fn Plan.lay_over(
-    p: Plan, mut sums: [f32], top: u64, count: u64, photo: Photo, blurs: Plane, boosts: Plane, radii: [f32], bokeh: Bokeh, view: LensView,
-) {
-    let width = photo.width
-    if p.by == 1 {
-        let layer = p.blank_layer(photo, count)
-        let stride = stride_of(layer)
-        for i in 0..count + layer.margin * 2 {
-            let y = std.num.min((top + i).saturating_sub(layer.margin), photo.height - 1)
-            p.write_sharp(mut layer.rows[i * stride..(i + 1) * stride], y, width, layer.margin, photo, blurs, boosts, radii)
-        }
-        let rows: Vec<f32> = Vec.filled(sums.len(), 0.0)
-        p.spread(layer, 0, top, bokeh, view, mut rows)
-        for x in 0..width * count { lay_pixel(mut sums, x, std.simd.f32x4.load_slice(rows, x * 4)) }
-        return
+/// Puts `count` rows of the blurred layer, from its row `top` on, over `out`, where `flags` has squares.
+fn Plan.blur_rows(p: Plan, top: u64, count: u64, l: Layers, flags: [bool], mut out: [f32]) {
+    let layer = p.blank_layer(l.photo, count)
+    let stride = stride_of(layer)
+    for i in 0..count + layer.margin * 2 {
+        let y = std.num.min((top + i).saturating_sub(layer.margin), p.height(l.photo) - 1)
+        p.write_sharp(mut layer.rows[i * stride..(i + 1) * stride], y, layer.width, layer.margin, l)
     }
-    let (small, height) = (p.width(photo), p.height(photo))
+    p.spread(layer, 0, top, l, flags, mut out)
+}
+
+/// Puts rows of the blurred layer, from row `top` of the photo on, over `sums`.
+fn Plan.lay_over(p: Plan, mut sums: [f32], top: u64, l: Layers) {
+    let width = l.photo.width
+    let count = sums.len() / (width * 4)
+    if !l.cells.has_any(p.shows, 0, width, top, top + count) { return }
+    if p.by == 1 { return p.blur_rows(top, count, l, p.shows, mut sums) }
+    let (small, height) = (p.width(l.photo), p.height(l.photo))
+    // The rows of the layer in `some`.
+    let first = if p.by >= LEAST_WHOLE_STEP { 0 } else { between(top, p.by, height).first }
+    if l.bokeh == .CatEye { first -= first % BLOCK_SIDE }
+    let some: Vec<f32> = []
+    if p.by < LEAST_WHOLE_STEP {
+        let rows = between(top + count - 1, p.by, height).second + 1 - first
+        some = Vec.filled(small * rows * 4, 0.0)
+        p.blur_rows(first, rows, l, p.works, mut some)
+    }
+    let blurred: [f32] = if p.by < LEAST_WHOLE_STEP { some } else { p.blurred }
     let places = [between(x, p.by, small) for x in 0..width]
     let mixed: Vec<f32> = Vec.filled(small * 4, 0.0)
+    let side = l.cells.side
     for i in 0..count {
         let vertical = between(top + i, p.by, height)
-        mix_rows(mut mixed, p.blurred[vertical.first * small * 4..(vertical.first + 1) * small * 4], p.blurred[vertical.second * small * 4..(vertical.second + 1) * small * 4], vertical.part)
-        for x in 0..width {
-            let place = places[x]
-            let left = std.simd.f32x4.load_slice(mixed, place.first * 4)
-            let right = std.simd.f32x4.load_slice(mixed, place.second * 4)
-            lay_pixel(mut sums, i * width + x, left + (right - left) * std.simd.f32x4.splat(place.part))
+        let above = blurred[(vertical.first - first) * small * 4..(vertical.first + 1 - first) * small * 4]
+        let below = blurred[(vertical.second - first) * small * 4..(vertical.second + 1 - first) * small * 4]
+        let flags = p.shows[(top + i) / side * l.cells.columns..((top + i) / side + 1) * l.cells.columns]
+        for column in 0..flags.len() {
+            if !flags[column] { continue }
+            let (left, right) = (column * side, std.num.min((column + 1) * side, width))
+            let (from, to) = (places[left].first * 4, (places[right - 1].second + 1) * 4)
+            mix_rows(mut mixed[from..to], above[from..to], below[from..to], vertical.part)
+            for x in left..right {
+                let place = places[x]
+                let one = std.simd.f32x4.load_slice(mixed, place.first * 4)
+                let other = std.simd.f32x4.load_slice(mixed, place.second * 4)
+                lay_pixel(mut sums, i * width + x, one + (other - one) * std.simd.f32x4.splat(place.part))
+            }
         }
     }
 }
@@ -390,29 +457,33 @@ priv fn mix_rows(mut out: [f32], above: [f32], below: [f32], part: f32) {
     }
 }
 
-/// Writes blurred rows of `layer` to `out`, which has zeros, from its row `first` on. That is row
-/// `top` of the photo at this size.
-fn Plan.spread(p: Plan, layer: Layer, first: u64, top: u64, bokeh: Bokeh, view: LensView, mut out: [f32]) {
+/// Puts blurred rows of `layer` over `out`, from its row `first` on, where `flags` has squares. That is row `top` of the
+/// photo at this size.
+fn Plan.spread(p: Plan, layer: Layer, first: u64, top: u64, l: Layers, flags: [bool], mut out: [f32]) {
     let width = layer.width
     let stride = stride_of(layer)
-    let is_even = bokeh != .CatEye
+    let is_even = l.bokeh != .CatEye
     let block = if is_even { WIDE_BLOCK } else { BLOCK_SIDE }
-    let taps: Vec<Tap> = if is_even { aperture(p.radius, bokeh, 0.0, 0.0, stride) } else { [] }
-    let scale = p.by.to_f32() / view.half_diagonal
+    let taps: Vec<Tap> = if is_even { aperture(p.radius, l.bokeh, 0.0, 0.0, stride) } else { [] }
+    let scale = p.by.to_f32() / l.view.half_diagonal
     let height = out.len() / (width * 4)
+    let found: [f32; 256] = [0.0; 256]
     let row: u64 = 0
     while row < height {
         let count = std.num.min(height - row, BLOCK_SIDE)
         let left: u64 = 0
         while left < width {
             let right = std.num.min(left + block, width)
-            if layer.is_used(left, right, first + row, first + row + count) {
+            if l.cells.has_any(flags, left * p.by, right * p.by, (top + row) * p.by, (top + row + count) * p.by) {
                 if !is_even {
-                    let x = (left.to_f32() + block.to_f32() * 0.5) * scale - view.middle_x / view.half_diagonal
-                    let y = ((top + row).to_f32() + BLOCK_SIDE.to_f32() * 0.5) * scale - view.middle_y / view.half_diagonal
-                    taps = aperture(p.radius, bokeh, x, y, stride)
+                    let x = (left.to_f32() + block.to_f32() * 0.5) * scale - l.view.middle_x / l.view.half_diagonal
+                    let y = ((top + row).to_f32() + BLOCK_SIDE.to_f32() * 0.5) * scale - l.view.middle_y / l.view.half_diagonal
+                    taps = aperture(p.radius, l.bokeh, x, y, stride)
                 }
-                for i in row..row + count { gather(mut out[(i * width + left) * 4..(i * width + right) * 4], layer.rows, taps, (first + i) * stride + left * 4) }
+                for i in row..row + count {
+                    gather(mut found[0..(right - left) * 4], layer.rows, taps, (first + i) * stride + left * 4)
+                    for x in left..right { lay_pixel(mut out, i * width + x, std.simd.f32x4.load_slice(found, (x - left) * 4)) }
+                }
             }
             left = right
         }
@@ -421,22 +492,29 @@ fn Plan.spread(p: Plan, layer: Layer, first: u64, top: u64, bokeh: Bokeh, view: 
 }
 
 /// Writes row `y` of the layer before the blur to `out`, which has zeros and is a row of a `Layer`.
-fn Plan.write_sharp(p: Plan, mut out: [f32], y: u64, width: u64, margin: u64, photo: Photo, blurs: Plane, boosts: Plane, radii: [f32]) {
+fn Plan.write_sharp(p: Plan, mut out: [f32], y: u64, width: u64, margin: u64, l: Layers) {
+    let photo = l.photo
     let bottom = std.num.min((y + 1) * p.by, photo.height)
-    let sums: Vec<f32> = Vec.filled(photo.width * 4, 0.0)
-    for from in y * p.by..bottom {
-        let more: [f32] = if boosts.width == 0 { [] } else { row_of(boosts, from) }
-        p.add_shares(mut sums, photo_row(photo, from), row_of(blurs, from), more, radii)
-    }
-    let cells = (width + margin * 2) * 4
-    for x in 0..width {
-        let end = std.num.min((x + 1) * p.by, photo.width)
-        let sum = std.simd.f32x4.splat(0.0)
-        for from in x * p.by..end { sum = sum + std.simd.f32x4.load_slice(sums, from * 4) }
-        if std.simd.f32x4.lane(sum, 3) == 0.0 { continue }
-        let share = 1.0 / ((end - x * p.by) * (bottom - y * p.by)).to_f32()
-        std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(share), mut out, (margin + x) * 4)
-        out[cells + x / BLOCK_SIDE] = 1.0
+    let side = l.cells.side
+    let sums: Vec<f32> = Vec.filled(side * 4, 0.0)
+    let sizes: Vec<f32> = Vec.filled(side, 0.0)
+    let flags = p.holds[y * p.by / side * l.cells.columns..(y * p.by / side + 1) * l.cells.columns]
+    for column in 0..flags.len() {
+        if !flags[column] { continue }
+        let (left, right) = (column * side, std.num.min((column + 1) * side, photo.width))
+        for value in mut sums { value = 0.0 }
+        for from in y * p.by..bottom {
+            let more: [f32] = if l.boosts.width == 0 { [] } else { row_of(l.boosts, from)[left..right] }
+            l.blurs.write(from, left, mut sizes[0..right - left])
+            p.add_shares(mut sums, photo_row(photo, from)[left * 3..right * 3], sizes[0..right - left], more, l.radii)
+        }
+        for x in left / p.by..(right + p.by - 1) / p.by {
+            let end = std.num.min((x + 1) * p.by, right)
+            let sum = std.simd.f32x4.splat(0.0)
+            for from in x * p.by..end { sum = sum + std.simd.f32x4.load_slice(sums, (from - left) * 4) }
+            let share = 1.0 / ((end - x * p.by) * (bottom - y * p.by)).to_f32()
+            std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(share), mut out, (margin + x) * 4)
+        }
     }
     let first = std.simd.f32x4.load_slice(out, margin * 4)
     let last = std.simd.f32x4.load_slice(out, (margin + width - 1) * 4)
@@ -462,18 +540,6 @@ fn Plan.add_shares(p: Plan, mut sums: [f32], row: [f32], sizes: [f32], boosts: [
         }
         x += LANES
     }
-}
-
-/// Whether anything is close enough to reach a block. `top` and `bottom` count from the first row
-/// that isn't in the margin.
-fn Layer.is_used(l: Layer, left: u64, right: u64, top: u64, bottom: u64) -> bool {
-    let first = left.saturating_sub(l.margin) / BLOCK_SIDE
-    let last = std.num.min(right + l.margin, l.width - 1) / BLOCK_SIDE
-    for row in top..bottom + l.margin * 2 {
-        let cells = row * stride_of(l) + cells_start(l)
-        for value in l.rows[cells + first..=cells + last] { if value > 0.0 { return true } }
-    }
-    false
 }
 
 /// Adds up the pixels around each one of `out`. `start` is where the first tap of the first one
@@ -513,12 +579,11 @@ priv fn aperture(radius: f32, bokeh: Bokeh, x: f32, y: f32, stride: u64) -> Vec<
     let total: f32 = 0.0
     let taps: Vec<Tap> = []
     for i in 0..side * side {
+        let (column, row) = ((i % side).to_f32() - reach.to_f32(), (i / side).to_f32() - reach.to_f32())
         let sum: f32 = 0.0
         // Four samples each way make the edge smooth.
-        for part in 0..16u64 {
-            let u = ((i % side).to_f32() - reach.to_f32() + (part % 4).to_f32() * 0.25 - 0.375) / radius
-            let v = ((i / side).to_f32() - reach.to_f32() + (part / 4).to_f32() * 0.25 - 0.375) / radius
-            sum += light_through(bokeh, u, v, x, y)
+        if bokeh == .CatEye { sum = cat_eye_samples(column, row, radius, x, y) } else {
+            for part in 0..16u64 { sum += light_through(bokeh, (column + (part % 4).to_f32() * 0.25 - 0.375) / radius, (row + (part / 4).to_f32() * 0.25 - 0.375) / radius) }
         }
         if sum > 0.0 { taps.push(Tap { at: i / side * stride + i % side * 4, weight: sum }) }
         total += sum
@@ -528,12 +593,28 @@ priv fn aperture(radius: f32, bokeh: Bokeh, x: f32, y: f32, stride: u64) -> Vec<
     taps
 }
 
+/// How many of the sixteen samples of a tap let light through where the barrel of the lens cuts it off from the side.
+/// Every few pixels have another shape, so this has to be quick.
+priv fn cat_eye_samples(column: f32, row: f32, radius: f32, x: f32, y: f32) -> f32 {
+    let count = all8(0.0)
+    let u = (all8(column) + std.simd.f32x8.from_array([0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.75]) - all8(0.375)) / all8(radius)
+    let du = u + all8(x * 0.95)
+    for below in [0.0f32, 0.5] {
+        let v = (all8(row) + std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25]) + all8(below) - all8(0.375)) / all8(radius)
+        let dv = v + all8(y * 0.95)
+        // The farther of the two circles decides.
+        let farthest = higher8(u * u + v * v, du * du + dv * dv)
+        count = count + std.simd.f32x8.select(farthest > all8(1.0), all8(0.0), all8(1.0))
+    }
+    std.simd.f32x8.reduce_add(count)
+}
+
 /// How much light passes the lens at (`u`, `v`), whose edge is 1 away from its middle.
-priv fn light_through(bokeh: Bokeh, u: f32, v: f32, x: f32, y: f32) -> f32 {
+priv fn light_through(bokeh: Bokeh, u: f32, v: f32) -> f32 {
     let square = u * u + v * v
     if square > 1.0 { return 0.0 }
     match bokeh {
-        .Circle => 1.0
+        .Circle | .CatEye => 1.0
         // A bright rim, as from an old lens.
         .Bubble => 0.45 + 1.4 * ramp(0.55, 0.95, square)
         .Ring => if square < 0.3 { 0.0 } else { 1.0 }
@@ -544,12 +625,6 @@ priv fn light_through(bokeh: Bokeh, u: f32, v: f32, x: f32, y: f32) -> f32 {
                 if u * std.f32.cos(angle) + v * std.f32.sin(angle) > 0.84 { return 0.0 }
             }
             1.0
-        }
-        // The barrel of the lens cuts off light from the side.
-        .CatEye => {
-            let du = u + x * 0.95
-            let dv = v + y * 0.95
-            if du * du + dv * dv > 1.0 { 0.0 } else { 1.0 }
         }
     }
 }

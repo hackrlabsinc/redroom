@@ -208,12 +208,14 @@ priv fn enlarge_part(small: Plane, index: u64, parts: u64, by: u64, y: u64, mut 
     let above = row_of(small, vertical.first)[index * width..(index + 1) * width]
     let below = row_of(small, vertical.second)[index * width..(index + 1) * width]
     let part = vertical.part
-    // Before the middle of the first small pixel and after that of the last one, there is only one.
-    let left = mix(above[0], below[0], part)
     let start = by / 2
-    for x in 0..std.num.min(start, out.len()) { out[x] = left }
+    // Before the middle of the first small pixel and after that of the last one, there is only one.
+    for x in 0..std.num.min(start, out.len()) { out[x] = mix(above[0], below[0], part) }
     let first_share = (start.to_f32() + 0.5) * step - 0.5
-    for next in 1..=width {
+    let done = if by == 2 { double_pixels(above, below, part, mut out) } else { 0 }
+    start += done * by
+    let left = mix(above[done], below[done], part)
+    for next in done + 1..=width {
         if start >= out.len() { return }
         let column = std.num.min(next, width - 1)
         let right = mix(above[column], below[column], part)
@@ -226,14 +228,35 @@ priv fn enlarge_part(small: Plane, index: u64, parts: u64, by: u64, y: u64, mut 
     }
 }
 
-/// `photo` with the square root of its values, which is closer to how bright they look.
-priv fn rooted(photo: Photo) -> Photo needs { std.tasks.Tasks } {
-    let pixels: Vec<f32> = Vec.filled(photo.pixels.len(), 0.0)
-    std.tasks.par_for_chunks_mut<f32>(mut pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { y, mut out =>
-        let row = photo_row(photo, y)
-        for i in 0..out.len() { out[i] = std.f32.sqrt(std.f32.clamp(row[i], 0.0, 4.0)) }
+/// `enlarge_part` by 2 for four small pixels at a time, which is where its time goes in a large photo. Says how many small
+/// pixels it did.
+priv fn double_pixels(above: [f32], below: [f32], part: f32, mut out: [f32]) -> u64 {
+    let done: u64 = 0
+    let share = std.simd.f32x4.splat(part)
+    while done + 5 <= above.len() && done * 2 + 9 <= out.len() {
+        let upper = std.simd.f32x4.load_slice(above, done)
+        let left = upper + (std.simd.f32x4.load_slice(below, done) - upper) * share
+        let next = std.simd.f32x4.load_slice(above, done + 1)
+        let right = next + (std.simd.f32x4.load_slice(below, done + 1) - next) * share
+        let change = right - left
+        let near = left + change * std.simd.f32x4.splat(0.25)
+        let (a, b) = (std.simd.f32x4.to_array(near), std.simd.f32x4.to_array(near + change * std.simd.f32x4.splat(0.5)))
+        std.simd.f32x8.store_slice(std.simd.f32x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]]), mut out, done * 2 + 1)
+        done += 4
     }
-    Photo { width: photo.width, height: photo.height, pixels: move pixels }
+    done
+}
+
+/// Takes the square root of all values, which is closer to how bright they look.
+priv fn take_roots(mut photo: Photo) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut photo.pixels.view_of_mut(), std.num.max(photo.width * 3, 1)) { _, mut row =>
+        let i: u64 = 0
+        while i < row.len() {
+            let count = std.num.min(row.len() - i, LANES)
+            store8(std.simd.f32x8.sqrt(clamp8(load8(row, i, count), 0.0, 4.0)), mut row, i, count)
+            i += LANES
+        }
+    }
 }
 
 /// The value between the four pixels around a point, from 0 to 1 across the plane.

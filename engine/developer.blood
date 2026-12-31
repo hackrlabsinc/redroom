@@ -121,8 +121,8 @@ pub struct Developer {
     scene: Scene = Scene {}
     /// The finished colors of the whole photo, for steps such as the lens blur that need all of it. Otherwise it is empty.
     work: Photo = Photo { width: 0, height: 0, pixels: [] }
-    /// The same before the lens blur, while that is on.
-    sharp: Photo = Photo { width: 0, height: 0, pixels: [] }
+    /// What the lens blur starts with, while that is on.
+    sharp: Sharp = Sharp {}
     /// Kept for their memory, one for each thread at most.
     strips: Vec<Strip> = []
 }

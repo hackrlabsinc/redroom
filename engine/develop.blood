@@ -91,6 +91,13 @@ priv struct SceneKey { tone: ToneKey, locals: u64, texture: f32, clarity: f32, d
 /// The light after the exposure and `local_contrast`, which is slow enough to keep.
 priv struct Scene { key: Option<SceneKey> = .None, photo: Photo = Photo { width: 0, height: 0, pixels: [] } }
 
+/// The settings are those of the render, but with a new `LensBlur`.
+@derive(Eq)
+priv struct SharpKey { settings: Settings, area: Region, base: u64, locals: u64 }
+
+/// The finished colors of the whole photo before the lens blur, linear, and how far away each pixel is.
+priv struct Sharp { key: Option<SharpKey> = .None, photo: Photo = Photo { width: 0, height: 0, pixels: [] }, depth: Plane = Plane { width: 0, height: 0, values: [] } }
+
 /// The matrix that makes lines upright. It is slow to find, so it stays. Lines are only straight
 /// after the lens corrections, so it looks at the photo with those.
 fn Developer.find_upright(mut d: Developer, s: Settings) -> [f32; 9] needs { std.tasks.Tasks } {
@@ -206,7 +213,7 @@ fn Developer.develop(mut d: Developer, s: Settings, o: RenderOptions) -> Frame n
     let is_whole = s.blurs_by_depth() || !(o.sharpening is .None) || o.shown is .SharpeningMask | .Spots || (d.sharpens(s) && s.sharpening.masking > 0.0)
     let frame = Frame { geometry, scale, area, recipe: move recipe, has_contrast, is_encoded, is_whole }
     if is_whole { d.fill_work(s, o, frame) } else { d.work = blank_photo(0, 0) }
-    if !s.blurs_by_depth() { d.sharp = blank_photo(0, 0) }
+    if !s.blurs_by_depth() { d.sharp = Sharp {} }
     frame
 }
 
@@ -591,32 +598,53 @@ priv fn blend_photo(mut photo: Photo, other: Photo, amounts: [f32], by: f32) nee
     }
 }
 
-/// Finishes the colors of the whole photo, for the steps that need all of it.
+/// Does the steps that need the finished colors of the whole photo.
 priv fn Developer.fill_work(mut d: Developer, s: Settings, o: RenderOptions, frame: view Frame) needs { std.tasks.Tasks } {
-    let area = frame.area
-    let work = std.mem.replace(mut d.work, blank_photo(0, 0))
-    resize_photo(mut work, area.width, area.height)
-    let coloring = d.coloring(s, frame)
-    std.tasks.par_for_chunks_mut(mut work.pixels.view_of_mut(), area.width * 3) { y, mut out => coloring.write_row(y, mut out) }
-    if !(o.shown is .SharpeningMask) && d.sharpens(s) {
-        let local: [f32] = if d.locals.is_active { d.locals.planes.sharpness } else { [] }
-        sharpen(mut work, s.own_sharpening(), local, frame.scale)
-    }
-    d.work = move work
-    if o.shown is .SharpeningMask { return }
-    if s.blurs_by_depth() {
-        std.mem.swap(mut d.work, mut d.sharp)
-        if frame.is_encoded { decode_photo(mut d.sharp) }
-        resize_photo(mut d.work, area.width, area.height)
-        if o.is_draft && s.lens_blur.has_draft(o.width, o.height) {
-            let depth = d.depth_of(s, frame.geometry, o, area, draft_depth_step(o.width, o.height))
-            draft_lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
-        } else {
-            let depth = d.depth_of(s, frame.geometry, o, area, depth_step(o.width, o.height))
-            lens_blur_in(d.sharp, s.lens_blur, depth, o.width, o.height, area, frame.is_encoded, mut d.work)
-        }
+    if !s.blurs_by_depth() || o.shown is .SharpeningMask {
+        let photo = std.mem.replace(mut d.work, blank_photo(0, 0))
+        d.fill_colors(s, frame, !(o.shown is .SharpeningMask), mut photo)
+        d.work = move photo
+        if o.shown is .SharpeningMask { return }
+    } else {
+        d.fill_sharp(s, o, frame)
+        resize_photo(mut d.work, frame.area.width, frame.area.height)
+        lens_blur_in(d.sharp.photo, s.lens_blur, d.sharp.depth, o.width, o.height, frame.area, frame.is_encoded, mut d.work)
     }
     if o.output_sharpening() is .Some(amounts) { sharpen(mut d.work, amounts, [], 1.0) }
+}
+
+/// What the lens blur starts with. Its own sliders don't change that.
+priv fn Developer.fill_sharp(mut d: Developer, s: Settings, o: RenderOptions, frame: view Frame) needs { std.tasks.Tasks } {
+    let key = SharpKey { settings: Settings { lens_blur: LensBlur {}, ..s.clone() }, area: frame.area, base: d.base.revision, locals: d.locals.revision }
+    if d.sharp.key is .Some(old) { if old == key { return } }
+    let photo = std.mem.replace(mut d.sharp.photo, blank_photo(0, 0))
+    d.fill_colors(s, frame, true, mut photo)
+    if frame.is_encoded { decode_photo(mut photo) }
+    let by = depth_step(o.width, o.height)
+    let depth = d.depth_of(s, frame.geometry, o, frame.area, by)
+    d.sharp = Sharp { key: .Some(move key), depth: fit_depth(photo, depth, by), photo: move photo }
+}
+
+/// Finishes the colors of the whole photo.
+priv fn Developer.fill_colors(mut d: Developer, s: Settings, frame: view Frame, may_sharpen: bool, mut out: Photo) needs { std.tasks.Tasks } {
+    let area = frame.area
+    resize_photo(mut out, area.width, area.height)
+    let sharpens = may_sharpen && d.sharpens(s)
+    let has_mask = s.own_sharpening().masking > 0.0
+    let spare = std.sync.Mutex.new(std.mem.take(mut d.strips))
+    let coloring = d.coloring(s, frame)
+    if sharpens && !has_mask { coloring.sharpener = .Some(Sharpener.new(s.own_sharpening(), frame.scale)) }
+    std.tasks.par_for_chunks_mut(mut out.pixels.view_of_mut(), area.width * 3 * STRIP_ROWS) { index, mut rows =>
+        let strip = spare.with { mut strips => (try strips.pop()).ok() } ?? Strip {}
+        let start = coloring.fill(mut strip, index * STRIP_ROWS, rows.len() / (area.width * 3))
+        let _ = std.slice.copy_from(mut rows, strip.pixels.view_of()[start..start + rows.len()])
+        spare.with { mut strips => strips.push(move strip) }
+    }
+    d.strips = std.sync.Mutex.into_inner(move spare)
+    if sharpens && has_mask {
+        let local: [f32] = if d.locals.is_active { d.locals.planes.sharpness } else { [] }
+        sharpen(mut out, s.own_sharpening(), local, frame.scale)
+    }
 }
 
 pub fn LocalPlanes.changes_contrast(l: LocalPlanes) -> bool { !l.texture.is_empty() || !l.clarity.is_empty() || !l.dehaze.is_empty() }

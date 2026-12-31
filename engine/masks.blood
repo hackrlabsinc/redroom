@@ -283,7 +283,9 @@ priv fn place_selection(selection: Plane, grid: SourceGrid, area: Region, pixel:
     if !has_edges || coarseness < 1.5 || !has_look(photo, area) { return sample_selection(selection, grid, area, 1) }
     let by = std.num.clamp(std.f32.round(coarseness).to_u64(), 2, 12)
     let coarse = sample_selection(selection, grid, area, by)
-    let fit = fit_to_colors(coarse, rooted(shrink_photo(photo, by)), 2, 0.0001)
+    let guide = shrink_photo(photo, by)
+    take_roots(mut guide)
+    let fit = fit_to_colors(coarse, guide, 2, 0.0001)
     plane_by_rows(area.width, area.height) { y, mut out =>
         fit.write_row(photo_row(photo, y), by, y, mut out)
         for x in 0..out.len() { out[x] = clamp_unit(out[x] * 1.06 - 0.03) }
