@@ -117,3 +117,17 @@ test "an import of very many photos stays one thing to undo" {
         c.close()
     }
 }
+
+test "syncing to the photo itself keeps its settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-sync")?
+        defer (move dir).close()?
+        let c = Catalog.open(dir.join("x.redroom")?)?
+        let ids = c.add_photos([shot("/photos/$n.jpg", 5 + n) for n in 0..2i64])?
+        c.set_settings(ids[0], engine.Settings { tone: engine.Tone { exposure: 1.0 } }, "Exposure")?
+        let cropped = engine.Settings { crop: engine.Crop { left: 0.2 } }
+        c.sync_settings(ids[0], cropped, ids, SettingsParts {}, "Sync")?
+        assert c.settings(ids[0])? == cropped
+        c.close()
+    }
+}

@@ -59,7 +59,9 @@ pub fn Catalog.apply_settings(mut c: Catalog, ids: [u64], from: engine.Settings,
 /// Saves the settings of a photo, and takes `parts` of them over to `others`.
 pub fn Catalog.sync_settings(mut c: Catalog, id: u64, settings: engine.Settings, others: [u64], parts: SettingsParts, step_name: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let changes: Vec<Change> = []
-    c.push_edits(mut changes, others, step_name) { _, mut now => now = parts.apply(settings, now) }?
+    // Two changes of one photo would be saved in another order than they are shown.
+    let without_it = [other for other in others if other != id]
+    c.push_edits(mut changes, without_it, step_name) { _, mut now => now = parts.apply(settings, now) }?
     c.push_edits(mut changes, [id], step_name) { _, mut now => now = settings.clone() }?
     c.commit_edits(move changes, step_name)?
 }
