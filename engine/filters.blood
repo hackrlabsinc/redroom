@@ -79,13 +79,9 @@ priv fn add_scaled_pair(mut to: [f32], a: [f32], b: [f32], by: f32) {
 }
 
 /// Half of a symmetric kernel, from its middle outwards. All of it adds up to 1.
-priv struct Kernel {
-    weights: Vec<f32>
-    /// How many pixels are between two weights.
-    step: u64 = 1
-}
+priv struct Kernel { weights: Vec<f32> }
 
-priv fn reach_of(k: Kernel) -> u64 { (k.weights.len() - 1) * k.step }
+priv fn reach_of(k: Kernel) -> u64 { k.weights.len() - 1 }
 
 /// Averages the bell curve over each pixel, so that a tiny `sigma` changes almost nothing.
 priv fn gaussian(sigma: f32) -> Kernel {
@@ -107,7 +103,7 @@ priv fn blur_row(plane: Plane, kernel: Kernel, y: u64, mut scratch: [f32], mut o
     let at = y.to_i64()
     set_scaled(mut scratch[reach..reach + width], row_of(plane, y), kernel.weights[0])
     for i in 1..kernel.weights.len() {
-        let distance = (i * kernel.step).to_i64()
+        let distance = i.to_i64()
         add_scaled_pair(mut scratch[reach..reach + width], row_near(plane, at - distance), row_near(plane, at + distance), kernel.weights[i])
     }
     for i in 0..reach {
@@ -116,8 +112,7 @@ priv fn blur_row(plane: Plane, kernel: Kernel, y: u64, mut scratch: [f32], mut o
     }
     set_scaled(mut out, scratch[reach..reach + width], kernel.weights[0])
     for i in 1..kernel.weights.len() {
-        let distance = i * kernel.step
-        add_scaled_pair(mut out, scratch[reach - distance..reach - distance + width], scratch[reach + distance..reach + distance + width], kernel.weights[i])
+        add_scaled_pair(mut out, scratch[reach - i..reach - i + width], scratch[reach + i..reach + i + width], kernel.weights[i])
     }
 }
 
