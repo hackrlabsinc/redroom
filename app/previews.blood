@@ -58,6 +58,11 @@ priv fn Sent.is_for(s: Sent, photo: u64, settings: engine.Settings, options: eng
     s.photo == photo && s.options == options && s.settings == settings
 }
 
+/// Whether both show the same, apart from the size and the part.
+priv fn Sent.looks_like(a: Sent, b: Sent) -> bool {
+    a.settings == b.settings && engine.RenderOptions { width: b.options.width, height: b.options.height, area: b.options.area, ..a.options } == b.options
+}
+
 pub fn Previews.get(p: Previews, slot: Slot) -> Preview {
     match slot { .Fit => p.fit, .Detail => p.detail, .Before => p.before, .BeforeDetail => p.before_detail, .Try => p.trial, .Closeup => p.closeup, .Profile(index) => if index < p.profiles.len() { p.profiles[index] } else { Preview {} }, .Ahead => Preview {} }
 }
@@ -181,11 +186,27 @@ pub fn Previews.receive(mut p: Previews, mut window: ui.Window, photo: u64, slot
     if slot == .Fit {
         p.error = ""
         if is_last && is_complete { p.is_working = false }
+        if is_last { p.drop_outdated_parts() }
         p.pixels = std.mem.replace(mut picture.pixels, [])
         p.histogram = std.mem.replace(mut picture.histogram, engine.Histogram {})
         p.bins = bloodyui.HistogramBins.of(p.histogram.red, p.histogram.green, p.histogram.blue, [])
     }
     true
+}
+
+/// Drops the sharp parts of `fit` that have older settings, which would show once someone zooms in.
+/// While someone drags, only the parts follow, so those are newer.
+fn Previews.drop_outdated_parts(mut p: Previews) {
+    let whole = (try p.sent.get(.Fit)).ok() ?? return
+    if whole.options.is_draft { return }
+    for slot in [Slot.Detail, .Closeup] {
+        let is_outdated = p.sent.get_view(slot) is .Some(part) && part.photo == whole.photo && part.serial < whole.serial && !part.looks_like(whole)
+        if !is_outdated { continue }
+        let _ = p.sent.remove(slot)
+        let old = p.get(slot)
+        p.set(slot, Preview {})
+        if !old.image.is_none() { p.spare.push(old.image) }
+    }
 }
 
 /// Keeps a picture of a photo that may be next. It shows right away if someone went there meanwhile.

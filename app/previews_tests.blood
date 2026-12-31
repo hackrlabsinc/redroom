@@ -99,3 +99,31 @@ test "a thumbnail isn't lost when the large picture is there already" {
     assert jobs.thumbs.try_recv() is .Ok(passed) && passed.revision == 7
     Jobs.release(move jobs)
 }
+
+test "a sharp part of older settings goes once the whole photo has newer ones" {
+    let jobs = Jobs.new(true)
+    let p = Previews {}
+    let settings = engine.Settings {}
+    ask(mut p, jobs, 1, settings)
+    finish(mut p, 1)
+    let part = engine.RenderOptions { width: 200, height: 200, area: engine.Region { width: 100, height: 100 } }
+    p.request(jobs, .Detail, 1, "", settings, part, FileSize {})
+    p.detail = Preview { image: ui.ImageId { raw: 9 }, photo: 1, serial: p.serial, width: 200, height: 200 }
+    // The same settings again, such as after a change of the window's size.
+    p.request(jobs, .Fit, 1, "", settings, engine.RenderOptions { width: 90, height: 90 }, FileSize {})
+    p.drop_outdated_parts()
+    assert p.detail.image.raw == 9
+    // While someone drags, the part is newer than the whole.
+    let brighter = engine.Settings {}
+    brighter.tone.exposure = 1.0
+    p.request(jobs, .Detail, 1, "", brighter, part, FileSize {})
+    p.drop_outdated_parts()
+    assert p.detail.image.raw == 9
+    let brightest = engine.Settings {}
+    brightest.tone.exposure = 2.0
+    ask(mut p, jobs, 1, brightest)
+    p.drop_outdated_parts()
+    assert p.detail.image.is_none() && p.spare.len() == 1
+    assert !p.has_asked(.Detail, 1, brighter, part)
+    Jobs.release(move jobs)
+}
