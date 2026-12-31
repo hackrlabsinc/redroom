@@ -304,7 +304,7 @@ INLINE line_t line_of(const work_t *w, int d, int y, int p, int down) {
     line_t line;
     line.first = part_color(w, y + down, p + !down);
     for (int i = 0; i < 4; i++) {
-        const int far = (i & 1 ? -1 : 1) << (i >> 1);
+        const int far = (i & 1 ? -1 : 1) * (1 << (i >> 1));
         const part16_t *rgb = ROW(y + far * down)->rgb[d];
         line.green[i] = BESIDE(rgb[1], p, far * !down);
         line.color[i] = BESIDE(rgb[i < 2 ? line.first : 2 - line.first], p, far * !down);
