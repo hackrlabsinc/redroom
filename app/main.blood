@@ -66,16 +66,21 @@ fn run(options: Options) -> u8 needs {
     lettering.Native, Waker
 } fails { catalog.Error } {
     let path = if options.catalog.is_empty() { default_catalog() } else { options.catalog.clone() }
-    let open = catalog.Catalog.open(path)?
+    let mode = if options.script.is_empty() { ui.SurfaceMode.Standard {} } else { ui.SurfaceMode.Headless }
+    // Both take a while: a catalog with 50 000 photos about 110 ms, and the window 70 ms.
+    let (window, opened) = scope {
+        let opening = fork { try catalog.Catalog.open(path) }
+        let window = ui.Window.open(options.width, options.height, "Redroom", .Dark, mode)
+        (move window, opening.join_ok())
+    }
+    if !window.is_open() { return 2 }
+    defer window.close()
+    let open = (move opened)?
     open.flushes_later = true
     let app = App { catalog: move open, thumbs: Thumbs { cache: "$path.previews" } }
     app.refresh()
     // Scripts always start the same way.
     if options.script.is_empty() { app.load_shell() }
-    let mode = if options.script.is_empty() { ui.SurfaceMode.Standard {} } else { ui.SurfaceMode.Headless }
-    let window = ui.Window.open(options.width, options.height, "Redroom", .Dark, mode)
-    if !window.is_open() { return 2 }
-    defer window.close()
     let scene = ui.Scene.new<Msg>(options.width, options.height)
     let jobs = Jobs.new(!options.script.is_empty())
     scope {
