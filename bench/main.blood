@@ -1,0 +1,168 @@
+/// Prints how long each step takes for some photos, in milliseconds.
+///
+/// `--keep FOLDER` also writes the pictures, and `--against FOLDER` tells how much they differ from
+/// those: a change that should only be faster has to say `same`.
+namespace bench
+
+priv const WIDTH: u64 = 2400
+/// Renders of each kind. The middle one counts.
+priv const RUNS: u64 = 15
+
+priv struct Options {
+    photos: Vec<str> = []
+    keep: str = ""
+    against: str = ""
+    /// Only the cases whose names have this.
+    only: str = ""
+    has_masks: bool = false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native } {
+        let args = std.os.args()
+        let o = Options {}
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--keep" => { i += 1; o.keep = args[i].clone() }
+                "--against" => { i += 1; o.against = args[i].clone() }
+                "--only" => { i += 1; o.only = args[i].clone() }
+                "--masks" => o.has_masks = true
+                _ => o.photos.push(args[i].clone())
+            }
+            i += 1
+        }
+        if o.photos.is_empty() {
+            std.sys.Stdio.eprintln("Usage: bench [--masks] [--only NAME] [--keep FOLDER | --against FOLDER] PHOTO...")
+            return 2
+        }
+        for photo in o.photos {
+            try { measure(photo, o)? } catch { e => { std.sys.Stdio.eprintln("$photo: $e"); return 1 } }
+        }
+        std.sys.Stdio.eprintln("Most memory: ${peak_memory()} MB")
+        0
+    }
+}
+
+priv fn peak_memory() -> str needs { std.sys.Fs } {
+    let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? return "?"
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            for word in line.split(" ") { let number: Option<u64> = try std.num.parse_u64(word); if number is .Some(kilobytes) { return "${kilobytes / 1024}" } }
+        }
+    }
+    "?"
+}
+
+priv fn milliseconds(nanoseconds: u64) -> str {
+    let hundredths = nanoseconds / 10_000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn middle(mut times: Vec<u64>) -> u64 { times.sort(); times[times.len() / 2] }
+
+priv fn say(photo: str, name: str, nanoseconds: u64, note: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$photo\t$name\t${milliseconds(nanoseconds)}\t$note")
+}
+
+priv fn measure(path: str, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, codec.Native, vision.Native } fails { codec.Error } {
+    let name = std.path.file_name(path) ?? path
+    let is_raw = codec.is_raw(path)
+    if "file".contains(o.only) {
+        let (metadata, thumbnail, preview, full): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+        for _ in 0..5 {
+            let start = std.perf.now_ns()
+            let _ = codec.read_metadata(path)?
+            let read = std.perf.now_ns()
+            let _ = codec.thumbnail(path, 512)?
+            let small = std.perf.now_ns()
+            let _ = codec.open(path, 2560)?
+            let opened = std.perf.now_ns()
+            let _ = codec.open(path, 0)?
+            metadata.push(read - start)
+            thumbnail.push(small - read)
+            preview.push(opened - small)
+            full.push(std.perf.now_ns() - opened)
+        }
+        say(name, "file metadata", middle(mut metadata), "")
+        say(name, "file thumbnail", middle(mut thumbnail), "")
+        say(name, "file open at 2560", middle(mut preview), "")
+        say(name, "file open in full", middle(mut full), "")
+    }
+    let developer = engine.Developer.new(codec.open(path, 2560)?)
+    let base = engine.Settings.initial(is_raw)
+    let options = fitted(mut developer, base)
+    let start = std.perf.now_ns()
+    let _ = developer.render(base, options)
+    say(name, "first render", std.perf.now_ns() - start, "")
+    for case in cases() {
+        if !case.name.contains(o.only) { continue }
+        for is_draft in [true, false] {
+            let times: Vec<u64> = []
+            let o2 = engine.RenderOptions { is_draft, ..options }
+            let _ = developer.render(case.at(base, 0.0), o2)
+            for i in 1..=RUNS {
+                let settings = case.at(base, i.to_f32() / RUNS.to_f32())
+                let from = std.perf.now_ns()
+                let picture = developer.render(settings, o2)
+                times.push(std.perf.now_ns() - from)
+                let _ = picture.width.black_box()
+            }
+            let kind = if is_draft { "draft" } else { "final" }
+            let picture = developer.render(case.at(base, 1.0), o2)
+            say(name, "$kind ${case.name}", middle(mut times), check(o, "$name-$kind-${case.name}", picture.pixels))
+        }
+    }
+    if o.has_masks {
+        for shape in [engine.MaskShape.Sky, engine.MaskShape.Subject] {
+            let settings = base.clone()
+            settings.masks = [engine.Mask { name: "Mask", parts: [engine.MaskPart { shape: shape.clone() }] }]
+            let finder = vision.Finder.new()
+            let fresh = engine.Developer.new(codec.open(path, 2560)?)
+            let from = std.perf.now_ns()
+            finder.supply(mut fresh, settings, options)
+            say(name, "mask $shape", std.perf.now_ns() - from, "")
+        }
+    }
+    if "export".contains(o.only) {
+        let full = engine.Developer.new(codec.open(path, 0)?)
+        let (width, height) = full.size(base)
+        let from = std.perf.now_ns()
+        let picture = full.render(base, engine.RenderOptions { width, height })
+        let rendered = std.perf.now_ns()
+        let note = check(o, "$name-export", picture.pixels)
+        let before = std.perf.now_ns()
+        let bytes = codec.encode(codec.Picture { width, height, pixels: move picture.pixels }, codec.EncodeOptions {})?
+        say(name, "export render", rendered - from, note)
+        say(name, "export JPEG", std.perf.now_ns() - before, "${bytes.len() / 1024} KB")
+    }
+}
+
+priv fn fitted(mut developer: engine.Developer, settings: engine.Settings) -> engine.RenderOptions needs { std.tasks.Tasks } {
+    let (width, height) = developer.size(settings)
+    let longest = std.num.max(width, height)
+    if longest <= WIDTH { return engine.RenderOptions { width, height } }
+    engine.RenderOptions { width: width * WIDTH / longest, height: height * WIDTH / longest }
+}
+
+/// Keeps the pixels, or tells how far they are from the ones that were kept.
+priv fn check(o: Options, name: str, pixels: Vec<u8>) -> str needs { std.sys.Fs } {
+    let file = name.replace(" ", "-")
+    if !o.keep.is_empty() {
+        try { std.sys.Fs.make_dir_all(o.keep)?; std.sys.Fs.write("${o.keep}/$file", pixels)? } catch { std.sys.IoError { .. } => return "can't write" }
+        return "kept"
+    }
+    if o.against.is_empty() { return "" }
+    let old = (try std.sys.Fs.read("${o.against}/$file")).ok() ?? return "nothing to compare with"
+    if old.len() != pixels.len() { return "OTHER SIZE" }
+    let (most, sum, count): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..pixels.len() {
+        if pixels[i] == old[i] { continue }
+        let by = (if pixels[i] > old[i] { pixels[i] - old[i] } else { old[i] - pixels[i] }).to_u64()
+        most = std.num.max(most, by)
+        sum += by
+        count += 1
+    }
+    if count == 0 { "same" } else { "DIFFERS in $count of ${pixels.len()}, by up to $most and ${sum.to_f64() / pixels.len().to_f64()} on average" }
+}

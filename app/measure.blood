@@ -1,0 +1,84 @@
+/// The steps of a script that time the app: how long a frame takes, and how long until what someone
+/// did shows on the screen.
+namespace redroom
+
+/// How long each frame took to prepare and to draw.
+struct Meter { prepare: Vec<u64> = [], draw: Vec<u64> = [], waits: Vec<u64> = [] }
+
+priv const QUIET_FRAMES: u64 = 3
+priv const FRAME_NS: u64 = 16_666_667
+/// A step that takes longer than this never ends.
+priv const MOST_NS: u64 = 60_000_000_000
+
+/// Prints the middle, the slow end and the most of some times, in milliseconds.
+priv fn say(name: str, times: [u64]) needs { std.sys.Stdio } {
+    if times.is_empty() { return }
+    let sorted = times.to_vec()
+    sorted.sort()
+    std.sys.Stdio.eprintln("  $name: middle ${at(sorted, 50)}, 95% ${at(sorted, 95)}, most ${at(sorted, 100)} ms (${sorted.len()})")
+}
+
+priv fn at(sorted: [u64], share: u64) -> f64 {
+    rounded(sorted[std.num.min(sorted.len() * share / 100, sorted.len() - 1)].to_f64() / 1_000_000.0)
+}
+
+fn rounded(ms: f64) -> f64 { std.f64.round(ms * 100.0) / 100.0 }
+
+fn Meter.report(m: Meter, name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(name)
+    say("until it shows", m.waits)
+    say("prepare", m.prepare)
+    say("draw", m.draw)
+}
+
+/// Whether nothing is on its way to the screen.
+priv fn App.is_settled(app: App) -> bool { !app.previews.is_working && !app.thumbs.is_waiting() && app.activity is .None }
+
+/// One turn of the window's loop.
+priv fn Meter.frame(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    let start = std.perf.now_ns()
+    if before_frame(mut app, mut window, jobs) { scene.invalidate() }
+    let prepared = std.perf.now_ns()
+    turns.draw_frame(mut window, mut scene, app, draw)
+    m.prepare.push(prepared - start)
+    m.draw.push(std.perf.now_ns() - prepared)
+}
+
+/// Draws until nothing is on its way, and returns how long that took since `from`.
+fn Meter.until_settled(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, from: u64) -> u64 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    // A frame can ask for pictures that the next one sends for, so one quiet frame isn't enough.
+    let (quiet, settled): (u64, u64) = (0, 0)
+    loop {
+        m.frame(mut turns, mut window, mut scene, mut app, jobs)
+        let spent = std.perf.now_ns() - from
+        if spent > MOST_NS { return spent }
+        if app.is_settled() {
+            if quiet == 0 { settled = spent }
+            quiet += 1
+            if quiet == QUIET_FRAMES { return settled }
+        } else {
+            quiet = 0
+        }
+        if (try std.tasks.sleep(std.time.nanos(200_000))).is_err() { return spent }
+    }
+}
+
+/// Draws the whole window `count` times.
+fn Meter.redraw(mut m: Meter, mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, count: u64) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    for _ in 0..count {
+        scene.invalidate()
+        m.frame(mut turns, mut window, mut scene, mut app, jobs)
+    }
+}
+
+/// Waits for the rest of a frame at 60 Hz that started at `from`.
+fn rest_of_frame(from: u64) needs { std.tasks.Tasks } {
+    let spent = std.perf.now_ns() - from
+    if spent < FRAME_NS { let _ = try std.tasks.sleep(std.time.nanos(FRAME_NS - spent)) }
+}

@@ -28,7 +28,7 @@ Redroom is new, so keep backups of your photos.
 
 ## Contribute
 
-`nix run .#dev` opens the app and rebuilds it on every save, and `nix run .#check` runs all checks. Start with the [architecture](docs/architecture.md).
+`nix run .#dev` opens the app and rebuilds it on every save, and `nix run .#check` runs all checks. Start with the [architecture](docs/architecture.md), and measure speed as [performance](docs/performance.md) explains.
 
 Redroom is written in [Blood](https://blood-lang.org) with [BloodyUI](https://github.com/hackrlabsinc/bloody-ui).
 

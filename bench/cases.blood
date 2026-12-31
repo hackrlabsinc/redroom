@@ -1,0 +1,92 @@
+/// The changes that `bench` times, each as someone would make it by dragging.
+namespace bench
+
+@derive(Copy, Eq, Show)
+enum Change {
+    Exposure, Shadows, White, Clarity, Texture, Dehaze, Curve, Mixer, Grading, Sharpening, Noise, Lens, Angle, Upright, Vignette, Grain
+    LensBlur, Gradient, Brush, Heal, Everything
+}
+
+struct Case { name: str, change: Change }
+
+fn cases() -> Vec<Case> {
+    let all: [(str, Change); 21] = [
+        ("exposure", .Exposure), ("shadows", .Shadows), ("white", .White), ("clarity", .Clarity), ("texture", .Texture), ("dehaze", .Dehaze)
+        ("curve", .Curve), ("mixer", .Mixer), ("grading", .Grading), ("sharpening", .Sharpening), ("noise", .Noise), ("lens", .Lens), ("angle", .Angle)
+        ("perspective", .Upright), ("vignette", .Vignette), ("grain", .Grain), ("lens blur", .LensBlur), ("gradient", .Gradient), ("brush", .Brush)
+        ("heal", .Heal), ("exposure after many edits", .Everything)
+    ]
+    [Case { name: name.clone(), change } for (name, change) in all]
+}
+
+/// The settings when the slider is at `share`, from 0 to 1.
+fn Case.at(c: Case, base: engine.Settings, share: f32) -> engine.Settings {
+    let s = base.clone()
+    match c.change {
+        .Exposure => s.tone.exposure = share
+        .Shadows => s.tone.shadows = share * 60.0
+        .White => s.white = engine.White { mode: .Custom, temperature: 4500.0 + share * 2000.0, tint: 5.0 }
+        .Clarity => s.presence.clarity = share * 60.0
+        .Texture => s.presence.texture = share * 60.0
+        .Dehaze => s.presence.dehaze = share * 40.0
+        .Curve => s.curve.lights = share * 50.0
+        .Mixer => s.mixer.saturation.green = share * 60.0
+        .Grading => s.grading.shadows = engine.GradeWheel { hue: 220.0, saturation: share * 40.0 }
+        .Sharpening => s.sharpening.amount = 40.0 + share * 60.0
+        .Noise => s.noise.luminance = 10.0 + share * 50.0
+        .Lens => s.lens.distortion = share * 20.0
+        .Angle => s.crop.angle = 0.2 + share * 3.0
+        .Upright => s.transform.vertical = share * 20.0
+        .Vignette => s.effects.vignette = -share * 40.0
+        .Grain => s.effects.grain = 5.0 + share * 40.0
+        .LensBlur => { s.lens_blur.is_on = true; s.lens_blur.amount = 30.0 + share * 40.0 }
+        .Gradient => s.masks = [gradient(share)]
+        .Brush => s.masks = [painted(share)]
+        .Heal => s.spots = [spot(0.3 + share * 0.05)]
+        .Everything => {
+            s = many_edits(base)
+            s.tone.exposure = share
+        }
+    }
+    s
+}
+
+priv fn gradient(share: f32) -> engine.Mask {
+    engine.Mask {
+        name: "Gradient", parts: [engine.MaskPart { shape: .Linear { x0: 0.5, y0: 0.1, x1: 0.5, y1: 0.6 } }]
+        adjustments: engine.LocalAdjustments { exposure: -share, ..engine.LocalAdjustments {} }
+    }
+}
+
+/// A stroke that gets longer.
+priv fn painted(share: f32) -> engine.Mask {
+    let points: Vec<engine.Dab> = []
+    let count = 20 + (share * 60.0).to_u64()
+    for i in 0..count { points.push(engine.Dab { x: 0.2 + i.to_f32() * 0.007, y: 0.5 + std.f32.sin(i.to_f32() * 0.2) * 0.1 }) }
+    engine.Mask {
+        name: "Brush", parts: [engine.MaskPart { shape: .Brush { strokes: [engine.Stroke { points: move points, size: 0.08, feather: 50.0, flow: 100.0, density: 100.0 }] } }]
+        adjustments: engine.LocalAdjustments { exposure: 0.7, ..engine.LocalAdjustments {} }
+    }
+}
+
+priv fn spot(x: f32) -> engine.Spot { engine.Spot { kind: .Heal, points: [engine.Dab { x, y: 0.4 }], size: 0.03, feather: 30.0, has_source: true, source_dx: 0.1, source_dy: 0.05 } }
+
+/// What a photo has after a while in Develop.
+priv fn many_edits(base: engine.Settings) -> engine.Settings {
+    let s = base.clone()
+    s.white = engine.White { mode: .Custom, temperature: 5200.0, tint: 8.0 }
+    s.tone = engine.Tone { exposure: 0.3, contrast: 10.0, highlights: -40.0, shadows: 35.0, whites: 10.0, blacks: -10.0 }
+    s.presence = engine.Presence { texture: 10.0, clarity: 15.0, dehaze: 5.0, vibrance: 15.0, saturation: 5.0 }
+    s.curve.lights = 10.0
+    s.curve.darks = -8.0
+    s.mixer.saturation.blue = -15.0
+    s.mixer.luminance.green = 10.0
+    s.grading.shadows = engine.GradeWheel { hue: 220.0, saturation: 12.0 }
+    s.grading.highlights = engine.GradeWheel { hue: 45.0, saturation: 8.0 }
+    s.noise.luminance = 15.0
+    s.crop = engine.Crop { left: 0.05, top: 0.04, right: 0.97, bottom: 0.95, angle: 1.2, ..s.crop }
+    s.effects.vignette = -15.0
+    s.spots = [spot(0.3), spot(0.6)]
+    s.masks = [gradient(0.6)]
+    s
+}

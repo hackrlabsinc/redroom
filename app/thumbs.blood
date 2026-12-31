@@ -32,6 +32,9 @@ pub struct Thumbs {
 /// Whether no picture could be made of the photo.
 pub fn Thumb.has_failed(t: Thumb) -> bool { t.has_failed }
 
+/// Whether pictures are on their way.
+pub fn Thumbs.is_waiting(t: Thumbs) -> bool { t.waiting > 0 }
+
 pub fn Thumbs.get(t: Thumbs, photo: u64) -> Option<view Thumb> { t.by_photo.get_view(photo) }
 
 /// Asks for the pictures of `photos`, which are in view in this frame. The first ones come first.

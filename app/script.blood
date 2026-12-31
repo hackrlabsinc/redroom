@@ -12,6 +12,9 @@
 /// - `shot PATH` saves a PNG, at two pixels per point
 /// - `import FOLDER` adds the photos of a folder to the catalog, where they are
 /// - `look FOLDER` shows a folder in the import dialog
+/// - `time STEP` does another step, and prints how long it took until everything showed
+/// - `drag X Y X Y STEPS` drags the pointer, and prints how long each move took to show
+/// - `frames COUNT` draws everything again and again, and prints how long a frame took
 /// - `nodes TEXT` prints the keys of nodes with that text, to find out what to click
 namespace redroom
 
@@ -23,7 +26,7 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
     settle(mut turns, mut window, mut scene, mut app, jobs, 400)
     for line in text.lines() {
         let words = line.trim().split(" ")
-        let rest: str = if words.len() > 1 { std.text.join(words.slice(1, words.len()), " ") } else { "" }
+        let rest: str = if words.len() > 1 { std.text.join(words[1..words.len()].to_vec(), " ") } else { "" }
         match words[0] {
             "" | "#" => continue
             "wait" => settle(mut turns, mut window, mut scene, mut app, jobs, if rest.is_empty() { 1500 } else { std.num.parse_u64(rest) ?? 0 })
@@ -42,6 +45,19 @@ fn run_script(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, job
                 settle(mut turns, mut window, mut scene, mut app, jobs, 3000)
             }
             "nodes" => print_nodes(scene, rest)
+            "time" => {
+                let meter = Meter {}
+                let from = std.perf.now_ns()
+                if !act(mut scene, mut app, jobs, words[1..words.len()], std.text.join(words[std.num.min(2, words.len())..words.len()].to_vec(), " ")) { std.sys.Stdio.eprintln("Can't do: $line") }
+                meter.waits.push(meter.until_settled(mut turns, mut window, mut scene, mut app, jobs, from))
+                meter.report(line)
+            }
+            "drag" => if !drag(mut turns, mut window, mut scene, mut app, jobs, words, line) { std.sys.Stdio.eprintln("Can't do: $line") }
+            "frames" => {
+                let meter = Meter {}
+                meter.redraw(mut turns, mut window, mut scene, mut app, jobs, std.num.parse_u64(rest) ?? 100)
+                meter.report(line)
+            }
             "right" => if !right_click(mut turns, mut window, mut scene, mut app, jobs, words) { std.sys.Stdio.eprintln("Can't do: $line") }
             _ => if !act(mut scene, mut app, jobs, words, rest) { std.sys.Stdio.eprintln("Can't do: $line") }
         }
@@ -130,6 +146,30 @@ priv fn act(mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], re
         }
         _ => return false
     }
+    true
+}
+
+priv fn drag(mut turns: bloodyui.Loop, mut window: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, jobs: Jobs, words: [str], line: str) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, bloodyui.NativeHost, lettering.Native
+} {
+    if words.len() != 6 { return false }
+    let numbers: Vec<f32> = [(std.num.parse_f64(word) ?? return false).to_f32() for word in words[1..6]]
+    let (x, y, steps) = (numbers[0], numbers[1], numbers[4])
+    let meter = Meter {}
+    send(mut scene, mut app, jobs, .Move { x, y })
+    send(mut scene, mut app, jobs, .Down { x, y })
+    for i in 1..=steps.to_u64() {
+        let share = i.to_f32() / steps
+        let from = std.perf.now_ns()
+        send(mut scene, mut app, jobs, .Move { x: x + (numbers[2] - x) * share, y: y + (numbers[3] - y) * share })
+        meter.waits.push(meter.until_settled(mut turns, mut window, mut scene, mut app, jobs, from))
+        rest_of_frame(from)
+    }
+    let from = std.perf.now_ns()
+    send(mut scene, mut app, jobs, .Up { x: numbers[2], y: numbers[3] })
+    let last = meter.until_settled(mut turns, mut window, mut scene, mut app, jobs, from)
+    meter.report(line)
+    std.sys.Stdio.eprintln("  sharp after letting go: ${rounded(last.to_f64() / 1_000_000.0)} ms")
     true
 }
 
