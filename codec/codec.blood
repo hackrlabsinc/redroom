@@ -39,10 +39,19 @@ pub fn is_photo(path: str) -> bool { is_raw(path) || has(IMAGE_EXTENSIONS, exten
 /// photo may be smaller than the file, but its longest side is at least that long. That is much
 /// faster for raw files and JPEGs.
 pub fn open(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let source = if is_raw(path) { open_raw(path, longest)? } else { open_picture(path, longest)? }
-    let metadata = try read_metadata(path)
-    if metadata is .Ok(m) { source.lens = find_lens(m) }
-    move source
+    scope {
+        // The first photo waits for the list of all lenses.
+        let lens = fork { find_lens_of(path) }
+        let opened = if is_raw(path) { try open_raw(path, longest) } else { try open_picture(path, longest) }
+        let found = std.tasks.Task.join_ok(move lens)
+        let source = opened?
+        source.lens = found
+        move source
+    }
+}
+
+priv fn find_lens_of(path: str) -> Option<engine.LensModel> needs { Native, std.sys.Fs } {
+    match try read_metadata(path) { .Ok(m) => find_lens(m), .Err(_) => .None }
 }
 
 priv fn open_picture(path: str, longest: u64) -> engine.Source needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Error } {
