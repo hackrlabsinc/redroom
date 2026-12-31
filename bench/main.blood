@@ -5,7 +5,6 @@
 /// such as finding a subject and merging photos.
 namespace bench
 
-priv const WIDTH: u64 = 2400
 /// Renders of each kind. The middle one counts.
 priv const RUNS: u64 = 15
 
@@ -16,6 +15,8 @@ priv struct Options {
     /// Only the cases whose names have this.
     only: str = ""
     has_jobs: bool = false
+    /// The longer side of the pictures.
+    width: u64 = 2400
 }
 
 pub fn main() -> u8 {
@@ -29,12 +30,13 @@ pub fn main() -> u8 {
                 "--against" => { i += 1; o.against = args[i].clone() }
                 "--only" => { i += 1; o.only = args[i].clone() }
                 "--jobs" => o.has_jobs = true
+                "--width" => { i += 1; o.width = (try std.num.parse_u64(args[i])).ok() ?? o.width }
                 _ => o.photos.push(args[i].clone())
             }
             i += 1
         }
         if o.photos.is_empty() {
-            std.sys.Stdio.eprintln("Usage: bench [--jobs] [--only NAME] [--keep FOLDER | --against FOLDER] PHOTO...")
+            std.sys.Stdio.eprintln("Usage: bench [--jobs] [--only NAME] [--width PIXELS] [--keep FOLDER | --against FOLDER] PHOTO...")
             return 2
         }
         for photo in o.photos {
@@ -91,9 +93,9 @@ priv fn measure(path: str, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.ta
         say(name, "file open at 2560", middle(mut preview), "")
         say(name, "file open in full", middle(mut full), "")
     }
-    let developer = engine.Developer.new(codec.open(path, 2560)?)
+    let developer = engine.Developer.new(codec.open(path, std.num.max(o.width, 2560))?)
     let base = engine.Settings.initial(is_raw)
-    let options = fitted(mut developer, base)
+    let options = fitted(mut developer, base, o.width)
     let start = std.perf.now_ns()
     let _ = developer.render(base, options)
     say(name, "first render", std.perf.now_ns() - start, "")
@@ -130,11 +132,11 @@ priv fn measure(path: str, o: Options) needs { std.sys.Fs, std.sys.Stdio, std.ta
     }
 }
 
-priv fn fitted(mut developer: engine.Developer, settings: engine.Settings) -> engine.RenderOptions needs { std.tasks.Tasks } {
+priv fn fitted(mut developer: engine.Developer, settings: engine.Settings, longest: u64 = 2400) -> engine.RenderOptions needs { std.tasks.Tasks } {
     let (width, height) = developer.size(settings)
-    let longest = std.num.max(width, height)
-    if longest <= WIDTH { return engine.RenderOptions { width, height } }
-    engine.RenderOptions { width: width * WIDTH / longest, height: height * WIDTH / longest }
+    let own = std.num.max(width, height)
+    if own <= longest { return engine.RenderOptions { width, height } }
+    engine.RenderOptions { width: width * longest / own, height: height * longest / own }
 }
 
 /// Keeps the pixels, or tells how far they are from the ones that were kept.
