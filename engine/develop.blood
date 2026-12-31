@@ -567,7 +567,7 @@ priv fn Developer.fill_scene(mut d: Developer, recipe: Recipe, p: Presence, move
     }
     let photo = std.mem.replace(mut d.scene.photo, blank_photo(0, 0))
     resize_photo(mut photo, area.width, area.height)
-    let from = if d.is_touched() { d.touched.photo } else { d.base.photo }
+    let from: view Photo = if d.is_touched() { d.touched.photo } else { d.base.photo }
     let tones = d.base.tones.view_of()
     let locals: Option<view LocalPlanes> = if has_locals { .Some(d.locals.planes) } else { .None }
     std.tasks.par_for_chunks_mut(mut photo.pixels.view_of_mut(), area.width * 3) { y, mut out =>
@@ -598,8 +598,7 @@ priv fn bend_row(mut row: [f32], decodes: bool) {
 fn Developer.depth_of(mut d: Developer, s: Settings, g: Geometry, o: RenderOptions, area: Region, by: u64) -> Plane needs { std.tasks.Tasks } {
     d.prepare_selections(s)
     d.selections.find_depth()
-    let nothing = blank_plane(1, 1)
-    let depth = if d.selections.depth is .Some(known) { known } else { nothing }
+    let .Some(depth) = d.selections.depth else { return blank_plane((area.width + by - 1) / by, (area.height + by - 1) / by) }
     plane_by_rows((area.width + by - 1) / by, (area.height + by - 1) / by) { cell, mut out =>
         let bottom = std.num.min((cell + 1) * by, area.height)
         let sums: Vec<f32> = Vec.filled(area.width, 0.0)
