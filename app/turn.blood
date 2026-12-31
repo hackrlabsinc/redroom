@@ -29,6 +29,7 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     if app.import.is_open { app.prepare_import(mut window, jobs) }
     if app.export.is_open { app.prepare_export(mut window, jobs) }
     app.thumbs.want(app.strip_photos())
+    if app.module == .Develop || app.module == .Library && app.library.view == .Loupe { app.thumbs.want(app.soon_shown()) }
     let busy: Option<u64> = if app.module == .Develop && app.previews.is_working { .Some(app.browse.active) } else { .None }
     app.thumbs.request(app.catalog, jobs, busy)
     app.warm_thumbs(jobs)

@@ -39,6 +39,24 @@ fn App.look_ahead(mut app: App, jobs: Jobs, photo: u64, options: engine.RenderOp
     let _ = jobs.develop.try_send(.Near(move near))
 }
 
+/// How many photos to have small pictures of in the direction of travel. A held key takes about 30 steps
+/// a second, and a picture is there after 1 to 3 of them.
+priv const SMALL_AHEAD: u64 = 12
+
+/// The photos that a held arrow key shows next. They show as thumbnails until it is let go, which the
+/// filmstrip only has if it is there.
+fn App.soon_shown(app: App) -> Vec<u64> {
+    let a = app.ahead
+    let photos: Vec<u64> = []
+    if a.shown != [app.browse.active] { return photos }
+    for step in 1..=SMALL_AHEAD {
+        let at = a.index.to_i64() + a.direction * step.to_i64()
+        if at < 0 || at >= app.browse.photos.len().to_i64() { break }
+        photos.push(app.browse.photos[at.to_u64()])
+    }
+    photos
+}
+
 /// Has the photos of a comparison stay open, and no others.
 fn App.look_only_at(mut app: App, jobs: Jobs, photos: [u64]) {
     if app.ahead.options is .None && app.ahead.shown == photos { return }

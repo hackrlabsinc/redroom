@@ -1,0 +1,16 @@
+namespace redroom
+
+test "a held arrow key finds small pictures of the photos that come next" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("redroom-ahead")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: "" } }
+        app.browse.photos = [id for id in 1..=20u64]
+        app.browse.active = 3
+        assert app.soon_shown().is_empty()
+        app.ahead = AheadState { shown: [3], index: 2, count: 20, direction: 1 }
+        assert app.soon_shown() == [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        app.ahead.direction = -1
+        assert app.soon_shown() == [2, 1]
+    }
+}
