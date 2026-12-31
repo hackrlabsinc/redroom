@@ -57,9 +57,14 @@ int32_t redroom_jpeg_decode(const uint8_t *data, size_t length, uint32_t eighths
 // that's where the strips meet.
 enum { TABLES = 4, SYMBOLS = 256, MAX_CODE = 16, STRIP_PIXELS = 1 << 19, MAX_RESTART = 65535 };
 
+// Bytes that grow while libjpeg writes them.
 typedef struct {
-    unsigned char *data, *coded;
-    unsigned long size, coded_size;
+    uint8_t *data;
+    size_t size;
+} bytes_t;
+
+typedef struct {
+    bytes_t plain, coded;
     // How often each table needs each symbol: the two for brightness, then the two for color.
     uint32_t counts[TABLES][SYMBOLS];
 } strip_t;
@@ -86,6 +91,34 @@ static struct jpeg_error_mgr *failure_manager(failure_t *failure) {
     failure->base.error_exit = on_failure;
     failure->base.output_message = ignore;
     return &failure->base;
+}
+
+// Keeps `out` right at all times, so that it can be freed after a failure. The one of libjpeg only
+// tells where the bytes are once it's done.
+typedef struct {
+    struct jpeg_destination_mgr base;
+    bytes_t *out;
+} destination_t;
+
+static boolean grow_output(j_compress_ptr jpeg) {
+    bytes_t *out = ((destination_t *)jpeg->dest)->out;
+    const size_t added = out->size ? out->size : 65536;
+    uint8_t *grown = realloc(out->data, out->size + added);
+    if (!grown) on_failure((j_common_ptr)jpeg);
+    out->data = grown;
+    jpeg->dest->next_output_byte = grown + out->size;
+    jpeg->dest->free_in_buffer = added;
+    out->size += added;
+    return TRUE;
+}
+
+static void start_output(j_compress_ptr jpeg) { grow_output(jpeg); }
+static void finish_output(j_compress_ptr jpeg) { ((destination_t *)jpeg->dest)->out->size -= jpeg->dest->free_in_buffer; }
+
+// `out` has to be empty.
+static void write_to(j_compress_ptr jpeg, destination_t *destination, bytes_t *out) {
+    *destination = (destination_t){{.init_destination = start_output, .empty_output_buffer = grow_output, .term_destination = finish_output}, out};
+    jpeg->dest = &destination->base;
 }
 
 static uint32_t strip_rows(const encoder_t *e, uint32_t index) {
@@ -115,8 +148,8 @@ uint64_t redroom_jpeg_encoder_open(uint32_t width, uint32_t height, uint32_t qua
 void redroom_jpeg_encoder_close(uint64_t handle) {
     encoder_t *e = (encoder_t *)(uintptr_t)handle;
     for (uint32_t i = 0; i < e->count; i++) {
-        free(e->strips[i].data);
-        free(e->strips[i].coded);
+        free(e->strips[i].plain.data);
+        free(e->strips[i].coded.data);
     }
     free(e);
 }
@@ -173,6 +206,7 @@ int32_t redroom_jpeg_encoder_strip(uint64_t handle, const uint8_t *pixels, size_
     struct jpeg_compress_struct to = {0};
     struct jpeg_decompress_struct from = {0};
     failure_t failure;
+    destination_t destination;
     to.err = from.err = failure_manager(&failure);
     if (setjmp(failure.failed)) {
         jpeg_destroy_compress(&to);
@@ -180,7 +214,7 @@ int32_t redroom_jpeg_encoder_strip(uint64_t handle, const uint8_t *pixels, size_
         return 0;
     }
     jpeg_create_compress(&to);
-    jpeg_mem_dest(&to, &strip->data, &strip->size);
+    write_to(&to, &destination, &strip->plain);
     to.image_width = e->width;
     to.image_height = strip_rows(e, index);
     to.input_components = 4;
@@ -199,7 +233,7 @@ int32_t redroom_jpeg_encoder_strip(uint64_t handle, const uint8_t *pixels, size_
     jpeg_destroy_compress(&to);
 
     jpeg_create_decompress(&from);
-    jpeg_mem_src(&from, strip->data, strip->size);
+    jpeg_mem_src(&from, strip->plain.data, strip->plain.size);
     jpeg_read_header(&from, TRUE);
     count_strip(&from, jpeg_read_coefficients(&from), strip);
     jpeg_destroy_decompress(&from);
@@ -276,6 +310,7 @@ int32_t redroom_jpeg_encoder_code(uint64_t handle, uint32_t index) {
     struct jpeg_compress_struct to = {0};
     struct jpeg_decompress_struct from = {0};
     failure_t failure;
+    destination_t destination;
     to.err = from.err = failure_manager(&failure);
     if (setjmp(failure.failed)) {
         jpeg_destroy_compress(&to);
@@ -283,11 +318,11 @@ int32_t redroom_jpeg_encoder_code(uint64_t handle, uint32_t index) {
         return 0;
     }
     jpeg_create_decompress(&from);
-    jpeg_mem_src(&from, strip->data, strip->size);
+    jpeg_mem_src(&from, strip->plain.data, strip->plain.size);
     jpeg_read_header(&from, TRUE);
     jvirt_barray_ptr *blocks = jpeg_read_coefficients(&from);
     jpeg_create_compress(&to);
-    jpeg_mem_dest(&to, &strip->coded, &strip->coded_size);
+    write_to(&to, &destination, &strip->coded);
     jpeg_copy_critical_parameters(&from, &to);
     for (int i = 0; i < TABLES; i++) {
         JHUFF_TBL **table = i % 2 ? &to.ac_huff_tbl_ptrs[i / 2] : &to.dc_huff_tbl_ptrs[i / 2];
@@ -303,7 +338,7 @@ int32_t redroom_jpeg_encoder_code(uint64_t handle, uint32_t index) {
 
 // Where the segment with this marker starts in a JPEG that libjpeg wrote, or 0.
 static size_t find_segment(const strip_t *strip, uint8_t marker) {
-    for (size_t at = 2; at + 4 <= strip->coded_size; at += 2 + (size_t)(strip->coded[at + 2] << 8 | strip->coded[at + 3])) if (strip->coded[at + 1] == marker) return at;
+    for (size_t at = 2; at + 4 <= strip->coded.size; at += 2 + (size_t)(strip->coded.data[at + 2] << 8 | strip->coded.data[at + 3])) if (strip->coded.data[at + 1] == marker) return at;
     return 0;
 }
 
@@ -311,7 +346,7 @@ static size_t find_segment(const strip_t *strip, uint8_t marker) {
 uint64_t redroom_jpeg_encoder_join(uint64_t handle) {
     encoder_t *e = (encoder_t *)(uintptr_t)handle;
     size_t total = 0;
-    for (uint32_t i = 0; i < e->count; i++) total += e->strips[i].coded_size + 2;
+    for (uint32_t i = 0; i < e->count; i++) total += e->strips[i].coded.size + 2;
     const size_t frame = find_segment(&e->strips[0], 0xc0), first_scan = find_segment(&e->strips[0], 0xda);
     uint8_t *out = malloc(total + 6);
     if (!out || !frame || !first_scan) {
@@ -321,9 +356,9 @@ uint64_t redroom_jpeg_encoder_join(uint64_t handle) {
     size_t at = 0;
     for (uint32_t i = 0; i < e->count; i++) {
         const strip_t *strip = &e->strips[i];
-        const size_t scan = find_segment(strip, 0xda), start = scan + 2 + (size_t)(strip->coded[scan + 2] << 8 | strip->coded[scan + 3]);
+        const size_t scan = find_segment(strip, 0xda), start = scan + 2 + (size_t)(strip->coded.data[scan + 2] << 8 | strip->coded.data[scan + 3]);
         if (i == 0) {
-            memcpy(out, strip->coded, first_scan);
+            memcpy(out, strip->coded.data, first_scan);
             // The height of the whole picture.
             out[frame + 5] = (uint8_t)(e->height >> 8);
             out[frame + 6] = (uint8_t)e->height;
@@ -333,15 +368,15 @@ uint64_t redroom_jpeg_encoder_join(uint64_t handle) {
                 memcpy(out + at, (uint8_t[]){0xff, 0xdd, 0, 4, (uint8_t)(blocks >> 8), (uint8_t)blocks}, 6);
                 at += 6;
             }
-            memcpy(out + at, strip->coded + first_scan, start - first_scan);
+            memcpy(out + at, strip->coded.data + first_scan, start - first_scan);
             at += start - first_scan;
         } else {
             out[at++] = 0xff;
             out[at++] = (uint8_t)(0xd0 + (i - 1) % 8);
         }
         // Without the marker at the end.
-        memcpy(out + at, strip->coded + start, strip->coded_size - 2 - start);
-        at += strip->coded_size - 2 - start;
+        memcpy(out + at, strip->coded.data + start, strip->coded.size - 2 - start);
+        at += strip->coded.size - 2 - start;
     }
     out[at++] = 0xff;
     out[at++] = 0xd9;
