@@ -280,7 +280,8 @@ priv fn constrain(g: Geometry, crop: Crop, to_corrected: [f32; 9], half_x: f32, 
                     best_y = next_y
                 }
             }
-            if best < excess {
+            // Tiny gains would take forever in a very long photo.
+            if best <= 0.0 || excess - best > step * 0.001 {
                 excess = best
                 x = best_x
                 y = best_y

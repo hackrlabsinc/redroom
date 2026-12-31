@@ -86,3 +86,11 @@ test "a constrained crop keeps most of what there is" {
     let turned = Settings { transform: Transform { vertical: -50.0, horizontal: 30.0, constrains_crop: true }, crop: Crop { angle: 7.0, left: 0.1, right: 0.9, turns: 1 } }
     assert !Geometry.new(600, 400, turned, .None, IDENTITY, false).has_outside
 }
+
+@timeout(ms: 5000)
+test "a crop of a very long photo is soon constrained" {
+    let s = Settings { transform: Transform { horizontal: -40.0, rotate: 1.29, scale: 150.0, offset_x: 8.4, constrains_crop: true } }
+    s.crop = Crop { left: 0.21840683, top: 0.46266234, right: 0.7761024, bottom: 1.0, angle: 41.450623, turns: 1 }
+    let crop = constrained_crop(90, 1, s, .None, IDENTITY)
+    assert crop.right > crop.left && crop.bottom > crop.top
+}
