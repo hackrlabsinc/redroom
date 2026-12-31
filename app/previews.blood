@@ -77,7 +77,7 @@ pub fn Previews.has_asked(p: Previews, slot: Slot, photo: u64, settings: engine.
 /// Asks for a render, unless the last one for the slot was the same. The picture is good for `thumb`
 /// too, if there is one.
 pub fn Previews.request(
-    mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions, longest: u64
+    mut p: Previews, jobs: Jobs, slot: Slot, photo: u64, path: str, settings: engine.Settings, options: engine.RenderOptions, file: FileSize
     move thumb: Option<ThumbJob> = .None,
 ) {
     if p.has_asked(slot, photo, settings, options) { return }
@@ -86,7 +86,7 @@ pub fn Previews.request(
         if p.bring_back(photo, settings, options) { return }
     }
     p.serial += 1
-    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, longest, slot, serial: p.serial, thumb: move thumb }
+    let job = RenderJob { photo, path: path.clone(), settings: settings.clone(), options, file, slot, serial: p.serial, thumb: move thumb }
     if jobs.develop.try_send(.Render(move job)) is .Err(_) { return }
     if slot == .Fit { p.is_working = true }
     p.sent.insert(slot, Sent { photo, options, settings: settings.clone(), serial: p.serial })
@@ -147,13 +147,13 @@ priv fn Previews.bring_back(mut p: Previews, photo: u64, settings: engine.Settin
 }
 
 /// The job for a picture of a photo that may be next, or `None` if there is one already.
-pub fn Previews.look_ahead(mut p: Previews, photo: u64, path: str, move settings: engine.Settings, options: engine.RenderOptions, longest: u64) -> Option<RenderJob> {
+pub fn Previews.look_ahead(mut p: Previews, photo: u64, path: str, move settings: engine.Settings, options: engine.RenderOptions, file: FileSize) -> Option<RenderJob> {
     if p.kept.any({ picture => picture.of.is_for(photo, settings, options) }) { return .None }
     p.serial += 1
     p.ahead.retain { sent => sent.photo != photo }
     while p.ahead.len() >= KEPT_PICTURES { let _ = try p.ahead.remove(0) }
     p.ahead.push(Sent { photo, options, settings: settings.clone(), serial: p.serial })
-    .Some(RenderJob { photo, path: path.clone(), settings: move settings, options, longest, slot: .Ahead, serial: p.serial })
+    .Some(RenderJob { photo, path: path.clone(), settings: move settings, options, file, slot: .Ahead, serial: p.serial })
 }
 
 /// Uploads a render, unless a newer one for its slot is already there. Returns whether it did.

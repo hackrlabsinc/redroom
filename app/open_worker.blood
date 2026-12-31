@@ -4,9 +4,12 @@ namespace redroom
 /// So that a photo on the screen doesn't wait for those that someone passed by.
 pub const OPENERS: u64 = 3
 
-/// The longest side to open a photo with at first. Opening all of it takes longer, and only
-/// zooming in needs that.
+/// The longer side to open a photo with, unless a picture needs more. Opening all of it takes longer.
 const PREVIEW_SIDE: u64 = 2560
+/// The `side` of a photo that has all of its pixels.
+const ALL_PIXELS: u64 = std.u64.MAX
+/// How many pixels of the photo there are along each one of a picture. With fewer, noise shows more.
+const SPARE_PIXELS: f32 = 1.4
 
 /// An open photo.
 struct Opened {
@@ -18,34 +21,48 @@ struct Opened {
     finder: Option<vision.Finder>
     /// The jobs that can only be done in full after that.
     held: Vec<DevelopJob> = []
-    is_full: bool
+    /// How long its longer side is, or `ALL_PIXELS`.
+    side: u64
 }
 
 /// What came of an `OpenJob`. `opened` is `None` if the file can't be read.
-pub struct Arrival { photo: u64, is_full: bool, opened: Option<Opened> }
+pub struct Arrival { photo: u64, side: u64, opened: Option<Opened> }
 
-/// Whether a picture of this size needs all pixels of the photo.
-fn needs_full(o: engine.RenderOptions) -> bool { std.num.max(o.width, o.height) > PREVIEW_SIDE }
+fn FileSize.longest(f: FileSize) -> u64 { std.num.max(f.width, f.height) }
+
+/// How long the longer side of a photo has to be, so that a picture of it is as good as one from the whole file.
+fn FileSize.side_for(f: FileSize, s: engine.Settings, o: engine.RenderOptions) -> u64 {
+    if f.width == 0 || f.height == 0 { return std.num.max(std.num.max(o.width, o.height), PREVIEW_SIDE) }
+    let (width, height) = engine.turned_size(f.width, f.height, s.crop)
+    let crop = if o.ignores_crop { engine.Crop {} } else { s.crop }
+    let across = std.num.max(width.to_f32() * (crop.right - crop.left), 1.0)
+    let down = std.num.max(height.to_f32() * (crop.bottom - crop.top), 1.0)
+    let scale = std.num.min(std.num.min(o.width.to_f32() / across, o.height.to_f32() / down) * SPARE_PIXELS, 1.0)
+    std.num.max(std.f32.ceil(f.longest().to_f32() * scale).to_u64(), PREVIEW_SIDE)
+}
 
 /// Opens photos until the channel closes.
 pub fn run_opener(jobs: Jobs) needs { codec.Native, vision.Native, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let job = try { jobs.opens.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let OpenJob { photo, path, is_full, first } = move job
+        let OpenJob { photo, path, side, first } = move job
         let opened: Option<Opened> = .None
-        if move open_photo(photo, path, is_full, jobs) is .Some(open) {
+        if move open_photo(photo, path, side, jobs) is .Some(open) {
             if move first is .Some(render) { run_render(mut open, move render, jobs) }
             opened = .Some(move open)
         } else if move first is .Some(render) { pass_on_thumb(move render, jobs) }
-        let _ = jobs.develop.try_send(.Arrived(Arrival { photo, is_full, opened: move opened }))
+        let _ = jobs.develop.try_send(.Arrived(Arrival { photo, side, opened: move opened }))
     }
 }
 
-priv fn open_photo(photo: u64, path: str, is_full: bool, jobs: Jobs) -> Option<Opened> needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
-    let source = try { codec.open(path, if is_full { 0 } else { PREVIEW_SIDE })? } catch { e => {
+priv fn open_photo(photo: u64, path: str, side: u64, jobs: Jobs) -> Option<Opened> needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
+    let source = try { codec.open(path, side)? } catch { e => {
         let _ = jobs.done.try_send(.OpenFailed { photo, why: describe(e) })
         return .None
     } }
     let _ = jobs.done.try_send(.Opened { photo, as_shot: source.as_shot, has_lens_profile: source.lens is .Some(_) })
-    .Some(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), is_full })
+    let longest = std.num.max(source.photo.width, source.photo.height)
+    // A file with fewer pixels than that has no more.
+    let has = if longest < side { ALL_PIXELS } else { longest }
+    .Some(Opened { photo, opening: std.perf.now_ns(), developer: engine.Developer.new(move source), finder: .Some(vision.Finder.new()), side: has })
 }

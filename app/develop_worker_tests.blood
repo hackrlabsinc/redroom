@@ -4,28 +4,28 @@ namespace redroom
 priv const NOW: u64 = 1_000_000_000
 
 priv fn render_job(photo: u64, slot: Slot, serial: u64, width: u64 = 100) -> DevelopJob {
-    .Render(RenderJob { photo, path: "$photo", settings: engine.Settings {}, options: engine.RenderOptions { width, height: 1 }, longest: 1, slot, serial })
+    .Render(RenderJob { photo, path: "$photo", settings: engine.Settings {}, options: engine.RenderOptions { width, height: width }, file: FileSize { width: 6000, height: 4000 }, slot, serial })
 }
 
 /// An open photo that takes 12 bytes per pixel.
-priv fn open_one(photo: u64, pixels: u64 = 1, is_full: bool = false) -> Opened {
+priv fn open_one(photo: u64, pixels: u64 = 1, side: u64 = PREVIEW_SIDE) -> Opened {
     let source = engine.Source { photo: engine.Photo { width: pixels, height: 1, pixels: Vec.filled(pixels * 3, 0.0) } }
-    Opened { photo, developer: engine.Developer.new(move source), opening: photo, finder: .Some(vision.Finder.new()), is_full }
+    Opened { photo, developer: engine.Developer.new(move source), opening: photo, finder: .Some(vision.Finder.new()), side }
 }
 
 priv fn near_photos(photos: [u64]) -> DevelopJob {
-    .Near([NearPhoto { photo, path: "$photo", needs_full: false, picture: .None } for photo in photos])
+    .Near([NearPhoto { photo, path: "$photo", side: PREVIEW_SIDE, picture: .None } for photo in photos])
 }
 
 priv fn arrive(mut d: Desk, jobs: Jobs, photo: u64) needs { std.tasks.Tasks } {
-    d.take(.Arrived(Arrival { photo, is_full: false, opened: .Some(open_one(photo)) }), jobs, 0)
+    d.take(.Arrived(Arrival { photo, side: PREVIEW_SIDE, opened: .Some(open_one(photo)) }), jobs, 0)
 }
 
 /// The photos that the desk sends for, in order.
 priv fn sent_for(mut d: Desk) -> Vec<u64> {
     let photos: Vec<u64> = []
     while d.next_to_open(NOW) is .Some(job) {
-        d.opening.push(Opening { photo: job.photo, is_full: job.is_full })
+        d.opening.push(Opening { photo: job.photo, side: job.side })
         photos.push(job.photo)
     }
     photos
@@ -89,9 +89,9 @@ test "zooming in opens all of the photo" {
         arrive(mut d, jobs, 1)
         d.take(render_job(1, .Detail, 1, 6000), jobs, 0)
         let job = d.next_to_open(NOW)
-        assert job is .Some(open) && open.is_full && open.photo == 1
-        d.take(.Arrived(Arrival { photo: 1, is_full: true, opened: .Some(open_one(1, 1, true)) }), jobs, 0)
-        assert d.open.len() == 1 && d.open[0].is_full
+        assert job is .Some(open) && open.side == 6000 && open.photo == 1
+        d.take(.Arrived(Arrival { photo: 1, side: 6000, opened: .Some(open_one(1, 1, 6000)) }), jobs, 0)
+        assert d.open.len() == 1 && d.open[0].side == 6000
         Jobs.release(move jobs)
     }
 }
@@ -101,7 +101,7 @@ test "photos that were passed by lose their renders, but not their thumbnails" {
         let jobs = Jobs.new(true)
         let d = Desk {}
         let thumb = ThumbJob { photo: 1, revision: 7, path: "1", settings: .None, longest: 512, cache: "" }
-        d.take(.Render(RenderJob { photo: 1, path: "1", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot: .Fit, serial: 1, thumb: .Some(move thumb) }), jobs, 0)
+        d.take(.Render(RenderJob { photo: 1, path: "1", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, file: FileSize { width: 6000, height: 4000 }, slot: .Fit, serial: 1, thumb: .Some(move thumb) }), jobs, 0)
         d.take(render_job(5, .Before, 2), jobs, 0)
         d.take(near_photos([2]), jobs, 0)
         assert d.waiting.len() == 1 && d.waiting[0].needs().0 == 5
@@ -129,7 +129,7 @@ test "large photos leave no room for neighbors" {
         let jobs = Jobs.new(true)
         let d = Desk {}
         d.take(near_photos([1, 2]), jobs, 0)
-        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .Some(open_one(1, 60_000_000)) }), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, side: PREVIEW_SIDE, opened: .Some(open_one(1, 60_000_000)) }), jobs, 0)
         assert sent_for(mut d).is_empty()
         // Another one that is on the screen opens anyway.
         d.take(render_job(3, .Before, 1), jobs, 0)
@@ -146,10 +146,10 @@ test "a file that can't be read isn't opened again and again" {
         d.take(near_photos([1, 2]), jobs, 0)
         assert sent_for(mut d) == [1]
         d.take(render_job(1, .Closeup, 2), jobs, 0)
-        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .None }), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, side: PREVIEW_SIDE, opened: .None }), jobs, 0)
         assert d.waiting.is_empty()
         assert sent_for(mut d) == [2]
-        d.take(.Arrived(Arrival { photo: 2, is_full: false, opened: .None }), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 2, side: PREVIEW_SIDE, opened: .None }), jobs, 0)
         assert sent_for(mut d).is_empty()
         Jobs.release(move jobs)
     }
@@ -179,7 +179,7 @@ test "what waits for a mask runs again once that is found, also in a photo that 
         // The search is faster than the first render.
         let search = vision.Search.new(move finder, open.developer, .Sky)
         d.take(.Found { opening: open.opening, search: move search }, jobs, 0)
-        d.take(.Arrived(Arrival { photo: 1, is_full: false, opened: .Some(move open) }), jobs, 0)
+        d.take(.Arrived(Arrival { photo: 1, side: PREVIEW_SIDE, opened: .Some(move open) }), jobs, 0)
         assert d.open[0].finder is .Some(_) && d.open[0].held.is_empty()
         assert d.next_job() is .Some(.Render(job)) && job.photo == 1
     }
@@ -192,12 +192,52 @@ test "the picture of a neighbor that is open already still gets made, once nothi
         d.take(near_photos([1, 2]), jobs, 0)
         arrive(mut d, jobs, 1)
         arrive(mut d, jobs, 2)
-        let picture = RenderJob { photo: 2, path: "2", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, longest: 1, slot: .Ahead, serial: 5 }
-        d.take(.Near([NearPhoto { photo: 1, path: "1", needs_full: false, picture: .None }, NearPhoto { photo: 2, path: "2", needs_full: false, picture: .Some(move picture) }]), jobs, 0)
+        let picture = RenderJob { photo: 2, path: "2", settings: engine.Settings {}, options: engine.RenderOptions { width: 1, height: 1 }, file: FileSize { width: 6000, height: 4000 }, slot: .Ahead, serial: 5 }
+        d.take(.Near([NearPhoto { photo: 1, path: "1", side: PREVIEW_SIDE, picture: .None }, NearPhoto { photo: 2, path: "2", side: PREVIEW_SIDE, picture: .Some(move picture) }]), jobs, 0)
         d.take(render_job(1, .Fit, 6), jobs, 0)
         assert d.next_job() is .Some(.Render(first)) && first.serial == 6
         assert d.next_job() is .Some(.Render(second)) && second.serial == 5
         assert d.next_job() is .None
+        Jobs.release(move jobs)
+    }
+}
+
+test "a photo opens with as many pixels as its picture shows" {
+    let file = FileSize { width: 6000, height: 4000 }
+    let whole = engine.Settings {}
+    let small = engine.RenderOptions { width: 1800, height: 1600 }
+    assert file.side_for(whole, small) == PREVIEW_SIDE
+    // The height limits the size on a 4K display.
+    let large = engine.RenderOptions { width: 3800, height: 2000 }
+    assert file.side_for(whole, large) == 4200
+    let turned = engine.Settings {}
+    turned.crop.turns = 1
+    assert file.side_for(turned, large) == 2800
+    let tight = engine.Settings {}
+    tight.crop.right = 0.25
+    tight.crop.bottom = 0.25
+    assert file.side_for(tight, small) == 6000
+    // The crop tool shows all of it.
+    assert file.side_for(tight, engine.RenderOptions { ignores_crop: true, ..small }) == PREVIEW_SIDE
+    assert FileSize { width: 1000, height: 800 }.side_for(tight, large) == PREVIEW_SIDE
+    assert FileSize {}.side_for(whole, large) == 3800
+    let empty = engine.Settings {}
+    empty.crop.right = 0.0
+    empty.crop.bottom = 0.0
+    assert file.side_for(empty, small) == 6000
+}
+
+test "the picture of a neighbor waits for a photo with enough pixels" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(true)
+        let d = Desk {}
+        d.take(near_photos([1, 2]), jobs, 0)
+        arrive(mut d, jobs, 1)
+        arrive(mut d, jobs, 2)
+        let picture = RenderJob { photo: 2, path: "2", settings: engine.Settings {}, options: engine.RenderOptions { width: 3800, height: 2000 }, file: FileSize { width: 6000, height: 4000 }, slot: .Ahead, serial: 5 }
+        d.take(.Near([NearPhoto { photo: 1, path: "1", side: PREVIEW_SIDE, picture: .None }, NearPhoto { photo: 2, path: "2", side: 3000, picture: .Some(move picture) }]), jobs, 0)
+        assert d.next_job() is .None
+        assert d.next_to_open(NOW) is .Some(job) && job.photo == 2 && job.side == 3000 && job.first is .Some(_)
         Jobs.release(move jobs)
     }
 }

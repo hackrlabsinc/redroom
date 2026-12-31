@@ -52,13 +52,13 @@ test "a photo shows before its masks are found, and then with them" {
             let develop = fork { run_develop(jobs) }
             let opener = fork { run_opener(jobs) }
             let finds = fork { run_finds(jobs) }
-            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path: path.clone(), settings: settings.clone(), options, longest: 240, slot: .Fit, serial: 1 }))
+            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path: path.clone(), settings: settings.clone(), options, file: FileSize { width: 240, height: 160 }, slot: .Fit, serial: 1 }))
             let shown: Vec<bool> = []
             while !shown.contains(true) { shown.push(next_render(jobs, 1)) }
             // One render at first, one after each search but the last, and a full one.
             assert shown == (if vision.can_find(.Subject) && vision.can_find(.Sky) { [false, false, true] } else { [true] })
             // Now everything is known.
-            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path, settings: settings.clone(), options, longest: 240, slot: .Fit, serial: 2 }))
+            let _ = jobs.develop.try_send(.Render(RenderJob { photo: 1, path, settings: settings.clone(), options, file: FileSize { width: 240, height: 160 }, slot: .Fit, serial: 2 }))
             assert next_render(jobs, 2)
             Jobs.close(jobs)
             develop.join_ok()

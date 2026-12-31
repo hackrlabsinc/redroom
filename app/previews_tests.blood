@@ -2,7 +2,7 @@ namespace redroom
 
 priv const SHOWN: engine.RenderOptions = engine.RenderOptions { width: 100, height: 100 }
 
-priv fn ask(mut p: Previews, jobs: Jobs, photo: u64, settings: engine.Settings) { p.request(jobs, .Fit, photo, "", settings, SHOWN, 6000) }
+priv fn ask(mut p: Previews, jobs: Jobs, photo: u64, settings: engine.Settings) { p.request(jobs, .Fit, photo, "", settings, SHOWN, FileSize { width: 6000, height: 4000 }) }
 
 /// Has the picture arrive that was asked for last.
 priv fn finish(mut p: Previews, photo: u64) {

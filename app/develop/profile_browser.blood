@@ -15,13 +15,13 @@ priv const PROFILE_NAME: bloodyui.Class = bloodyui.css("w-full text-xs text-cent
 priv const PROFILE_NAME_ON: bloodyui.Class = PROFILE_NAME.with("text-foreground")
 
 /// Asks for the pictures while the browser is open. Drags come first.
-fn App.request_profiles(mut app: App, jobs: Jobs, path: str, longest: u64) {
+fn App.request_profiles(mut app: App, jobs: Jobs, path: str, file: FileSize) {
     if !app.develop.shows_profiles || !app.develop.prefs.open.contains(.Basic) || app.develop.work.is_live || app.previews.is_working { return }
     let settings = app.develop.work.now.clone()
     let options = engine.RenderOptions { width: PROFILE_SIDE, height: PROFILE_SIDE, is_draft: true }
     for i in 0..PROFILES.len() {
         settings.profile = PROFILES[i]
-        app.previews.request(jobs, .Profile(i), app.develop.work.photo, path, settings, options, longest)
+        app.previews.request(jobs, .Profile(i), app.develop.work.photo, path, settings, options, file)
     }
 }
 

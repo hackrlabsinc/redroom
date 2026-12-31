@@ -150,13 +150,13 @@ priv fn App.request_loupe(mut app: App, jobs: Jobs, is_candidate: bool) needs { 
         app.library.loupe_height = (std.f32.ceil(h / LOUPE_STEP) * LOUPE_STEP).to_u64()
     }
     let whole = app.loupe_render()
-    let longest = app.longest_side(photo)
+    let file = app.file_size(photo)
     let path = app.catalog.photo_path(photo)
     let (part, ratio, fit) = if is_candidate { (app.library.other.viewer.visible_part(), app.library.other.viewer.ratio(), app.previews.before) } else { (app.library.loupe.viewer.visible_part(), app.library.loupe.viewer.ratio(), app.previews.fit) }
     let thumb = if is_candidate || app.previews.has_asked(.Fit, photo, settings, whole) { Option<ThumbJob>.None } else { app.thumbs.take_job(app.catalog, photo) }
-    app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, longest, move thumb)
+    app.previews.request(jobs, if is_candidate { .Before } else { .Fit }, photo, path, settings, whole, file, move thumb)
     if tile_options(fit, photo, part, ratio, whole) is .Some(tile) {
-        app.previews.request(jobs, if is_candidate { .BeforeDetail } else { .Detail }, photo, path, settings, tile, longest)
+        app.previews.request(jobs, if is_candidate { .BeforeDetail } else { .Detail }, photo, path, settings, tile, file)
     }
 }
 

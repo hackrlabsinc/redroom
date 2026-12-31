@@ -31,9 +31,10 @@ fn App.look_ahead(mut app: App, jobs: Jobs, photo: u64, options: engine.RenderOp
         let at = index.to_i64() + offset
         if at < 0 || at >= count.to_i64() { continue }
         let id = app.browse.photos[at.to_u64()]
-        let (path, longest) = (app.catalog.photo_path(id), app.longest_side(id))
-        let picture = if offset == 0 { Option<RenderJob>.None } else { app.previews.look_ahead(id, path, app.settings_of(id), options, longest) }
-        near.push(NearPhoto { photo: id, path: move path, needs_full: is_zoomed && longest > PREVIEW_SIDE, picture: move picture })
+        let (path, file, settings) = (app.catalog.photo_path(id), app.file_size(id), app.settings_of(id))
+        let side = if is_zoomed { std.num.max(file.longest(), PREVIEW_SIDE) } else { file.side_for(settings, options) }
+        let picture = if offset == 0 { Option<RenderJob>.None } else { app.previews.look_ahead(id, path, move settings, options, file) }
+        near.push(NearPhoto { photo: id, path: move path, side, picture: move picture })
     }
     let _ = jobs.develop.try_send(.Near(move near))
 }
@@ -42,7 +43,7 @@ fn App.look_ahead(mut app: App, jobs: Jobs, photo: u64, options: engine.RenderOp
 fn App.look_only_at(mut app: App, jobs: Jobs, photos: [u64]) {
     if app.ahead.options is .None && app.ahead.shown == photos { return }
     app.ahead = AheadState { shown: photos.to_vec(), index: app.ahead.index, direction: app.ahead.direction }
-    let near = [NearPhoto { photo, path: app.catalog.photo_path(photo), needs_full: false, picture: .None } for photo in photos]
+    let near = [NearPhoto { photo, path: app.catalog.photo_path(photo), side: PREVIEW_SIDE, picture: .None } for photo in photos]
     let _ = jobs.develop.try_send(.Near(move near))
 }
 
