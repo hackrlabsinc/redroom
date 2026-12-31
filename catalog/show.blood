@@ -28,6 +28,7 @@ fn Catalog.show(mut c: Catalog, changes: [Change]) {
     let stale = Stale {}
     for change in changes { c.show_change(change, mut stale) }
     if !stale.gone.is_empty() {
+        c.texts = [c.texts[at].clone() for at in 0..c.photos.len() if !stale.gone.contains(c.photos[at].id)]
         c.photos.retain { photo => !stale.gone.contains(photo.id) }
         c.index_photos()
     }
@@ -35,7 +36,7 @@ fn Catalog.show(mut c: Catalog, changes: [Change]) {
     if stale.collections { c.sort_collections() }
     if stale.keywords { c.sort_keywords() }
     if stale.presets { c.sort_presets() }
-    if stale.names || !stale.gone.is_empty() { c.index_texts() } else if !stale.texts.is_empty() { c.index_texts_of(stale.texts.items_view()) }
+    if stale.names { c.index_texts() } else if !stale.texts.is_empty() { c.index_texts_of(stale.texts.items_view()) }
     if stale.counts || stale.folders || stale.keywords { c.count_photos() } else { c.count_tags(stale.tagged) }
     if stale.smart || stale.counts || stale.folders || stale.keywords { c.smart_day = .None } else {
         for at in stale.edited { let _ = c.smart_changes.insert(at) }
