@@ -1,0 +1,36 @@
+namespace redroom
+
+priv fn import_of(names: [str], source: str) -> ImportJob {
+    ImportJob { source: source.clone(), files: [ImportFile { path: std.path.join(source, name) } for name in names], options: ImportOptions { mode: .Add } }
+}
+
+test "photos that were imported while the window closed are in the catalog" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, Waker } {
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let dir = std.r#test.TempDir.with_prefix("redroom-closing")?
+        defer std.r#test.TempDir.close(move dir)?
+        for name in ["a.jpg", "b.jpg"] { std.sys.Fs.write(dir.join(name)?, std.bytes.of_str(name))? }
+        let app = App { catalog: catalog.Catalog.open(dir.join("a.catalog")?)?, thumbs: Thumbs { cache: "" } }
+        // A task that was under way when the window closed.
+        Jobs.close(jobs)
+        jobs.is_cancelled.store(false, .Release)
+        run_import(import_of(["a.jpg", "b.jpg"], dir.path()), jobs)
+        Jobs.close_results(jobs)
+        run_wake(jobs, 0)
+        app.receive_last(jobs)
+        assert app.catalog.photos.len() == 2
+        app.catalog.close()
+    }
+}
+
+test "work that waits doesn't start once the window closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, codec.Native, vision.Native, lettering.Native } {
+        let jobs = Jobs.new(true)
+        defer Jobs.release(move jobs)
+        let _ = jobs.tasks.try_send(.Import(import_of(["a.jpg"], "/no such folder")))
+        Jobs.close(jobs)
+        run_tasks(jobs)
+        assert jobs.done.try_recv() is .Err(_)
+    }
+}

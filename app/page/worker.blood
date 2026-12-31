@@ -47,7 +47,7 @@ pub fn run_pages(jobs: Jobs) needs { codec.Native, vision.Native, lettering.Nati
     let _ = jobs.done.try_send(.Printers(list_printers()))
     let cache = PageCache {}
     let waiting: Vec<PageJob> = []
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         if waiting.is_empty() { waiting.push(try { jobs.pages.recv()? } catch { std.sync.ChannelClosed { .. } => return }) }
         take_newer(jobs, mut waiting)
         let job = try { waiting.remove(0)? } catch { std.NotFound { .. } => continue }
@@ -56,6 +56,7 @@ pub fn run_pages(jobs: Jobs) needs { codec.Native, vision.Native, lettering.Nati
         send_page(job, mut cache, jobs, !is_sharp)
         if is_sharp { continue }
         for item in job.page.items {
+            if jobs.is_closing.load(.Acquire) { return }
             if item is .Photo(photo) { cache.develop(photo, job) }
             take_newer(jobs, mut waiting)
             if waiting.any({ newer => newer.key == job.key }) { break }

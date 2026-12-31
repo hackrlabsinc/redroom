@@ -40,6 +40,20 @@ pub fn before_frame(mut app: App, mut window: ui.Window, jobs: Jobs) -> bool nee
     has_changed || app.shown() != shown
 }
 
+/// Takes the results about files that arrived after the last frame, which the catalog has to know.
+fn App.receive_last(mut app: App, jobs: Jobs) needs { std.sys.Clock, std.sys.Fs } {
+    while jobs.arrived.try_recv() is .Ok(done) {
+        match move done {
+            .Task(.Import(event)) => app.receive_import(move event)
+            .Task(.Export(event)) => app.receive_export(move event)
+            .Task(.Merge(event)) => app.receive_merge(move event)
+            .Side(.Trashed { photos, failed }) => app.receive_side(.Trashed { photos, failed }, jobs)
+            .Side(.ReadSidecars { found, failed }) => app.receive_side(.ReadSidecars { found, failed }, jobs)
+            _ => ()
+        }
+    }
+}
+
 /// Physical pixels per point. Without a display, a window has as many as its screenshots.
 priv fn window_scale(window: ui.Window) -> f32 needs { ui.WindowHost } {
     match window.mode { .Headless { scale: .Retina2x, .. } => 2.0, .Headless { .. } => 1.0, _ => bloodyui.pixels_per_point(window) }

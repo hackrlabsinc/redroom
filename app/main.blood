@@ -109,9 +109,10 @@ fn run(options: Options) -> u8 needs {
                 before_frame(mut app, mut window, jobs)
             }
         } else { run_script(mut window, mut scene, mut app, jobs, options.script) }
+        // The window can close before the pause that ends an edit by key.
+        try { app.save_develop()? } catch { e => std.sys.Stdio.eprintln(e.message()) }
         Jobs.close(jobs)
         vision.stop_waiting()
-        wake.join_ok()
         develop.join_ok()
         finds.join_ok()
         openers.join_ok()
@@ -127,7 +128,10 @@ fn run(options: Options) -> u8 needs {
         thumbs.join_ok()
         warm.join_ok()
         flushes.join_ok()
+        Jobs.close_results(jobs)
+        wake.join_ok()
     }
+    app.receive_last(jobs)
     Jobs.release(move jobs)
     app.save_shell()?
     // Changes of the last seconds.

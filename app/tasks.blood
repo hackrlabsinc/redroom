@@ -27,7 +27,8 @@ pub fn run_tasks(jobs: Jobs) needs {
 } {
     loop {
         let job = try { jobs.tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        jobs.is_cancelled.store(false, .Release)
+        jobs.is_cancelled.store(false, .SeqCst)
+        if jobs.is_closing.load(.SeqCst) { return }
         match move job {
             .Import(import) => run_import(import, jobs)
             .Export(export) => run_export(export, jobs)

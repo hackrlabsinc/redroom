@@ -27,7 +27,7 @@ priv const MERGE_PREVIEW_SIDE: u64 = 1200
 pub fn run_merge_previews(jobs: Jobs) needs { codec.Native, std.sys.Fs, std.tasks.Tasks } {
     let sources: Vec<engine.Source> = []
     let paths: Vec<str> = []
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         let job = try { jobs.merges.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         while jobs.merges.try_recv() is .Ok(newer) { job = move newer }
         let job = match move job {

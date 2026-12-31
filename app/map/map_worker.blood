@@ -31,7 +31,7 @@ pub const MAP_AGENT: str = "Redroom/1.0"
 priv const DOWNLOAD_LIMIT_NS: u64 = 15_000_000_000
 
 pub fn run_map(jobs: Jobs) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    loop {
+    while !jobs.is_closing.load(.Acquire) {
         let job = try { jobs.maps.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         match move job {
             .Load { tile, folder, is_dark } => send_tile(tile, folder, is_dark, jobs)

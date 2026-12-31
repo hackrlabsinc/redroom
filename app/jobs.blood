@@ -177,10 +177,12 @@ pub fn Jobs.new(is_scripted: bool = false) -> Jobs {
     }
 }
 
-/// Ends the tasks once each has finished what it is doing. They leave what else waits in their channels.
+/// Ends the tasks once each has finished what it is doing. Only `run_side` and `run_flushes` still do what
+/// waits for them, since it is about files. Results still arrive: see `Jobs.close_results`.
 pub fn Jobs.close(jobs: Jobs) {
-    jobs.is_cancelled.store(true, .Release)
-    jobs.is_closing.store(true, .Release)
+    // In this order, which `run_tasks` relies on.
+    jobs.is_closing.store(true, .SeqCst)
+    jobs.is_cancelled.store(true, .SeqCst)
     jobs.scan_serial.store(0, .Release)
     std.sync.Channel.close(jobs.develop)
     std.sync.Channel.close(jobs.finds)
@@ -193,8 +195,10 @@ pub fn Jobs.close(jobs: Jobs) {
     std.sync.Channel.close(jobs.maps)
     std.sync.Channel.close(jobs.pages)
     std.sync.Channel.close(jobs.merges)
-    std.sync.Channel.close(jobs.done)
 }
+
+/// Ends `run_wake`, after all other tasks ended.
+pub fn Jobs.close_results(jobs: Jobs) { std.sync.Channel.close(jobs.done) }
 
 pub fn Jobs.release(move jobs: Jobs) {
     let Jobs { develop, finds, opens, thumbs, flushes, warm, tasks, side, maps, pages, merges, done, arrived, .. } = move jobs
